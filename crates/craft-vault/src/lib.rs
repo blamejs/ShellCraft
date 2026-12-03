@@ -18,7 +18,9 @@
 //!   withhold entries, and whether a recent head from another device confirms this device's view.
 //! - [`Outbox`] holds this device's writes, oldest first, within stated bounds, and signs them
 //!   into batches that follow the log's current head, so that a batch refused because another
-//!   device wrote first is signed again after the new head.
+//!   device wrote first is signed again after the new head. A batch ends before an item draft
+//!   whose wraps leave out a device the vault will hold before it, and [`Outbox::stale`] lists
+//!   those drafts so the caller can wrap them again.
 //! - Every item version is sealed with XChaCha20-Poly1305 under the item's own [`ItemKey`], with
 //!   the vault, the item, the Lamport counter, the class, the key generation, the [`Scope`] and the
 //!   [`Basis`] as associated data. [`seal_under_vault_key`] seals the item key under a key derived from the
@@ -47,7 +49,8 @@
 //! Accepting an entry costs one Ed25519 strict verification and one BLAKE3 hash of the body (done
 //! when the entry is decoded), and adds 32 bytes to the log; a device add or recovery key also
 //! parses a 1,216-byte wrap key and keeps it. A signed head costs one verification to record. A
-//! report walks the kept heads, at most one per device. Batching signs each draft once. Sealing an item costs
+//! report walks the kept heads, at most one per device. Batching signs each draft once; for an item
+//! draft it also reads the body's header and looks up its wrap set in the store. Sealing an item costs
 //! one XChaCha20-Poly1305 pass over its content, and one more over its 32-byte key under the vault
 //! key. Wrapping to a scope costs one HPKE wrap and one Ed25519 signature per recipient, at most
 //! 17. Checking wraps refuses more than 17 records before reading them, and costs one Ed25519
@@ -78,7 +81,7 @@ pub use item::{
 };
 pub use log::{Accepted, Comparison, Log, LogError, MAX_DEVICES, Position};
 pub use merge::{Basis, Current, ItemVersions, MAX_BASIS, MergeError, MergeRule, Resolved, Stamped, VersionId, merge_fields};
-pub use outbox::{BatchLimits, Outbox, OutboxError, OutboxLimits};
+pub use outbox::{BatchLimits, Outbox, OutboxError, OutboxLimits, StaleDraft};
 
 /// The wrapping key types and the random number generator trait the crate's API takes,
 /// re-exported so that callers use the same versions.
