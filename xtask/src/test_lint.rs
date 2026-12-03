@@ -66,11 +66,12 @@
 //!   arithmetic on both sides and two reads that differ only in the entry they name (a string or
 //!   integer literal, a local or an indexed element);
 //! * `constant-echo`: every assertion of the test compares only constants, literals and enum
-//!   variants;
+//!   variants, without arithmetic or bitwise operators on user values;
 //! * `fixture-only`: every assertion reads only constants, literals and immutable locals of the
 //!   test bound (in scope) to such values, so nothing the code under test returned is checked;
 //!   `into`, and a method such as `to_string` on a value of a type the test names (`Input { n: 5 }`),
-//!   run code of that type and do not count as reading a fixture;
+//!   run code of that type and do not count as reading a fixture. Arithmetic and bitwise operators
+//!   on user values or containers holding them also run code under test;
 //! * `never-run`: a test that the `cfg` attributes on it, on the items around it or on the `mod`
 //!   declarations above its file leave out of every target CI runs tests on (Linux and Windows on
 //!   x86_64, macOS on aarch64). A test that still builds on another release target (Linux or
@@ -6063,6 +6064,7 @@ fn user_type(name: &str) -> bool {
 /// ([`user_value`]); `None` when it calls or reads anything else. A method on a user value can run
 /// its own implementation. A [`FIXTURE_READS`] method on a container of user values is inert, but
 /// a [`FIXTURE_CONVERSIONS`] method on that container can run element code.
+/// Arithmetic and bitwise operators on user values can also run their implementations.
 /// `local` gives, for a local whose reaching binding is inert at a position, its `user`, initializer
 /// and binding position.
 fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> Option<(bool, bool)> {
@@ -6071,6 +6073,9 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
     let mut reads_local = false;
     let mut i = 0;
     while i < b.len() {
+        if fixture_operator_runs(op, i, pos, local) {
+            return None;
+        }
         if !ident(b[i]) || b[i].is_ascii_digit() || (i > 0 && ident(b[i - 1])) {
             // Number suffixes (`1.0f32`, `2_u8`) are part of the literal.
             if b[i].is_ascii_digit() {
@@ -6118,6 +6123,56 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
         i = end;
     }
     Some((reads_local, user_value(op, pos, local)))
+}
+
+/// Whether the operator at `at` can call an implementation on a user value. Comparisons, logical
+/// operators, borrows and ranges do not count. Operands stop at other operators or separators, so
+/// an unrelated user value in the assertion does not make literal arithmetic behavioral.
+fn fixture_operator_runs(op: &str, at: usize, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> bool {
+    let b = op.as_bytes();
+    let c = b[at];
+    if !matches!(c, b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'<' | b'>' | b'!') {
+        return false;
+    }
+    let previous = at.checked_sub(1).and_then(|i| b.get(i)).copied();
+    let next = b.get(at + 1).copied();
+    if next == Some(b'=') || (matches!(c, b'&' | b'|') && (next == Some(c) || previous == Some(c))) {
+        return false;
+    }
+    let width = if matches!(c, b'<' | b'>') {
+        if next != Some(c) || previous == Some(c) || b.get(at + 2) == Some(&b'=') {
+            return false;
+        }
+        2
+    } else {
+        1
+    };
+    let binary = previous.is_some_and(|p| is_ident(p) || p >= 0x80 || matches!(p, b')' | b']' | b'}' | b'"' | b'\''));
+    if (!binary && !matches!(c, b'-' | b'!')) || (binary && c == b'!') {
+        return false;
+    }
+    if binary && holds_user_value(&op[receiver_start(b, at)..at], pos, local) {
+        return true;
+    }
+    let from = at + width;
+    let mut end = from;
+    // Prefix borrows and dereferences belong to the right operand, not another binary operator.
+    while matches!(b.get(end), Some(b'&' | b'*')) {
+        end += 1;
+    }
+    while end < b.len() {
+        match b[end] {
+            b'(' | b'[' | b'{' => {
+                let Some(close) = matching(b, end) else { return false };
+                end = close + 1;
+            }
+            b'.' if b.get(end + 1) == Some(&b'.') => break,
+            b'!' if matches!(b.get(end + 1), Some(b'(' | b'[' | b'{')) => end += 1,
+            c if is_ident(c) || c >= 0x80 || matches!(c, b'.' | b':') => end += 1,
+            _ => break,
+        }
+    }
+    holds_user_value(&op[from..end], pos, local)
 }
 
 /// Where the receiver of the method call whose `.` is at `dot` starts in a whitespace-free operand:
@@ -11754,6 +11809,47 @@ mod tests {
             "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n",
         ] {
             assert_eq!(only("fixture-only", src), [(2, "fixture-only")], "{src}");
+        }
+    }
+
+    #[test]
+    fn operators_on_user_values_are_not_fixture_reads() {
+        for expr in [
+            "Amount(2) + Amount(3)",
+            "2 * Amount(3)",
+            "Amount(3) % 2",
+            "Amount(2) << 1",
+            "1 >> Amount(2)",
+            "Amount(2) & Amount(3)",
+            "Amount(2) | Amount(3)",
+            "Amount(2) ^ Amount(3)",
+            "-Amount(2)",
+            "!Amount(2)",
+            "Some(Amount(2) + Amount(3))",
+            "2 + vec![Amount(3)]",
+        ] {
+            let src = format!("#[test]\nfn t() {{\n    assert_eq!({expr}, Amount(5));\n}}\n");
+            assert_eq!(only("constant-echo", &src), [], "{expr}");
+        }
+        for expr in ["a + a", "a - a", "a / 2", "-a", "!a", "row.0 + a", "(a) + a", "&a + &a"] {
+            let src = format!("#[test]\nfn t() {{\n    let a = Amount(2);\n    let row = Row(a);\n    assert_eq!({expr}, Amount(4));\n}}\n");
+            assert_eq!(only("fixture-only", &src), [], "{expr}");
+        }
+        let computed = "#[test]\nfn t() {\n    let a = Amount(2);\n    let actual = a + a;\n    assert_eq!(actual, Amount(4));\n}\n";
+        assert_eq!(only("fixture-only", computed), []);
+    }
+
+    #[test]
+    fn literal_operators_and_user_value_borrows_remain_inert() {
+        for expr in ["2 + 3", "MAX * 2", "!2", "-2", "Amount(2) == Amount(3)", "&Amount(2)", "Amount(2)..Amount(3)", "(Amount(2), 2 + 3)"] {
+            let src = format!("#[test]\nfn t() {{\n    assert_eq!({expr}, EXPECTED);\n}}\n");
+            assert_eq!(only("constant-echo", &src), [(2, "constant-echo")], "{expr}");
+        }
+        for expr in ["&a", "a == a", "a != a", "a < a", "a >= a", "a..a", "row.0 + 2", "xs.len() + 2"] {
+            let src = format!(
+                "#[test]\nfn t() {{\n    let a = Amount(2);\n    let row = Row(2);\n    let xs = vec![a];\n    assert_eq!({expr}, EXPECTED);\n}}\n"
+            );
+            assert_eq!(only("fixture-only", &src), [(2, "fixture-only")], "{expr}");
         }
     }
 
