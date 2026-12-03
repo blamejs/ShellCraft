@@ -1,0 +1,22 @@
+[package]
+name = "craft-vault"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "An end-to-end encrypted vault's signed, hash-chained log, with signed heads, an outbox of unsent writes, and per-item keys and sync scopes"
+publish = false
+
+[dependencies]
+blake3 = { version = "1.8.2", default-features = false, features = ["std"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+craft-keywrap = { workspace = true }
+ed25519-dalek = "3.0.0"
+zeroize = "1.8"
+
+[dev-dependencies]
+craft-testkit = { workspace = true }
+rand_core = { version = "0.10.1", default-features = false }
+
+[lints]
+workspace = true
