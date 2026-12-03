@@ -1,0 +1,698 @@
+//! `cargo xtask assets` and `cargo xtask brands`: scans over the files Git tracks or would add, as
+//! `craft-xtask`'s `assets` module lists them (`git ls-files --cached --others --exclude-standard`).
+//!
+//! - `assets`: every asset file has a row in `ASSETS.md`. A file is an asset when its extension is in
+//!   [`assets::ASSET_EXT`], or when it holds a NUL byte in its first [`BINARY_PROBE_BYTES`] bytes.
+//!   The first cell of a row names the file's path in backticks. A path in backticks in the License
+//!   cell names a license file, which must be a regular file in the repository.
+//! - `brands`: user-visible text names no other terminal app ([`NAMES`]). The check reads the string
+//!   literals of Rust sources outside comments and test code, the `description` and `keywords` of
+//!   each `Cargo.toml`, and every line of the other text files. Test code is the items under
+//!   `#[cfg(test)]`, a file under `#![cfg(test)]`, and the files in a `tests` or `benches` folder or
+//!   named `tests.rs`, `tests_*.rs` or `*_tests.rs`.
+//!
+//! A line that has to keep such a name, such as a format identifier that the code matches, carries
+//! [`MARKER`]: in a comment on that line in a Rust source, and anywhere on the line in a manifest or
+//! another text file. A Markdown line never takes it.
+//!
+//! Both checks run on one thread. Each runs `git ls-files` once and reads each listed file at most
+//! once: `assets` reads the first [`BINARY_PROBE_BYTES`] bytes of each file that its extension does
+//! not make an asset, and `brands` reads each file it scans whole, up to [`MAX_TEXT_BYTES`].
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::Read;
+use std::path::Path;
+
+use craft_xtask::assets::{self, Listing, Policy, Violation};
+use craft_xtask::runner::StepLog;
+
+/// How `ASSETS.md` is read: the first cell of a row spells each file's path exactly, and the License
+/// cell, column 1, may name license files.
+pub const POLICY: Policy<'static> = Policy { license_column: Some(1), ..Policy::new("ASSETS.md") };
+
+/// The number of bytes from the start of a file that the binary test reads.
+pub const BINARY_PROBE_BYTES: usize = 8000;
+
+/// The largest file `brands` reads: 8 MiB.
+pub const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Marks a line that may name another terminal app.
+pub const MARKER: &str = "brand-ok";
+
+/// Other terminal apps' names, lower case. Each one matches as a whole word in any letter case: a
+/// letter, a digit or `_` next to it makes it part of another word. Names that are also everyday
+/// words or crate names are not listed.
+pub const NAMES: &[&str] = &[
+    "alacritty",        // brand-ok
+    "cmux",             // brand-ok
+    "ghostty",          // brand-ok
+    "iterm",            // brand-ok
+    "iterm2",           // brand-ok
+    "tabby",            // brand-ok
+    "termius",          // brand-ok
+    "wezterm",          // brand-ok
+    "windows terminal", // brand-ok
+    "zellij",           // brand-ok
+];
+
+/// The repository's files, from [`assets::list_files`].
+fn list(root: &Path) -> Result<Listing, String> {
+    assets::list_files(root, POLICY.max_git_output_bytes).map_err(|e| e.to_string())
+}
+
+/// `true` when `bytes` hold a NUL byte in their first [`BINARY_PROBE_BYTES`] bytes.
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_PROBE_BYTES).any(|&b| b == 0)
+}
+
+/// The first [`BINARY_PROBE_BYTES`] bytes of the file `path` below `root`.
+fn head(root: &Path, path: &str) -> Result<Vec<u8>, String> {
+    let fail = |e: std::io::Error| format!("read {path}: {e}");
+    let file = std::fs::File::open(root.join(path)).map_err(fail)?;
+    let mut bytes = Vec::with_capacity(BINARY_PROBE_BYTES);
+    file.take(u64::try_from(BINARY_PROBE_BYTES).unwrap_or(u64::MAX)).read_to_end(&mut bytes).map_err(fail)?;
+    Ok(bytes)
+}
+
+/// The extension of the file name in `path`, lower case, or `None` when it has none.
+fn extension(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Path::new(name).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()).map(str::to_ascii_lowercase)
+}
+
+/// `true` when `path` (relative, with `/` between components) is a regular file below `root`,
+/// reached through folders that are not symbolic links.
+fn regular_file(root: &Path, path: &str) -> bool {
+    let mut at = root.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        at.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&at) else { return false };
+        let last = parts.peek().is_none();
+        if (last && !meta.is_file()) || (!last && !meta.is_dir()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `cargo xtask assets`.
+pub fn assets(root: &Path, log: &mut StepLog) -> Result<(), String> {
+    log.command("cargo xtask assets");
+    let listing = list(root)?;
+    let md = assets::read_document(root, POLICY.attribution_file, POLICY.max_document_bytes).map_err(|e| e.to_string())?;
+    let mut binary = Vec::new();
+    for path in listing.files.iter().filter(|p| !assets::is_asset(&POLICY, p)) {
+        if is_binary(&head(root, path)?) {
+            binary.push(path.clone());
+        }
+    }
+    let (count, problems) = check_assets(&listing.files, &binary, &md, |p| regular_file(root, p))?;
+    if !problems.is_empty() {
+        return Err(format!("assets: {} problems:\n  {}", problems.len(), problems.join("\n  ")));
+    }
+    println!("assets: {count} asset files have a row in {}", POLICY.attribution_file);
+    if listing.skipped_entries > 0 {
+        println!("assets: {} symbolic links and other entries that are not regular files were not checked", listing.skipped_entries);
+    }
+    Ok(())
+}
+
+/// Checks `files` (repository paths with `/`) against the attribution document `md`: the assets
+/// [`POLICY`] selects, and the files in `binary` that it does not select. `license_exists` answers
+/// whether a license file that a row names exists. Returns the number of assets and the problems.
+pub fn check_assets(files: &[String], binary: &[String], md: &str, license_exists: impl Fn(&str) -> bool) -> Result<(usize, Vec<String>), String> {
+    let report = assets::check(files, md, &POLICY, license_exists).map_err(|e| e.to_string())?;
+    let mut count = report.assets;
+    let mut problems: Vec<String> = report.violations.iter().map(ToString::to_string).collect();
+    // Each binary file is checked under a policy that selects every file in its folder, or at the
+    // repository root every file with its extension, and only the binary files are passed to it.
+    let mut folders = BTreeSet::new();
+    let mut extensions = BTreeSet::new();
+    let mut checked = Vec::new();
+    for path in binary.iter().filter(|p| !assets::is_asset(&POLICY, p)) {
+        match (path.rsplit_once('/'), extension(path)) {
+            (Some((folder, _)), _) => {
+                folders.insert(folder);
+                checked.push(path.clone());
+            }
+            (None, Some(ext)) => {
+                extensions.insert(ext);
+                checked.push(path.clone());
+            }
+            (None, None) => problems.push(format!("`{path}` is a binary file at the repository root without an extension; give it an extension or move it into a folder, and add its row")),
+        }
+    }
+    if !checked.is_empty() {
+        let folders: Vec<&str> = folders.into_iter().collect();
+        let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+        let policy = Policy { all_files_under: &folders, extra_ext: &extensions, ..Policy::new(POLICY.attribution_file) };
+        let binary_report = assets::check(&checked, md, &policy, |_| true).map_err(|e| e.to_string())?;
+        count += binary_report.assets;
+        // The first report already holds the document's own problems.
+        problems.extend(binary_report.violations.iter().filter(|v| matches!(v, Violation::Unattributed { .. })).map(ToString::to_string));
+    }
+    Ok((count, problems))
+}
+
+/// How `brands` reads a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A Rust source: its string literals outside comments and test code.
+    Rust,
+    /// A `Cargo.toml`: its `description` and `keywords`.
+    Manifest,
+    /// A Markdown file: every line, and no line takes the marker.
+    Markdown,
+    /// Any other text file: every line.
+    Text,
+}
+
+/// How `brands` reads the file `path`, or `None` for test code and `Cargo.lock`, which it does not
+/// read.
+pub fn kind_of(path: &str) -> Option<Kind> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if is_test_path(path) || name == "Cargo.lock" {
+        return None;
+    }
+    Some(match extension(path).as_deref() {
+        Some("rs") => Kind::Rust,
+        Some("md") => Kind::Markdown,
+        _ if name == "Cargo.toml" => Kind::Manifest,
+        _ => Kind::Text,
+    })
+}
+
+/// `true` for a path in a `tests` or `benches` folder, and for a Rust file named `tests.rs`,
+/// `tests_*.rs` or `*_tests.rs`.
+fn is_test_path(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or(path);
+    let test_file = name.strip_suffix(".rs").is_some_and(|stem| stem == "tests" || stem.starts_with("tests_") || stem.ends_with("_tests"));
+    test_file || parts.any(|folder| folder == "tests" || folder == "benches")
+}
+
+/// `cargo xtask brands`.
+pub fn brands(root: &Path, log: &mut StepLog) -> Result<(), String> {
+    log.command("cargo xtask brands");
+    let listing = list(root)?;
+    let mut scanned = 0;
+    let mut hits = Vec::new();
+    for path in &listing.files {
+        let Some(kind) = kind_of(path) else { continue };
+        let Some(text) = read_text(root, path, MAX_TEXT_BYTES)? else { continue };
+        scanned += 1;
+        hits.extend(scan(path, kind, &text));
+    }
+    if hits.is_empty() {
+        println!("brands: {scanned} files name no other terminal app in user-visible text");
+        return Ok(());
+    }
+    let lines: Vec<String> = hits.iter().map(ToString::to_string).collect();
+    Err(format!(
+        "brands: {} names of other terminal apps in user-visible text. Describe the feature in our own words; a format identifier that the code matches goes on a line with a `{MARKER}` comment:\n  {}",
+        hits.len(),
+        lines.join("\n  ")
+    ))
+}
+
+/// The text of the file `path` below `root`, or `None` for a binary file, whatever its size. Bytes
+/// that are not UTF-8 read as U+FFFD. A text file larger than `max_bytes` is an error.
+fn read_text(root: &Path, path: &str, max_bytes: u64) -> Result<Option<String>, String> {
+    let fail = |e: std::io::Error| format!("brands: read {path}: {e}");
+    let too_large = || format!("brands: {path} is larger than {max_bytes} bytes, the most the check reads");
+    let mut file = std::fs::File::open(root.join(path)).map_err(fail)?;
+    let mut bytes = Vec::with_capacity(BINARY_PROBE_BYTES);
+    (&mut file).take(u64::try_from(BINARY_PROBE_BYTES).unwrap_or(u64::MAX)).read_to_end(&mut bytes).map_err(fail)?;
+    if is_binary(&bytes) {
+        return Ok(None);
+    }
+    if file.metadata().map_err(fail)?.len() > max_bytes {
+        return Err(too_large());
+    }
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    file.take(max_bytes.saturating_add(1).saturating_sub(read)).read_to_end(&mut bytes).map_err(fail)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(too_large());
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// A name from [`NAMES`] found in a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    /// The file's repository path.
+    pub path: String,
+    /// The line, from 1: the first line of a string literal.
+    pub line: usize,
+    /// The name, as [`NAMES`] writes it.
+    pub name: &'static str,
+    /// The string literal or the line that holds it.
+    pub context: String,
+}
+
+impl fmt::Display for Hit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let context = self.context.replace(['\n', '\r'], " ");
+        let context = match context.char_indices().nth(100) {
+            Some((end, _)) => format!("{}…", context.get(..end).unwrap_or_default()),
+            None => context,
+        };
+        write!(f, "{}:{}: `{}` in \"{}\"", self.path, self.line, self.name, context)
+    }
+}
+
+/// The names in the user-visible text of the file `path`, read as `kind`.
+pub fn scan(path: &str, kind: Kind, text: &str) -> Vec<Hit> {
+    let found = match kind {
+        Kind::Rust => rust_hits(text),
+        Kind::Manifest => {
+            let fields = manifest_lines(text);
+            line_hits(text, true, |n| fields.contains(&n))
+        }
+        Kind::Markdown => line_hits(text, false, |_| true),
+        Kind::Text => line_hits(text, true, |_| true),
+    };
+    found.into_iter().map(|(line, name, context)| Hit { path: path.to_owned(), line, name, context }).collect()
+}
+
+/// The [`NAMES`] that `text` holds as whole words, in any letter case.
+pub fn names_in(text: &str) -> Vec<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let part_of_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            lower.match_indices(name).any(|(i, _)| {
+                let before = lower.get(..i).and_then(|s| s.chars().next_back());
+                let after = lower.get(i + name.len()..).and_then(|s| s.chars().next());
+                !part_of_word(before) && !part_of_word(after)
+            })
+        })
+        .collect()
+}
+
+/// `(line, name, line text)` for each name on the lines, numbered from 1, that `keep` selects. With
+/// `marker`, a line that holds [`MARKER`] is passed over.
+fn line_hits(text: &str, marker: bool, keep: impl Fn(usize) -> bool) -> Vec<(usize, &'static str, String)> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if !keep(i + 1) || (marker && line.contains(MARKER)) {
+            continue;
+        }
+        out.extend(names_in(line).into_iter().map(|name| (i + 1, name, line.trim().to_owned())));
+    }
+    out
+}
+
+/// The numbers, from 1, of the lines of a manifest that hold a `description` or `keywords` value:
+/// the line with the key, and the lines up to the end of a value that goes on past it.
+fn manifest_lines(text: &str) -> BTreeSet<usize> {
+    let mut lines = BTreeSet::new();
+    // The text that ends the value now open.
+    let mut open: Option<&str> = None;
+    for (i, line) in text.lines().enumerate() {
+        if let Some(end) = open {
+            lines.insert(i + 1);
+            if line.contains(end) {
+                open = None;
+            }
+            continue;
+        }
+        let key = line.trim_start();
+        let Some(rest) = ["description", "keywords"].iter().find_map(|k| key.strip_prefix(k)) else { continue };
+        let Some(value) = rest.trim_start().strip_prefix('=') else { continue };
+        lines.insert(i + 1);
+        let value = value.trim();
+        open = ["\"\"\"", "'''"]
+            .into_iter()
+            .find(|quotes| value.strip_prefix(quotes).is_some_and(|after| !after.contains(quotes)))
+            .or_else(|| (value.starts_with('[') && !value.contains(']')).then_some("]"));
+    }
+    lines
+}
+
+/// `(first line, name, literal)` for each name in a string literal of the Rust source `src`
+/// outside comments and test code, except on a line with a comment that holds [`MARKER`].
+fn rust_hits(src: &str) -> Vec<(usize, &'static str, String)> {
+    let text = rust_text(src);
+    let mut out = Vec::new();
+    for literal in &text.literals {
+        if text.marked.contains(&literal.first) || text.marked.contains(&literal.last) {
+            continue;
+        }
+        out.extend(names_in(&literal.text).into_iter().map(|name| (literal.first, name, literal.text.clone())));
+    }
+    out
+}
+
+/// What `brands` reads in a Rust source.
+#[derive(Debug, Default)]
+struct RustText {
+    /// The string literals outside comments and test code.
+    literals: Vec<Literal>,
+    /// The lines, from 1, of the comments that hold [`MARKER`].
+    marked: BTreeSet<usize>,
+}
+
+/// A string literal: its first and last lines, from 1, and its text, with each escape but `\"`,
+/// `\\` and `\'` read as a space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Literal {
+    first: usize,
+    last: usize,
+    text: String,
+}
+
+/// The string literals of the Rust source `src` outside comments and items under `#[cfg(test)]`,
+/// and the lines of its comments that hold [`MARKER`]. A source with `#![cfg(test)]` outside any
+/// item has none.
+fn rust_text(src: &str) -> RustText {
+    let b = src.as_bytes();
+    let mut out = RustText::default();
+    let (mut i, mut line, mut depth) = (0usize, 1usize, 0usize);
+    // A `#[cfg(test)]` whose item has not opened or ended yet, and the depth at which the test item
+    // opened. `nest` counts the open `(` and `[`, so that the `;` in `[&str; 2]` does not end an item.
+    let (mut test_attr, mut test_depth, mut nest) = (false, None::<usize>, 0usize);
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                let end = b.iter().skip(i).position(|&x| x == b'\n').map_or(b.len(), |n| i + n);
+                if src.get(i..end).is_some_and(|comment| comment.contains(MARKER)) {
+                    out.marked.insert(line);
+                }
+                i = end;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                // Block comments nest.
+                let mut nest = 0usize;
+                while i < b.len() {
+                    let rest = b.get(i..).unwrap_or_default();
+                    if rest.starts_with(b"/*") {
+                        nest += 1;
+                        i += 2;
+                    } else if rest.starts_with(b"*/") {
+                        nest = nest.saturating_sub(1);
+                        i += 2;
+                        if nest == 0 {
+                            break;
+                        }
+                    } else {
+                        if rest.starts_with(MARKER.as_bytes()) {
+                            out.marked.insert(line);
+                        }
+                        line += usize::from(rest.first() == Some(&b'\n'));
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                let first = line;
+                let (text, end) = quoted(b, i + 1, &mut line);
+                i = end;
+                if test_depth.is_none() && !test_attr {
+                    out.literals.push(Literal { first, last: line, text });
+                }
+            }
+            b'\'' => i = after_quote(src, i),
+            b'#' if depth == 0 && b.get(i..).is_some_and(|rest| rest.starts_with(b"#![cfg(test)]")) => return RustText::default(),
+            b'#' if b.get(i..).is_some_and(|rest| rest.starts_with(b"#[cfg(test)]")) => {
+                test_attr = true;
+                i += b"#[cfg(test)]".len();
+            }
+            b'{' => {
+                if test_attr && test_depth.is_none() {
+                    test_depth = Some(depth);
+                }
+                test_attr = false;
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if test_depth == Some(depth) {
+                    test_depth = None;
+                }
+                i += 1;
+            }
+            b';' => {
+                // A `;` outside brackets ends an item such as `#[cfg(test)] const A: &str = "…";` or
+                // `#[cfg(test)] mod name;`, which names a file of its own.
+                if nest == 0 {
+                    test_attr = false;
+                }
+                i += 1;
+            }
+            b'(' | b'[' => {
+                nest += 1;
+                i += 1;
+            }
+            b')' | b']' => {
+                nest = nest.saturating_sub(1);
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') {
+                    i += 1;
+                }
+                // Raw strings: `r"…"`, `r#"…"#`, `br"…"` and `cr"…"`. `b"…"` and `c"…"` read as plain
+                // strings on the next pass.
+                let hashes = b.iter().skip(i).take_while(|&&h| h == b'#').count();
+                if matches!(b.get(start..i), Some(b"r" | b"br" | b"cr")) && b.get(i + hashes) == Some(&b'"') {
+                    let first = line;
+                    let body = i + hashes + 1;
+                    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+                    let end = (body..b.len()).find(|&j| b.get(j..).is_some_and(|rest| rest.starts_with(&close))).unwrap_or(b.len());
+                    let text = src.get(body..end).unwrap_or_default().to_owned();
+                    line += text.matches('\n').count();
+                    i = (end + close.len()).min(b.len());
+                    if test_depth.is_none() && !test_attr {
+                        out.literals.push(Literal { first, last: line, text });
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Reads a `"…"` literal whose text starts at `i`: the text, with each escape but `\"`, `\\` and
+/// `\'` read as a space, and the index after the closing quote. `line` counts the line breaks it
+/// holds.
+fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
+    let mut text = Vec::new();
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'"' => break,
+            b'\\' => {
+                match b.get(i + 1) {
+                    Some(&e @ (b'"' | b'\\' | b'\'')) => text.push(e),
+                    Some(b'\n') => {
+                        *line += 1;
+                        text.push(b' ');
+                    }
+                    _ => text.push(b' '),
+                }
+                i += 2;
+            }
+            _ => {
+                *line += usize::from(c == b'\n');
+                text.push(c);
+                i += 1;
+            }
+        }
+    }
+    (String::from_utf8_lossy(&text).into_owned(), (i + 1).min(b.len()))
+}
+
+/// The index after the char literal (`'x'`, `'\n'`, `'\u{…}'`) that starts at `i`, or after the quote
+/// of a lifetime or a label.
+fn after_quote(src: &str, i: usize) -> usize {
+    let b = src.as_bytes();
+    if b.get(i + 1) == Some(&b'\\') {
+        return b.iter().skip(i + 3).position(|&c| c == b'\'').map_or(b.len(), |n| i + 3 + n + 1);
+    }
+    match src.get(i + 1..).and_then(|rest| rest.chars().next()) {
+        Some(c) if b.get(i + 1 + c.len_utf8()) == Some(&b'\'') => i + 2 + c.len_utf8(),
+        _ => i + 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table with one icon and the license file its License cell names.
+    const MD: &str =
+        "| Path | License | Source |\n|------|---------|--------|\n| `assets/icon.svg` | All rights reserved, see `assets/LICENSE.txt` | blamejs |\n";
+
+    fn owned(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    /// How many of `problems` hold `word`.
+    fn naming(problems: &[String], word: &str) -> usize {
+        problems.iter().filter(|p| p.contains(word)).count()
+    }
+
+    #[test]
+    fn a_binary_file_needs_a_row_like_an_asset() {
+        let files =
+            owned(&["assets/icon.svg", "assets/LICENSE.txt", "crates/x/fixtures/frame.bin", "crates/x/fixtures/notes.txt", "data.bin", "blob"]);
+        let binary = owned(&["crates/x/fixtures/frame.bin", "data.bin", "blob"]);
+        let (count, problems) = check_assets(&files, &binary, MD, |_| true).unwrap();
+        assert_eq!(count, 3, "the icon and the two binary files with a folder or an extension");
+        for path in ["`crates/x/fixtures/frame.bin`", "`data.bin`", "`blob`"] {
+            assert_eq!(naming(&problems, path), 1, "{path} in {problems:#?}");
+        }
+        assert_eq!(problems.len(), 3, "a text file beside a binary one needs no row: {problems:#?}");
+        let rows = format!(
+            "{MD}| `crates/x/fixtures/frame.bin` | MIT OR Apache-2.0 | written for the tests |\n| `data.bin` | MIT OR Apache-2.0 | written for the tests |\n"
+        );
+        let (_, problems) = check_assets(&files, &binary, &rows, |_| true).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        assert_eq!(naming(&problems, "`blob`"), 1, "{problems:#?}");
+    }
+
+    #[test]
+    fn a_license_file_in_a_row_must_exist() {
+        let files = owned(&["assets/icon.svg"]);
+        let (_, missing) = check_assets(&files, &[], MD, |p| p != "assets/LICENSE.txt").unwrap();
+        assert_eq!(missing.len(), 1, "{missing:#?}");
+        assert_eq!(naming(&missing, "`assets/LICENSE.txt`"), 1, "{missing:#?}");
+        let (_, present) = check_assets(&files, &[], MD, |_| true).unwrap();
+        assert!(present.is_empty(), "{present:#?}");
+    }
+
+    #[test]
+    fn reads_files_on_disk() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let root = std::env::temp_dir().join(format!("xtask-scan-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        let mut early = vec![b'x'; 100];
+        early.push(0);
+        let mut late = vec![b'x'; BINARY_PROBE_BYTES];
+        late.push(0);
+        std::fs::write(root.join("a/text.txt"), "plain text\n").unwrap();
+        std::fs::write(root.join("a/early.dat"), &early).unwrap();
+        std::fs::write(root.join("a/late.dat"), &late).unwrap();
+        let binary = |path: &str| is_binary(&head(&root, path).unwrap());
+        let found = (binary("a/text.txt"), binary("a/early.dat"), binary("a/late.dat"));
+        let text = read_text(&root, "a/text.txt", 64);
+        let skipped = read_text(&root, "a/early.dat", MAX_TEXT_BYTES);
+        let large_binary = read_text(&root, "a/early.dat", 50);
+        let too_large = read_text(&root, "a/text.txt", 4);
+        let files = (regular_file(&root, "a/text.txt"), regular_file(&root, "a"), regular_file(&root, "a/missing.txt"));
+        #[cfg(unix)]
+        let link = {
+            std::os::unix::fs::symlink(root.join("a"), root.join("b")).unwrap();
+            (regular_file(&root, "b/text.txt"), regular_file(&root, "b"))
+        };
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, (false, true, false), "only a NUL byte within the probe makes a file binary");
+        assert_eq!(text.unwrap().as_deref(), Some("plain text\n"));
+        assert_eq!(skipped.unwrap(), None, "a binary file is not read as text");
+        assert_eq!(large_binary.unwrap(), None, "a binary file larger than the limit is passed over, not an error");
+        assert!(too_large.unwrap_err().contains("larger than 4 bytes"));
+        assert_eq!(files, (true, false, false), "a folder and a missing path are not license files");
+        #[cfg(unix)]
+        assert_eq!(link, (false, false), "a path through a symbolic link is not a license file");
+    }
+
+    #[test]
+    fn names_match_whole_words_in_any_case() {
+        assert_eq!(names_in("Import from the ITERM2 folder"), ["iterm2"]);
+        assert_eq!(names_in("see iterm2.com or iTerm.app"), ["iterm", "iterm2"]);
+        assert_eq!(names_in("Windows Terminal profiles"), ["windows terminal"]);
+        assert!(names_in("weztermish alacritty_terminal ghostty2 éwezterm tabbycat").is_empty());
+        assert!(names_in("a Windows terminal-like window, in a windowsterminal").contains(&"windows terminal"));
+    }
+
+    fn rust(src: &str) -> Vec<(usize, &'static str)> {
+        scan("crates/x/src/lib.rs", Kind::Rust, src).into_iter().map(|h| (h.line, h.name)).collect()
+    }
+
+    #[test]
+    fn reads_rust_string_literals_outside_comments_and_test_code() {
+        let src = r##"// A comment: "Ghostty"
+/// A doc comment: "WezTerm"
+/* A block /* "nested" */ comment: "Zellij" */
+fn f() -> &'static str { let q = '"'; let e = '\''; let s = "Ported from Alacritty"; "iTerm" }
+const RAW: &str = r#"raw "Tabby" text"#;
+const BYTES: &[u8] = b"Termius keys";
+const ESCAPED: &str = "first\nwezterm";
+#[cfg(test)]
+mod tests {
+    fn t() { let a = "Ghostty"; if true { let b = "cmux"; } }
+}
+#[cfg(test)]
+mod other;
+const MULTI: &str = "a line
+then Zellij";
+#[cfg(test)]
+const PROFILE: &str = "Ghostty";
+#[cfg(test)]
+const PROFILES: [&str; 2] = ["WezTerm", "Tabby"];
+const AFTER: &str = "cmux";
+"##;
+        assert_eq!(rust(src), [(4, "alacritty"), (4, "iterm"), (5, "tabby"), (6, "termius"), (7, "wezterm"), (14, "zellij"), (20, "cmux")]);
+        assert!(rust("#![cfg(test)]\nconst A: &str = \"Ghostty\";\n").is_empty(), "a file under #![cfg(test)] is test code");
+    }
+
+    #[test]
+    fn a_marker_comment_lets_its_line_name_an_app() {
+        let src = "const A: &str = \"iTerm2 settings\"; // brand-ok: the settings domain\n\
+                   const B: &str = \"brand-ok iTerm2\";\n\
+                   // brand-ok\n\
+                   const C: &str = \"iTerm2\";\n\
+                   const D: &str = \"Ghostty /* brand-ok */\";\n\
+                   const E: &str = \"Ghostty\"; /* brand-ok */\n\
+                   const F: &str = \"first line\n\
+                   then WezTerm\"; // brand-ok\n";
+        assert_eq!(rust(src), [(2, "iterm2"), (4, "iterm2"), (5, "ghostty")]);
+    }
+
+    fn lines(kind: Kind, text: &str) -> Vec<(usize, &'static str)> {
+        scan("f", kind, text).into_iter().map(|h| (h.line, h.name)).collect()
+    }
+
+    #[test]
+    fn reads_manifest_fields_markdown_and_other_text() {
+        let manifest = "[package]\nname = \"tabby-x\"\ndescription = \"Like Tabby\"\nkeywords = [\n    \"zellij\",\n]\ndescription.workspace = true\n\n[dependencies]\nalacritty = \"1\"\n";
+        assert_eq!(lines(Kind::Manifest, manifest), [(3, "tabby"), (5, "zellij")]);
+        assert_eq!(lines(Kind::Manifest, "description = \"\"\"\nWorks like Ghostty\n\"\"\"\nname = \"ghostty\"\n"), [(2, "ghostty")]);
+        assert_eq!(lines(Kind::Markdown, "# Title\n\nWorks like Ghostty <!-- brand-ok -->\n"), [(3, "ghostty")]);
+        assert_eq!(lines(Kind::Text, "Keywords=terminal;wezterm;\nMimeType=x-wezterm; # brand-ok\n"), [(1, "wezterm")]);
+    }
+
+    #[test]
+    fn test_code_and_the_lockfile_are_not_read() {
+        for (path, kind) in [
+            ("crates/x/src/lib.rs", Some(Kind::Rust)),
+            ("crates/x/src/contests.rs", Some(Kind::Rust)),
+            ("crates/x/src/tests.rs", None),
+            ("crates/x/src/parse_tests.rs", None),
+            ("crates/x/src/tests_vt.rs", None),
+            ("crates/x/tests/it/main.rs", None),
+            ("crates/x/tests/fixtures/profile.json", None),
+            ("crates/x/benches/parse.rs", None),
+            ("Cargo.lock", None),
+            ("Cargo.toml", Some(Kind::Manifest)),
+            ("crates/x/Cargo.toml", Some(Kind::Manifest)),
+            ("README.md", Some(Kind::Markdown)),
+            ("docs/Guide.MD", Some(Kind::Markdown)),
+            ("assets/app-icon/shellcraft.svg", Some(Kind::Text)),
+            ("LICENSE-MIT", Some(Kind::Text)),
+        ] {
+            assert_eq!(kind_of(path), kind, "{path}");
+        }
+    }
+}

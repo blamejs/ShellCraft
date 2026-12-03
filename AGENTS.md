@@ -81,6 +81,24 @@ the maintainer.
 - `assets/`: the app icon and other files listed in `ASSETS.md`.
 - `docs/`: the documentation.
 
+### Assets and product names
+
+`cargo xtask assets` and `cargo xtask brands` read the files that Git tracks or would add.
+
+- Every asset file has a row in `ASSETS.md`. A file is an asset when its extension is on
+  `craft-xtask`'s asset list (images, icons, fonts, sound, video, documents and others) or when it
+  holds a NUL byte in its first 8,000 bytes, as a binary test fixture does. The first cell of the
+  row spells the file's path in backticks. A path in backticks in the License cell names a license
+  file, which must be a regular file in the repository.
+- User-visible text names no other terminal app: the string literals of Rust sources outside
+  comments and test code, the `description` and `keywords` of each `Cargo.toml`, and every line of
+  the other text files, Markdown included. Test code is the items under `#[cfg(test)]`, a file under
+  `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`, `tests_*.rs`
+  or `*_tests.rs`. The names are `NAMES` in `xtask/src/scan.rs`.
+- A format identifier that the code must match, such as another app's settings key or file
+  extension, stays in a Rust source on a line with a comment that holds `brand-ok`. In a manifest
+  or another text file, a line that holds `brand-ok` is not checked. No Markdown line takes it.
+
 ### Layers
 
 Each crate belongs to one layer and depends only on crates in its own layer or a lower one.
@@ -247,6 +265,8 @@ failure:
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `assets` | every asset file has a row in `ASSETS.md` (see Assets and product names) |
+| `brands` | user-visible text names no other terminal app (see Assets and product names) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`
