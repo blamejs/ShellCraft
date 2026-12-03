@@ -20,7 +20,9 @@
 //!   and [`RelPath`] and [`StoredPath`] record a path relative to a project root so that it
 //!   resolves under the project's folder on another machine.
 //!
-//! Every function runs on the caller's thread, does no I/O and takes time linear in its input.
+//! Every function runs on the caller's thread and does no I/O. Building or extending a
+//! [`RootSet`] or an [`Identity`] sorts its input, which takes O(n log n) time; every other
+//! function takes time linear in its input or less.
 
 mod gitdir;
 mod identity;

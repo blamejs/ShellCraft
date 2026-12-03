@@ -6,8 +6,9 @@ linked worktree and in a fresh clone.
 
 The crate holds the rules only. It reads no files and runs no Git command: the caller reads the
 remote URLs, walks the history for root commits and reads a folder's `.git` entry, and passes what
-it read to these functions. Every function runs on the caller's thread, starts no thread, takes no
-lock, and takes time linear in the size of its input.
+it read to these functions. Every function runs on the caller's thread, starts no thread and takes
+no lock. Building or extending a `RootSet` or an `Identity` sorts its input, which takes
+O(n log n) time; every other function takes time linear in the size of its input or less.
 
 ## Remote URLs
 
@@ -76,14 +77,20 @@ Windows style it reads `C:\...`, `\\server\share\...`, both with `\` or `/` sepa
 `\\?\` and `\\?\UNC\` forms; it refuses device paths (`\\.\`), `\dir` (no drive), `C:dir`
 (relative to the drive's current folder), and a `\\?\` path with a name that names another file
 once the prefix is removed (`.`, `..`, a trailing dot or space, a device name). `.` and `..` are
-resolved as text. In the Windows forms without `\\?\`, trailing dots and spaces are removed from
-each name, the server and share names included, as Windows removes them, so `C:\work\app.` is
-`C:\work\app`; a name that becomes empty is dropped. Windows paths compare without regard to letter
-case and POSIX paths compare byte for byte, and `Hash` agrees with equality.
+resolved as text. The Windows forms without `\\?\` drop trailing dots and spaces the way
+`GetFullPathNameW` does. A name followed by a separator loses one trailing dot when the character
+before it is not a dot, so `C:\work.\app` is `C:\work\app`, while `C:\work..\app` and
+`C:\work \app` are other folders. When the path does not end with a separator, its last name loses
+all its trailing dots and spaces, and is dropped if nothing is left: `C:\work\app. .` and
+`C:\work\app\...` are `C:\work\app`. With no name left, the share name is trimmed the same way. The
+server name and all other names keep their dots and spaces. Windows paths compare without regard to
+letter case and POSIX paths compare byte for byte, and `Hash` agrees with equality.
 
 A `RelPath` is a path relative to a folder, written with `/` and never leading above the folder.
 `StoredPath::record` stores a path inside a project root as a `RelPath` and any other path as
-written, marked machine specific. `StoredPath::resolve` resolves it under the root the project has
+written, marked machine specific. A Windows path inside the root with a name that `join` refuses,
+such as `dir ` or `CON`, is also stored as written. `join` and `resolve` refuse a result longer
+than 32 KiB when written out, the limit the parsers read. `StoredPath::resolve` resolves it under the root the project has
 on the reading machine, in either style; in the Windows style it refuses names Windows paths
 cannot hold (`<>:"|?*`, control characters, a trailing dot or space, and device names such as
 `CON`, `COM1` and `LPT²`).

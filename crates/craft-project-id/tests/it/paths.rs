@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use craft_project_id::{AbsPath, PathError, PathStyle, RelPath, StoredPath};
+use craft_project_id::{AbsPath, MAX_PATH_BYTES, PathError, PathStyle, RelPath, StoredPath};
 
 #[cfg(test)]
 fn posix(text: &str) -> AbsPath {
@@ -31,20 +31,61 @@ fn windows_spellings_of_one_folder_are_one_path() {
 }
 
 #[test]
-fn ordinary_windows_names_drop_trailing_dots_and_spaces() {
+fn windows_trailing_dots_and_spaces_follow_full_path_rules() {
     let root = windows(r"C:\work\app");
     let file = windows(r"C:\work\app\src\main.rs");
-    for text in [r"C:\work\app.", r"C:\work\app. ."] {
+    // The last name loses every trailing dot and space; `...` and ` ` at the end leave nothing.
+    for text in [r"C:\work\app.", r"C:\work\app. .", r"C:\work\app..", r"C:\work\app\...", r"C:\work\app\ "] {
         let alias = windows(text);
         assert_eq!(alias, root, "{text}");
         assert_eq!(StoredPath::record(&alias, &file), StoredPath::InProject(RelPath::parse("src/main.rs").unwrap()));
     }
-    assert_eq!(windows(r"C:\work. \...\ \app. ."), root);
-    assert_eq!(windows(r"\\srv. \share. .\app."), windows(r"\\srv\share\app"));
-    assert_eq!(windows("//srv. /share. ./app. "), windows(r"\\srv\share\app"));
-    assert_eq!(root.resolve(r"src. \...\ \main.rs. .").unwrap(), file);
-    assert_eq!(root.resolve(r"\work. \app. .").unwrap(), root);
+    // A name before a separator loses one dot that follows a character other than a dot.
+    assert_eq!(windows(r"C:\work.\app"), root);
+    assert_eq!(windows(r"C:\work\app.\"), root);
+    assert_eq!(windows(r"C:\work\x.\..\app"), root);
+    // Other names keep their dots and spaces.
+    for (text, names) in [
+        (r"C:\work..\app", ["work..", "app"]),
+        (r"C:\work \app", ["work ", "app"]),
+        (r"C:\work .\app", ["work ", "app"]),
+        (r"C:\work. .\app", ["work. ", "app"]),
+        (r"C:\work. \app", ["work. ", "app"]),
+        (r"C:\work\..app", ["work", "..app"]),
+    ] {
+        let path = windows(text);
+        assert_ne!(path, root, "{text}");
+        assert_eq!(path.names().collect::<Vec<_>>(), names, "{text}");
+    }
+    assert_eq!(windows(r"C:\a\...\b").names().collect::<Vec<_>>(), ["a", "...", "b"]);
+    assert_eq!(windows(r"C:\a\ \b").names().collect::<Vec<_>>(), ["a", " ", "b"]);
+    // The trim applies to the last name left once `.` and `..` are resolved.
+    assert_eq!(windows(r"C:\work\app..\src\.."), root);
+    assert_eq!(windows(r"C:\work\app..\.").to_string(), r"C:\work\app");
+    assert_eq!(windows(r"C:\work\app..\").to_string(), r"C:\work\app..\");
+    // `.. ` is a name, and as the last name it is trimmed away rather than leading up.
+    assert_eq!(windows(r"C:\work\app\x\.. ").to_string(), r"C:\work\app\x");
+    // A folder whose name ends with a space is a different folder.
+    assert!(matches!(StoredPath::record(&root, &windows(r"C:\work\app \x")), StoredPath::MachineSpecific(_)));
+    let repo = windows(r"C:\repo");
+    for text in [r"C:\repo\dir \file", r"C:\repo\dir..\file", r"C:\repo\con"] {
+        let path = windows(text);
+        let stored = StoredPath::record(&repo, &path);
+        assert!(matches!(stored, StoredPath::MachineSpecific(_)), "{text}");
+        assert_eq!(stored.resolve(&repo).unwrap(), path, "{text}");
+    }
+    // The server keeps its dots and spaces; the share loses them only when it ends the text.
+    assert_eq!(windows(r"\\srv. \share. .\app.").to_string(), r"\\srv. \share. .\app");
+    assert_eq!(windows(r"\\srv\share. ."), windows(r"\\srv\share"));
+    assert_eq!(windows(r"\\srv\share.\x\.."), windows(r"\\srv\share"));
+    assert_ne!(windows(r"\\srv\share.\x"), windows(r"\\srv\share\x"));
+    assert_eq!(windows(r"\\srv\share.\").to_string(), r"\\srv\share.\");
+    assert_eq!(AbsPath::parse(r"\\srv\...", PathStyle::Windows), Err(PathError::NotAbsolute));
+    // Relative text resolves by the same rules.
+    assert_eq!(root.resolve(r"src.\main.rs. .").unwrap(), file);
+    assert_eq!(root.resolve(r"\work.\app. .").unwrap(), root);
     assert_eq!(root.resolve(r".\src\..\..").unwrap(), windows(r"C:\work"));
+    assert_ne!(root.resolve(r"src \main.rs").unwrap(), file);
     assert_eq!(posix("/work/app.").to_string(), "/work/app.");
 }
 
@@ -157,8 +198,29 @@ fn display_reads_back_as_the_same_path() {
         (r"\\srv\share", PathStyle::Windows),
         (r"\\srv\share\a", PathStyle::Windows),
         (r"\\?\UNC\srv\share\a", PathStyle::Windows),
+        (r"C:\a\b..\", PathStyle::Windows),
+        (r"C:\a\b \", PathStyle::Windows),
+        (r"C:\a\ ..\c", PathStyle::Windows),
+        (r"\\srv\share.\", PathStyle::Windows),
+        (r"\\srv. \share", PathStyle::Windows),
     ] {
         let path = AbsPath::parse(text, style).unwrap();
         assert_eq!(AbsPath::parse(&path.to_string(), style).unwrap(), path, "{text}");
     }
+}
+
+#[test]
+fn joined_and_resolved_paths_stay_within_the_length_limit() {
+    let long = "a".repeat(MAX_PATH_BYTES - 3);
+    let rel = RelPath::parse(&long).unwrap();
+    let root = posix("/r");
+    // `/r/` and the name come to MAX_PATH_BYTES: accepted, and the text parses again.
+    let joined = root.join(&rel).unwrap();
+    assert_eq!(AbsPath::parse(&joined.to_string(), PathStyle::Posix).unwrap(), joined);
+    assert_eq!(root.resolve(&long).unwrap(), joined);
+    // One byte more is refused.
+    let longer = format!("{long}b");
+    assert_eq!(root.join(&RelPath::parse(&longer).unwrap()), Err(PathError::TooLong));
+    assert_eq!(root.resolve(&longer), Err(PathError::TooLong));
+    assert_eq!(windows(r"C:\r").resolve(&longer), Err(PathError::TooLong));
 }

@@ -10,6 +10,7 @@ fn every_form_of_one_remote_is_the_same_remote() {
         "http://example.com/team/app",
         "git@example.com:team/app.git",
         "example.com:/team/app",
+        "[git@example.com:22]:team/app.git",
         "ssh://git@example.com/team/app",
         "ssh://git@example.com:22/team/app.git",
         "git+ssh://git@EXAMPLE.com/team//app",
@@ -31,6 +32,7 @@ fn different_repositories_stay_apart() {
         "https://example.org/team/app",
         "https://example.com:8443/team/app",
         "ssh://git@example.com:2222/team/app",
+        "[git@example.com:2222]:team/app",
         "git@example.com:app",
         "git@example.com:~/team/app",
     ] {

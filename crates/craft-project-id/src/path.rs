@@ -103,12 +103,17 @@ enum Prefix {
 ///
 /// Two paths are equal when they have the same style and name the same location in it: in the
 /// Windows style `C:\Work\App`, `c:/work/app` and `\\?\C:\work\app` are equal. `Hash` agrees with
-/// equality. `Display` writes the path with the style's separator (`\` for Windows), without a
-/// `\\?\` prefix and without a trailing separator.
+/// equality. `Display` writes the path with the style's separator (`\` for Windows) and without a
+/// `\\?\` prefix. It writes no trailing separator, except after a Windows name that ends with a dot
+/// or a space, which keeps that name as it is when the text is parsed again.
 ///
-/// In the Windows forms without `\\?\`, trailing dots and spaces are removed from each name, the
-/// server and share names included, as Windows removes them, and a name that becomes empty is
-/// dropped: `C:\work\app.` is `C:\work\app`.
+/// The Windows forms without `\\?\` follow `GetFullPathNameW`. A name followed by a separator
+/// loses one trailing dot when the character before that dot is not a dot: `C:\work.\app` is
+/// `C:\work\app`, and `C:\work..\app` and `C:\work .\app` are not. When the text does not end
+/// with a separator, the last name left after `.` and `..` are resolved loses all its trailing
+/// dots and spaces, and is dropped if nothing is left: `C:\work\app. .` and `C:\work\app\...` are
+/// `C:\work\app`. When no name is left, that applies to the share name. The server name and other
+/// names keep their dots and spaces.
 #[derive(Clone, Debug)]
 pub struct AbsPath {
     style: PathStyle,
@@ -133,7 +138,7 @@ impl AbsPath {
             PathStyle::Posix => {
                 let rest = text.strip_prefix('/').ok_or(PathError::NotAbsolute)?;
                 let mut path = Self { style, prefix: Prefix::Root, names: Vec::new() };
-                path.push_names(rest.split('/'));
+                path.push_names(rest.split('/'))?;
                 Ok(path)
             }
             PathStyle::Windows => parse_windows(text),
@@ -151,13 +156,14 @@ impl AbsPath {
     }
 
     /// The path of `self` relative to `root`, or `None` when `self` is not `root` or a path
-    /// inside it, or when one of its names holds a `\` and so cannot be part of a [`RelPath`].
+    /// inside it, or when a name below `root` holds a `\`. In the Windows style it is also `None`
+    /// when a name below `root` is one [`AbsPath::join`] refuses, such as `dir ` or `CON`.
     ///
     /// The names below `root` keep their letter case as `self` writes them.
     pub fn relative_to(&self, root: &AbsPath) -> Option<RelPath> {
         let depth = self.depth_under(root)?;
         let names = self.names.get(depth..)?;
-        if names.iter().any(|n| n.contains('\\')) {
+        if names.iter().any(|n| n.contains('\\') || (self.style == PathStyle::Windows && !windows_name_ok(n))) {
             return None;
         }
         Some(RelPath { names: names.to_vec() })
@@ -178,7 +184,8 @@ impl AbsPath {
     }
 
     /// `rel` resolved under `self`. In the Windows style every name of `rel` must be one a
-    /// Windows path can hold.
+    /// Windows path can hold. A result longer than [`MAX_PATH_BYTES`] when written out is
+    /// refused.
     pub fn join(&self, rel: &RelPath) -> Result<AbsPath, PathError> {
         if self.style == PathStyle::Windows
             && let Some(bad) = rel.names.iter().find(|n| !windows_name_ok(n))
@@ -187,13 +194,29 @@ impl AbsPath {
         }
         let mut path = self.clone();
         path.names.extend(rel.names.iter().cloned());
-        Ok(path)
+        path.within_length()
+    }
+
+    /// `self`, when its written form is no longer than [`MAX_PATH_BYTES`], so that it parses
+    /// again.
+    fn within_length(self) -> Result<Self, PathError> {
+        struct Count(usize);
+        impl fmt::Write for Count {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.0 += s.len();
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        fmt::write(&mut count, format_args!("{self}")).map_err(|_| PathError::TooLong)?;
+        if count.0 > MAX_PATH_BYTES { Err(PathError::TooLong) } else { Ok(self) }
     }
 
     /// `text` resolved against `self` the way Git resolves the path in a `.git` file or a
     /// `commondir` file: an absolute path stands on its own, and any other path is relative to
     /// `self`. In the Windows style a path that starts with one separator starts at the drive or
-    /// share of `self`, and a path such as `D:dir` is refused.
+    /// share of `self`, and a path such as `D:dir` is refused. A result longer than
+    /// [`MAX_PATH_BYTES`] when written out is refused.
     pub fn resolve(&self, text: &str) -> Result<AbsPath, PathError> {
         check_text(text)?;
         match AbsPath::parse(text, self.style) {
@@ -217,15 +240,21 @@ impl AbsPath {
                 rest = text.trim_start_matches(|c| style.is_separator(c));
             }
         }
-        path.push_names(rest.split(|c| style.is_separator(c)));
-        Ok(path)
+        path.push_names(rest.split(|c| style.is_separator(c)))?;
+        path.within_length()
     }
 
     /// Appends names, skipping empty names and `.` and removing a name for each `..`. A `..` at
-    /// the root stays at the root.
-    fn push_names<'a>(&mut self, parts: impl Iterator<Item = &'a str>) {
-        for part in parts {
-            let part = if self.style == PathStyle::Windows { ordinary_windows_name(part) } else { part };
+    /// the root stays at the root. In the Windows style, trailing dots and spaces are removed as
+    /// the type's documentation describes.
+    fn push_names<'a>(&mut self, parts: impl Iterator<Item = &'a str>) -> Result<(), PathError> {
+        let windows = self.style == PathStyle::Windows;
+        let mut parts = parts.peekable();
+        let mut ends_in_name = false;
+        while let Some(part) = parts.next() {
+            let last = parts.peek().is_none();
+            let part = if windows && !last { without_one_trailing_dot(part) } else { part };
+            ends_in_name = last && !part.is_empty();
             match part {
                 "" | "." => {}
                 ".." => {
@@ -234,6 +263,33 @@ impl AbsPath {
                 name => self.names.push(name.to_owned()),
             }
         }
+        if windows && ends_in_name { self.trim_last_name() } else { Ok(()) }
+    }
+
+    /// Removes the trailing dots and spaces of the last name, or of the share name when there is
+    /// no name, and drops a name that becomes empty.
+    fn trim_last_name(&mut self) -> Result<(), PathError> {
+        if let Some(name) = self.names.last_mut() {
+            name.truncate(name.trim_end_matches(['.', ' ']).len());
+            if name.is_empty() {
+                self.names.pop();
+            }
+        } else if let Prefix::Share { share, .. } = &mut self.prefix {
+            share.truncate(share.trim_end_matches(['.', ' ']).len());
+            if share.is_empty() {
+                return Err(PathError::NotAbsolute);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `name` without its trailing dot, when it ends with one dot after a character that is not a
+/// dot. `.` and `..` are returned unchanged.
+fn without_one_trailing_dot(name: &str) -> &str {
+    match name.strip_suffix('.') {
+        Some(stem) if !stem.is_empty() && !stem.ends_with('.') => stem,
+        _ => name,
     }
 }
 
@@ -263,7 +319,7 @@ fn parse_windows(text: &str) -> Result<AbsPath, PathError> {
             return Err(PathError::Unsupported);
         }
         let mut path = AbsPath { style, prefix, names: Vec::new() };
-        path.push_names(tail.split('\\'));
+        path.push_names(tail.split('\\'))?;
         return Ok(path);
     }
     let is_sep = |c: char| style.is_separator(c);
@@ -271,26 +327,23 @@ fn parse_windows(text: &str) -> Result<AbsPath, PathError> {
     if chars.next().is_some_and(is_sep) && chars.next().is_some_and(is_sep) {
         let rest = text.get(2..).unwrap_or("");
         let mut parts = rest.splitn(3, is_sep);
-        let server = ordinary_windows_name(parts.next().unwrap_or(""));
-        let share = ordinary_windows_name(parts.next().unwrap_or(""));
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
         let mut path = AbsPath { style, prefix: share_prefix(server, share)?, names: Vec::new() };
-        path.push_names(parts.next().unwrap_or("").split(is_sep));
+        match parts.next() {
+            Some(tail) => path.push_names(tail.split(is_sep))?,
+            // The share name ends the text.
+            None => path.trim_last_name()?,
+        }
         return Ok(path);
     }
     match drive_prefix(text) {
         Some((prefix, tail)) if tail.starts_with(is_sep) => {
             let mut path = AbsPath { style, prefix, names: Vec::new() };
-            path.push_names(tail.split(is_sep));
+            path.push_names(tail.split(is_sep))?;
             Ok(path)
         }
         _ => Err(PathError::NotAbsolute),
-    }
-}
-
-fn ordinary_windows_name(name: &str) -> &str {
-    match name {
-        "." | ".." => name,
-        _ => name.trim_end_matches(['.', ' ']),
     }
 }
 
@@ -410,6 +463,16 @@ impl fmt::Display for AbsPath {
             }
             f.write_str(name)?;
         }
+        // Without a separator after it, a last name that ends with a dot or a space would lose
+        // them when the text is parsed again.
+        let last = match (&self.prefix, self.names.last()) {
+            (_, Some(name)) => Some(name.as_str()),
+            (Prefix::Share { share, .. }, None) => Some(share.as_str()),
+            _ => None,
+        };
+        if self.style == PathStyle::Windows && last.is_some_and(|name| name.ends_with(['.', ' '])) {
+            f.write_str("\\")?;
+        }
         Ok(())
     }
 }
@@ -508,6 +571,8 @@ pub enum StoredPath {
 
 impl StoredPath {
     /// The stored form of `path` for a project whose root on this machine is `root`.
+    /// A path that [`AbsPath::relative_to`] cannot write relative to `root`, such as
+    /// `C:\work\app\dir \file` under `C:\work\app`, is stored as machine specific.
     pub fn record(root: &AbsPath, path: &AbsPath) -> Self {
         match path.relative_to(root) {
             Some(rel) => Self::InProject(rel),
