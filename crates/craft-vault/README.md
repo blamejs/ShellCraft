@@ -196,7 +196,9 @@ key. The enrolling device must have signed, checked with the enrollment's key, a
 `MIN_CHECKPOINT_SIGNERS` (2) different devices must have signed in all, each other one a device the
 key entries add. The enrolling device signs only the checkpoint it builds from its own log, so a
 device whose key was stolen cannot add a device of its own in a checkpoint's key entries and sign
-with both. The result is a `VerifiedCheckpoint`.
+with both, unless the stolen key is the enrolling device's own: key entries at sequences that are
+not next to another key entry are not tied to the chain, so the holder of that key can sign a
+device-add placed at such a sequence. The result is a `VerifiedCheckpoint`.
 
 `Checkpoint::verify_with_log` checks a checkpoint for a device that holds a log, against that log:
 the same checks of the key entries, current versions and writers from the log's first device, and
