@@ -27,8 +27,7 @@ cargo xtask ci
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `wasm` step needs the target:
 `rustup target add wasm32-unknown-unknown`. The crates it checks are listed in `xtask/src/wasm.rs`.
-`cargo xtask ci --report <file>` also writes the result
-of each step to `<file>` as JSON.
+`cargo xtask ci --report <file>` also writes the result of each step to `<file>` as JSON.
 
 `cargo xtask version` prints the workspace version, and `cargo xtask version set <version>` changes
 it in `Cargo.toml` and `Cargo.lock`.

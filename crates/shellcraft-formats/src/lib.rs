@@ -13,8 +13,8 @@ pub const FORMATS: &[Format] = &[];
 /// A format that ShellCraft writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
-    /// The format's name: lowercase ASCII letters and digits in groups joined by single dashes, such
-    /// as `config` or `memory-entry`. It names the folder of the format's fixtures,
+    /// The format's name: lowercase ASCII letters and digits in groups joined by single dashes, with a
+    /// last group that is not all digits, such as `config` or `memory-entry`. It names the folder of the format's fixtures,
     /// `tests/fixtures/<name>/`, in the crate that writes the format.
     pub name: &'static str,
     /// The package name of the workspace crate that writes the format and holds its fixtures.

@@ -2,16 +2,19 @@
 //! `shellcraft-formats`, and the fixtures of each format version (AGENTS.md › Save formats).
 //!
 //! - Each row has a name made of lowercase ASCII letters and digits in groups joined by single
-//!   dashes, a version of 1 or more, an owner that is a workspace member, and a marker that follows
-//!   its rules: a tag prefix is `shellcraft-<name>-`, a key is a bare TOML key, and magic bytes are
-//!   not empty. No two rows share a name, and no row's magic bytes start with another row's.
+//!   dashes, with a last group that is not all digits, a version of 1 or more, an owner that is a
+//!   `shellcraft-<name>` workspace member, and a marker that follows its rules: a tag prefix is
+//!   `shellcraft-<name>-`, a key is a bare TOML key, and magic bytes are not empty. No two rows
+//!   share a name, and no row's magic bytes start with another row's.
 //! - The owner of each format holds `tests/fixtures/<name>/v<N>/` with a file in it for every
 //!   version from 1 to the current one, and `tests/fixtures/<name>/` holds nothing else except
 //!   names that start with a dot.
 //! - No other crate holds a `tests/fixtures/<name>/v<N>/` folder for a format without a row or for
 //!   another crate's format.
 //! - No string literal in a `.rs` file holds a format tag (`shellcraft-`, a format name and a dash,
-//!   then a version or nothing), except tags of the registry's rows in `shellcraft-formats` itself.
+//!   then a version or nothing), except tags of the registry's rows, with a version from 1 to the
+//!   row's current one or none, in `shellcraft-formats` itself. A literal that starts on a line
+//!   with a `// format-tag-ok` line comment is not read.
 //!
 //! `xtask` and the `craft-<name>` crates are left out of the fixture and tag scans. The scans read
 //! the folder of each member and the folders below it, except other packages' folders (those with
@@ -32,6 +35,10 @@ const XTASK: &str = "xtask";
 
 /// The start of every format tag.
 pub const TAG_START: &str = "shellcraft-";
+
+/// The comment that marks a line whose string literals hold a name shaped like a format tag that is
+/// not one, such as a thread name or a file name prefix.
+pub const ALLOW: &str = "format-tag-ok";
 
 /// The folder of a crate that holds the fixtures of its formats, one folder per format.
 pub const FIXTURES: &str = "tests/fixtures";
@@ -131,7 +138,9 @@ pub fn registry_problems(formats: &[Format], members: &[&str]) -> Vec<String> {
         let name = format.name;
         let earlier = formats.get(..i).unwrap_or_default();
         if !is_name(name) {
-            problems.push(format!("`{name}`: a format name is lowercase ASCII letters and digits in groups joined by single dashes"));
+            problems.push(format!(
+                "`{name}`: a format name is lowercase ASCII letters and digits in groups joined by single dashes, and its last group is not all digits"
+            ));
         }
         if earlier.iter().any(|f| f.name == name) {
             problems.push(format!("`{name}` has more than one row"));
@@ -141,6 +150,8 @@ pub fn registry_problems(formats: &[Format], members: &[&str]) -> Vec<String> {
         }
         if !members.contains(&format.owner) {
             problems.push(format!("`{name}`: its owner `{}` is not a workspace member", format.owner));
+        } else if !format.owner.starts_with(TAG_START) {
+            problems.push(format!("`{name}`: its owner `{}` is not a `shellcraft-<name>` crate", format.owner));
         }
         match format.marker {
             Marker::Tag(prefix) => {
@@ -251,7 +262,9 @@ fn stray_fixture_problems(root: &Path, member: &Member, formats: &[Format]) -> R
 }
 
 /// The format tags in the string literals of the `.rs` file `file`. Outside the registry crate
-/// (`registry` false) every tag is a problem; inside it, a tag whose prefix is not a row's.
+/// (`registry` false) every tag is a problem; inside it, a tag whose prefix is not a row's or whose
+/// version is not from 1 to the row's current one. A literal that starts on a line with a line
+/// comment holding [`ALLOW`] is not read.
 fn tag_problems(root: &Path, file: &Path, formats: &[Format], registry: bool, max_bytes: u64) -> Result<Vec<String>, String> {
     let size = std::fs::metadata(file).map_err(|e| format!("read {}: {e}", file.display()))?.len();
     if size > max_bytes {
@@ -259,14 +272,23 @@ fn tag_problems(root: &Path, file: &Path, formats: &[Format], registry: bool, ma
     }
     let bytes = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     let text = String::from_utf8_lossy(&bytes);
+    let (literals, allowed) = scan(&text);
     let mut problems = Vec::new();
-    for (line, literal) in string_literals(&text) {
+    for (line, literal) in literals {
+        if allowed.contains(&line) {
+            continue;
+        }
         for tag in tags(literal) {
             let prefix = tag.trim_end_matches(|c: char| c.is_ascii_digit());
+            let version = tag.get(prefix.len()..).unwrap_or_default();
             let row = formats.iter().find(|f| matches!(f.marker, Marker::Tag(p) if p == prefix));
             let at = format!("{}:{line}", shown(root, file));
             match row {
-                Some(_) if registry => {}
+                Some(f) if registry => {
+                    if !version.is_empty() && !version.parse::<u32>().is_ok_and(|n| (1..=f.current).contains(&n)) {
+                        problems.push(format!("{at} holds the format tag `{tag}`; the versions of `{}` are 1 to {}", f.name, f.current));
+                    }
+                }
                 Some(f) => {
                     problems.push(format!("{at} holds the format tag `{tag}`; code takes the tag of `{}` from the {REGISTRY_CRATE} registry", f.name))
                 }
@@ -280,10 +302,18 @@ fn tag_problems(root: &Path, file: &Path, formats: &[Format], registry: bool, ma
 /// The string literals in the Rust source `text`, with the line each one starts on, from 1, and its
 /// text between the quotes as written, escapes included. Comments, character literals and
 /// lifetimes are skipped. An unclosed literal runs to the end of `text`.
-pub fn string_literals(text: &str) -> Vec<(usize, &str)> {
+#[cfg(test)]
+fn string_literals(text: &str) -> Vec<(usize, &str)> {
+    scan(text).0
+}
+
+/// The string literals in the Rust source `text`, read as `string_literals` describes, and the
+/// lines, from 1, that hold a line comment with [`ALLOW`] in it.
+fn scan(text: &str) -> (Vec<(usize, &str)>, Vec<usize>) {
     let b = text.as_bytes();
     let at = |i: usize| b.get(i).copied();
     let mut out = Vec::new();
+    let mut allowed = Vec::new();
     let mut line = 1;
     let mut i = 0;
     while let Some(c) = at(i) {
@@ -293,8 +323,12 @@ pub fn string_literals(text: &str) -> Vec<(usize, &str)> {
                 i += 1;
             }
             b'/' if at(i + 1) == Some(b'/') => {
+                let start = i;
                 while at(i).is_some_and(|c| c != b'\n') {
                     i += 1;
+                }
+                if text.get(start..i).is_some_and(|comment| comment.contains(ALLOW)) {
+                    allowed.push(line);
                 }
             }
             b'/' if at(i + 1) == Some(b'*') => {
@@ -356,7 +390,7 @@ pub fn string_literals(text: &str) -> Vec<(usize, &str)> {
             _ => i += 1,
         }
     }
-    out
+    (out, allowed)
 }
 
 /// The end of a string literal whose text starts at `start`, after its opening quote: the index of
@@ -461,9 +495,11 @@ fn tag_name(token: &str) -> Option<&str> {
     token.strip_prefix(TAG_START)?.trim_end_matches(|c: char| c.is_ascii_digit()).strip_suffix('-').filter(|name| is_name(name))
 }
 
-/// Whether `name` is lowercase ASCII letters and digits in groups joined by single dashes.
+/// Whether `name` is lowercase ASCII letters and digits in groups joined by single dashes, with a
+/// last group that is not all digits.
 fn is_name(name: &str) -> bool {
     name.split('-').all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        && name.rsplit('-').next().is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The version of a fixture folder named `v<N>`: `N`, 1 or more, in decimal without a leading zero.
@@ -571,13 +607,30 @@ mod tests {
         Format { name: "usage", owner: "shellcraft-engine", marker: Marker::UserVersion, current: 3 },
     ];
 
-    const MEMBERS: &[&str] = &["xtask", "shellcraft-formats", "shellcraft-engine"];
+    const MEMBERS: &[&str] = &["xtask", "shellcraft-formats", "shellcraft-engine", "craft-codec"];
+
+    /// A folder under the system's temporary folder, removed with everything in it when the value
+    /// is dropped, also when a test fails.
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     /// A new empty folder under the system's temporary folder.
-    fn temp_dir(label: &str) -> PathBuf {
+    fn temp_dir(label: &str) -> TempDir {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let dir = std::env::temp_dir().join(format!("xtask-formats-{label}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("xtask-formats-{label}-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
         dir
     }
 
@@ -634,6 +687,7 @@ mod tests {
             ("shellcraft-", &[]),
             ("shellcraft--1", &[]),
             ("shellcraft-state-1x", &[]),
+            ("shellcraft-state-1-", &[]),
             ("xshellcraft-state-1", &[]),
             ("a-shellcraft-state-1", &[]),
         ];
@@ -658,6 +712,10 @@ mod tests {
             (row("-a", Marker::UserVersion, 1), "a format name is"),
             (row("", Marker::UserVersion, 1), "a format name is"),
             (row("a/b", Marker::UserVersion, 1), "a format name is"),
+            (row("state-1", Marker::UserVersion, 1), "a format name is"),
+            (row("2", Marker::UserVersion, 1), "a format name is"),
+            (Format { name: "cache", owner: "xtask", marker: Marker::UserVersion, current: 1 }, "not a `shellcraft-<name>` crate"),
+            (Format { name: "cache", owner: "craft-codec", marker: Marker::UserVersion, current: 1 }, "not a `shellcraft-<name>` crate"),
             (row("config", Marker::UserVersion, 1), "more than one row"),
             (row("cache", Marker::UserVersion, 0), "versions start at 1"),
             (Format { name: "cache", owner: "shellcraft-store", marker: Marker::UserVersion, current: 1 }, "not a workspace member"),
@@ -675,6 +733,7 @@ mod tests {
             assert!(problems[0].contains(expect), "{bad:?}: {problems:?}");
         }
         assert_eq!(with(row("cache", Marker::Magic(b"SCJN"), 1)), Vec::<String>::new());
+        assert_eq!(with(row("cache-v2", Marker::UserVersion, 1)), Vec::<String>::new());
         assert_eq!(with(row("cache", Marker::Key("schema_version"), 1)), Vec::<String>::new(), "rows may share a key");
     }
 
@@ -699,7 +758,6 @@ mod tests {
         let later = problems(&Format { current: 6, ..format });
         write(&fixtures.join("config"), "not a folder");
         let not_a_folder = problems(&Format { name: "config", ..format });
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(missing, ["`usage`: crates/engine/tests/fixtures/usage is missing; each version from 1 to 3 has a folder there"]);
         assert_eq!(complete, Vec::<String>::new());
         assert_eq!(
@@ -729,7 +787,6 @@ mod tests {
         write(&fixtures.join("inputs/sample.txt"), "");
         write(&fixtures.join("inputs/v1"), "a file, not a version folder");
         let problems = stray_fixture_problems(&dir, &member, ROWS).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             problems,
             [
@@ -762,7 +819,6 @@ mod tests {
         let registry = &ROWS[..1];
         let report = check(&dir, &[], &members, &[dir.join("crates/engine/out")]);
         let with_rows = check(&dir, registry, &members[..2], &[dir.join("crates/engine/out")]);
-        std::fs::remove_dir_all(&dir).unwrap();
         let report = report.unwrap();
         assert_eq!(
             report.problems,
@@ -790,13 +846,40 @@ mod tests {
     }
 
     #[test]
+    fn the_registry_holds_versions_of_its_rows_and_marked_lines_are_not_read() {
+        let dir = temp_dir("versions");
+        let file = dir.join("src/lib.rs");
+        let source = [
+            r#"const A: &str = "shellcraft-state-"; const B: &str = "shellcraft-state-2";"#,
+            r#"const C: &str = "shellcraft-state-3"; const D: &str = "shellcraft-state-0";"#,
+            r#"let name = format!("shellcraft-worker-{n}"); // format-tag-ok"#,
+            r#"let name = format!("shellcraft-worker-{n}");"#,
+            r#"let text = "format-tag-ok shellcraft-other-1"; /* format-tag-ok */"#,
+        ]
+        .join("\n");
+        write(&file, &source);
+        let registry = tag_problems(&dir, &file, &ROWS[..1], true, MAX_SOURCE_BYTES).unwrap();
+        let other = tag_problems(&dir, &file, &ROWS[..1], false, MAX_SOURCE_BYTES).unwrap();
+        assert_eq!(
+            registry,
+            [
+                "src/lib.rs:2 holds the format tag `shellcraft-state-3`; the versions of `state` are 1 to 2",
+                "src/lib.rs:2 holds the format tag `shellcraft-state-0`; the versions of `state` are 1 to 2",
+                "src/lib.rs:4 holds the format tag `shellcraft-worker-`, and the shellcraft-formats registry has no row with that tag",
+                "src/lib.rs:5 holds the format tag `shellcraft-other-1`, and the shellcraft-formats registry has no row with that tag",
+            ]
+        );
+        assert_eq!(other.len(), 6, "{other:?}");
+        assert!(!other.iter().any(|p| p.starts_with("src/lib.rs:3")), "{other:?}");
+    }
+
+    #[test]
     fn a_source_file_past_the_limit_is_a_problem() {
         let dir = temp_dir("limit");
         let file = dir.join("src/lib.rs");
         write(&file, "const A: &str = \"text\";\n");
         let over = tag_problems(&dir, &file, &[], false, 8).unwrap();
         let under = tag_problems(&dir, &file, &[], false, 1024).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(over, ["src/lib.rs: 24 bytes, more than the 8 bytes the format tag scan reads"]);
         assert_eq!(under, Vec::<String>::new());
     }

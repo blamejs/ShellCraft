@@ -253,21 +253,28 @@ earlier versions.
 
 `cargo xtask formats` fails when:
 
-- a row's name is not lowercase ASCII letters and digits in groups joined by single dashes, two rows
-  have the same name, the version is 0, the owner is not a workspace member, a tag prefix is not
-  `shellcraft-<name>-`, a key is not a bare TOML key, or magic bytes are empty or start with another
-  row's magic bytes;
+- a row's name is not lowercase ASCII letters and digits in groups joined by single dashes or ends
+  with a group of digits only, two rows have the same name, the version is 0, the owner is not a
+  `shellcraft-<name>` workspace member, a tag prefix is not `shellcraft-<name>-`, a key is not a bare
+  TOML key, or magic bytes are empty or start with another row's magic bytes;
 - the crate that writes a format has no `tests/fixtures/<name>/v<N>/` folder with a file in it for a
   version from 1 to the current one, or holds anything else in `tests/fixtures/<name>/`;
 - another crate holds a `tests/fixtures/<name>/v<N>/` folder for a format without a row or for a
   format that a different crate writes;
 - a string literal in a `.rs` file holds a format tag (`shellcraft-`, a format name and a dash, then
-  a version or nothing), except the tags of the registry's own rows in `shellcraft-formats`.
+  a version or nothing), except the tags of the registry's own rows in `shellcraft-formats` with a
+  version from 1 to the row's current one or none.
+
+A name that has the shape of a format tag but is not one, such as a thread name or a file name
+prefix, goes on a line with a `// format-tag-ok` line comment; the tag scan does not read string
+literals that start on such a line.
 
 The fixture and tag scans leave out `xtask` and the `craft-<name>` crates, the folders of other
-packages, Cargo's output folders, symbolic links, and names that start with a dot. The step does not
-check that the fixture tests exist or that a raised version has code for the earlier ones, and it
-finds a tag only when a single string literal holds the whole tag.
+packages, Cargo's output folders, symbolic links, and names that start with a dot. The step finds a
+format written without a row only through its tag, so a format whose version is in a TOML key,
+magic bytes or SQLite's `user_version` and that has no row is not found. It does not check that the
+fixture tests exist or that a raised version has code for the earlier ones, and it finds a tag only
+when a single string literal holds the whole tag.
 
 ### Checks
 
