@@ -110,6 +110,7 @@ check, and CI runs it on Linux, macOS and Windows.
 
 | Crate | Layer |
 |-------|-------|
+| `craft-pty` | L2 |
 | `xtask` | tooling, outside the layers |
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
@@ -227,6 +228,10 @@ and fails on `Mutex` and `RwLock` in them.
 
 | Module | Part of the hot path |
 |--------|----------------------|
+| `craft-pty::input` | the input queue between a keystroke and the PTY write |
+| `craft-pty::paste` | the canonical-mode pieces of a PTY write |
+| `craft-pty::unix::io_loop` | PTY reads and writes |
+| `craft-pty::unix::pty` | PTY reads and writes |
 
 ### Translations
 
