@@ -236,6 +236,33 @@ ShellCraft catalogs carry, and the i18n test fails on a string without a row in 
 locale. A pull request that changes an English string marks that string's rows in the other locales
 as needing a new translation.
 
+### Licenses
+
+`deny.toml` allows every identifier on the allowlist of standards/licences.md, and no other.
+MPL-2.0 is allowed only for a third-party crate used unmodified, named in its own
+`[licenses] exceptions` entry (with `crate` or `name`), and the pull request that adds such a
+crate adds its entry. Dependencies come only from crates.io and the storytold repositories on
+GitHub, and every Git dependency names a `rev`.
+
+`cargo xtask licenses` checks `deny.toml` first. It fails when:
+
+- `[licenses] allow` differs from the allowlist (identifiers compare exactly, case included), or
+  names MPL-2.0;
+- an exception names no crate, names a `shellcraft` or `craft-` crate, or allows a license that
+  is neither on the allowlist nor MPL-2.0;
+- `[licenses] confidence-threshold` is missing or below 0.93, `[licenses] clarify` has an entry,
+  or `[licenses.private]` sets `ignore-sources` or `registries`;
+- `[graph] all-features` is not `true`, or `targets`, `exclude`, `exclude-dev` or
+  `exclude-unpublished` leaves crates out;
+- `[sources]` does not deny unknown registries and Git repositories, allows another registry, an
+  `allow-git` or `private` entry or another organization, or does not set
+  `required-git-spec = "rev"`;
+- `[bans] wildcards` is not `"deny"`.
+
+It then runs `cargo deny --locked check advisories bans licenses sources` over the whole
+workspace. The advisories check fetches the RustSec advisory database, so the step needs the
+network. It fails when cargo-deny is not installed (`cargo install cargo-deny --locked`).
+
 ### Checks
 
 Run `cargo xtask ci` before every commit. It runs these steps in order and stops at the first
@@ -247,6 +274,7 @@ failure:
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`
