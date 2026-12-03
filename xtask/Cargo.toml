@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 craft-xtask.workspace = true
-craft-atomic.workspace = true
+craft = { workspace = true, features = ["atomic"] }
 serde_json.workspace = true
 toml_edit.workspace = true
 
