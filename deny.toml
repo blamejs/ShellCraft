@@ -1,5 +1,7 @@
 # cargo-deny configuration: the license allowlist of storytold/craft-contrib `standards/licences.md`
 # (https://github.com/storytold/craft-contrib/blob/main/standards/licences.md) and the allowed sources.
+# `cargo xtask licenses` checks this file against that list and the source rules, then runs
+# `cargo deny --locked check advisories bans licenses sources`.
 
 [graph]
 all-features = true
@@ -31,9 +33,13 @@ allow = [
     "Ubuntu-font-1.0",
     "Bitstream-Vera",
     "LicenseRef-Public-Domain",
-    # Third-party dependencies used unmodified only (standards/licences.md, MPL-2.0).
-    "MPL-2.0",
 ]
+# The whole allowlist is kept, including identifiers no dependency uses yet.
+unused-allowed-license = "allow"
+# MPL-2.0 is allowed only for third-party crates used unmodified (standards/licences.md, MPL-2.0),
+# each named in its own entry: `{ allow = ["MPL-2.0"], crate = "<name>" }`. No dependency needs one.
+# `cargo xtask licenses` rejects an entry for a `shellcraft` or `craft-` crate.
+exceptions = []
 
 [licenses.private]
 ignore = true
@@ -47,5 +53,7 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Every Git dependency names the commit it builds from.
+required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-org = { github = ["storytold"] }
