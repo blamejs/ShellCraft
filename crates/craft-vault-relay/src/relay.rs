@@ -26,8 +26,9 @@
 //! # Thread model and costs
 //!
 //! A [`Relay`] holds no lock and no state of its own between calls. Each request awaits one store
-//! call to read the vault's head and device list and one transaction to carry out its change, so
-//! requests to one vault may interleave at those awaits. The transactions keep the log a single
+//! call to read the vault's head and device list and one transaction to carry out its change or
+//! store its counter; a read of entries, heads or wraps then awaits one more store call to fetch
+//! them. Requests to one vault may interleave at each of those awaits. The transactions keep the log a single
 //! chain: an append whose head moved in between changes nothing and is refused with the current
 //! head ([`RelayError::NotHead`]). A request costs one Ed25519 verification of its header and one
 //! BLAKE3 hash of its body; an append adds one entry read and one Ed25519 verification per entry.

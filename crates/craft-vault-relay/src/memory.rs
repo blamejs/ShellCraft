@@ -1,7 +1,8 @@
 //! A [`RelayStore`] in memory, for tests and for clients that run a relay in process.
 //!
 //! Each call runs to its end before its future is first polled, so a call is one transaction, as
-//! in a store backed by a database. The store is for one thread: it is neither `Send` nor `Sync`.
+//! in a store backed by a database. The store is `Send` but not `Sync`:
+//! one thread at a time uses it.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};

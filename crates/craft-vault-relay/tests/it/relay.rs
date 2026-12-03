@@ -3,7 +3,7 @@ use std::slice;
 use std::task::Poll;
 
 use craft_vault_relay::frame;
-use craft_vault_relay::relay::{MAX_BATCH, MAX_HEAD_LEN, MAX_READ_BYTES};
+use craft_vault_relay::relay::{MAX_BATCH, MAX_HEAD_LEN, MAX_READ_BYTES, MAX_WRAPS_LEN};
 use craft_vault_relay::store::MAX_DEVICES;
 use craft_vault_relay::{AuthError, Endpoint, EntryFault, ItemId, LogHead, ObjectHash, Relay, RelayError, RelayStore, Reply, Route, VaultId};
 use ed25519_dalek::VerifyingKey;
@@ -423,6 +423,14 @@ fn heads_and_wraps_are_kept_per_device_and_per_item() {
     let missing = block_on(send(&relay, &first, Endpoint::GetWrap(other), b""));
     assert_eq!(missing, Err(RelayError::NotFound));
     assert_eq!(missing.unwrap_err().status(), 404);
+
+    for bad in [&b""[..], &vec![1; MAX_WRAPS_LEN + 1]] {
+        assert_eq!(block_on(send(&relay, &first, Endpoint::PutWrap(item), bad)), Err(RelayError::BadBody));
+    }
+    assert_eq!(block_on(send(&relay, &first, Endpoint::GetWrap(item), b"")), Ok(Reply::Wraps(b"wraps 2".to_vec())));
+    let largest = vec![2; MAX_WRAPS_LEN];
+    assert_eq!(block_on(send(&relay, &first, Endpoint::PutWrap(item), &largest)), Ok(Reply::Stored));
+    assert_eq!(block_on(send(&relay, &second, Endpoint::GetWrap(item), b"")), Ok(Reply::Wraps(largest)));
 }
 
 #[test]
