@@ -111,6 +111,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | Crate | Layer |
 |-------|-------|
 | `craft-chat` | L0 |
+| `craft-chat-openai` | L1 |
 | `xtask` | tooling, outside the layers |
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
