@@ -27,6 +27,12 @@
 //!   signed [`WrapRecord`]s kept in a [`WrapStore`] apart from the log; the entry carries their
 //!   [`wrap_set_hash`]. [`open_item`] checks the wraps with [`check_wraps`] before it opens
 //!   anything.
+//! - [`ItemVersions`] applies an item's versions in log order and keeps the current ones: a
+//!   version replaces the versions its [`Basis`] names, which the writer puts at the start of the
+//!   content it seals, and its own device's earlier versions. A version this device cannot open
+//!   counts toward the counters and is never current. [`ItemVersions::resolve`] applies
+//!   the caller's [`MergeRule`] for the item's kind: the last writer wins, both versions are kept
+//!   and the item is in conflict, or the caller merges the versions' fields.
 //!
 //! The crate does no I/O, reads no clock and takes its randomness from the caller: callers pass
 //! the time and a [`CryptoRng`], store the entries, drafts and wrap records in their byte forms,
@@ -45,13 +51,16 @@
 //! key. Wrapping to a scope costs one HPKE wrap and one Ed25519 signature per recipient, at most
 //! 17. Checking wraps refuses more than 17 records before reading them, and costs one Ed25519
 //! verification and one BLAKE3 hash of 1,409 bytes per record; opening adds one HPKE unwrap, or one XChaCha20-Poly1305 open under the vault key, and
-//! one pass over the content.
+//! one pass over the content. Applying a version removes at most [`MAX_BASIS`] versions from the
+//! current set, which holds at most one version per device; reading a basis frame reads at most
+//! 387 bytes.
 
 mod codec;
 mod entry;
 mod head;
 mod item;
 mod log;
+mod merge;
 mod outbox;
 
 pub use codec::DecodeError;
@@ -66,6 +75,7 @@ pub use item::{
     seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 pub use log::{Accepted, Comparison, Log, LogError, MAX_DEVICES, Position};
+pub use merge::{BASIS_FORMAT_VERSION, Basis, Current, ItemVersions, MAX_BASIS, MergeError, MergeRule, Resolved, VersionId, split_frame};
 pub use outbox::{BatchLimits, Outbox, OutboxError, OutboxLimits};
 
 /// The wrapping key types and the random number generator trait the crate's API takes,

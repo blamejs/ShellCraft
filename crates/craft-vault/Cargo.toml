@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
-description = "An end-to-end encrypted vault's signed, hash-chained log, with signed heads, an outbox of unsent writes, and per-item keys and sync scopes"
+description = "An end-to-end encrypted vault's signed, hash-chained log, with signed heads, an outbox of unsent writes, per-item keys and sync scopes, and merge rules for an item's versions"
 publish = false
 
 [dependencies]

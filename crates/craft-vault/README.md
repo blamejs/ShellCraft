@@ -107,6 +107,45 @@ The caller passes the vault's epoch to the writer and the oldest accepted epoch 
 `craft-keywrap` refuses wraps from an earlier epoch. Vault keys, item keys and opened content are
 zeroed when dropped, and their `Debug` forms show none of them.
 
+## Merging versions
+
+Devices that write one item without seeing each other's versions leave it with more than one
+current version. A writer names the versions its new version replaces in a `Basis`, which it puts
+at the start of the content it seals with `Basis::frame`; the basis is therefore encrypted and
+covered by the item's authentication tag. A basis names at most 16 versions, each by its device id
+and Lamport counter. `split_frame` reads it back from opened content and refuses an unknown format
+version, more than 16 versions, and versions that are not in ascending order or repeat.
+
+`ItemVersions` tracks one item. `ItemVersions::apply` takes each version in log order and removes
+the versions its basis names and every earlier version from the same device, so it holds at most
+one current version per device. It refuses an entry that is not an item entry, holds another item
+or is not in the log; an entry that is not later in the log than the versions already applied; a
+counter of zero, or one not higher than the same device's earlier version or than every version the
+basis names; and a counter more than one past every version applied before it, which no writer
+could have taken from the log. A refused version changes nothing. Naming a version that has not
+been applied yet has no effect, so a version written later stays current.
+
+A version this device cannot open, such as one written before a narrowing left the device out,
+goes to `ItemVersions::apply_unread` instead. Its counter is checked and counted the same way and
+it replaces its writer's earlier versions, but its basis is unknown and it never becomes current.
+The first version after a narrowing names the versions it replaces, so the item has a current
+version again once that version is applied.
+
+`ItemVersions::basis` and `ItemVersions::next_counter` give the basis and counter for this device's
+next version; writing with that basis replaces every current version and ends a conflict. When
+the device's outbox already holds a version of the item, the caller passes that version's counter
+to `next_counter`, which returns one more than the higher of it and every counter applied.
+
+`ItemVersions::resolve` applies the `MergeRule` the caller chose for the item's kind:
+
+- `LastWriter`: the version with the higher counter, ties broken by the lower device id.
+- `KeepBoth`: every current version, and the item is in conflict while it has more than one.
+- `PerField`: every current version, for the caller to merge field by field in the order given,
+  which is the same on every device.
+
+Replaced versions stay in the log. Applying a version costs at most 16 removals from a map of at
+most 16 versions.
+
 ## Byte forms
 
 `Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`. `WrapRecord` has
@@ -121,8 +160,9 @@ keys they have verified.
 ## Tests
 
 `cargo test -p craft-vault` runs the unit tests, the multi-device tests, the item key and scope
-tests and the hostile-input sweep of every decoder. The fuzz target in `fuzz/` decodes entries,
-drafts, heads, item headers and wrap records and feeds entries to a log:
+tests, the merge tests and the hostile-input sweep of every decoder. The fuzz target in `fuzz/`
+decodes entries, drafts, heads, item headers, wrap records and basis frames and feeds entries to a
+log:
 
 ```sh
 cd fuzz && cargo +nightly fuzz run decode

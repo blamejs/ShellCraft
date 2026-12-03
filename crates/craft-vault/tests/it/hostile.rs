@@ -3,8 +3,8 @@
 
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vault::{
-    Class, Entry, EntryDraft, Holder, ItemContext, ItemId, ItemKey, Log, Opener, Scope, SignedHead, WrapRecord, Writer, open_item, read_item_header,
-    seal_wrapped, wrap_set_hash, wrap_to_scope,
+    Basis, Class, DeviceId, Entry, EntryDraft, Holder, ItemContext, ItemId, ItemKey, Log, MAX_BASIS, Opener, Scope, SignedHead, VersionId,
+    WrapRecord, Writer, open_item, read_item_header, seal_wrapped, split_frame, wrap_set_hash, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -82,6 +82,18 @@ fn drafts_survive_hostile_input() {
     hammer(&HammerConfig::new("craft-vault draft", 2_000), &seed, |bytes| {
         if let Ok(draft) = EntryDraft::from_bytes(bytes) {
             assert_eq!(EntryDraft::from_bytes(&draft.to_bytes()).as_ref(), Ok(&draft));
+        }
+    });
+}
+
+#[test]
+fn basis_frames_survive_hostile_input() {
+    let versions = (1..=3u8).map(|n| VersionId { device: DeviceId([n; 16]), counter: u64::from(n) });
+    let seed = Basis::new(versions).unwrap().frame(b"content").to_vec();
+    hammer(&HammerConfig::new("craft-vault basis frame", 2_000), &seed, |bytes| {
+        if let Ok((basis, content)) = split_frame(bytes) {
+            assert!(basis.versions().count() <= MAX_BASIS);
+            assert_eq!(&basis.frame(content)[..], bytes);
         }
     });
 }

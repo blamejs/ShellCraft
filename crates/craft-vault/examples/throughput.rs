@@ -1,6 +1,6 @@
 //! Measures the cost of the log's operations: signing and accepting entries, decoding them,
-//! recording heads and building a report, signing outbox batches, and sealing, wrapping, checking
-//! and opening items.
+//! recording heads and building a report, signing outbox batches, sealing, wrapping, checking
+//! and opening items, and merging an item's versions.
 //!
 //! ```sh
 //! cargo run --release -p craft-vault --example throughput
@@ -9,9 +9,9 @@
 use std::time::{Duration, Instant};
 
 use craft_vault::{
-    BatchLimits, Class, DeviceId, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, Log, MAX_BODY, Opener,
-    Outbox, Scope, SignedHead, SigningKey, VaultId, VaultKey, WrapSecretKey, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped,
-    wrap_set_hash, wrap_to_scope,
+    BatchLimits, Class, DeviceId, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log,
+    MAX_BODY, MergeRule, Opener, Outbox, Scope, SignedHead, SigningKey, VaultId, VaultKey, WrapSecretKey, Writer, check_wraps, open_item,
+    seal_under_vault_key, seal_wrapped, split_frame, wrap_set_hash, wrap_to_scope,
 };
 
 const ENTRIES: usize = 10_000;
@@ -145,6 +145,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "items: wrap to 16 devices and the recovery key {} per set, check the 17 wraps {} per set, open 4 KiB {} each",
         per_op(wrap, rounds),
         per_op(check, rounds),
+        per_op(start.elapsed(), rounds)
+    );
+
+    // Versions of one item: each of the 16 devices in turn writes a version that replaces every
+    // current one, then all 16 write at once without seeing each other.
+    let merged = ItemId([6; 16]);
+    let mut scratch = log.clone();
+    let mut tracker = ItemVersions::new(merged);
+    let mut versions = Vec::with_capacity(ENTRIES + devices.len());
+    for i in 0..ENTRIES {
+        let (device, key) = &devices[i % devices.len()];
+        let basis = tracker.basis();
+        let entry = sign_next(&scratch, *device, key, &EntryDraft::item(merged, tracker.next_counter(None)?, EntryHash::ZERO, vec![0; 64], 0)?);
+        scratch.accept(&entry)?;
+        tracker.apply(&scratch, &entry, &basis)?;
+        versions.push((entry, basis));
+    }
+    let concurrent = tracker.basis();
+    let counter = tracker.next_counter(None)?;
+    for (device, key) in &devices {
+        let entry = sign_next(&scratch, *device, key, &EntryDraft::item(merged, counter, EntryHash::ZERO, vec![0; 64], 0)?);
+        scratch.accept(&entry)?;
+        versions.push((entry, concurrent.clone()));
+    }
+    let frames: Vec<_> = versions.iter().map(|(_, basis)| basis.frame(&content)).collect();
+    let start = Instant::now();
+    for frame in &frames {
+        std::hint::black_box(split_frame(frame)?);
+    }
+    let split = start.elapsed();
+    let start = Instant::now();
+    let mut tracker = ItemVersions::new(merged);
+    for (entry, basis) in &versions {
+        tracker.apply(&scratch, entry, basis)?;
+    }
+    let apply = start.elapsed();
+    let rounds = 10_000;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(tracker.resolve(MergeRule::KeepBoth));
+    }
+    println!(
+        "merge: read a basis frame {} each, apply {} versions {} each, resolve 16 current versions {} each",
+        per_op(split, frames.len()),
+        versions.len(),
+        per_op(apply, versions.len()),
         per_op(start.elapsed(), rounds)
     );
     Ok(())
