@@ -65,8 +65,9 @@ pub enum UrlError {
     UnsupportedScheme(String),
     /// The URL names no host.
     MissingHost,
-    /// The host holds a character other than ASCII letters, digits, `-`, `.` and `_`, or the
-    /// text in brackets is not an IPv6 address.
+    /// The host holds a character other than ASCII letters, digits, `-`, `.` and `_`, the text
+    /// in brackets is not an IPv6 address, or a `%XX` escape in the host or port of an SSH or Git
+    /// URL decodes to a byte other than those.
     Host,
     /// The port is not a number from 1 to 65535.
     Port,
@@ -160,8 +161,9 @@ fn with_scheme(scheme: &str, rest: &str) -> Result<RemoteUrl, UrlError> {
         None => (rest, ""),
     };
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let (host, port) = host_and_port(host_port)?;
-    let path = repository_path(&percent_decode(path, matches!(scheme, "http" | "https"))?)?;
+    let is_http = matches!(scheme, "http" | "https");
+    let (host, port) = if is_http { host_and_port(host_port)? } else { host_and_port(&decode_authority(host_port)?)? };
+    let path = repository_path(&percent_decode(path, is_http)?)?;
     Ok(RemoteUrl { host, port: port.filter(|&p| p != default_port), path })
 }
 
@@ -173,8 +175,7 @@ fn percent_decode(path: &str, preserve_slashes: bool) -> Result<String, UrlError
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
-        let escape = (b == b'%').then(|| Some((hex_digit(*bytes.get(i + 1)?)? << 4) | hex_digit(*bytes.get(i + 2)?)?)).flatten();
-        match escape {
+        match escape_at(bytes, i) {
             Some(decoded) => {
                 match decoded {
                     b'/' if preserve_slashes => out.extend_from_slice(b"%2F"),
@@ -198,6 +199,42 @@ fn percent_decode(path: &str, preserve_slashes: bool) -> Result<String, UrlError
         return Err(UrlError::Control);
     }
     Ok(decoded)
+}
+
+/// Decodes the valid `%XX` escapes in the `host[:port]` of an SSH or Git URL, as Git decodes the
+/// whole of such a URL before it reads the host and port. HTTP and HTTPS hosts are not decoded,
+/// and an escape in one is refused as a host character.
+///
+/// An escape may stand only for an ASCII letter, a digit, `-`, `.` or `_`. One that decodes to
+/// any other byte, such as `/`, `@`, `:`, `[`, `%`, a NUL or another control character, returns
+/// [`UrlError::Host`], so an escaped delimiter is never read as a delimiter.
+fn decode_authority(authority: &str) -> Result<String, UrlError> {
+    let bytes = authority.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match escape_at(bytes, i) {
+            Some(decoded) if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_') => {
+                out.push(decoded);
+                i += 3;
+            }
+            Some(_) => return Err(UrlError::Host),
+            None => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    // Only ASCII bytes replace escapes, so text that was UTF-8 stays UTF-8.
+    String::from_utf8(out).map_err(|_| UrlError::Host)
+}
+
+/// The byte a valid `%XX` escape at `bytes[i]` stands for, or `None` when no valid escape starts there.
+fn escape_at(bytes: &[u8], i: usize) -> Option<u8> {
+    if *bytes.get(i)? != b'%' {
+        return None;
+    }
+    Some((hex_digit(*bytes.get(i + 1)?)? << 4) | hex_digit(*bytes.get(i + 2)?)?)
 }
 
 fn hex_digit(b: u8) -> Option<u8> {

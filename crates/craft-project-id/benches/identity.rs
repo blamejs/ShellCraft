@@ -38,6 +38,12 @@ fn main() {
     bench("normalize_remote scp", 200_000, || {
         let _ = black_box(normalize_remote(black_box("git@example.com:team/app.git")));
     });
+    bench("normalize_remote ssh", 200_000, || {
+        let _ = black_box(normalize_remote(black_box("ssh://git@example.com:2222/team/app.git")));
+    });
+    bench("normalize_remote ssh, escaped host and port", 200_000, || {
+        let _ = black_box(normalize_remote(black_box("ssh://git@ex%61mple.com:%32%32%32%32/team/app.git")));
+    });
 
     let a = ids(0..1_000);
     let b = ids(1_000..2_000);

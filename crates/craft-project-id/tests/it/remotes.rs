@@ -74,6 +74,42 @@ fn escapes_are_decoded_in_urls_and_kept_in_the_scp_form() {
 }
 
 #[test]
+fn ssh_and_git_urls_decode_the_host_and_port() {
+    let plain = normalize_remote("ssh://host.example/team/app").unwrap();
+    for scheme in ["ssh", "git+ssh", "ssh+git"] {
+        assert_eq!(normalize_remote(&format!("{scheme}://host.example:%32%32/team/app")).unwrap(), plain);
+        assert_eq!(normalize_remote(&format!("{scheme}://h%6Fst.example/team/app")).unwrap(), plain);
+        assert_eq!(normalize_remote(&format!("{scheme}://git@H%4fST.example/team/app")).unwrap(), plain);
+    }
+    let other_port = normalize_remote("ssh://host.example:%32%32%32%32/team/app").unwrap();
+    assert_eq!(other_port, normalize_remote("ssh://host.example:2222/team/app").unwrap());
+    assert_ne!(other_port, plain);
+    assert_eq!(normalize_remote("git://host.example:%39%34%31%38/team/app").unwrap(), normalize_remote("git://host.example/team/app").unwrap());
+    assert_eq!(normalize_remote("ssh://[2001:db8::%31]/team/app").unwrap(), normalize_remote("ssh://[2001:db8::1]/team/app").unwrap());
+}
+
+#[test]
+fn escaped_delimiters_in_an_ssh_or_git_host_are_refused() {
+    for escape in ["%2F", "%2f", "%40", "%3A", "%5B", "%5D", "%25", "%3F", "%23", "%5C", "%00", "%0A", "%20", "%7F", "%C3%A9"] {
+        for scheme in ["ssh", "git+ssh", "ssh+git", "git"] {
+            let url = format!("{scheme}://host{escape}evil.example/team/app");
+            assert_eq!(normalize_remote(&url), Err(UrlError::Host), "{url}");
+        }
+    }
+    assert_eq!(normalize_remote("ssh://host.example:%32%2F2/team/app"), Err(UrlError::Host));
+    assert_eq!(normalize_remote("ssh://host.example:%41/team/app"), Err(UrlError::Port));
+    assert_eq!(normalize_remote("ssh://host.example:%30/team/app"), Err(UrlError::Port));
+    // A `%` that starts no valid escape is kept, and an escape is decoded once.
+    assert_eq!(normalize_remote("ssh://host%zz.example/team/app"), Err(UrlError::Host));
+    assert_eq!(normalize_remote("ssh://host.example:2%2/team/app"), Err(UrlError::Port));
+    assert_eq!(normalize_remote("ssh://h%256Fst.example/team/app"), Err(UrlError::Host));
+    // HTTP and HTTPS hosts and ports, and the `scp` form, are not decoded.
+    assert_eq!(normalize_remote("https://h%6Fst.example/team/app"), Err(UrlError::Host));
+    assert_eq!(normalize_remote("https://host.example:%34%34%33/team/app"), Err(UrlError::Port));
+    assert_eq!(normalize_remote("git@h%6Fst.example:team/app"), Err(UrlError::Host));
+}
+
+#[test]
 fn escaped_slashes_and_literal_percent_signs_stay_distinct() {
     let split = normalize_remote("https://host.example/team/app.git").unwrap();
     let joined = normalize_remote("https://host.example/team%2Fapp.git").unwrap();

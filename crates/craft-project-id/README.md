@@ -27,6 +27,13 @@ valid escape. The `scp` form does not decode escapes. In every form, the stored 
 literal `%` as `%25`, including a `%` that starts no valid escape. An escaped HTTP `/` is written
 as `%2F` and stays inside its path segment.
 
+SSH and Git URLs also decode escapes in the host and port, as Git does: `ssh://h%6Fst.example/app`
+names the host `host.example`, and `ssh://host.example:%32%32/app` names port 22. An escape there
+may stand only for an ASCII letter, a digit, `-`, `.` or `_`; one that decodes to `/`, `@`, `:`,
+`[`, `]`, `%` or a control character returns `UrlError::Host`. HTTP and HTTPS hosts and ports, and
+the host of the `scp` form, are not decoded, so an escape in them returns `UrlError::Host` or
+`UrlError::Port`.
+
 The scheme, the user name and any password are dropped, so `https://host/team/app.git`,
 `git@host:team/app` and `ssh://git@host:22/team/app/` give the same `RemoteUrl`. In the `scp` form
 `host:team/app` and `host:/team/app` give the same path. A path in the user's home folder on the
