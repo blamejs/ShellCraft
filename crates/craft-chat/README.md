@@ -1,7 +1,8 @@
 # craft-chat
 
-`craft-chat` is a provider-neutral model for chat calls to hosted language models. It holds the
-types that provider adapters, an accounts layer and a user interface share:
+`craft-chat` is a provider-neutral model for chat calls to hosted language models, with an HTTP
+transport for them behind a feature. It holds the types that provider adapters, an accounts layer
+and a user interface share:
 
 - `TokenUsage`: the input, cache-read, cache-write, output and reasoning tokens of one call.
 - `MeterId` and `Shape`: one limit a provider counts calls against, either a fixed window that
@@ -13,12 +14,55 @@ types that provider adapters, an accounts layer and a user interface share:
 - `CallError` and `Limit`: why a call failed. `Limited` (brief, lasting or unattributed, with the
   meters, the reset time and the retry delay), `Unauthorized`, `FileGone` and `Transport` arrive
   before any output; `BrokeAfterOutput` and `Invalid` are not sent again.
+- `Request`: one call: the model, system blocks, messages (text, images and documents, tool calls,
+  tool results and opaque reasoning blocks), tool definitions, options, cache hints, a session key
+  and the handle of the credential it is sent with. A request never holds a token.
+- `Event` and `StopReason`: one piece of a streamed reply: text, the start, arguments and end of a
+  tool call, an opaque reasoning block kept byte for byte with the provider and account that
+  produced it, usage, a limit reading, and the stop.
+- `CredentialHandle`, `Token` and `CredentialSource`: the transport asks the source for the
+  handle's token right before it sends the call. A `Token` does not show its value in `Debug`
+  output.
+- `SseDecoder`: server-sent events from bytes as they arrive, split anywhere, with a size limit
+  for each line and each event.
+- `WireFormat` and `StreamDecoder`: what a provider adapter does, with no I/O: encode a request,
+  add the credential headers, decode the stream into events, and turn a refused call into a
+  `CallError`.
+- `Provider` and `EventStream`: send a call and read its reply. Dropping the stream cancels the
+  call.
 
-It does no I/O, holds no credential and no `unsafe`, and builds for `wasm32-unknown-unknown`.
-`Reading`, `TokenUsage`, `MeterId`, `Left` and the enums they use serialize with `serde`; a
-deserialized `Reading` computes what is left from the reported value and ignores a stored copy.
+Without features it does no I/O, holds no credential and no `unsafe`, and builds for
+`wasm32-unknown-unknown`. `Reading`, `TokenUsage`, `MeterId`, `Left` and the enums they use
+serialize with `serde`; a deserialized `Reading` computes what is left from the reported value
+and ignores a stored copy.
 
-Requests, the event stream, the provider trait and the HTTP transport are not in this crate yet.
+## Features
+
+`http` adds `http::HttpTransport` and `http::HttpProvider`, which send each call on its own
+HTTP/1.1 connection with `hyper` on a Tokio runtime, over TLS from `rustls` with its `ring`
+cryptography and the `webpki-roots` certificates (`http::TlsConnector`). Each call runs as a task
+on the runtime the transport was given. Its events wait for the caller in a queue of 256; when the
+queue is full, the task stops reading the socket. The call fails with a timeout when the
+connection takes more than 10 seconds, when no event arrives within 120 seconds of sending, or
+when the connection is silent for 90 seconds after the first event. The clocks run only while the
+task waits on the socket, so a caller that stops reading for a while does not make the call time
+out. Every limit is in `http::Limits`.
+
+`testing` adds the `scripted` module for tests: `ScriptedServer`, a provider server that answers
+each call with the next reply of its script (a stream of events that finishes, drops the
+connection or stalls; a refusal with any status, headers and body; or no head at all) over
+in-memory connections; `ScriptedWire`, a small wire format for such scripts; and
+`StaticCredentials`, which hands out fixed tokens and counts how often it was asked.
+
+## Benchmarks
+
+`cargo bench -p craft-chat` prints the throughput of `SseDecoder` on 4 KiB chunks and the cost per
+event of a reply streamed through `HttpTransport` from the scripted server.
+
+## Fuzzing
+
+`fuzz/` holds the fuzz targets `reading` and `sse`. Run one with `cargo fuzz run <target>` from
+this folder, with a nightly toolchain.
 
 ## License
 

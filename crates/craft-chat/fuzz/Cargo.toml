@@ -19,6 +19,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "sse"
+path = "fuzz_targets/sse.rs"
+test = false
+doc = false
+bench = false
+
 # Its own workspace: cargo-fuzz needs nightly and sanitizer flags, so this crate stays out of the
 # main one.
 [workspace]
