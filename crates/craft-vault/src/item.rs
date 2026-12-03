@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::codec::{DecodeError, Reader};
 use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, ItemId, MAX_BODY, SIGNATURE_LEN, VaultId};
 use crate::log::{Log, MAX_DEVICES};
+use crate::merge::Basis;
 
 /// The format version of sealed item bodies and wrap records.
 pub const ITEM_FORMAT_VERSION: u16 = 1;
@@ -237,16 +238,19 @@ pub struct ItemHeader {
     pub generation: u32,
     /// The devices the item syncs to.
     pub scope: Scope,
+    /// The versions of the item that this version replaces.
+    pub basis: Basis,
 }
 
 impl ItemHeader {
     fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(2 + 1 + 1 + 4 + 2 + 16 * MAX_DEVICES);
+        let mut out = Vec::with_capacity(2 + 1 + 1 + 4 + 2 + 16 * MAX_DEVICES + self.basis.encoded_len());
         out.extend_from_slice(&ITEM_FORMAT_VERSION.to_be_bytes());
         out.push(self.class.code());
         out.push(self.protection.code());
         out.extend_from_slice(&self.generation.to_be_bytes());
         self.scope.write(&mut out);
+        self.basis.write(&mut out);
         out
     }
 
@@ -262,7 +266,8 @@ impl ItemHeader {
         if protection == Protection::VaultKey && scope != Scope::AllDevices {
             return Err(DecodeError::Malformed("key protection"));
         }
-        Ok(Self { class, protection, generation, scope })
+        let basis = Basis::read(r)?;
+        Ok(Self { class, protection, generation, scope, basis })
     }
 }
 
@@ -304,8 +309,9 @@ pub fn read_item_header(body: &[u8]) -> Result<ItemHeader, DecodeError> {
 }
 
 /// The item version a body is sealed for: the vault, the item and the writer's Lamport counter,
-/// which go into the entry header too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// which go into the entry header too, and the versions it replaces, which go into the body's
+/// unencrypted header.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemContext {
     /// The vault.
     pub vault: VaultId,
@@ -313,6 +319,8 @@ pub struct ItemContext {
     pub item: ItemId,
     /// The writer's Lamport counter for the item, the item's version.
     pub counter: u64,
+    /// The versions of the item this version replaces, usually [`crate::ItemVersions::basis`].
+    pub basis: Basis,
 }
 
 impl ItemContext {
@@ -338,7 +346,7 @@ pub fn seal_under_vault_key(
     item_key: &ItemKey,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ItemError> {
-    let header = ItemHeader { class, protection: Protection::VaultKey, generation, scope: Scope::AllDevices };
+    let header = ItemHeader { class, protection: Protection::VaultKey, generation, scope: Scope::AllDevices, basis: context.basis.clone() };
     seal(rng, Some(vault_key), context, &header, item_key, plaintext)
 }
 
@@ -355,7 +363,7 @@ pub fn seal_wrapped(
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ItemError> {
     scope.check()?;
-    let header = ItemHeader { class, protection: Protection::Wrapped, generation, scope: scope.clone() };
+    let header = ItemHeader { class, protection: Protection::Wrapped, generation, scope: scope.clone(), basis: context.basis.clone() };
     seal(rng, None, context, &header, item_key, plaintext)
 }
 
@@ -766,7 +774,7 @@ pub fn open_item(opener: &Opener<'_>, entry: &Entry, wraps: &[WrapRecord]) -> Re
     check_wraps(log, entry, wraps)?;
     let sealed = SealedItem::parse(entry.body()).map_err(ItemError::Decode)?;
     let header = entry.header();
-    let context = ItemContext { vault: log.vault(), item: header.item, counter: header.counter };
+    let context = ItemContext { vault: log.vault(), item: header.item, counter: header.counter, basis: sealed.header.basis.clone() };
     let key = match sealed.sealed_key {
         Some((nonce, mut wrapped)) => {
             let vault_key = opener.vault_key.ok_or(ItemError::NoVaultKey)?;
@@ -1026,7 +1034,7 @@ mod tests {
         }
         let scope = Scope::ThisDevice(b);
         let item_key = ItemKey::generate(&mut rng());
-        let context = ItemContext { vault: VAULT, item: ITEM, counter: 1 };
+        let context = ItemContext { vault: VAULT, item: ITEM, counter: 1, basis: Basis::default() };
         let good = Context { vault: VAULT.0, epoch: 0, recipient: b.0, subject: wrap_subject(ITEM, 0, Recipient::Device(b)) };
         let cases = [
             ("made to a's key", a_wrap.public_key(), good),

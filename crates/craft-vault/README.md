@@ -67,8 +67,9 @@ a back end accepts entries, the caller accepts them into the log and calls `Outb
 Every version of an item is sealed with XChaCha20-Poly1305 under the item's own 32-byte `ItemKey`,
 with a random 24-byte nonce from the caller's `CryptoRng`. The associated data covers the vault id,
 the item id, the writer's Lamport counter and the body's unencrypted header: the format version, the
-class (`Settings` or `Secret`), how the key is protected, the key generation and the `Scope`. A body
-moved to another item or version, or with a changed header, does not open.
+class (`Settings` or `Secret`), how the key is protected, the key generation, the `Scope` and the
+versions the item version replaces (see Merging versions). A body moved to another item or version,
+or with a changed header, does not open.
 
 A `Scope` is `AllDevices`, `Devices` (1 to 16 device ids, written in ascending order) or
 `ThisDevice`, which must name the device that writes the item. The item key is protected in one of
@@ -110,48 +111,55 @@ zeroed when dropped, and their `Debug` forms show none of them.
 ## Merging versions
 
 Devices that write one item without seeing each other's versions leave it with more than one
-current version. A writer names the versions its new version replaces in a `Basis`, which it puts
-at the start of the content it seals with `Basis::frame`; the basis is therefore encrypted and
-covered by the item's authentication tag. A basis names at most 16 versions, each by its device id
-and Lamport counter. `split_frame` reads it back from opened content and refuses an unknown format
-version, more than 16 versions, and versions that are not in ascending order or repeat.
+current version. A writer names the versions its new version replaces in a `Basis`, which it
+passes in the `ItemContext` it seals with. A basis names at most 16 versions, each by its device id
+and Lamport counter. The sealed body's header carries the basis unencrypted, after the scope, as a
+count byte and 24 bytes per version in ascending order. The content's authentication tag and the
+entry's signature cover it, and every device that holds the log can read it with
+`read_item_header`, including devices outside the item's scope. A back end therefore sees which
+versions of an item each version replaces, as it sees each entry's device and counter.
+`read_item_header` refuses more than 16 versions before reading them, and versions that are not in
+ascending order or repeat.
 
-`ItemVersions` tracks one item. `ItemVersions::apply` takes each version in log order and removes
-the versions its basis names and every earlier version from the same device, so it holds at most
-one current version per device. It refuses an entry that is not an item entry, holds another item
-or is not in the log; an entry that is not later in the log than the versions already applied; a
-counter of zero, or one not higher than the same device's earlier version or than every version the
-basis names; and a counter more than one past every version applied before it, which no writer
-could have taken from the log. A refused version changes nothing. Naming a version that has not
-been applied yet has no effect, so a version written later stays current.
+`ItemVersions` tracks one item. `ItemVersions::apply` takes each version in log order, reads its
+basis from the body's header, and removes the versions the basis names and every earlier version
+from the same device, so it holds at most one current version per device. It refuses an entry that
+is not an item entry, holds another item or is not in the log; a body that is not a sealed item; an
+entry that is not later in the log than the versions already applied; a counter of zero, or one not
+higher than the same device's earlier version or than every version the basis names; and a counter
+more than one past every version applied before it, which no writer could have taken from the log.
+A refused version changes nothing. Naming a version that has not been applied yet has no effect, so
+a version written later stays current.
 
-A version this device cannot open, such as one written before a narrowing left the device out,
-goes to `ItemVersions::apply_unread` instead. Its counter is checked and counted the same way and
-it replaces its writer's earlier versions, but its basis is unknown and it never becomes current.
-The first version after a narrowing names the versions it replaces, so the item has a current
-version again once that version is applied.
+The caller applies every version of the item, including versions this device cannot open, such as
+versions written after a narrowing left the device out. Every device that holds the log therefore
+refuses the same versions and keeps the same current versions. A current version that this device
+cannot open stays current; the caller shows the item as not readable on this device.
 
 `ItemVersions::basis` and `ItemVersions::next_counter` give the basis and counter for this device's
 next version; writing with that basis replaces every current version and ends a conflict. When
 the device's outbox already holds a version of the item, the caller passes that version's counter
 to `next_counter`, which returns one more than the higher of it and every counter applied.
 
-`ItemVersions::resolve` applies the `MergeRule` the caller chose for the item's kind:
+The caller maps each item kind to a `MergeRule`, and `ItemVersions::resolve` applies it:
 
 - `LastWriter`: the version with the higher counter, ties broken by the lower device id.
 - `KeepBoth`: every current version, and the item is in conflict while it has more than one.
-- `PerField`: every current version, for the caller to merge field by field in the order given,
-  which is the same on every device.
+- `PerField`: every current version, in an order that is the same on every device. The caller
+  reads each version's fields as `Stamped` values, each with the time it was set or ended, and
+  passes them in that order to `merge_fields`. Each field takes the value with the latest stamp; with
+  equal stamps, the value from the version listed first wins.
 
-Replaced versions stay in the log. Applying a version costs at most 16 removals from a map of at
-most 16 versions.
+Replaced versions stay in the log. Applying a version reads at most 747 bytes of the body (the header,
+the sealed item key and the nonce) and costs at most 16 removals from a map of at most 16 versions. `merge_fields` costs one map
+lookup and at most one insertion per field of each version.
 
 ## Byte forms
 
 `Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`. `WrapRecord` has
 both as well, and `read_item_header` reads a sealed body's header after checking the whole body's
-form; it refuses an unknown format version, class or key protection, a scope that is not in its one
-written form, and a body under the vault key whose scope is not `AllDevices`. Integers are big
+form; it refuses an unknown format version, class or key protection, a scope or basis that is not
+in its one written form, and a body under the vault key whose scope is not `AllDevices`. Integers are big
 endian. Each decoder reads one record, refuses trailing bytes, an unknown format version or entry
 kind, and a body over 64 KiB before reading it, and `Entry::from_bytes` refuses a body that does
 not match the header's body hash. Signatures are checked by the log and the head book, against
@@ -161,8 +169,7 @@ keys they have verified.
 
 `cargo test -p craft-vault` runs the unit tests, the multi-device tests, the item key and scope
 tests, the merge tests and the hostile-input sweep of every decoder. The fuzz target in `fuzz/`
-decodes entries, drafts, heads, item headers, wrap records and basis frames and feeds entries to a
-log:
+decodes entries, drafts, heads, item headers and wrap records and feeds entries to a log:
 
 ```sh
 cd fuzz && cargo +nightly fuzz run decode

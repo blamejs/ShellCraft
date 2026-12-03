@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use craft_vault::{
-    Class, DecodeError, DeviceId, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError, MAX_BODY,
+    Basis, Class, DecodeError, DeviceId, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError, MAX_BODY,
     MAX_DEVICES, Opener, Protection, Recipient, Scope, UnwrapError, VaultKey, WrapRecord, WrapSecretKey, WrapStore, Writer, check_wraps, open_item,
     read_item_header, seal_under_vault_key, seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
@@ -46,7 +46,7 @@ fn writer<'a>(v: &'a Vault, d: &'a Device) -> Writer<'a> {
 }
 
 fn context(counter: u64) -> ItemContext {
-    ItemContext { vault: VAULT, item: ITEM, counter }
+    ItemContext { vault: VAULT, item: ITEM, counter, basis: Basis::default() }
 }
 
 /// Signs and appends an item entry by `by` with `body` and the hash of `wraps`.
@@ -321,7 +321,7 @@ fn two_seals_of_the_same_content_share_no_nonce() {
     let mut rng = TestRng::new(2);
     let one = seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, b"same").unwrap();
     let two = seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, b"same").unwrap();
-    let header = 2 + 1 + 1 + 4 + 2;
+    let header = 2 + 1 + 1 + 4 + 2 + 1;
     assert_eq!(one[..header], two[..header]);
     assert_ne!(one[header..header + 24], two[header..header + 24]);
     assert_ne!(one[header + 24..], two[header + 24..]);
@@ -486,7 +486,7 @@ fn scopes_and_bodies_are_bounded() {
     );
     let seventeen: BTreeSet<DeviceId> = (0..=u8::try_from(MAX_DEVICES).unwrap()).map(|n| DeviceId([n; 16])).collect();
     assert_eq!(seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::Devices(seventeen), &key, b"x").unwrap_err(), ItemError::ScopeTooLarge);
-    let overhead = 2 + 1 + 1 + 4 + 2 + 24 + 16;
+    let overhead = 2 + 1 + 1 + 4 + 2 + 1 + 24 + 16;
     assert!(seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead]).is_ok());
     assert_eq!(
         seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead + 1]).unwrap_err(),

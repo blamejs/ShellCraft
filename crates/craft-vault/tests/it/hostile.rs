@@ -4,7 +4,7 @@
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vault::{
     Basis, Class, DeviceId, Entry, EntryDraft, Holder, ItemContext, ItemId, ItemKey, Log, MAX_BASIS, Opener, Scope, SignedHead, VersionId,
-    WrapRecord, Writer, open_item, read_item_header, seal_wrapped, split_frame, wrap_set_hash, wrap_to_scope,
+    WrapRecord, Writer, open_item, read_item_header, seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -15,7 +15,7 @@ fn sealed_items_and_wrap_records_survive_hostile_input() {
     let (mut log, mut entries) = new_log(&a);
     let scope = Scope::ThisDevice(a.id);
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 1 };
+    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 1, basis: Basis::default() };
     let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &key, b"sealed content").unwrap();
     let writer = Writer { log: &log, device: a.id, signing_key: &a.key, epoch: 0 };
     let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, context.item, 0, &scope, &key).unwrap();
@@ -87,13 +87,14 @@ fn drafts_survive_hostile_input() {
 }
 
 #[test]
-fn basis_frames_survive_hostile_input() {
+fn item_headers_with_a_basis_survive_hostile_input() {
     let versions = (1..=3u8).map(|n| VersionId { device: DeviceId([n; 16]), counter: u64::from(n) });
-    let seed = Basis::new(versions).unwrap().frame(b"content").to_vec();
-    hammer(&HammerConfig::new("craft-vault basis frame", 2_000), &seed, |bytes| {
-        if let Ok((basis, content)) = split_frame(bytes) {
-            assert!(basis.versions().count() <= MAX_BASIS);
-            assert_eq!(&basis.frame(content)[..], bytes);
+    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 4, basis: Basis::new(versions).unwrap() };
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    let seed = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &Scope::AllDevices, &key, b"content").unwrap();
+    hammer(&HammerConfig::new("craft-vault item header basis", 2_000), &seed, |bytes| {
+        if let Ok(header) = read_item_header(bytes) {
+            assert!(header.basis.versions().count() <= MAX_BASIS);
         }
     });
 }

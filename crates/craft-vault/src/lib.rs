@@ -20,19 +20,20 @@
 //!   into batches that follow the log's current head, so that a batch refused because another
 //!   device wrote first is signed again after the new head.
 //! - Every item version is sealed with XChaCha20-Poly1305 under the item's own [`ItemKey`], with
-//!   the vault, the item, the Lamport counter, the class, the key generation and the [`Scope`] as
-//!   associated data. [`seal_under_vault_key`] seals the item key under a key derived from the
+//!   the vault, the item, the Lamport counter, the class, the key generation, the [`Scope`] and the
+//!   [`Basis`] as associated data. [`seal_under_vault_key`] seals the item key under a key derived from the
 //!   [`VaultKey`], for items whose scope is all enrolled devices. [`seal_wrapped`] and
 //!   [`wrap_to_scope`] wrap it instead to each device of the scope and to the recovery key, in
 //!   signed [`WrapRecord`]s kept in a [`WrapStore`] apart from the log; the entry carries their
 //!   [`wrap_set_hash`]. [`open_item`] checks the wraps with [`check_wraps`] before it opens
 //!   anything.
 //! - [`ItemVersions`] applies an item's versions in log order and keeps the current ones: a
-//!   version replaces the versions its [`Basis`] names, which the writer puts at the start of the
-//!   content it seals, and its own device's earlier versions. A version this device cannot open
-//!   counts toward the counters and is never current. [`ItemVersions::resolve`] applies
-//!   the caller's [`MergeRule`] for the item's kind: the last writer wins, both versions are kept
-//!   and the item is in conflict, or the caller merges the versions' fields.
+//!   version replaces the versions its [`Basis`] names and its own device's earlier versions. The
+//!   basis is in the sealed body's unencrypted header, so every device keeps the same current
+//!   versions, including devices that cannot open them. [`ItemVersions::resolve`] applies the
+//!   caller's [`MergeRule`] for the item's kind: the last writer wins, both versions are kept and
+//!   the item is in conflict, or each field takes the value with the latest stamp
+//!   ([`merge_fields`]).
 //!
 //! The crate does no I/O, reads no clock and takes its randomness from the caller: callers pass
 //! the time and a [`CryptoRng`], store the entries, drafts and wrap records in their byte forms,
@@ -52,8 +53,9 @@
 //! 17. Checking wraps refuses more than 17 records before reading them, and costs one Ed25519
 //! verification and one BLAKE3 hash of 1,409 bytes per record; opening adds one HPKE unwrap, or one XChaCha20-Poly1305 open under the vault key, and
 //! one pass over the content. Applying a version removes at most [`MAX_BASIS`] versions from the
-//! current set, which holds at most one version per device; reading a basis frame reads at most
-//! 387 bytes.
+//! current set, which holds at most one version per device, after reading at most 747 bytes of
+//! the sealed body. Merging fields costs one map lookup and at most one insertion per field of
+//! each version.
 
 mod codec;
 mod entry;
@@ -75,7 +77,7 @@ pub use item::{
     seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 pub use log::{Accepted, Comparison, Log, LogError, MAX_DEVICES, Position};
-pub use merge::{BASIS_FORMAT_VERSION, Basis, Current, ItemVersions, MAX_BASIS, MergeError, MergeRule, Resolved, VersionId, split_frame};
+pub use merge::{Basis, Current, ItemVersions, MAX_BASIS, MergeError, MergeRule, Resolved, Stamped, VersionId, merge_fields};
 pub use outbox::{BatchLimits, Outbox, OutboxError, OutboxLimits};
 
 /// The wrapping key types and the random number generator trait the crate's API takes,

@@ -6,12 +6,13 @@
 //! cargo run --release -p craft-vault --example throughput
 //! ```
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use craft_vault::{
-    BatchLimits, Class, DeviceId, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log,
-    MAX_BODY, MergeRule, Opener, Outbox, Scope, SignedHead, SigningKey, VaultId, VaultKey, WrapSecretKey, Writer, check_wraps, open_item,
-    seal_under_vault_key, seal_wrapped, split_frame, wrap_set_hash, wrap_to_scope,
+    Basis, BatchLimits, Class, DeviceId, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions,
+    Log, MAX_BODY, MergeRule, Opener, Outbox, Scope, SignedHead, SigningKey, Stamped, VaultId, VaultKey, WrapSecretKey, Writer, check_wraps,
+    merge_fields, open_item, seal_under_vault_key, seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 
 const ENTRIES: usize = 10_000;
@@ -103,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut rng = ExampleRng(blake3::Hasher::new_derive_key("craft-vault throughput").finalize_xof());
     let item = ItemId([5; 16]);
-    let context = ItemContext { vault, item, counter: 1 };
+    let context = ItemContext { vault, item, counter: 1, basis: Basis::default() };
     let content = vec![0x5A; 4096];
     let key = ItemKey::generate(&mut rng);
     let vault_key = VaultKey::from_bytes(&[0x77; 32]);
@@ -154,31 +155,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut scratch = log.clone();
     let mut tracker = ItemVersions::new(merged);
     let mut versions = Vec::with_capacity(ENTRIES + devices.len());
+    let item_key = ItemKey::generate(&mut rng);
+    let mut seal_version =
+        |scratch: &mut Log, device: &DeviceId, key: &SigningKey, counter: u64, basis: Basis| -> Result<Entry, Box<dyn std::error::Error>> {
+            let context = ItemContext { vault, item: merged, counter, basis };
+            let body = seal_under_vault_key(&mut rng, &vault_key, &context, Class::Settings, 0, &item_key, &[0; 64])?;
+            let entry = sign_next(&*scratch, *device, key, &EntryDraft::item(merged, counter, EntryHash::ZERO, body, 0)?);
+            scratch.accept(&entry)?;
+            Ok(entry)
+        };
     for i in 0..ENTRIES {
         let (device, key) = &devices[i % devices.len()];
-        let basis = tracker.basis();
-        let entry = sign_next(&scratch, *device, key, &EntryDraft::item(merged, tracker.next_counter(None)?, EntryHash::ZERO, vec![0; 64], 0)?);
-        scratch.accept(&entry)?;
-        tracker.apply(&scratch, &entry, &basis)?;
-        versions.push((entry, basis));
+        let entry = seal_version(&mut scratch, device, key, tracker.next_counter(None)?, tracker.basis())?;
+        tracker.apply(&scratch, &entry)?;
+        versions.push(entry);
     }
-    let concurrent = tracker.basis();
     let counter = tracker.next_counter(None)?;
     for (device, key) in &devices {
-        let entry = sign_next(&scratch, *device, key, &EntryDraft::item(merged, counter, EntryHash::ZERO, vec![0; 64], 0)?);
-        scratch.accept(&entry)?;
-        versions.push((entry, concurrent.clone()));
+        versions.push(seal_version(&mut scratch, device, key, counter, tracker.basis())?);
     }
-    let frames: Vec<_> = versions.iter().map(|(_, basis)| basis.frame(&content)).collect();
-    let start = Instant::now();
-    for frame in &frames {
-        std::hint::black_box(split_frame(frame)?);
-    }
-    let split = start.elapsed();
     let start = Instant::now();
     let mut tracker = ItemVersions::new(merged);
-    for (entry, basis) in &versions {
-        tracker.apply(&scratch, entry, basis)?;
+    for entry in &versions {
+        tracker.apply(&scratch, entry)?;
     }
     let apply = start.elapsed();
     let rounds = 10_000;
@@ -186,11 +185,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..rounds {
         std::hint::black_box(tracker.resolve(MergeRule::KeepBoth));
     }
+    let resolve = start.elapsed();
+    // 16 versions of 32 fields each, every field set by every version with its own stamp.
+    let fields: Vec<BTreeMap<u32, Stamped<u64>>> =
+        (0..16u64).map(|v| (0..32u32).map(|f| (f, Stamped { stamp: (v * 7 + u64::from(f)) % 16, value: v })).collect()).collect();
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(merge_fields(&fields));
+    }
     println!(
-        "merge: read a basis frame {} each, apply {} versions {} each, resolve 16 current versions {} each",
-        per_op(split, frames.len()),
+        "merge: apply {} versions {} each, resolve 16 current versions {} each, merge 32 fields of 16 versions {} each",
         versions.len(),
         per_op(apply, versions.len()),
+        per_op(resolve, rounds),
         per_op(start.elapsed(), rounds)
     );
     Ok(())

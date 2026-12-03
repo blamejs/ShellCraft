@@ -1,32 +1,42 @@
 //! Merging an item's versions: which versions stay current when devices write without seeing each
-//! other, what each merge rule makes of them, and the versions a tracker refuses.
+//! other, what each merge rule makes of them, the versions a tracker refuses, and the basis in a
+//! sealed body's header.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use craft_vault::{
-    Basis, Class, Current, DecodeError, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log, MAX_BASIS, MergeError,
-    MergeRule, Opener, Resolved, VaultKey, VersionId, open_item, seal_under_vault_key, split_frame,
+    Basis, Class, Current, DecodeError, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, ItemVersions, Log, MAX_BASIS,
+    MergeError, MergeRule, Opener, Resolved, Scope, Stamped, VaultKey, VersionId, WrapSecretKey, Writer, merge_fields, open_item, read_item_header,
+    seal_under_vault_key, seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, new_log, sign_next};
 
 const ITEM: ItemId = ItemId([0x22; 16]);
 
-/// A vault with devices `a` (the first), `b` and `c`.
+/// A vault with devices `a` (the first), `b` and `c`, a recovery key, the vault key and a
+/// generator for the keys and nonces of the items the tests seal.
 struct Vault {
     a: Device,
     b: Device,
     c: Device,
     log: Log,
     entries: Vec<Entry>,
+    vault_key: VaultKey,
+    rng: TestRng,
 }
 
 fn vault() -> Vault {
     let (a, b, c) = (Device::new(1), Device::new(2), Device::new(3));
     let (mut log, mut entries) = new_log(&a);
+    let recovery = WrapSecretKey::from_seed(&[0xEE; 32]);
+    let set = sign_next(&log, &a, &EntryDraft::recovery_key(recovery.public_key(), 0));
+    append(&mut log, &mut entries, set);
     for d in [&b, &c] {
         let add = sign_next(&log, &a, &d.add(0));
         append(&mut log, &mut entries, add);
     }
-    Vault { a, b, c, log, entries }
+    Vault { a, b, c, log, entries, vault_key: VaultKey::from_bytes(&[9; 32]), rng: TestRng::new(7) }
 }
 
 fn device(v: &Vault, n: u8) -> &Device {
@@ -45,18 +55,31 @@ fn basis(list: &[(u8, u64)]) -> Basis {
     Basis::new(list.iter().map(|&(n, c)| id(n, c))).unwrap()
 }
 
-/// Appends a version of `item` by device `n` with `counter`, and returns its entry.
-fn write_item(v: &mut Vault, item: ItemId, n: u8, counter: u64) -> Entry {
-    let draft = EntryDraft::item(item, counter, EntryHash::ZERO, vec![n; 8], 0).unwrap();
-    let entry = sign_next(&v.log, device(v, n), &draft);
+/// The versions a tracker's basis names, as (device number, counter) pairs.
+fn named(t: &ItemVersions) -> Vec<(u8, u64)> {
+    t.basis().versions().map(|v| (v.device.0[0], v.counter)).collect()
+}
+
+/// Signs `body` as a version of `item` by device `n` with `counter`, and appends it.
+fn append_body(v: &mut Vault, item: ItemId, n: u8, counter: u64, body: Vec<u8>, wrap_set: EntryHash) -> Entry {
+    let entry = sign_next(&v.log, device(v, n), &EntryDraft::item(item, counter, wrap_set, body, 0).unwrap());
     append(&mut v.log, &mut v.entries, entry.clone());
     entry
 }
 
-/// Appends a version of the test item by device `n` with `counter` and applies it with `replaces`.
+/// Seals a version of `item` by device `n` with `counter` under the vault key, naming `replaces`
+/// as its basis, and appends it.
+fn write_item(v: &mut Vault, item: ItemId, n: u8, counter: u64, replaces: &[(u8, u64)]) -> Entry {
+    let key = ItemKey::generate(&mut v.rng);
+    let context = ItemContext { vault: VAULT, item, counter, basis: basis(replaces) };
+    let body = seal_under_vault_key(&mut v.rng, &v.vault_key, &context, Class::Settings, 0, &key, &[n; 8]).unwrap();
+    append_body(v, item, n, counter, body, EntryHash::ZERO)
+}
+
+/// Writes a version of the test item and applies it.
 fn write(v: &mut Vault, tracker: &mut ItemVersions, n: u8, counter: u64, replaces: &[(u8, u64)]) -> Entry {
-    let entry = write_item(v, ITEM, n, counter);
-    tracker.apply(&v.log, &entry, &basis(replaces)).unwrap();
+    let entry = write_item(v, ITEM, n, counter, replaces);
+    tracker.apply(&v.log, &entry).unwrap();
     entry
 }
 
@@ -98,11 +121,10 @@ fn a_version_that_replaces_every_current_version_ends_the_conflict() {
     write(&mut v, &mut t, 1, 1, &[]);
     write(&mut v, &mut t, 2, 1, &[]);
     assert!(t.in_conflict());
-    let pick = t.basis();
+    let pick = named(&t);
     let counter = t.next_counter(None).unwrap();
     assert!(counter > 1);
-    let entry = write_item(&mut v, ITEM, 3, counter);
-    t.apply(&v.log, &entry, &pick).unwrap();
+    let entry = write(&mut v, &mut t, 3, counter, &pick);
     assert!(!t.in_conflict());
     assert_eq!(resolved_ids(t.resolve(MergeRule::KeepBoth)), vec![VersionId::of(&entry)]);
 }
@@ -121,35 +143,39 @@ fn a_write_after_a_queued_one_is_accepted_whichever_counter_is_higher() {
             write(&mut v, &mut t, 1, 3, &[]);
         }
         let next = t.next_counter(Some(queued)).unwrap();
-        let replaces = t.basis();
+        let replaces = named(&t);
         write(&mut v, &mut t, 3, queued, &[(1, 1)]);
-        let entry = write_item(&mut v, ITEM, 3, next);
-        assert_eq!(t.apply(&v.log, &entry, &replaces), Ok(()), "{others}");
+        let entry = write_item(&mut v, ITEM, 3, next, &replaces);
+        assert_eq!(t.apply(&v.log, &entry), Ok(()), "{others}");
         assert_eq!(resolved_ids(t.resolve(MergeRule::KeepBoth)), vec![id(3, next)], "{others}");
     }
 }
 
 #[test]
-fn versions_this_device_cannot_open_still_count_toward_the_counter() {
+fn a_device_that_cannot_open_a_version_keeps_the_same_current_versions() {
     let mut v = vault();
     let mut t = ItemVersions::new(ITEM);
-    // Versions written before a narrowing that this device can no longer open, then the first
-    // version of the new generation, which names them.
-    let before = [write_item(&mut v, ITEM, 1, 1), write_item(&mut v, ITEM, 2, 2)];
-    let after = write_item(&mut v, ITEM, 1, 3);
-    assert_eq!(t.clone().apply(&v.log, &after, &basis(&[(2, 2)])), Err(MergeError::CounterSkipsAhead));
-    for entry in &before {
-        t.apply_unread(&v.log, entry).unwrap();
-    }
-    assert_eq!(t.resolve(MergeRule::KeepBoth), Resolved::Empty);
-    assert_eq!(t.apply_unread(&v.log, &before[1]), Err(MergeError::OutOfOrder));
-    t.apply(&v.log, &after, &basis(&[(2, 2)])).unwrap();
+    write(&mut v, &mut t, 1, 1, &[]);
+    write(&mut v, &mut t, 2, 1, &[]);
+    assert!(t.in_conflict());
+    // a narrows the item to itself and replaces both versions; c is left out.
+    let narrow = Scope::Devices(BTreeSet::from([v.a.id]));
+    let key = ItemKey::generate(&mut v.rng);
+    let context = ItemContext { vault: VAULT, item: ITEM, counter: 2, basis: basis(&[(1, 1), (2, 1)]) };
+    let body = seal_wrapped(&mut v.rng, &context, Class::Settings, 1, &narrow, &key, b"narrowed").unwrap();
+    let writer = Writer { log: &v.log, device: v.a.id, signing_key: &v.a.key, epoch: 0 };
+    let wraps = wrap_to_scope(&mut v.rng, &writer, ITEM, 1, &narrow, &key).unwrap();
+    let narrowed = append_body(&mut v, ITEM, 1, 2, body, wrap_set_hash(&wraps));
+    let opener = Opener { log: &v.log, holder: Holder::Device(v.c.id, &v.c.wrap), vault_key: Some(&v.vault_key), min_epoch: 0 };
+    assert_eq!(open_item(&opener, &narrowed, &wraps).unwrap_err(), ItemError::NotARecipient);
+    // c reads the basis without opening the version, so the replaced versions leave its view too.
+    assert_eq!(read_item_header(narrowed.body()).unwrap().basis, basis(&[(1, 1), (2, 1)]));
+    t.apply(&v.log, &narrowed).unwrap();
+    assert_eq!(resolved_ids(t.resolve(MergeRule::KeepBoth)), vec![id(1, 2)]);
+    // The scope is widened again with a version that names only the narrowed one.
+    write(&mut v, &mut t, 1, 3, &[(1, 2)]);
+    assert!(!t.in_conflict());
     assert_eq!(resolved_ids(t.resolve(MergeRule::KeepBoth)), vec![id(1, 3)]);
-    // An unread version replaces its writer's earlier version.
-    let unread = write_item(&mut v, ITEM, 1, 4);
-    t.apply_unread(&v.log, &unread).unwrap();
-    assert_eq!(t.resolve(MergeRule::KeepBoth), Resolved::Empty);
-    assert_eq!(t.next_counter(None), Ok(5));
 }
 
 #[test]
@@ -191,35 +217,37 @@ fn a_refused_version_changes_nothing() {
     let mut t = ItemVersions::new(ITEM);
     write(&mut v, &mut t, 1, 1, &[]);
     write(&mut v, &mut t, 2, 2, &[(1, 1)]);
-    let held = write_item(&mut v, ITEM, 3, 3);
+    let held = write_item(&mut v, ITEM, 3, 3, &[]);
 
-    let other_item = write_item(&mut v, ItemId([0x33; 16]), 3, 3);
-    let repeated = write_item(&mut v, ITEM, 2, 2);
-    let zero = write_item(&mut v, ITEM, 3, 0);
-    let skips = write_item(&mut v, ITEM, 3, 4);
-    let not_after = write_item(&mut v, ITEM, 3, 3);
-    let device_add = v.entries[1].clone();
+    let other_item = write_item(&mut v, ItemId([0x33; 16]), 3, 3, &[]);
+    let repeated = write_item(&mut v, ITEM, 2, 2, &[]);
+    let zero = write_item(&mut v, ITEM, 3, 0, &[]);
+    let skips = write_item(&mut v, ITEM, 3, 4, &[]);
+    let not_after = write_item(&mut v, ITEM, 3, 3, &[(2, 3)]);
+    let unsealed = append_body(&mut v, ITEM, 3, 3, vec![3; 8], EntryHash::ZERO);
+    let device_add = v.entries[2].clone();
     let mut other_log = vault();
-    let elsewhere = write_item(&mut other_log, ITEM, 3, 3);
+    let elsewhere = write_item(&mut other_log, ITEM, 3, 3, &[]);
     let cases = [
-        ("another item", &other_item, basis(&[]), MergeError::OtherItem),
-        ("a device add", &device_add, basis(&[]), MergeError::NotAnItem),
-        ("not in this log", &elsewhere, basis(&[]), MergeError::NotInLog),
-        ("the same device's counter again", &repeated, basis(&[]), MergeError::CounterNotIncreasing),
-        ("a zero counter", &zero, basis(&[]), MergeError::CounterNotIncreasing),
-        ("a counter past every version", &skips, basis(&[]), MergeError::CounterSkipsAhead),
-        ("a counter not after its basis", &not_after, basis(&[(2, 3)]), MergeError::CounterNotAfterBasis),
+        ("another item", &other_item, MergeError::OtherItem),
+        ("a device add", &device_add, MergeError::NotAnItem),
+        ("not in this log", &elsewhere, MergeError::NotInLog),
+        ("a body that is not a sealed item", &unsealed, MergeError::Body(DecodeError::UnsupportedVersion(0x0303))),
+        ("the same device's counter again", &repeated, MergeError::CounterNotIncreasing),
+        ("a zero counter", &zero, MergeError::CounterNotIncreasing),
+        ("a counter past every version", &skips, MergeError::CounterSkipsAhead),
+        ("a counter not after its basis", &not_after, MergeError::CounterNotAfterBasis),
     ];
-    for (name, entry, replaces, error) in cases {
+    for (name, entry, error) in cases {
         let before = t.clone();
-        assert_eq!(t.apply(&v.log, entry, &replaces), Err(error), "{name}");
+        assert_eq!(t.apply(&v.log, entry), Err(error), "{name}");
         assert_eq!(t, before, "{name}");
     }
 
-    let after = write_item(&mut v, ITEM, 1, 3);
-    t.apply(&v.log, &after, &basis(&[(2, 2)])).unwrap();
+    let after = write_item(&mut v, ITEM, 1, 3, &[(2, 2)]);
+    t.apply(&v.log, &after).unwrap();
     let before = t.clone();
-    assert_eq!(t.apply(&v.log, &held, &basis(&[])), Err(MergeError::OutOfOrder));
+    assert_eq!(t.apply(&v.log, &held), Err(MergeError::OutOfOrder));
     assert_eq!(t, before);
 }
 
@@ -232,48 +260,78 @@ fn a_basis_names_at_most_max_basis_versions() {
 }
 
 #[test]
-fn a_basis_frame_reads_back_and_refuses_other_forms() {
+fn the_basis_in_a_sealed_header_reads_back_and_refuses_other_forms() {
+    let mut v = vault();
+    let key = ItemKey::generate(&mut v.rng);
     let b = basis(&[(2, 7), (1, 9)]);
-    let framed = b.frame(b"content");
-    let (read, content) = split_frame(&framed).unwrap();
-    assert_eq!(read, b);
-    assert_eq!(content, b"content");
+    let context = ItemContext { vault: VAULT, item: ITEM, counter: 10, basis: b.clone() };
+    let body = seal_under_vault_key(&mut v.rng, &v.vault_key, &context, Class::Settings, 0, &key, b"content").unwrap();
+    assert_eq!(read_item_header(&body).unwrap().basis, b);
 
-    let mut version = framed.to_vec();
-    version[1] ^= 1;
-    assert!(matches!(split_frame(&version), Err(DecodeError::UnsupportedVersion(_))));
-    let mut too_many = framed.to_vec();
-    too_many[2] = MAX_BASIS as u8 + 1;
-    assert_eq!(split_frame(&too_many).map(|_| ()), Err(DecodeError::Malformed("basis")));
+    // The basis starts after the format version, class, protection, generation and the scope
+    // `AllDevices`.
+    let at = 2 + 1 + 1 + 4 + 2;
+    let read = |bytes: &[u8]| read_item_header(bytes).map(|h| h.basis);
+    // `count` versions in ascending order, then the sealed item key, a nonce and a tag.
+    let naming = |count: u8| {
+        let mut bytes = body[..at].to_vec();
+        bytes.push(count);
+        for n in 1..=count {
+            bytes.extend_from_slice(&[n; 16]);
+            bytes.extend_from_slice(&1u64.to_be_bytes());
+        }
+        bytes.extend_from_slice(&[0; 24 + 32 + 16 + 24 + 16]);
+        bytes
+    };
+    assert_eq!(read(&naming(MAX_BASIS as u8)).map(|b| b.versions().count()), Ok(MAX_BASIS));
+    assert_eq!(read(&naming(MAX_BASIS as u8 + 1)), Err(DecodeError::Malformed("basis")));
     // The two versions swapped, then the first repeated.
-    let mut swapped = framed[..3].to_vec();
-    swapped.extend_from_slice(&framed[3 + 24..3 + 48]);
-    swapped.extend_from_slice(&framed[3..3 + 24]);
-    assert_eq!(split_frame(&swapped).map(|_| ()), Err(DecodeError::Malformed("basis")));
-    let mut repeated = framed[..3 + 24].to_vec();
-    repeated.extend_from_slice(&framed[3..3 + 24]);
-    assert_eq!(split_frame(&repeated).map(|_| ()), Err(DecodeError::Malformed("basis")));
-    assert_eq!(split_frame(&framed[..3 + 30]).map(|_| ()), Err(DecodeError::Truncated));
+    let (first, second) = (at + 1..at + 1 + 24, at + 1 + 24..at + 1 + 48);
+    let mut swapped = body.clone();
+    swapped[first.clone()].copy_from_slice(&body[second.clone()]);
+    swapped[second.clone()].copy_from_slice(&body[first.clone()]);
+    assert_eq!(read(&swapped), Err(DecodeError::Malformed("basis")));
+    let mut repeated = body.clone();
+    repeated[second].copy_from_slice(&body[first]);
+    assert_eq!(read(&repeated), Err(DecodeError::Malformed("basis")));
+    assert_eq!(read(&body[..at + 1 + 30]), Err(DecodeError::Truncated));
 }
 
 #[test]
-fn a_sealed_version_carries_its_basis_to_the_device_that_opens_it() {
+fn a_changed_basis_does_not_open() {
     let mut v = vault();
-    let vault_key = VaultKey::from_bytes(&[9; 32]);
-    let mut rng = TestRng::new(7);
-    let mut t = ItemVersions::new(ITEM);
-    for (n, counter, replaces) in [(1u8, 1u64, vec![]), (2, 2, vec![(1u8, 1u64)])] {
-        let key = ItemKey::generate(&mut rng);
-        let context = ItemContext { vault: VAULT, item: ITEM, counter };
-        let content = basis(&replaces).frame(&[n; 4]);
-        let body = seal_under_vault_key(&mut rng, &vault_key, &context, Class::Settings, 0, &key, &content).unwrap();
-        let entry = sign_next(&v.log, device(&v, n), &EntryDraft::item(ITEM, counter, EntryHash::ZERO, body, 0).unwrap());
-        append(&mut v.log, &mut v.entries, entry.clone());
-        let opener = Opener { log: &v.log, holder: Holder::Device(v.c.id, &v.c.wrap), vault_key: Some(&vault_key), min_epoch: 0 };
-        let opened = open_item(&opener, &entry, &[]).unwrap();
-        let (read, rest) = split_frame(&opened.plaintext).unwrap();
-        assert_eq!(rest, [n; 4]);
-        t.apply(&v.log, &entry, &read).unwrap();
-    }
-    assert_eq!(resolved_ids(t.resolve(MergeRule::KeepBoth)), vec![id(2, 2)]);
+    let key = ItemKey::generate(&mut v.rng);
+    let context = ItemContext { vault: VAULT, item: ITEM, counter: 2, basis: basis(&[(2, 1)]) };
+    let body = seal_under_vault_key(&mut v.rng, &v.vault_key, &context, Class::Settings, 0, &key, b"content").unwrap();
+    // The last byte of the named version's counter, 1 made 0.
+    let mut changed = body.clone();
+    changed[2 + 1 + 1 + 4 + 2 + 1 + 16 + 7] = 0;
+    assert_eq!(read_item_header(&changed).unwrap().basis, basis(&[(2, 0)]));
+    let held = append_body(&mut v, ITEM, 1, 2, body, EntryHash::ZERO);
+    let entry = append_body(&mut v, ITEM, 1, 2, changed, EntryHash::ZERO);
+    let opener = Opener { log: &v.log, holder: Holder::Device(v.a.id, &v.a.wrap), vault_key: Some(&v.vault_key), min_epoch: 0 };
+    assert_eq!(&open_item(&opener, &held, &[]).unwrap().plaintext[..], b"content");
+    assert_eq!(open_item(&opener, &entry, &[]).unwrap_err(), ItemError::Open);
+}
+
+fn fields(list: &[(&'static str, u64, u32)]) -> BTreeMap<&'static str, Stamped<u32>> {
+    list.iter().map(|&(name, stamp, value)| (name, Stamped { stamp, value })).collect()
+}
+
+#[test]
+fn each_field_takes_the_value_with_the_latest_stamp() {
+    let first = fields(&[("limit", 5, 1), ("reset", 9, 1), ("ended", 3, 1)]);
+    let second = fields(&[("limit", 7, 2), ("reset", 4, 2), ("window", 1, 2)]);
+    let merged = fields(&[("limit", 7, 2), ("reset", 9, 1), ("ended", 3, 1), ("window", 1, 2)]);
+    assert_eq!(merge_fields(&[first.clone(), second.clone()]), merged);
+    assert_eq!(merge_fields(&[second, first]), merged);
+    assert!(merge_fields::<&str, u32>(&[]).is_empty());
+}
+
+#[test]
+fn a_stamp_tie_goes_to_the_version_listed_first() {
+    let first = fields(&[("limit", 5, 1)]);
+    let second = fields(&[("limit", 5, 2)]);
+    assert_eq!(merge_fields(&[first.clone(), second.clone()]), first);
+    assert_eq!(merge_fields(&[second.clone(), first]), second);
 }
