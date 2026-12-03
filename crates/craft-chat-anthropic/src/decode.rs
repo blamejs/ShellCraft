@@ -8,7 +8,7 @@
 //! | `message_start` | [`Event::Usage`] from the message's `usage` |
 //! | `content_block_start` | [`Event::Text`] for initial text, [`Event::ToolCallStart`] for a `tool_use` block |
 //! | `content_block_delta` | [`Event::Text`] for `text_delta`, [`Event::ToolArguments`] for `input_json_delta`; `thinking_delta` and `signature_delta` are kept |
-//! | `content_block_stop` | [`Event::ToolCallEnd`] for a tool call, [`Event::Opaque`] for a `thinking` or `redacted_thinking` block |
+//! | `content_block_stop` | [`Event::ToolCallEnd`] for a tool call, after [`Event::ToolArguments`] with the block's starting `input` when no delta carried JSON; [`Event::Opaque`] for a `thinking` or `redacted_thinking` block |
 //! | `message_delta` | [`Event::Usage`] with the cumulative counts; the stop reason is kept |
 //! | `message_stop` | [`Event::Stop`] |
 //! | `ping` | nothing |
@@ -86,8 +86,8 @@ impl AnthropicDecoder {
             "tool_use" => {
                 let (Some(id), Some(name)) = (block.id, block.name) else { return Err(MALFORMED) };
                 out.push(Event::ToolCallStart { index, id: id.into_owned(), name: name.into_owned() });
-                // A block that arrives with its input and no deltas keeps that input.
-                let input = block.input.map(|raw| raw.get().trim().to_owned()).filter(|input| input != "{}");
+                // The block's starting input, `{}` included, stands unless a delta carries JSON.
+                let input = block.input.map(|raw| raw.get().trim().to_owned());
                 Block::Tool { input, streamed: false }
             }
             "thinking" => {
@@ -122,7 +122,10 @@ impl AnthropicDecoder {
             }
             ("input_json_delta", Block::Tool { streamed, .. }) => {
                 let json = delta.partial_json.ok_or(MALFORMED)?;
-                *streamed = true;
+                // An empty or blank delta, which often comes first, leaves the starting input.
+                if !json.trim().is_empty() {
+                    *streamed = true;
+                }
                 if !json.is_empty() {
                     out.push(Event::ToolArguments { index, delta: json.into_owned() });
                 }

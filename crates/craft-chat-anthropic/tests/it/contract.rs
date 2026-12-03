@@ -154,6 +154,39 @@ fn a_tool_call_that_arrives_whole_keeps_its_input() {
     assert_eq!(events.last(), Some(&Event::ToolCallEnd { index: 0 }));
 }
 
+fn tool_arguments(events: &[Event]) -> serde_json::Value {
+    let arguments: String =
+        events.iter().filter_map(|e| if let Event::ToolArguments { delta, .. } = e { Some(delta.as_str()) } else { None }).collect();
+    serde_json::from_str(&arguments).unwrap_or_else(|_| panic!("the arguments {arguments:?} are not JSON: {events:?}"))
+}
+
+const EMPTY_DELTA: &str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}"#;
+const TOOL_STOP: &str = r#"{"type":"content_block_stop","index":0}"#;
+
+// The streaming page's tool_use example starts the block with `"input":{}` and sends an empty
+// `partial_json` before the first piece of JSON, and the final `tool_use.input` is always an object
+// (https://platform.claude.com/docs/en/build-with-claude/streaming).
+#[test]
+fn an_empty_delta_keeps_the_input_a_tool_call_starts_with() {
+    let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{"path":"a.rs"}}}"#;
+    let events = feed(&[start, EMPTY_DELTA, TOOL_STOP]).unwrap();
+    assert_eq!(tool_arguments(&events)["path"], "a.rs", "an empty delta dropped the starting input");
+    let blank = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" "}}"#;
+    let events = feed(&[start, blank, TOOL_STOP]).unwrap();
+    assert_eq!(tool_arguments(&events)["path"], "a.rs", "a blank delta dropped the starting input");
+    assert_eq!(events.last(), Some(&Event::ToolCallEnd { index: 0 }));
+}
+
+#[test]
+fn a_tool_call_without_arguments_ends_with_an_empty_object() {
+    let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"now","input":{}}}"#;
+    for events in [vec![start, TOOL_STOP], vec![start, EMPTY_DELTA, TOOL_STOP]] {
+        let events = feed(&events).unwrap();
+        assert_eq!(tool_arguments(&events), serde_json::json!({}), "{events:?}");
+        assert_eq!(events.last(), Some(&Event::ToolCallEnd { index: 0 }));
+    }
+}
+
 #[test]
 fn a_reasoning_block_over_the_limit_fails() {
     let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#;
