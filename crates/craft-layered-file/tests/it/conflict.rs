@@ -75,6 +75,15 @@ fn keeping_both_needs_a_change_from_another_device() {
 }
 
 #[test]
+fn keeping_both_refuses_a_text_too_large_to_hold_its_markers() {
+    let (m, me) = (md(), device("me"));
+    let full = "x".repeat(craft_layered_file::MAX_FILE_BYTES - 1) + "\n";
+    let c = review(assess("a\n", Some(&full), "b\n", Some(device("other"))));
+    assert_eq!(c.resolve(Choice::KeepBoth, Scope::Synced, &me, &m), Err(ResolveError::TooLarge));
+    assert_eq!(c.resolve(Choice::KeepMine, Scope::Synced, &me, &m), Ok(Resolution::Adopt(full.clone())));
+}
+
+#[test]
 fn a_merge_with_conflict_marks_or_marker_lines_left_in_it_is_refused() {
     let (m, me) = (md(), device("me"));
     let c = review(assess("a\n", Some("m\n"), "t\n", Some(device("other"))));

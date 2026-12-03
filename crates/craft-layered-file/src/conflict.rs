@@ -6,7 +6,7 @@ use crate::device::DeviceId;
 use crate::diff3::{DiffError, Hunk, MINE_MARK, Merged, THEIRS_MARK, diff3, merge};
 use crate::fs::Expect;
 use crate::hash::ContentHash;
-use crate::layout::{Damaged, MAX_FILE_BYTES, Parts, Scope, read_file};
+use crate::layout::{ComposeError, Damaged, MAX_FILE_BYTES, Parts, Scope, compose, read_file};
 use crate::marker::{Markers, strip_break};
 
 /// The state of a managed file, from [`assess`].
@@ -120,8 +120,11 @@ pub enum ResolveError {
     NeedsTwoDevices,
     /// Keep both needs the file on this device, which is missing.
     FileMissing,
-    /// The text to write is larger than [`MAX_FILE_BYTES`].
+    /// The text to write, or a device's file that keep both composes, is larger than
+    /// [`MAX_FILE_BYTES`].
     TooLarge,
+    /// Keep both could not compose a device's file.
+    Compose(ComposeError),
 }
 
 impl Conflict {
@@ -215,11 +218,16 @@ impl Conflict {
             Choice::KeepBoth => {
                 let mine = self.mine.as_deref().ok_or(ResolveError::FileMissing)?;
                 let theirs_device = self.theirs_device.clone().filter(|d| d != device).ok_or(ResolveError::NeedsTwoDevices)?;
-                Ok(Resolution::Sections {
-                    base: String::new(),
-                    mine: (device.clone(), body(read(mine)?)),
-                    theirs: (theirs_device, body(read(&self.theirs)?)),
-                })
+                let mine = (device.clone(), body(read(mine)?));
+                let theirs = (theirs_device, body(read(&self.theirs)?));
+                // Each device's file must still be composable once its markers are added.
+                for (d, section) in [&mine, &theirs] {
+                    compose(Scope::SharedBase, "", section, d, markers).map_err(|e| match e {
+                        ComposeError::TooLarge => ResolveError::TooLarge,
+                        other => ResolveError::Compose(other),
+                    })?;
+                }
+                Ok(Resolution::Sections { base: String::new(), mine, theirs })
             }
         }
     }
@@ -237,6 +245,7 @@ impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Damaged(d) => d.fmt(f),
+            Self::Compose(e) => e.fmt(f),
             Self::UnresolvedConflict { line } => write!(f, "line {line} is a conflict mark; settle the conflict first"),
             Self::NeedsTwoDevices => f.write_str("keeping both needs a change from another device"),
             Self::FileMissing => f.write_str("keeping both needs the file on this device, which is missing"),
