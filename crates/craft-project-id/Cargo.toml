@@ -1,0 +1,17 @@
+[package]
+name = "craft-project-id"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Project identity that does not depend on the folder: normalized remote URLs, root commit sets, linked worktree detection, and paths relative to a project root in POSIX and Windows styles"
+
+[dev-dependencies]
+craft-testkit.workspace = true
+
+[[bench]]
+name = "identity"
+harness = false
+
+[lints]
+workspace = true
