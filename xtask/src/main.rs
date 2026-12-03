@@ -4,6 +4,7 @@
 //! failure and prints a summary. Each step also runs on its own, for example `cargo xtask clippy`.
 
 mod layers;
+mod release_ready;
 mod version;
 mod wasm;
 mod workspace;
@@ -33,6 +34,10 @@ commands:
              out while no crate builds for the web); `ci --report <file>` also writes the result
              of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
+  release-ready
+             count the pull requests merged into main since the previous alpha tag, or since the
+             root commit while there is none; exits 0 at 50 or more after the first alpha, 1 when
+             not ready and 2 on an error
 ";
 
 fn main() -> ExitCode {
@@ -43,6 +48,7 @@ fn main() -> ExitCode {
         Some(Some("ci")) => root().and_then(|root| ci(&root, rest)),
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
         Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
+        Some(Some("release-ready")) => return release_ready::main(rest),
         Some(Some("-h" | "--help" | "help")) | None => {
             print!("{USAGE}");
             Ok(())

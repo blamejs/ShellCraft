@@ -259,5 +259,11 @@ workspace version, and `cargo xtask version set <version>` changes it and `Cargo
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
 `cargo update --workspace`, then run `version set` again.
 
+`cargo xtask release-ready` counts the pull requests merged into `main` since the previous alpha
+tag, or since the root commit while there is no alpha tag, and exits 0 when 50 or more have merged,
+1 below that and 2 on an error. Before the first alpha tag it exits 1 at any count. It reads the
+pull requests with `gh`, and without `--ref` it stops when `origin/main` differs from `main` on
+GitHub. It is not a step of `ci`.
+
 Clippy denies `unwrap_used`, `expect_used` and `panic` outside tests, and `todo`, `unimplemented`
 and `unreachable` everywhere.
