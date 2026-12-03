@@ -1,0 +1,25 @@
+[package]
+name = "craft-chat-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+craft-chat = { path = ".." }
+
+[[bin]]
+name = "reading"
+path = "fuzz_targets/reading.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz needs nightly and sanitizer flags, so this crate stays out of the
+# main one.
+[workspace]
+members = ["."]
