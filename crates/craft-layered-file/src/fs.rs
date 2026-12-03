@@ -92,8 +92,10 @@ pub fn write_checked(fs: &dyn ManagedFileFs, path: &Path, expect: Expect, bytes:
 }
 
 /// The real file system: reads with a size check first, and fails with
-/// [`io::ErrorKind::InvalidInput`] on a path that is not a regular file (a folder, a FIFO or a
-/// device), which it opens without waiting for a writer. It writes files through
+/// [`io::ErrorKind::InvalidInput`] on a path that is not a regular file (a folder, including a
+/// folder path that ends in a separator, a FIFO or a device such as `NUL` on Windows). It opens
+/// a FIFO without waiting for a writer. A read returns [`Found::Missing`] only when nothing
+/// exists at the path. It writes files through
 /// `craft-atomic`, which writes a temporary file beside the target. A new file is linked into
 /// place, which fails when a file already exists there. A replacement checks the target's hash
 /// after the temporary file is written and renames it over the target. Not built for `wasm32`.
@@ -174,12 +176,29 @@ impl ManagedFileFs for RealFs {
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
         let file = match options.open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
-            Err(e) => return Err(e),
+            // Windows refuses to open a folder (PermissionDenied, or NotFound for a path ending in
+            // a separator), so the path's own metadata decides between a folder and no file.
+            Err(e) => {
+                return match std::fs::metadata(path) {
+                    Ok(m) if m.is_file() => Err(e),
+                    Ok(_) => Err(not_regular(path)),
+                    Err(m) if m.kind() == io::ErrorKind::NotFound && e.kind() == io::ErrorKind::NotFound => Ok(Found::Missing),
+                    Err(_) => Err(e),
+                };
+            }
         };
-        let metadata = file.metadata()?;
+        // A Windows device such as `NUL` opens, but its handle has no file metadata.
+        let metadata = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                return match std::fs::metadata(path) {
+                    Ok(m) if m.is_file() => Err(e),
+                    _ => Err(not_regular(path)),
+                };
+            }
+        };
         if !metadata.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
+            return Err(not_regular(path));
         }
         let len = metadata.len();
         if len > limit {
@@ -214,4 +233,9 @@ impl ManagedFileFs for RealFs {
             None => written.map(|()| None),
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn not_regular(path: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display()))
 }

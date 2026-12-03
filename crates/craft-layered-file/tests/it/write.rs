@@ -258,6 +258,40 @@ fn a_fifo_at_the_path_is_refused_without_waiting_for_a_writer() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
 }
 
+#[test]
+fn a_folder_at_the_path_is_refused_and_never_read_as_missing() {
+    let dir = TempDir::new("folder");
+    let folder = dir.0.join("rules.md");
+    std::fs::create_dir(&folder).unwrap();
+    let with_separator = PathBuf::from(format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR));
+    for path in [&folder, &with_separator] {
+        let err = RealFs.read(path, 10).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{}: {err}", path.display());
+        let err = write_checked(&RealFs, path, Expect::Absent, b"ours\n").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{}: {err}", path.display());
+        let err = write_checked(&RealFs, path, Expect::Hash(ContentHash::of(b"ours\n")), b"two\n").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{}: {err}", path.display());
+    }
+    assert!(std::fs::metadata(&folder).unwrap().is_dir());
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "a file was left behind");
+    assert_eq!(RealFs.read(&dir.0.join("missing.md"), 10).unwrap(), Found::Missing);
+}
+
+/// A folder that cannot be opened is still a folder, not an unreadable file.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_opened_is_refused_as_a_folder() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new("closed-folder");
+    let folder = dir.0.join("rules.md");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = RealFs.read(&folder, 10);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+}
+
 /// Files under `/proc` report a size of 0 and hold more.
 #[cfg(target_os = "linux")]
 #[test]

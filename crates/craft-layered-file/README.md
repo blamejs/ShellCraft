@@ -76,8 +76,10 @@ and a change made after the replacement is found by the next write's check.
 
 `ManagedFileFs` is the file system it uses. `RealFs`, built for every target but `wasm32`, reads
 with a size check first and writes through `craft-atomic`. A read of a path that is not a regular
-file, such as a folder or a FIFO, fails with `io::ErrorKind::InvalidInput`; on Unix the file is
-opened with `O_NONBLOCK`, so a FIFO does not block the read. `craft-atomic` writes a temporary
+file, such as a folder (also a folder path that ends in a separator), a FIFO or a device such as
+`NUL` on Windows, fails with `io::ErrorKind::InvalidInput` on every platform. A read returns
+`Found::Missing` only when nothing exists at the path. On Unix the file is opened with
+`O_NONBLOCK`, so a FIFO does not block the read. `craft-atomic` writes a temporary
 file beside the target. A new file is linked into place, which fails when a file already exists
 there. On a volume without hard links, such as FAT or exFAT, a first write creates nothing and
 fails with `io::ErrorKind::Unsupported`. A replacement reads the target again after the temporary
