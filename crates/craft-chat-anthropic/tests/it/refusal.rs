@@ -76,6 +76,80 @@ fn a_missing_file_names_its_id() {
     assert!(matches!(classify(404, &[], other), CallError::Invalid { status: Some(404), .. }));
 }
 
+fn error_body(kind: &str, message: &str) -> String {
+    serde_json::json!({"type": "error", "error": {"type": kind, "message": message}}).to_string()
+}
+
+#[test]
+fn a_file_id_is_a_whole_word_and_not_a_parameter_name() {
+    for message in ["Unknown file_id for this workspace", "profile_main not found", "file_ids: at most 10", "afile_A1 is gone"] {
+        let error = classify(404, &[], &error_body("not_found_error", message));
+        assert!(matches!(error, CallError::Invalid { status: Some(404), .. }), "{message}: {error:?}");
+    }
+    for (message, file) in [
+        ("File not found: file_011CNha8iCJcU1wXNR6q4V8w", "file_011CNha8iCJcU1wXNR6q4V8w"),
+        ("file_id `file_9x` has expired", "file_9x"),
+        ("'file_Abc' does not exist", "file_Abc"),
+        ("file_A1 is gone", "file_A1"),
+    ] {
+        assert_eq!(classify(404, &[], &error_body("not_found_error", message)), CallError::FileGone { file: file.into() }, "{message}");
+    }
+}
+
+#[test]
+fn a_refused_request_that_says_its_file_is_missing_is_a_missing_file() {
+    for message in ["The file file_7Q has expired", "File file_7Q Not Found", "file_7Q does not exist", "file_7Q was deleted"] {
+        let body = error_body("invalid_request_error", message);
+        for status in [400, 403, 410] {
+            assert_eq!(classify(status, &[], &body), CallError::FileGone { file: "file_7Q".into() }, "{status} {message}");
+        }
+    }
+    let damaged = error_body("invalid_request_error", "The file file_7Q is not a valid PDF");
+    assert!(matches!(classify(400, &[], &damaged), CallError::Invalid { status: Some(400), .. }), "a damaged file is resent");
+}
+
+#[test]
+fn a_spend_limit_the_user_set_is_a_lasting_limit() {
+    for message in [
+        "You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.",
+        "You have reached your specified workspace API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.",
+    ] {
+        let spend = limit(classify(400, &[], &error_body("invalid_request_error", message)));
+        assert_eq!(spend.kind(), LimitKind::Lasting, "{message}");
+        assert_eq!(spend.ends_at(NOW), NOW.checked_add(NO_RETRY_AFTER), "{message}");
+    }
+    let other = error_body("invalid_request_error", "You have reached the end of the context");
+    assert!(matches!(classify(400, &[], &other), CallError::Invalid { status: Some(400), .. }));
+    let other_type = error_body("permission_error", "You have reached your specified API usage limits.");
+    assert!(matches!(classify(400, &[], &other_type), CallError::Invalid { status: Some(400), .. }));
+}
+
+#[test]
+fn a_contract_spend_limit_is_lasting_even_with_a_short_retry_after() {
+    let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"limit","details":{"error_code":"contract_spend_limit_reached"}}}"#;
+    assert_eq!(limit(classify(429, &[("retry-after", "5")], body)).kind(), LimitKind::Lasting);
+}
+
+#[test]
+fn a_fractional_retry_after_is_kept() {
+    let brief = limit(classify(429, &[("retry-after", "1.5")], RATE_LIMIT));
+    assert_eq!((brief.kind(), brief.retry_after()), (LimitKind::Brief, Some(Duration::from_millis(1500))));
+    for value in ["-1", "soon", "NaN", "1e400"] {
+        let unread = limit(classify(429, &[("retry-after", value)], RATE_LIMIT));
+        assert_eq!(unread.ends_at(NOW), NOW.checked_add(NO_RETRY_AFTER), "{value}");
+    }
+}
+
+#[test]
+fn timeouts_and_conflicts_are_retried_and_the_retry_header_is_followed() {
+    for status in [408, 409] {
+        assert_eq!(classify(status, &[], "{}"), CallError::Transport(Fault::Provider), "{status}");
+        assert!(matches!(classify(status, &[("x-should-retry", "false")], "{}"), CallError::Invalid { .. }), "{status}");
+    }
+    assert_eq!(classify(400, &[("x-should-retry", " TRUE ")], INVALID), CallError::Transport(Fault::Provider));
+    assert!(matches!(classify(400, &[("x-should-retry", "maybe")], INVALID), CallError::Invalid { status: Some(400), .. }));
+}
+
 #[test]
 fn an_invalid_request_keeps_the_provider_message_without_secrets() {
     let CallError::Invalid { status, message } = classify(400, &[], INVALID) else { panic!("not invalid") };

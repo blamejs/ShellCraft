@@ -22,9 +22,10 @@ URL in the crate docs. The contract fixtures in `tests/fixtures/` are written by
 pages; `tests/fixtures/README.md` lists the page behind each one.
 
 Values that are this crate's own: `max_tokens` of 16,384 for a request without an output limit,
-60 seconds as the longest `retry-after` of a brief limit, and 10 minutes before an account is
-tried again after a 429 without `retry-after`. A decoded reply holds at most 64 open content
-blocks and 16 MiB per reasoning block.
+60 seconds as the longest `retry-after` of a brief limit, 10 minutes before an account is tried
+again after a 429 without `retry-after` or a spend limit, and a file id holding a digit or a
+capital letter after `file_`. A decoded reply holds at most 64 open content blocks and 16 MiB per
+reasoning block.
 
 It holds no `unsafe` and builds for `wasm32-unknown-unknown`.
 

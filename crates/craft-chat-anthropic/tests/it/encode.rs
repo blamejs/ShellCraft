@@ -94,6 +94,46 @@ fn a_message_holding_only_another_providers_reasoning_is_left_out() {
 }
 
 #[test]
+fn empty_text_and_empty_system_blocks_are_left_out() {
+    let mut request = request(vec![
+        user(vec![Part::Text("first".into()), Part::Text(String::new())]),
+        Message { role: Role::Assistant, parts: vec![Part::Text(String::new())], cache: CacheHint::Breakpoint },
+        user(vec![Part::Text("second".into())]),
+    ]);
+    request.messages[0].cache = CacheHint::Breakpoint;
+    request.system = vec![
+        SystemBlock { text: String::new(), cache: CacheHint::Breakpoint },
+        SystemBlock { text: "rules".into(), cache: CacheHint::None },
+        SystemBlock { text: String::new(), cache: CacheHint::Breakpoint },
+        SystemBlock { text: "more rules".into(), cache: CacheHint::None },
+    ];
+    let json = support::body(&request);
+    let system: Vec<(&str, bool)> =
+        json["system"].as_array().unwrap().iter().map(|b| (b["text"].as_str().unwrap(), b.get("cache_control").is_some())).collect();
+    assert_eq!(system, [("rules", true), ("more rules", false)], "an empty system block is sent or its breakpoint is lost");
+    let messages = json["messages"].as_array().unwrap();
+    let texts: Vec<Vec<&str>> =
+        messages.iter().map(|m| m["content"].as_array().unwrap().iter().map(|b| b["text"].as_str().unwrap()).collect()).collect();
+    assert_eq!(texts, [vec!["first"], vec!["second"]], "an empty text block is sent");
+    assert!(messages[0]["content"][0].get("cache_control").is_some(), "the breakpoint is lost with the empty block it was on");
+
+    request.system = vec![SystemBlock { text: String::new(), cache: CacheHint::Breakpoint }];
+    assert!(support::body(&request).get("system").is_none(), "a system prompt of empty blocks is sent");
+}
+
+#[test]
+fn a_document_in_an_assistant_message_fails_before_sending() {
+    let document =
+        Part::File(FileRef { kind: FileKind::Document, media_type: "application/pdf".into(), source: FileSource::Uploaded("file_A1".into()) });
+    let image = Part::File(FileRef { kind: FileKind::Image, media_type: "image/png".into(), source: FileSource::Uploaded("file_B2".into()) });
+    let assistant = |part: Part| request(vec![Message { role: Role::Assistant, parts: vec![part], cache: CacheHint::None }]);
+    assert!(matches!(encode_err(&assistant(document.clone())), CallError::Invalid { status: None, .. }));
+    assert!(support::wire().encode(&assistant(image), &mut Vec::new()).is_ok(), "an image in an assistant message is refused");
+    let older = support::wire().with_version("2023-06-01");
+    assert!(older.encode(&assistant(document), &mut Vec::new()).is_ok(), "an older API version refuses the document");
+}
+
+#[test]
 fn damaged_reasoning_blocks_fail_before_sending() {
     for data in [&b"not json"[..], br#"{"type":"text","text":"x"}"#, br#"["thinking"]"#, b"\xff{}"] {
         let request = request(vec![Message {

@@ -16,11 +16,17 @@
 //! (https://platform.claude.com/docs/en/build-with-claude/prompt-caching): on a system block, or
 //! on the last block of a message that is not a reasoning block.
 //!
+//! The API requires a text block to hold at least one character, so empty text parts and empty
+//! system blocks are left out; a breakpoint on an empty system block goes on the block before it.
+//! From API version `2026-10-21` a `document` block placed directly in an assistant message is
+//! refused (https://platform.claude.com/docs/en/api/versioning), so the encoder fails such a
+//! request with [`CallError::Invalid`] before it is sent.
+//!
 //! A reasoning block is sent back byte for byte, as the decoder stored it, when it came from the
 //! same provider id (https://platform.claude.com/docs/en/build-with-claude/thinking). Reasoning
-//! blocks from another provider are left out, since this API cannot read them, and so is a
-//! message left with no other block: the API rejects an empty message and combines consecutive
-//! messages with the same role.
+//! blocks from another provider are left out, since this API cannot read them. A message left
+//! with no block to send is left out too: the API rejects an empty message and combines
+//! consecutive messages with the same role.
 //!
 //! Tool arguments, tool schemas and reasoning blocks are JSON text. Each is checked to be one
 //! JSON object before it is written, so a damaged value fails the call here with
@@ -41,25 +47,39 @@ const REASONING_TYPES: [&str; 2] = ["thinking", "redacted_thinking"];
 
 const CACHE_CONTROL: &[u8] = br#","cache_control":{"type":"ephemeral"}"#;
 
+/// The first API version that refuses a `document` block placed directly in an assistant message.
+const DOCUMENTS_ONLY_FROM_USER: &str = "2026-10-21";
+
 pub(crate) fn encode(wire: &AnthropicWire, request: &Request, body: &mut Vec<u8>) -> Result<Head, CallError> {
     body.extend_from_slice(br#"{"model":"#);
     string(body, &request.model)?;
     let max_output = request.options.max_output.unwrap_or(wire.default_max_output);
     write!(body, r#","max_tokens":{max_output},"stream":true"#).map_err(|_| invalid("the request body could not be written"))?;
 
-    if !request.system.is_empty() {
-        body.extend_from_slice(br#","system":["#);
-        for (i, block) in request.system.iter().enumerate() {
-            if i > 0 {
-                body.push(b',');
-            }
-            body.extend_from_slice(br#"{"type":"text","text":"#);
-            string(body, &block.text)?;
-            if block.cache == CacheHint::Breakpoint {
-                body.extend_from_slice(CACHE_CONTROL);
-            }
-            body.push(b'}');
+    // Empty system blocks are left out. A breakpoint on one goes on the block written before it,
+    // which ends the same prefix. Each block is closed when the next one starts, so a later
+    // breakpoint can still be added to it.
+    let mut written = false;
+    let mut cache = false;
+    for block in &request.system {
+        let breakpoint = block.cache == CacheHint::Breakpoint;
+        if block.text.is_empty() {
+            cache |= breakpoint && written;
+            continue;
         }
+        if written {
+            close(body, cache);
+            body.push(b',');
+        } else {
+            body.extend_from_slice(br#","system":["#);
+        }
+        body.extend_from_slice(br#"{"type":"text","text":"#);
+        string(body, &block.text)?;
+        written = true;
+        cache = breakpoint;
+    }
+    if written {
+        close(body, cache);
         body.push(b']');
     }
 
@@ -111,15 +131,21 @@ fn message(wire: &AnthropicWire, message: &Message, body: &mut Vec<u8>) -> Resul
         Role::User => br#"{"role":"user","content":["#,
         Role::Assistant => br#"{"role":"assistant","content":["#,
     });
-    // The breakpoint goes on the last block that is not a reasoning block.
+    // The breakpoint goes on the last block written that is not a reasoning block.
     let cached = match message.cache {
-        CacheHint::Breakpoint => message.parts.iter().rposition(|part| !matches!(part, Part::Opaque(_))),
+        CacheHint::Breakpoint => message.parts.iter().rposition(|part| !matches!(part, Part::Opaque(_)) && sent(wire, part)),
         CacheHint::None => None,
     };
     let mut first = true;
     for (i, part) in message.parts.iter().enumerate() {
         if !sent(wire, part) {
             continue;
+        }
+        if message.role == Role::Assistant
+            && wire.version.as_str() >= DOCUMENTS_ONLY_FROM_USER
+            && matches!(part, Part::File(file) if file.kind == FileKind::Document)
+        {
+            return Err(invalid("a document can be sent only in a user message"));
         }
         if !first {
             body.push(b',');
@@ -131,9 +157,13 @@ fn message(wire: &AnthropicWire, message: &Message, body: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-/// Whether `part` is written: every part except reasoning from another provider.
+/// Whether `part` is written: every part except empty text and reasoning from another provider.
 fn sent(wire: &AnthropicWire, part: &Part) -> bool {
-    !matches!(part, Part::Opaque(opaque) if opaque.provider() != wire.provider)
+    match part {
+        Part::Text(text) => !text.is_empty(),
+        Part::Opaque(opaque) => opaque.provider() == wire.provider,
+        Part::File(_) | Part::ToolCall { .. } | Part::ToolResult { .. } => true,
+    }
 }
 
 fn part(part: &Part, cache: bool, body: &mut Vec<u8>) -> Result<(), CallError> {
@@ -171,11 +201,16 @@ fn part(part: &Part, cache: bool, body: &mut Vec<u8>) -> Result<(), CallError> {
             return Ok(());
         }
     }
+    close(body, cache);
+    Ok(())
+}
+
+/// Ends a block, with a breakpoint when `cache` is set.
+fn close(body: &mut Vec<u8>, cache: bool) {
     if cache {
         body.extend_from_slice(CACHE_CONTROL);
     }
     body.push(b'}');
-    Ok(())
 }
 
 /// Writes an image or document block up to, not including, its closing brace.

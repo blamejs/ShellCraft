@@ -2,7 +2,7 @@
 //! blocks they carry go back unchanged in the next request.
 
 use craft_chat::{CallError, Event, Fault, Message, Part, Role, SseEvent, StopReason, TokenUsage, WireFormat as _};
-use craft_chat_anthropic::decode::MAX_REASONING;
+use craft_chat_anthropic::decode::{MAX_OPEN_BLOCKS, MAX_REASONING};
 
 use crate::support::{self, ERROR, PROVIDER, REDACTED, TEXT, TOOLS, UNKNOWN};
 
@@ -163,4 +163,42 @@ fn a_reasoning_block_over_the_limit_fails() {
     );
     assert_eq!(feed(&[start, big.as_str()]).map(|_| ()), Ok(()), "half the limit is refused");
     assert_eq!(feed(&[start, big.as_str(), big.as_str()]), Err(CallError::Transport(Fault::Malformed)));
+}
+
+fn text_start(index: usize) -> String {
+    format!(r#"{{"type":"content_block_start","index":{index},"content_block":{{"type":"text","text":""}}}}"#)
+}
+
+#[test]
+fn more_than_the_most_open_blocks_fails() {
+    let starts: Vec<String> = (0..MAX_OPEN_BLOCKS).map(text_start).collect();
+    let mut events: Vec<&str> = starts.iter().map(String::as_str).collect();
+    assert_eq!(feed(&events).map(|_| ()), Ok(()), "the most open blocks are refused");
+    let one_more = text_start(MAX_OPEN_BLOCKS);
+    events.push(&one_more);
+    assert_eq!(feed(&events), Err(CallError::Transport(Fault::Malformed)), "a block past the most open blocks is accepted");
+}
+
+#[test]
+fn a_thinking_block_that_starts_over_the_limit_fails() {
+    let start = |thinking: usize, signature: usize| {
+        format!(
+            r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"thinking","thinking":"{}","signature":"{}"}}}}"#,
+            "x".repeat(thinking),
+            "s".repeat(signature)
+        )
+    };
+    assert_eq!(feed(&[start(MAX_REASONING - 8, 8).as_str()]).map(|_| ()), Ok(()), "a block at the limit is refused");
+    assert_eq!(feed(&[start(MAX_REASONING - 8, 9).as_str()]), Err(CallError::Transport(Fault::Malformed)), "the signature is not counted");
+    assert_eq!(feed(&[start(MAX_REASONING + 1, 0).as_str()]), Err(CallError::Transport(Fault::Malformed)));
+}
+
+#[test]
+fn a_redacted_block_over_the_limit_fails() {
+    let start = |data: usize| {
+        format!(r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"redacted_thinking","data":"{}"}}}}"#, "A".repeat(data))
+    };
+    let frame = r#"{"type":"redacted_thinking","data":""}"#.len();
+    assert_eq!(feed(&[start(MAX_REASONING - frame).as_str()]).map(|_| ()), Ok(()), "a block at the limit is refused");
+    assert_eq!(feed(&[start(MAX_REASONING - frame + 1).as_str()]), Err(CallError::Transport(Fault::Malformed)));
 }
