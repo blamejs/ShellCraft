@@ -9,6 +9,13 @@ sends the bytes and reads the reply.
   (inline as data URLs or by file id), assistant text, function calls and their outputs, kept
   output items sent back as they arrived, tools in one namespace, explicit cache breakpoints, the prompt
   cache key and the reasoning effort. The output limit is sent only after `with_output_limit`.
+  A request with `Thinking::Off` sends `reasoning: {"effort": "none"}` in place of its effort to
+  the models whose pages list `none`: GPT-6.1 Terra, GPT-6 Sol, GPT-6 Luna, GPT-5.6 Sol, Terra and
+  Luna, GPT-5.5, GPT-5.4, GPT-5.4 mini, GPT-5.2, and the deprecated GPT-5.4 nano and GPT-5.1, by
+  model id and dated snapshot, and to the `gpt-5.6` alias of GPT-5.6 Sol. For any other model,
+  including GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Sol and GPT-6 Astra, the request fails before it
+  is sent.
+  `with_thinking_off_models` replaces that list.
 - `authorize`: the token as `Authorization: Bearer <token>`.
 - `decoder`: the streamed events as `craft_chat::Event`s. Text, refusal text and function call
   arguments are passed on as they arrive. `reasoning` items, and assistant messages that carry a
