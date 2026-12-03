@@ -54,6 +54,13 @@ impl VaultKey {
         Self(key)
     }
 
+    /// The vault key's bytes, for the caller to keep in the device's key store or to wrap to
+    /// another device with `craft-keywrap`; [`VaultKey::from_bytes`] restores the key. The copy is
+    /// zeroed when dropped.
+    pub fn to_bytes(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        self.0.clone()
+    }
+
     /// The key that item keys are sealed under, derived from the vault key so that the vault key
     /// itself seals nothing.
     fn item_key_wrapping_key(&self) -> Zeroizing<[u8; KEY_LEN]> {

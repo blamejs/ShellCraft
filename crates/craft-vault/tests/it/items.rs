@@ -100,6 +100,19 @@ fn an_item_under_the_vault_key_opens_with_the_vault_key_only() {
 }
 
 #[test]
+fn a_generated_vault_key_can_be_kept_and_restored() {
+    let mut v = vault();
+    let generated = VaultKey::generate(&mut TestRng::new(4));
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    let body = seal_under_vault_key(&mut TestRng::new(2), &generated, &context(1), Class::Settings, 0, &key, b"kept").unwrap();
+    let entry = write(&mut v, 1, 1, body, &[]);
+    let restored = VaultKey::from_bytes(&generated.to_bytes());
+    drop(generated);
+    let with_restored = Opener { log: &v.log, holder: Holder::Device(v.a.id, &v.a.wrap), vault_key: Some(&restored), min_epoch: 0 };
+    assert_eq!(&open_item(&with_restored, &entry, &[]).unwrap().plaintext[..], b"kept");
+}
+
+#[test]
 fn a_scoped_item_opens_on_its_devices_and_with_the_recovery_key_and_nowhere_else() {
     let mut v = vault();
     let key = ItemKey::generate(&mut TestRng::new(1));
