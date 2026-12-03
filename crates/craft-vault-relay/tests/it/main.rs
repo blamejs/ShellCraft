@@ -1,6 +1,11 @@
 mod auth;
 mod hostile;
+// Their helpers unwrap outside `#[test]` functions, which clippy allows only under `cfg(test)`.
+#[cfg(test)]
+mod relay;
 mod route;
+#[cfg(test)]
+mod support;
 
 use craft_vault_relay::{Endpoint, ItemId, ObjectHash, Route, VaultId};
 

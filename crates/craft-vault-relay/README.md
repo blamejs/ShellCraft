@@ -4,8 +4,9 @@
 relay service that stores and forwards the vault's ciphertext. The relay sees ids, sizes, hashes,
 times and signed requests, and never a key that opens an item.
 
-The crate does no I/O, reads no clock and builds for `wasm32-unknown-unknown`, so a client and a
-relay running in a Wasm host use the same code.
+`craft-vault-relay` holds the relay's per-vault state machine as well. The crate does no I/O,
+reads no clock and builds for `wasm32-unknown-unknown`, so a client, a relay running in a Wasm host
+and the tests use the same code.
 
 ## Routes
 
@@ -68,15 +69,55 @@ relay stored for the device. A request signed for one environment or host fails 
 relay stores the counter of each accepted request in the same transaction as its effect, so a
 replayed request is refused after a restart too.
 
+## The relay's state machine
+
+`Relay::handle` takes a request the service received, checks it with `Verifier::check` against the
+vault's device list, the relay's `Clock` and the device's stored counter, and carries it out on a
+`RelayStore`. `Relay::create` starts a vault from its first entry, which enrolls the device that
+signed it. The relay keeps nothing between requests, so any number of relays can serve one store.
+
+`RelayStore` is an async trait whose futures need not be `Send`, so that a store backed by a Wasm
+host's storage implements it as it is. Each of its calls is one transaction. An append checks
+every entry first, then asks the store to append them only if the log's head is still the one
+they follow, so two appends that race between their awaits never fork the log: the second is
+refused with `RelayError::NotHead` and the current head. Every call that changes a vault stores
+the request's counter in the same transaction, and refuses a counter that is not higher than the
+stored one, so a request is carried out once even when its replay arrives while it is in flight.
+`MemoryStore` keeps vaults in memory.
+
+The relay does not define the log's entries. An `EntryFormat` reads an entry's vault, position,
+previous hash, hash, signing device and the device it enrolls, if any, and checks its signature;
+the rest of the entry stays opaque. An append holds 1 to 32 entries signed by the device that sends
+it. An entry that enrolls a device adds it to the device list in the same transaction, up to 16
+devices. Clients do not trust the device list the relay serves; they take keys only from the
+device-add entries they verify themselves.
+
+| Endpoint | Body | Reply |
+|----------|------|-------|
+| append | 1 to 32 entries as a list of records | the new head: its length as a big-endian `u64`, then its hash |
+| read | empty | the entries from the position in the path on, at most 1,000 and 1 MiB unless the first alone is longer |
+| publish head | the device's signed head, 1 to 512 bytes | 204 |
+| heads | empty | one record per device that published a head: its id, then the head |
+| devices | empty | one record per device: its id, then its key |
+| store wraps | the item's key wraps, 1 to 64 KiB | 204 |
+| read wraps | empty | the wraps, or 404 |
+
+Object uploads and downloads are refused with 501. A list of records is each record's length as a
+big-endian `u32`, then its bytes (`frame::split` and `frame::join`). `RelayError::status` gives
+the HTTP status of each refusal: 401 for a request from a device that is not enrolled, whether or
+not the vault exists, and for a bad signature, a stale time or a replayed counter; 409 for an
+append after another one moved the head; 503 when the store fails.
+
 ## Fuzzing
 
-`fuzz/` holds a `cargo fuzz` target for each parser, `route` and `authorization`, in a workspace
-of its own:
+`fuzz/` holds a `cargo fuzz` target for each parser, `route`, `authorization` and `frame`, in a
+workspace of its own:
 
 ```sh
 cd fuzz
 cargo +nightly fuzz run route
 cargo +nightly fuzz run authorization
+cargo +nightly fuzz run frame
 ```
 
 ## License

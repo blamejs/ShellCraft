@@ -1,6 +1,6 @@
 [package]
 name = "craft-vault-relay"
-description = "The protocol between end-to-end encrypted vault clients and a relay service: routes, device ids and signed requests"
+description = "The protocol between end-to-end encrypted vault clients and a relay service: routes, device ids, signed requests and the relay's per-vault state machine"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"

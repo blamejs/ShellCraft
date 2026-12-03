@@ -1,11 +1,23 @@
-//! Damaged paths and header values: every parser fails cleanly, and what it accepts prints back as
-//! the input.
+//! Damaged paths, header values and record lists: every parser fails cleanly, and what it accepts
+//! prints back as the input.
 
 use craft_testkit::hostile::{HammerConfig, hammer};
+use craft_vault_relay::frame;
 use craft_vault_relay::{Authorization, DeviceId, Environment, Method, Request, Route, Verifier, body_hash, sign};
 use ed25519_dalek::SigningKey;
 
 use crate::every_route;
+
+#[test]
+fn damaged_record_lists_fail_cleanly() {
+    let list = frame::join([&b"first entry"[..], &[0x5a; 300], b"x"]);
+    hammer(&HammerConfig::new("record list", 5_000), &list, |bytes| {
+        if let Ok(records) = frame::split(bytes, 4) {
+            assert!(records.len() <= 4);
+            assert_eq!(frame::join(records.iter().copied()), bytes);
+        }
+    });
+}
 
 #[test]
 fn damaged_paths_fail_cleanly() {
