@@ -67,6 +67,17 @@ fn a_change_to_any_signed_part_breaks_the_signature() -> Result<(), AuthError> {
     for (part, verifier, route, body, auth) in cases {
         assert_eq!(check(&verifier, &route, body, &auth, NOW, 0), Err(AuthError::BadSignature), "changed {part}");
     }
+    // Heads, objects and wraps each have two routes with the same path and different methods.
+    let routes = every_route();
+    let mut same_path = 0;
+    for signed_for in &routes {
+        for other in routes.iter().filter(|r| r.path() == signed_for.path() && r.method() != signed_for.method()) {
+            same_path += 1;
+            let auth = signed(signed_for, b"sealed", NOW, 42)?;
+            assert_eq!(check(&verifier()?, other, b"sealed", &auth, NOW, 0), Err(AuthError::BadSignature), "changed method on {}", other.path());
+        }
+    }
+    assert_eq!(same_path, 6);
     Ok(())
 }
 

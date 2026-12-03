@@ -27,7 +27,9 @@ with the protocol version and the vault id:
 `<vault>` and `<item>` are 16 random bytes written as 32 lowercase hexadecimal digits. `<hash>` is
 the BLAKE3 hash of the sealed object, as 64 digits. `<after>` is a decimal number without leading
 zeros. `Route::parse` accepts only this form, and a path longer than 256 bytes, a protocol version
-other than 1, or a method the endpoint does not take is refused with its own `RouteError`.
+other than 1, or a method the endpoint does not take is refused with its own `RouteError`. A
+version is a decimal `u16` without leading zeros; any other text in its place, such as `v01` or
+`v65536`, is refused as `NotFound`.
 
 ## Signed requests
 

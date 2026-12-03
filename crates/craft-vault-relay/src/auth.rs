@@ -260,8 +260,8 @@ impl Verifier {
     ///
     /// The checks run in this order: the body's length, the time, the signature and the counter. A
     /// request with a bad signature is refused as [`AuthError::BadSignature`] whatever its counter,
-    /// so an unsigned request learns nothing about the stored counter. On success the relay stores `auth.counter` as the device's last counter in
-    /// the same transaction as the request's effect.
+    /// so an unsigned request learns nothing about the stored counter. On success the relay stores
+    /// `auth.counter` as the device's last counter in the same transaction as the request's effect.
     pub fn check(&self, route: &Route, body: &[u8], auth: &Authorization, key: &VerifyingKey, now: u64, last_counter: u64) -> Result<(), AuthError> {
         if body.len() > MAX_BODY_LEN {
             return Err(AuthError::BodyTooLarge { len: body.len() });

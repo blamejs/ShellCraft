@@ -27,7 +27,8 @@ pub const CURRENT_VERSION: u16 = 1;
 
 /// The protocol versions [`Route::parse`] accepts. A relay serves the current version and the one
 /// before it; a path with another version fails with [`RouteError::UnsupportedVersion`], which a
-/// client reports as a request to update.
+/// client reports as a request to update. A version that is not a decimal `u16` without leading
+/// zeros, such as `v01` or `v65536`, fails with [`RouteError::NotFound`].
 pub const SUPPORTED_VERSIONS: &[u16] = &[1];
 
 /// The longest path [`Route::parse`] reads, in bytes. The longest route path is 120 bytes.

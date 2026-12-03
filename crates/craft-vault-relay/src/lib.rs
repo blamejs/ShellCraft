@@ -7,8 +7,9 @@
 //!   relay's checks of the signature, the time and the device's request counter.
 //! - [`id`]: vault, device and item ids, and the names of stored objects.
 //!
-//! The crate does no I/O, reads no clock and builds for `wasm32-unknown-unknown`. Its functions
-//! allocate at most the path and the signed message of one request.
+//! The crate does no I/O, reads no clock and builds for `wasm32-unknown-unknown`. It allocates only
+//! what it returns or keeps: a request's path, signed message and header value, and the host a
+//! [`Verifier`] holds.
 
 pub mod auth;
 pub mod id;
