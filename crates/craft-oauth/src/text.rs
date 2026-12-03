@@ -1,4 +1,4 @@
-//! Character sets of RFC 6749 Appendix A (https://www.rfc-editor.org/rfc/rfc6749#appendix-A).
+//! Character sets of [RFC 6749 Appendix A](https://www.rfc-editor.org/rfc/rfc6749#appendix-A).
 
 /// `VSCHAR`, the characters of codes, tokens, `state` and client ids: `%x20-7E`.
 pub(crate) fn is_vschar(byte: u8) -> bool {
