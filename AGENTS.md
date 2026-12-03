@@ -110,6 +110,7 @@ check, and CI runs it on Linux, macOS and Windows.
 
 | Crate | Layer |
 |-------|-------|
+| `craft-keywrap` | L1 |
 | `craft-vault` | L1 |
 | `xtask` | tooling, outside the layers |
 

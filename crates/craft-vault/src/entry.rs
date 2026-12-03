@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use craft_keywrap::{PUBLIC_KEY_LEN as WRAP_KEY_LEN, PublicKey as WrapPublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::codec::{DecodeError, Reader};
@@ -21,8 +22,13 @@ pub const SIGNATURE_LEN: usize = 64;
 /// The length of a draft's fixed fields in bytes, before its body.
 pub const DRAFT_HEADER_LEN: usize = 72;
 
-/// The length of a device-add entry's body: the new device's id and its Ed25519 public key.
-pub const DEVICE_ADD_BODY_LEN: usize = 16 + 32;
+/// The length of a device-add entry's body: the new device's id, its Ed25519 public key and the
+/// public key that item keys are wrapped to.
+pub const DEVICE_ADD_BODY_LEN: usize = 16 + 32 + WRAP_KEY_LEN;
+
+/// The length of a recovery-key entry's body: the recovery public key that item keys are wrapped
+/// to.
+pub const RECOVERY_KEY_BODY_LEN: usize = WRAP_KEY_LEN;
 
 const ENTRY_SIGNATURE_CONTEXT: &[u8] = b"craft-vault entry signature v1\0";
 const ENTRY_HASH_CONTEXT: &str = "craft-vault entry hash v1";
@@ -66,6 +72,9 @@ pub enum EntryKind {
     DeviceAdd,
     /// A new version of an item, whose body is sealed by the caller.
     Item,
+    /// Sets the vault's recovery public key, which every item that leaves its device is also
+    /// wrapped to.
+    RecoveryKey,
 }
 
 impl EntryKind {
@@ -73,6 +82,7 @@ impl EntryKind {
         match self {
             Self::DeviceAdd => 1,
             Self::Item => 2,
+            Self::RecoveryKey => 3,
         }
     }
 
@@ -80,6 +90,7 @@ impl EntryKind {
         match code {
             1 => Ok(Self::DeviceAdd),
             2 => Ok(Self::Item),
+            3 => Ok(Self::RecoveryKey),
             other => Err(DecodeError::UnknownKind(other)),
         }
     }
@@ -201,12 +212,20 @@ impl EntryDraft {
         Ok(Self { kind: EntryKind::Item, time_ms, item, counter, wrap_set, body })
     }
 
-    /// Adds `device` with the public key `key`, written at `time_ms`.
-    pub fn device_add(device: DeviceId, key: &VerifyingKey, time_ms: u64) -> Self {
+    /// Adds `device` with the signing key `key` and the key `wrap_key` that item keys are wrapped
+    /// to, written at `time_ms`.
+    pub fn device_add(device: DeviceId, key: &VerifyingKey, wrap_key: &WrapPublicKey, time_ms: u64) -> Self {
         let mut body = Vec::with_capacity(DEVICE_ADD_BODY_LEN);
         body.extend_from_slice(&device.0);
         body.extend_from_slice(key.as_bytes());
+        body.extend_from_slice(wrap_key.as_bytes());
         Self { kind: EntryKind::DeviceAdd, time_ms, item: ItemId::default(), counter: 0, wrap_set: EntryHash::ZERO, body }
+    }
+
+    /// Sets the vault's recovery public key to `key`, written at `time_ms`.
+    pub fn recovery_key(key: &WrapPublicKey, time_ms: u64) -> Self {
+        let body = key.as_bytes().to_vec();
+        Self { kind: EntryKind::RecoveryKey, time_ms, item: ItemId::default(), counter: 0, wrap_set: EntryHash::ZERO, body }
     }
 
     /// What the entry does.
@@ -348,8 +367,17 @@ impl Entry {
         if self.header.kind != EntryKind::DeviceAdd || self.body.len() != DEVICE_ADD_BODY_LEN {
             return None;
         }
-        let (id, key) = self.body.split_at(16);
-        Some((DeviceId(id.try_into().ok()?), key.try_into().ok()?))
+        let (id, rest) = self.body.split_at(16);
+        Some((DeviceId(id.try_into().ok()?), rest.get(..32)?.try_into().ok()?))
+    }
+
+    /// The bytes of the wrap key a device-add entry adds, or `None` for another kind or a
+    /// malformed body. The log checks that they are a valid key.
+    pub fn added_wrap_key(&self) -> Option<&[u8]> {
+        if self.header.kind != EntryKind::DeviceAdd || self.body.len() != DEVICE_ADD_BODY_LEN {
+            return None;
+        }
+        self.body.get(16 + 32..)
     }
 
     /// The draft the entry was signed from.
@@ -474,8 +502,10 @@ mod tests {
     #[test]
     fn a_device_add_names_its_device_and_key() {
         let new = key(5).verifying_key();
-        let d = EntryDraft::device_add(DeviceId([5; 16]), &new, 0);
+        let wrap_key = craft_keywrap::SecretKey::from_seed(&[5; 32]).public_key().clone();
+        let d = EntryDraft::device_add(DeviceId([5; 16]), &new, &wrap_key, 0);
         let entry = Entry::sign(VaultId([1; 16]), 0, EntryHash::ZERO, DeviceId([3; 16]), &key(1), &d);
         assert_eq!(entry.added_device(), Some((DeviceId([5; 16]), *new.as_bytes())));
+        assert_eq!(entry.added_wrap_key(), Some(&wrap_key.as_bytes()[..]));
     }
 }

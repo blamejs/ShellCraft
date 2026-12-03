@@ -1,16 +1,25 @@
 //! Devices, logs and drafts shared by the tests.
 
-use craft_vault::{DeviceId, Entry, EntryDraft, EntryHash, ItemId, Log, SigningKey, VaultId};
+use std::convert::Infallible;
 
-/// A device of a test vault: its id and key.
+use craft_vault::{DeviceId, Entry, EntryDraft, EntryHash, ItemId, Log, SigningKey, VaultId, WrapSecretKey};
+use rand_core::{TryCryptoRng, TryRng};
+
+/// A device of a test vault: its id, its signing key and its wrapping key pair.
 pub struct Device {
     pub id: DeviceId,
     pub key: SigningKey,
+    pub wrap: WrapSecretKey,
 }
 
 impl Device {
     pub fn new(n: u8) -> Self {
-        Self { id: DeviceId([n; 16]), key: SigningKey::from_bytes(&[n; 32]) }
+        Self { id: DeviceId([n; 16]), key: SigningKey::from_bytes(&[n; 32]), wrap: WrapSecretKey::from_seed(&[n; 32]) }
+    }
+
+    /// The draft of a device-add entry that adds this device with its keys.
+    pub fn add(&self, time_ms: u64) -> EntryDraft {
+        EntryDraft::device_add(self.id, &self.key.verifying_key(), self.wrap.public_key(), time_ms)
     }
 }
 
@@ -19,7 +28,7 @@ pub const VAULT: VaultId = VaultId([0xA5; 16]);
 /// A log whose first device is `first`, holding the entry that adds it.
 pub fn new_log(first: &Device) -> (Log, Vec<Entry>) {
     let mut log = Log::new(VAULT, first.id, first.key.verifying_key());
-    let genesis = sign_next(&log, first, &EntryDraft::device_add(first.id, &first.key.verifying_key(), 0));
+    let genesis = sign_next(&log, first, &first.add(0));
     log.accept(&genesis).unwrap();
     (log, vec![genesis])
 }
@@ -40,3 +49,35 @@ pub fn append(log: &mut Log, entries: &mut Vec<Entry>, entry: Entry) {
 pub fn item(n: u8, body: &[u8]) -> EntryDraft {
     EntryDraft::item(ItemId([n; 16]), 1, EntryHash([n; 32]), body.to_vec(), u64::from(n)).unwrap()
 }
+
+/// A deterministic generator for tests: BLAKE3's output stream from a seed.
+pub struct TestRng(blake3::OutputReader);
+
+impl TestRng {
+    pub fn new(seed: u8) -> Self {
+        Self(blake3::Hasher::new_derive_key("craft-vault tests").update(&[seed]).finalize_xof())
+    }
+}
+
+impl TryRng for TestRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        let mut b = [0u8; 4];
+        self.0.fill(&mut b);
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        let mut b = [0u8; 8];
+        self.0.fill(&mut b);
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+        self.0.fill(dst);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for TestRng {}

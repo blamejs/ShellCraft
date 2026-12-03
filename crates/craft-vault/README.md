@@ -1,8 +1,9 @@
 # craft-vault
 
 The log of an end-to-end encrypted vault that several devices share: signed entries in one hash
-chain, signed heads that show rollback, forks and withheld entries, and an outbox of writes that no
-back end has accepted yet. The crate does no I/O and reads no clock, and it compiles for
+chain, signed heads that show rollback, forks and withheld entries, an outbox of writes that no
+back end has accepted yet, and the per-item keys and sync scopes that items are sealed with. The
+crate does no I/O, reads no clock and takes its randomness from the caller, and it compiles for
 `wasm32-unknown-unknown`.
 
 ## Entries and the log
@@ -18,8 +19,12 @@ its previous hash.
 learns when it joins the vault. The first entry must be that device adding itself. After that,
 `Log::accept` adds an entry only when its sequence is the log's length, its previous hash is the
 head's hash, and its signature verifies against the key of a device that a verified device-add
-entry added. A device-add entry must name a new device id and a new, usable key, and a vault holds
-at most 16 devices. An entry the log already holds is reported as `AlreadyHeld`; a different entry
+entry added. A device-add entry's body is the new device's id, its 32-byte Ed25519 key and its
+1,216-byte X-Wing wrap key (`craft-keywrap`). It must name a new device id, a new, usable signing
+key and a valid wrap key that no device and no recovery key in the vault has, and a vault holds at
+most 16 devices. A recovery-key entry, signed by a device in the vault, sets the vault's recovery
+key: its body is one wrap key, which no device may already have. A later recovery-key entry
+replaces it. An entry the log already holds is reported as `AlreadyHeld`; a different entry
 at a held sequence is a fork. The log keeps 32 bytes per entry, the entry hashes, and not the
 bodies.
 
@@ -55,9 +60,57 @@ When a back end refuses a batch because another device appended first, the calle
 entries into the log and calls `batch` again, which signs the same drafts after the new head. When
 a back end accepts entries, the caller accepts them into the log and calls `Outbox::acknowledge`.
 
+## Item keys and sync scopes
+
+Every version of an item is sealed with XChaCha20-Poly1305 under the item's own 32-byte `ItemKey`,
+with a random 24-byte nonce from the caller's `CryptoRng`. The associated data covers the vault id,
+the item id, the writer's Lamport counter and the body's unencrypted header: the format version, the
+class (`Settings` or `Secret`), how the key is protected, the key generation and the `Scope`. A body
+moved to another item or version, or with a changed header, does not open.
+
+A `Scope` is `AllDevices`, `Devices` (1 to 16 device ids, written in ascending order) or
+`ThisDevice`, which must name the device that writes the item. The item key is protected in one of
+two ways:
+
+- `seal_under_vault_key` seals the item key in the body under a key derived from the `VaultKey`.
+  Its scope is always `AllDevices`, and its entry carries the zero wrap-set hash and no wrap
+  records.
+- `seal_wrapped` leaves the key out of the body, and `wrap_to_scope` wraps it with `craft-keywrap`
+  to each device of the scope and, unless the scope is `ThisDevice`, to the recovery key. Each
+  `WrapRecord` names the vault, item, generation, recipient and writer, holds the 1,274-byte wrap,
+  and is signed by the writer, 1,409 bytes in all. The entry carries their `wrap_set_hash`, which
+  does not depend on their order. The records are kept apart from the log in a `WrapStore`, which
+  holds one set per item version and finds it by the item and that hash.
+
+`wrap_to_scope` takes every recipient key from the log: device wrap keys from verified device-add
+entries, and the recovery key from the latest recovery-key entry. It refuses a writer whose signing
+key is not the one the log holds for it, a device the log does not hold, and a scope that leaves
+the device when the vault has no recovery key.
+
+`open_item` calls `check_wraps` before it opens anything. `check_wraps` refuses records that do
+not hash to the entry's wrap-set hash, records for another vault, item, generation or writer, a bad
+signature, a repeated recipient, a wrap whose header names another vault, recipient, subject or key
+than the log holds for its recipient, a `ThisDevice` scope that names another device than the
+entry's, and recipients that do not match the scope. For `AllDevices` every device added before the
+entry needs a wrap. The recovery wrap must be made to the recovery key in force when the entry was
+written, and it is required exactly when the scope leaves the device, so a new recovery key does not
+make earlier items unreadable. Wraps made before the log's head moved past a device add or a
+recovery-key entry must be made again before the entry is signed after it.
+
+A narrowing gives the item a new generation with a new item key; `Scope::removed_by` lists the
+devices it leaves out, and `WrapStore::remove_recipient` deletes their records from every set of
+every generation. A set that loses a record no longer matches its entry, so the versions written
+before the narrowing are no longer readable from the store.
+The caller passes the vault's epoch to the writer and the oldest accepted epoch to the opener, and
+`craft-keywrap` refuses wraps from an earlier epoch. Vault keys, item keys and opened content are
+zeroed when dropped, and their `Debug` forms show none of them.
+
 ## Byte forms
 
-`Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`. Integers are big
+`Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`. `WrapRecord` has
+both as well, and `read_item_header` reads a sealed body's header after checking the whole body's
+form; it refuses an unknown format version, class or key protection, a scope that is not in its one
+written form, and a body under the vault key whose scope is not `AllDevices`. Integers are big
 endian. Each decoder reads one record, refuses trailing bytes, an unknown format version or entry
 kind, and a body over 64 KiB before reading it, and `Entry::from_bytes` refuses a body that does
 not match the header's body hash. Signatures are checked by the log and the head book, against
@@ -65,9 +118,9 @@ keys they have verified.
 
 ## Tests
 
-`cargo test -p craft-vault` runs the unit tests, the multi-device tests and the hostile-input sweep
-of every decoder. The fuzz target in `fuzz/` decodes entries, drafts and heads and feeds entries to
-a log:
+`cargo test -p craft-vault` runs the unit tests, the multi-device tests, the item key and scope
+tests and the hostile-input sweep of every decoder. The fuzz target in `fuzz/` decodes entries,
+drafts, heads, item headers and wrap records and feeds entries to a log:
 
 ```sh
 cd fuzz && cargo +nightly fuzz run decode

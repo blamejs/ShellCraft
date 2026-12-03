@@ -1,6 +1,6 @@
 use craft_vault::{
     Accepted, Comparison, DEVICE_ADD_BODY_LEN, DRAFT_HEADER_LEN, DeviceId, Entry, EntryDraft, EntryHash, Log, LogError, MAX_DEVICES, Position,
-    SigningKey, VaultId,
+    SigningKey, VaultId, WrapSecretKey,
 };
 
 use crate::support::{Device, VAULT, append, item, new_log, sign_next};
@@ -10,7 +10,7 @@ fn a_second_device_reads_the_whole_log_and_ends_at_the_same_head() {
     let a = Device::new(1);
     let b = Device::new(2);
     let (mut log, mut entries) = new_log(&a);
-    let add = sign_next(&log, &a, &EntryDraft::device_add(b.id, &b.key.verifying_key(), 1));
+    let add = sign_next(&log, &a, &b.add(1));
     append(&mut log, &mut entries, add);
     let by_b = sign_next(&log, &b, &item(3, b"from b"));
     append(&mut log, &mut entries, by_b);
@@ -77,17 +77,17 @@ fn the_first_entry_must_add_the_first_device_with_its_key() {
     let intruder = Device::new(9);
     let mut log = Log::new(VAULT, a.id, a.key.verifying_key());
     // Signed by another device.
-    let by_intruder =
-        Entry::sign(VAULT, 0, EntryHash::ZERO, intruder.id, &intruder.key, &EntryDraft::device_add(intruder.id, &intruder.key.verifying_key(), 0));
+    let by_intruder = Entry::sign(VAULT, 0, EntryHash::ZERO, intruder.id, &intruder.key, &intruder.add(0));
     assert_eq!(log.accept(&by_intruder), Err(LogError::BadFirstEntry));
     // The first device, adding another key for itself.
-    let other_key = Entry::sign(VAULT, 0, EntryHash::ZERO, a.id, &a.key, &EntryDraft::device_add(a.id, &intruder.key.verifying_key(), 0));
+    let other_key =
+        Entry::sign(VAULT, 0, EntryHash::ZERO, a.id, &a.key, &EntryDraft::device_add(a.id, &intruder.key.verifying_key(), a.wrap.public_key(), 0));
     assert_eq!(log.accept(&other_key), Err(LogError::BadFirstEntry));
     // An item first.
     let item_first = Entry::sign(VAULT, 0, EntryHash::ZERO, a.id, &a.key, &item(1, b"x"));
     assert_eq!(log.accept(&item_first), Err(LogError::BadFirstEntry));
     // Claimed by the first device but signed with another key.
-    let forged = Entry::sign(VAULT, 0, EntryHash::ZERO, a.id, &intruder.key, &EntryDraft::device_add(a.id, &a.key.verifying_key(), 0));
+    let forged = Entry::sign(VAULT, 0, EntryHash::ZERO, a.id, &intruder.key, &a.add(0));
     assert_eq!(log.accept(&forged), Err(LogError::BadSignature));
     assert!(log.is_empty());
 }
@@ -100,7 +100,7 @@ fn a_device_that_no_verified_entry_added_cannot_sign() {
     let entry = sign_next(&log, &stranger, &item(1, b"x"));
     assert_eq!(log.accept(&entry), Err(LogError::UnknownDevice(stranger.id)));
     // A device can not add itself either: the add must be signed by a device already in the vault.
-    let self_add = sign_next(&log, &stranger, &EntryDraft::device_add(stranger.id, &stranger.key.verifying_key(), 0));
+    let self_add = sign_next(&log, &stranger, &stranger.add(0));
     assert_eq!(log.accept(&self_add), Err(LogError::UnknownDevice(stranger.id)));
     assert!(log.device_key(stranger.id).is_none());
 }
@@ -109,7 +109,7 @@ fn a_device_that_no_verified_entry_added_cannot_sign() {
 fn an_entry_claiming_a_known_device_but_signed_with_another_key_is_refused() {
     let a = Device::new(1);
     let (mut log, _) = new_log(&a);
-    let forged = Device { id: a.id, key: SigningKey::from_bytes(&[8; 32]) };
+    let forged = Device { id: a.id, key: SigningKey::from_bytes(&[8; 32]), wrap: WrapSecretKey::from_seed(&[8; 32]) };
     let entry = sign_next(&log, &forged, &item(1, b"x"));
     assert_eq!(log.accept(&entry), Err(LogError::BadSignature));
 }
@@ -119,17 +119,27 @@ fn a_device_add_must_name_a_new_device_and_a_new_usable_key() {
     let a = Device::new(1);
     let b = Device::new(2);
     let (mut log, _) = new_log(&a);
-    let again = sign_next(&log, &a, &EntryDraft::device_add(a.id, &b.key.verifying_key(), 0));
+    let again = sign_next(&log, &a, &EntryDraft::device_add(a.id, &b.key.verifying_key(), b.wrap.public_key(), 0));
     assert_eq!(log.accept(&again), Err(LogError::DeviceAlreadyAdded(a.id)));
-    let same_key = sign_next(&log, &a, &EntryDraft::device_add(b.id, &a.key.verifying_key(), 0));
+    let same_key = sign_next(&log, &a, &EntryDraft::device_add(b.id, &a.key.verifying_key(), b.wrap.public_key(), 0));
     assert_eq!(log.accept(&same_key), Err(LogError::KeyAlreadyAdded));
+    let same_wrap_key = sign_next(&log, &a, &EntryDraft::device_add(b.id, &b.key.verifying_key(), a.wrap.public_key(), 0));
+    assert_eq!(log.accept(&same_wrap_key), Err(LogError::KeyAlreadyAdded));
 
     // The identity point, a key of small order, is refused.
     let mut weak = [0u8; 32];
     weak[0] = 1;
     let weak_add = sign_next(&log, &a, &device_add_with_raw_key(b.id, weak));
     assert_eq!(log.accept(&weak_add), Err(LogError::BadDeviceAdd));
+
+    // A wrap key whose ML-KEM part is not a valid key is refused.
+    let mut bytes = b.add(0).to_bytes();
+    let wrap_at = DRAFT_HEADER_LEN + 16 + 32;
+    bytes[wrap_at..wrap_at + 1152].fill(0xFF);
+    let bad_wrap = sign_next(&log, &a, &EntryDraft::from_bytes(&bytes).unwrap());
+    assert_eq!(log.accept(&bad_wrap), Err(LogError::BadDeviceAdd));
     assert!(log.device_key(b.id).is_none());
+    assert!(log.device_wrap_key(b.id).is_none());
 }
 
 #[test]
@@ -137,7 +147,7 @@ fn a_device_add_with_an_item_a_counter_a_wrap_set_or_a_body_of_another_length_is
     let a = Device::new(1);
     let b = Device::new(2);
     let (mut log, _) = new_log(&a);
-    let good = EntryDraft::device_add(b.id, &b.key.verifying_key(), 0).to_bytes();
+    let good = b.add(0).to_bytes();
     // The draft's byte form: version, kind, time, then item at 12..28, counter at 28..36, wrap
     // set at 36..68, body length at 68..72 and the body.
     for (name, at) in [("item", 12), ("counter", 35), ("wrap set", 36)] {
@@ -158,9 +168,10 @@ fn a_device_add_with_an_item_a_counter_a_wrap_set_or_a_body_of_another_length_is
 }
 
 fn device_add_with_raw_key(device: DeviceId, key: [u8; 32]) -> EntryDraft {
-    let mut bytes = EntryDraft::device_add(device, &Device::new(99).key.verifying_key(), 0).to_bytes();
-    let len = bytes.len();
-    bytes[len - 32..].copy_from_slice(&key);
+    let d = Device::new(99);
+    let mut bytes = EntryDraft::device_add(device, &d.key.verifying_key(), d.wrap.public_key(), 0).to_bytes();
+    let key_at = DRAFT_HEADER_LEN + 16;
+    bytes[key_at..key_at + 32].copy_from_slice(&key);
     EntryDraft::from_bytes(&bytes).unwrap()
 }
 
@@ -170,12 +181,12 @@ fn a_vault_holds_at_most_sixteen_devices() {
     let (mut log, mut entries) = new_log(&a);
     for n in 2..=u8::try_from(MAX_DEVICES).unwrap() {
         let d = Device::new(n);
-        let add = sign_next(&log, &a, &EntryDraft::device_add(d.id, &d.key.verifying_key(), 0));
+        let add = sign_next(&log, &a, &d.add(0));
         append(&mut log, &mut entries, add);
     }
     assert_eq!(log.devices().count(), MAX_DEVICES);
     let extra = Device::new(200);
-    let add = sign_next(&log, &a, &EntryDraft::device_add(extra.id, &extra.key.verifying_key(), 0));
+    let add = sign_next(&log, &a, &extra.add(0));
     assert_eq!(log.accept(&add), Err(LogError::TooManyDevices));
 }
 

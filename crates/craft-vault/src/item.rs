@@ -1,0 +1,1037 @@
+//! Per-item keys and sync scopes: an item's body sealed under its own key, that key protected
+//! under the vault key or wrapped to each device of the item's scope and to the recovery key, and
+//! the signed wrap records that a key-wrap store keeps apart from the log.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305, XNonce};
+use craft_keywrap::{Context, CryptoRng, Expected, PublicKey as WrapPublicKey, SecretKey as WrapSecretKey, UnwrapError, WRAP_LEN, Wrap, WrapError};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use zeroize::Zeroizing;
+
+use crate::codec::{DecodeError, Reader};
+use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, ItemId, MAX_BODY, SIGNATURE_LEN, VaultId};
+use crate::log::{Log, MAX_DEVICES};
+
+/// The format version of sealed item bodies and wrap records.
+pub const ITEM_FORMAT_VERSION: u16 = 1;
+
+/// The length of a vault key and of an item key, in bytes.
+pub const KEY_LEN: usize = 32;
+
+/// The length of an XChaCha20-Poly1305 nonce.
+pub const NONCE_LEN: usize = 24;
+
+/// The length of an XChaCha20-Poly1305 tag.
+pub const TAG_LEN: usize = 16;
+
+/// The length of a [`WrapRecord`]'s byte form.
+pub const WRAP_RECORD_LEN: usize = 2 + 16 + 16 + 4 + 1 + 16 + 16 + WRAP_LEN + SIGNATURE_LEN;
+
+const CONTENT_CONTEXT: &[u8] = b"craft-vault item content v1\0";
+const ITEM_KEY_CONTEXT: &[u8] = b"craft-vault item key under the vault key v1\0";
+const VAULT_KEK_CONTEXT: &str = "craft-vault vault key: item key wrapping v1";
+const WRAP_SUBJECT_CONTEXT: &str = "craft-vault item key wrap subject v1";
+const WRAP_RECORD_SIGNATURE_CONTEXT: &[u8] = b"craft-vault wrap record signature v1\0";
+const WRAP_SET_CONTEXT: &str = "craft-vault wrap set v1";
+
+/// The vault key, which every enrolled device holds. It protects the item keys of items whose
+/// scope is all enrolled devices and that are not wrapped per device. It is zeroed when dropped,
+/// and its `Debug` form shows none of it.
+pub struct VaultKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl VaultKey {
+    /// The vault key with these bytes.
+    pub fn from_bytes(bytes: &[u8; KEY_LEN]) -> Self {
+        Self(Zeroizing::new(*bytes))
+    }
+
+    /// A new random vault key.
+    pub fn generate(rng: &mut impl CryptoRng) -> Self {
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        rng.fill_bytes(&mut key[..]);
+        Self(key)
+    }
+
+    /// The key that item keys are sealed under, derived from the vault key so that the vault key
+    /// itself seals nothing.
+    fn item_key_wrapping_key(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        Zeroizing::new(blake3::derive_key(VAULT_KEK_CONTEXT, &self.0[..]))
+    }
+}
+
+impl fmt::Debug for VaultKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VaultKey(..)")
+    }
+}
+
+/// An item's key for one key generation. It is zeroed when dropped, and its `Debug` form shows
+/// none of it.
+pub struct ItemKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl ItemKey {
+    /// A new random item key, for a new item or a new key generation.
+    pub fn generate(rng: &mut impl CryptoRng) -> Self {
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        rng.fill_bytes(&mut key[..]);
+        Self(key)
+    }
+}
+
+impl fmt::Debug for ItemKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ItemKey(..)")
+    }
+}
+
+/// An item's class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Class {
+    /// Readable on any device whose scope covers it once the vault is unlocked.
+    Settings,
+    /// Each use needs the user's presence or a grace period, which the caller enforces.
+    Secret,
+}
+
+impl Class {
+    fn code(self) -> u8 {
+        match self {
+            Self::Settings => 1,
+            Self::Secret => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, DecodeError> {
+        match code {
+            1 => Ok(Self::Settings),
+            2 => Ok(Self::Secret),
+            _ => Err(DecodeError::Malformed("item class")),
+        }
+    }
+}
+
+/// How an item's key is protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Protection {
+    /// Sealed under the vault key, inside the item's body. Only for the scope
+    /// [`Scope::AllDevices`].
+    VaultKey,
+    /// Wrapped to each device of the scope, and to the recovery key when the item leaves its
+    /// device, in wrap records outside the log.
+    Wrapped,
+}
+
+impl Protection {
+    fn code(self) -> u8 {
+        match self {
+            Self::VaultKey => 1,
+            Self::Wrapped => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, DecodeError> {
+        match code {
+            1 => Ok(Self::VaultKey),
+            2 => Ok(Self::Wrapped),
+            _ => Err(DecodeError::Malformed("key protection")),
+        }
+    }
+}
+
+/// The devices an item syncs to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Scope {
+    /// Every enrolled device.
+    AllDevices,
+    /// The listed devices: at least one, and at most [`MAX_DEVICES`].
+    Devices(BTreeSet<DeviceId>),
+    /// Only this device. The item has no recovery wrap, and back ends do not receive it.
+    ThisDevice(DeviceId),
+}
+
+impl Scope {
+    /// Whether the item leaves the device that wrote it: false only for [`Scope::ThisDevice`].
+    pub fn leaves_device(&self) -> bool {
+        !matches!(self, Self::ThisDevice(_))
+    }
+
+    /// The devices of this scope that `narrower` leaves out, among the devices `log` holds. These
+    /// are the devices whose wraps a narrowing deletes from the key-wrap store.
+    pub fn removed_by(&self, narrower: &Scope, log: &Log) -> BTreeSet<DeviceId> {
+        let covers = |scope: &Scope, d: DeviceId| match scope {
+            Scope::AllDevices => true,
+            Scope::Devices(list) => list.contains(&d),
+            Scope::ThisDevice(this) => *this == d,
+        };
+        log.devices().filter(|&d| covers(self, d) && !covers(narrower, d)).collect()
+    }
+
+    fn check(&self) -> Result<(), ItemError> {
+        match self {
+            Self::Devices(list) if list.is_empty() => Err(ItemError::EmptyScope),
+            Self::Devices(list) if list.len() > MAX_DEVICES => Err(ItemError::ScopeTooLarge),
+            _ => Ok(()),
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::AllDevices => out.extend_from_slice(&[1, 0]),
+            Self::Devices(list) => {
+                // `check` keeps the list within MAX_DEVICES, which fits in a byte.
+                out.extend_from_slice(&[2, list.len() as u8]);
+                for d in list {
+                    out.extend_from_slice(&d.0);
+                }
+            }
+            Self::ThisDevice(d) => {
+                out.extend_from_slice(&[3, 1]);
+                out.extend_from_slice(&d.0);
+            }
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let kind = r.u8()?;
+        let count = usize::from(r.u8()?);
+        match (kind, count) {
+            (1, 0) => Ok(Self::AllDevices),
+            (2, 1..=MAX_DEVICES) => {
+                let mut list = BTreeSet::new();
+                let mut last: Option<DeviceId> = None;
+                for _ in 0..count {
+                    let d = DeviceId(r.array()?);
+                    // One canonical form: ids in ascending order, no repeats.
+                    if last.is_some_and(|l| l >= d) {
+                        return Err(DecodeError::Malformed("scope"));
+                    }
+                    last = Some(d);
+                    list.insert(d);
+                }
+                Ok(Self::Devices(list))
+            }
+            (3, 1) => Ok(Self::ThisDevice(DeviceId(r.array()?))),
+            _ => Err(DecodeError::Malformed("scope")),
+        }
+    }
+}
+
+/// The fields of a sealed item that are not encrypted. The item's content is sealed with them as
+/// associated data, with the vault, the item id and the writer's Lamport counter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemHeader {
+    /// The item's class.
+    pub class: Class,
+    /// How the item key is protected.
+    pub protection: Protection,
+    /// The item key's generation; a narrowing starts a new one.
+    pub generation: u32,
+    /// The devices the item syncs to.
+    pub scope: Scope,
+}
+
+impl ItemHeader {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + 1 + 1 + 4 + 2 + 16 * MAX_DEVICES);
+        out.extend_from_slice(&ITEM_FORMAT_VERSION.to_be_bytes());
+        out.push(self.class.code());
+        out.push(self.protection.code());
+        out.extend_from_slice(&self.generation.to_be_bytes());
+        self.scope.write(&mut out);
+        out
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let version = r.u16()?;
+        if version != ITEM_FORMAT_VERSION {
+            return Err(DecodeError::UnsupportedVersion(version));
+        }
+        let class = Class::from_code(r.u8()?)?;
+        let protection = Protection::from_code(r.u8()?)?;
+        let generation = r.u32()?;
+        let scope = Scope::read(r)?;
+        if protection == Protection::VaultKey && scope != Scope::AllDevices {
+            return Err(DecodeError::Malformed("key protection"));
+        }
+        Ok(Self { class, protection, generation, scope })
+    }
+}
+
+/// A sealed item body, split into its parts.
+struct SealedItem<'a> {
+    header: ItemHeader,
+    /// The header's bytes, followed by the item key sealed under the vault key, if any: the
+    /// content's associated data.
+    prefix: &'a [u8],
+    header_len: usize,
+    sealed_key: Option<([u8; NONCE_LEN], [u8; KEY_LEN + TAG_LEN])>,
+    nonce: [u8; NONCE_LEN],
+    ciphertext: &'a [u8],
+}
+
+impl<'a> SealedItem<'a> {
+    fn parse(body: &'a [u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(body);
+        let header = ItemHeader::read(&mut r)?;
+        let header_len = body.len() - r.rest_len();
+        let sealed_key = match header.protection {
+            Protection::VaultKey => Some((r.array()?, r.array()?)),
+            Protection::Wrapped => None,
+        };
+        let prefix = &body[..body.len() - r.rest_len()];
+        let nonce = r.array()?;
+        let ciphertext = r.rest();
+        if ciphertext.len() < TAG_LEN {
+            return Err(DecodeError::Truncated);
+        }
+        Ok(Self { header, prefix, header_len, sealed_key, nonce, ciphertext })
+    }
+}
+
+/// Reads the header of a sealed item body, after checking that the whole body has the form
+/// [`seal_under_vault_key`] and [`seal_wrapped`] write.
+pub fn read_item_header(body: &[u8]) -> Result<ItemHeader, DecodeError> {
+    SealedItem::parse(body).map(|s| s.header)
+}
+
+/// The item version a body is sealed for: the vault, the item and the writer's Lamport counter,
+/// which go into the entry header too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemContext {
+    /// The vault.
+    pub vault: VaultId,
+    /// The item.
+    pub item: ItemId,
+    /// The writer's Lamport counter for the item, the item's version.
+    pub counter: u64,
+}
+
+impl ItemContext {
+    fn aad(&self, label: &[u8], tail: &[u8]) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(label.len() + 16 + 16 + 8 + tail.len());
+        aad.extend_from_slice(label);
+        aad.extend_from_slice(&self.vault.0);
+        aad.extend_from_slice(&self.item.0);
+        aad.extend_from_slice(&self.counter.to_be_bytes());
+        aad.extend_from_slice(tail);
+        aad
+    }
+}
+
+/// Seals `plaintext` as a version of an item whose scope is all enrolled devices, with its item
+/// key sealed under the vault key in the body. The entry for it carries the zero wrap-set hash.
+pub fn seal_under_vault_key(
+    rng: &mut impl CryptoRng,
+    vault_key: &VaultKey,
+    context: &ItemContext,
+    class: Class,
+    generation: u32,
+    item_key: &ItemKey,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, ItemError> {
+    let header = ItemHeader { class, protection: Protection::VaultKey, generation, scope: Scope::AllDevices };
+    seal(rng, Some(vault_key), context, &header, item_key, plaintext)
+}
+
+/// Seals `plaintext` as a version of an item with `scope`, whose item key is wrapped to each
+/// device of the scope (and the recovery key when the scope leaves the device) by
+/// [`wrap_to_scope`]. The entry for it carries [`wrap_set_hash`] of those wraps.
+pub fn seal_wrapped(
+    rng: &mut impl CryptoRng,
+    context: &ItemContext,
+    class: Class,
+    generation: u32,
+    scope: &Scope,
+    item_key: &ItemKey,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, ItemError> {
+    scope.check()?;
+    let header = ItemHeader { class, protection: Protection::Wrapped, generation, scope: scope.clone() };
+    seal(rng, None, context, &header, item_key, plaintext)
+}
+
+fn seal(
+    rng: &mut impl CryptoRng,
+    vault_key: Option<&VaultKey>,
+    context: &ItemContext,
+    header: &ItemHeader,
+    item_key: &ItemKey,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, ItemError> {
+    let header_bytes = header.to_bytes();
+    let key_section = if vault_key.is_some() { NONCE_LEN + KEY_LEN + TAG_LEN } else { 0 };
+    let len = header_bytes.len() + key_section + NONCE_LEN + plaintext.len() + TAG_LEN;
+    if len > MAX_BODY {
+        return Err(ItemError::BodyTooLarge(len));
+    }
+    let mut body = Zeroizing::new(Vec::with_capacity(len));
+    body.extend_from_slice(&header_bytes);
+    if let Some(vault_key) = vault_key {
+        let nonce = random_nonce(rng);
+        let mut sealed = Zeroizing::new([0u8; KEY_LEN + TAG_LEN]);
+        sealed[..KEY_LEN].copy_from_slice(&item_key.0[..]);
+        let aad = context.aad(ITEM_KEY_CONTEXT, &header_bytes);
+        let (data, tag) = sealed.split_at_mut(KEY_LEN);
+        tag.copy_from_slice(&seal_in_place(&vault_key.item_key_wrapping_key(), &nonce, &aad, data)?);
+        body.extend_from_slice(&nonce);
+        body.extend_from_slice(&sealed[..]);
+    }
+    let aad = context.aad(CONTENT_CONTEXT, &body);
+    let nonce = random_nonce(rng);
+    body.extend_from_slice(&nonce);
+    let start = body.len();
+    body.extend_from_slice(plaintext);
+    let tag = seal_in_place(&item_key.0, &nonce, &aad, &mut body[start..])?;
+    body.extend_from_slice(&tag);
+    Ok(std::mem::take(&mut *body))
+}
+
+fn random_nonce(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN] {
+    let mut nonce = [0u8; NONCE_LEN];
+    rng.fill_bytes(&mut nonce);
+    nonce
+}
+
+fn seal_in_place(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], data: &mut [u8]) -> Result<[u8; TAG_LEN], ItemError> {
+    let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| ItemError::Seal)?;
+    let tag = cipher.encrypt_inout_detached(&XNonce::from(*nonce), aad, data.into()).map_err(|_| ItemError::Seal)?;
+    let mut out = [0u8; TAG_LEN];
+    out.copy_from_slice(&tag);
+    Ok(out)
+}
+
+fn open_in_place(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], data: &mut [u8], tag: &[u8]) -> Result<(), ItemError> {
+    let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| ItemError::Open)?;
+    let tag = Tag::try_from(tag).map_err(|_| ItemError::Open)?;
+    cipher.decrypt_inout_detached(&XNonce::from(*nonce), aad, data.into(), &tag).map_err(|_| ItemError::Open)
+}
+
+/// Who a wrap record wraps an item key to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Recipient {
+    /// A device in the vault, by the wrap key its device-add entry carries.
+    Device(DeviceId),
+    /// The vault's recovery key.
+    Recovery,
+}
+
+impl Recipient {
+    fn code(self) -> u8 {
+        match self {
+            Self::Device(_) => 1,
+            Self::Recovery => 2,
+        }
+    }
+
+    fn id(self) -> [u8; 16] {
+        match self {
+            Self::Device(d) => d.0,
+            Self::Recovery => [0; 16],
+        }
+    }
+}
+
+/// What a wrap of `item`'s key of `generation` to `recipient` is for: the subject in the wrap's
+/// header, so that a wrap cannot be moved to another item, generation or recipient kind.
+fn wrap_subject(item: ItemId, generation: u32, recipient: Recipient) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key(WRAP_SUBJECT_CONTEXT);
+    hasher.update(&item.0);
+    hasher.update(&generation.to_be_bytes());
+    hasher.update(&[recipient.code()]);
+    hasher.update(&recipient.id());
+    *hasher.finalize().as_bytes()
+}
+
+/// One item key, of one key generation, wrapped to one recipient and signed by the device that
+/// wrote it. A key-wrap store keeps these apart from the log; the item's log entry carries the
+/// hash of the set of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrapRecord {
+    vault: VaultId,
+    item: ItemId,
+    generation: u32,
+    recipient: Recipient,
+    writer: DeviceId,
+    wrap: Wrap,
+    signature: [u8; SIGNATURE_LEN],
+}
+
+impl WrapRecord {
+    /// The vault.
+    pub fn vault(&self) -> VaultId {
+        self.vault
+    }
+
+    /// The item whose key is wrapped.
+    pub fn item(&self) -> ItemId {
+        self.item
+    }
+
+    /// The key generation.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Who the key is wrapped to.
+    pub fn recipient(&self) -> Recipient {
+        self.recipient
+    }
+
+    /// The device that wrote and signed the record.
+    pub fn writer(&self) -> DeviceId {
+        self.writer
+    }
+
+    /// The wrap.
+    pub fn wrap(&self) -> &Wrap {
+        &self.wrap
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(WRAP_RECORD_LEN);
+        out.extend_from_slice(&ITEM_FORMAT_VERSION.to_be_bytes());
+        out.extend_from_slice(&self.vault.0);
+        out.extend_from_slice(&self.item.0);
+        out.extend_from_slice(&self.generation.to_be_bytes());
+        out.push(self.recipient.code());
+        out.extend_from_slice(&self.recipient.id());
+        out.extend_from_slice(&self.writer.0);
+        out.extend_from_slice(&self.wrap.to_bytes());
+        out
+    }
+
+    fn signed_message(signed: &[u8]) -> Vec<u8> {
+        let mut message = Vec::with_capacity(WRAP_RECORD_SIGNATURE_CONTEXT.len() + signed.len());
+        message.extend_from_slice(WRAP_RECORD_SIGNATURE_CONTEXT);
+        message.extend_from_slice(signed);
+        message
+    }
+
+    /// Whether `key` made the record's signature, under the strict rules of
+    /// `VerifyingKey::verify_strict`.
+    pub fn signed_by(&self, key: &VerifyingKey) -> bool {
+        let message = Self::signed_message(&self.signed_bytes());
+        key.verify_strict(&message, &Signature::from_bytes(&self.signature)).is_ok()
+    }
+
+    /// The record's byte form: its fields, the wrap, then the signature.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.signed_bytes();
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    /// Reads a record written by [`Self::to_bytes`]. The bytes must hold exactly one record. The
+    /// signature is not checked here; [`check_wraps`] checks it against the writer's key in the
+    /// log.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        let version = r.u16()?;
+        if version != ITEM_FORMAT_VERSION {
+            return Err(DecodeError::UnsupportedVersion(version));
+        }
+        let vault = VaultId(r.array()?);
+        let item = ItemId(r.array()?);
+        let generation = r.u32()?;
+        let code = r.u8()?;
+        let id: [u8; 16] = r.array()?;
+        let recipient = match code {
+            1 => Recipient::Device(DeviceId(id)),
+            2 if id == [0; 16] => Recipient::Recovery,
+            _ => return Err(DecodeError::Malformed("wrap recipient")),
+        };
+        let writer = DeviceId(r.array()?);
+        let wrap = Wrap::from_bytes(r.take(WRAP_LEN)?).map_err(|_| DecodeError::Malformed("wrap"))?;
+        let signature = r.array()?;
+        r.finish()?;
+        Ok(Self { vault, item, generation, recipient, writer, wrap, signature })
+    }
+}
+
+/// The device writing wrap records, and the vault's epoch it writes them in.
+pub struct Writer<'a> {
+    /// The log as the writing device has verified it.
+    pub log: &'a Log,
+    /// The writing device.
+    pub device: DeviceId,
+    /// Its signing key, which the log holds as its key.
+    pub signing_key: &'a SigningKey,
+    /// The vault's current epoch.
+    pub epoch: u64,
+}
+
+/// Wraps `item_key`, of `generation`, to every device of `scope` and, when the scope leaves the
+/// device, to the recovery key. The recipients' keys come only from the log: the wrap keys of
+/// verified device-add entries and the latest recovery-key entry. A scope of
+/// [`Scope::AllDevices`] wraps to every device the log holds.
+pub fn wrap_to_scope(
+    rng: &mut impl CryptoRng,
+    writer: &Writer<'_>,
+    item: ItemId,
+    generation: u32,
+    scope: &Scope,
+    item_key: &ItemKey,
+) -> Result<Vec<WrapRecord>, ItemError> {
+    scope.check()?;
+    let log = writer.log;
+    if log.device_key(writer.device) != Some(&writer.signing_key.verifying_key()) {
+        return Err(ItemError::UnknownDevice(writer.device));
+    }
+    if matches!(scope, Scope::ThisDevice(d) if *d != writer.device) {
+        return Err(ItemError::NotTheWritingDevice);
+    }
+    let devices: Vec<DeviceId> = match scope {
+        Scope::AllDevices => log.devices().collect(),
+        Scope::Devices(list) => list.iter().copied().collect(),
+        Scope::ThisDevice(d) => vec![*d],
+    };
+    let mut recipients = Vec::with_capacity(devices.len() + 1);
+    for d in devices {
+        recipients.push((Recipient::Device(d), log.device_wrap_key(d).ok_or(ItemError::UnknownDevice(d))?));
+    }
+    if scope.leaves_device() {
+        recipients.push((Recipient::Recovery, log.recovery_key().ok_or(ItemError::NoRecoveryKey)?));
+    }
+    let mut records = Vec::with_capacity(recipients.len());
+    for (recipient, key) in recipients {
+        records.push(wrap_one(rng, writer, item, generation, recipient, key, item_key)?);
+    }
+    Ok(records)
+}
+
+fn wrap_one(
+    rng: &mut impl CryptoRng,
+    writer: &Writer<'_>,
+    item: ItemId,
+    generation: u32,
+    recipient: Recipient,
+    key: &WrapPublicKey,
+    item_key: &ItemKey,
+) -> Result<WrapRecord, ItemError> {
+    let vault = writer.log.vault();
+    let context = Context { vault: vault.0, epoch: writer.epoch, recipient: recipient.id(), subject: wrap_subject(item, generation, recipient) };
+    let wrap = craft_keywrap::wrap(rng, key, &context, &item_key.0).map_err(ItemError::Wrap)?;
+    let mut record = WrapRecord { vault, item, generation, recipient, writer: writer.device, wrap, signature: [0; SIGNATURE_LEN] };
+    record.signature = writer.signing_key.sign(&WrapRecord::signed_message(&record.signed_bytes())).to_bytes();
+    Ok(record)
+}
+
+/// The hash of a set of wrap records, which an item's log entry carries. It does not depend on
+/// the order of `records`.
+pub fn wrap_set_hash(records: &[WrapRecord]) -> EntryHash {
+    let mut encoded: Vec<Vec<u8>> = records.iter().map(WrapRecord::to_bytes).collect();
+    encoded.sort_unstable();
+    let mut hasher = blake3::Hasher::new_derive_key(WRAP_SET_CONTEXT);
+    hasher.update(&(encoded.len() as u64).to_be_bytes());
+    for bytes in &encoded {
+        hasher.update(bytes);
+    }
+    EntryHash(*hasher.finalize().as_bytes())
+}
+
+/// Checks the wrap records fetched for `entry`, an item entry that `log` holds, against the
+/// entry and its sealed body:
+///
+/// - for a key under the vault key, there are no records and the entry's wrap-set hash is zero;
+/// - otherwise the records hash to the entry's wrap-set hash, each is for the entry's vault, item
+///   and key generation, written and signed by the entry's device, and names one recipient once;
+/// - each record wraps to the key the log holds for its recipient, with the subject of its item,
+///   generation and recipient;
+/// - an item scoped to one device names the device that wrote the entry;
+/// - the recipients are the scope's devices (for [`Scope::AllDevices`], at least every device
+///   added before the entry, and only devices in the vault), and the recovery key exactly when
+///   the scope leaves the device.
+pub fn check_wraps(log: &Log, entry: &Entry, wraps: &[WrapRecord]) -> Result<ItemHeader, ItemError> {
+    let header = entry.header();
+    if header.kind != EntryKind::Item {
+        return Err(ItemError::NotAnItem);
+    }
+    if header.vault != log.vault() || log.hash_at(header.sequence) != Some(entry.hash()) {
+        return Err(ItemError::NotInLog);
+    }
+    let item = SealedItem::parse(entry.body()).map_err(ItemError::Decode)?.header;
+    if item.protection == Protection::VaultKey {
+        return if header.wrap_set == EntryHash::ZERO && wraps.is_empty() { Ok(item) } else { Err(ItemError::WrapSetMismatch) };
+    }
+    if wrap_set_hash(wraps) != header.wrap_set {
+        return Err(ItemError::WrapSetMismatch);
+    }
+    if matches!(item.scope, Scope::ThisDevice(d) if d != header.device) {
+        return Err(ItemError::NotTheWritingDevice);
+    }
+    let writer_key = log.device_key(header.device).ok_or(ItemError::UnknownDevice(header.device))?;
+    let mut recipients = BTreeSet::new();
+    for w in wraps {
+        if w.vault != log.vault() || w.item != header.item || w.generation != item.generation || w.writer != header.device {
+            return Err(ItemError::WrapNotForEntry);
+        }
+        if !w.signed_by(writer_key) {
+            return Err(ItemError::BadWrapSignature);
+        }
+        if !recipients.insert(w.recipient) {
+            return Err(ItemError::DuplicateRecipient);
+        }
+        let fingerprint = match w.recipient {
+            Recipient::Device(d) => log.device_wrap_key(d).ok_or(ItemError::RecipientOutsideScope)?.fingerprint(),
+            // The recovery key in force when the entry was written, so that a later recovery-key
+            // entry does not make earlier items unreadable.
+            Recipient::Recovery => log.recovery_fingerprint_at(header.sequence).ok_or(ItemError::RecipientOutsideScope)?,
+        };
+        let h = w.wrap.header();
+        if h.vault != log.vault().0
+            || h.recipient != w.recipient.id()
+            || h.fingerprint != fingerprint
+            || h.subject != wrap_subject(header.item, item.generation, w.recipient)
+        {
+            return Err(ItemError::WrapKeyMismatch);
+        }
+    }
+    let devices: BTreeSet<DeviceId> = recipients
+        .iter()
+        .filter_map(|r| match r {
+            Recipient::Device(d) => Some(*d),
+            Recipient::Recovery => None,
+        })
+        .collect();
+    let required: BTreeSet<DeviceId> = match &item.scope {
+        Scope::AllDevices => log.devices().filter(|&d| log.device_added_at(d).is_some_and(|at| at < header.sequence)).collect(),
+        Scope::Devices(list) => list.clone(),
+        Scope::ThisDevice(d) => BTreeSet::from([*d]),
+    };
+    if let Some(&missing) = required.difference(&devices).next() {
+        return Err(ItemError::RecipientMissing(Recipient::Device(missing)));
+    }
+    if !matches!(item.scope, Scope::AllDevices) && devices != required {
+        return Err(ItemError::RecipientOutsideScope);
+    }
+    match (item.scope.leaves_device(), recipients.contains(&Recipient::Recovery)) {
+        (true, false) => Err(ItemError::RecipientMissing(Recipient::Recovery)),
+        (false, true) => Err(ItemError::RecipientOutsideScope),
+        _ => Ok(item),
+    }
+}
+
+/// Who is opening an item.
+pub enum Holder<'a> {
+    /// A device in the vault, with its wrapping key pair.
+    Device(DeviceId, &'a WrapSecretKey),
+    /// The holder of the recovery key, with the key pair the recovery key derives.
+    Recovery(&'a WrapSecretKey),
+}
+
+/// What [`open_item`] needs besides the entry and its wraps.
+pub struct Opener<'a> {
+    /// The log as this device has verified it.
+    pub log: &'a Log,
+    /// Who is opening.
+    pub holder: Holder<'a>,
+    /// The vault key, for items whose key is under it.
+    pub vault_key: Option<&'a VaultKey>,
+    /// The oldest epoch whose wraps are accepted.
+    pub min_epoch: u64,
+}
+
+/// An opened item version.
+pub struct OpenedItem {
+    /// The item's header.
+    pub header: ItemHeader,
+    /// The item's content, zeroed when dropped.
+    pub plaintext: Zeroizing<Vec<u8>>,
+    /// The item key, for sealing the next version under the same generation.
+    pub key: ItemKey,
+}
+
+impl fmt::Debug for OpenedItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedItem").field("header", &self.header).finish_non_exhaustive()
+    }
+}
+
+/// Opens an item entry that `opener.log` holds, with the wrap records fetched for it. The wraps
+/// are checked with [`check_wraps`] first, so a record the writer did not commit to, or one made
+/// to a key the log does not hold, is refused before anything is opened.
+pub fn open_item(opener: &Opener<'_>, entry: &Entry, wraps: &[WrapRecord]) -> Result<OpenedItem, ItemError> {
+    let log = opener.log;
+    check_wraps(log, entry, wraps)?;
+    let sealed = SealedItem::parse(entry.body()).map_err(ItemError::Decode)?;
+    let header = entry.header();
+    let context = ItemContext { vault: log.vault(), item: header.item, counter: header.counter };
+    let key = match sealed.sealed_key {
+        Some((nonce, mut wrapped)) => {
+            let vault_key = opener.vault_key.ok_or(ItemError::NoVaultKey)?;
+            let aad = context.aad(ITEM_KEY_CONTEXT, &sealed.prefix[..sealed.header_len]);
+            let (data, tag) = wrapped.split_at_mut(KEY_LEN);
+            let opened = open_in_place(&vault_key.item_key_wrapping_key(), &nonce, &aad, data, tag);
+            let mut key = Zeroizing::new([0u8; KEY_LEN]);
+            key.copy_from_slice(data);
+            zeroize::Zeroize::zeroize(&mut wrapped);
+            opened?;
+            ItemKey(key)
+        }
+        None => {
+            let (recipient, secret) = match opener.holder {
+                Holder::Device(d, secret) => (Recipient::Device(d), secret),
+                Holder::Recovery(secret) => (Recipient::Recovery, secret),
+            };
+            let wrap = wraps.iter().find(|w| w.recipient == recipient).ok_or(ItemError::NotARecipient)?;
+            let expected = Expected {
+                vault: log.vault().0,
+                min_epoch: opener.min_epoch,
+                recipient: recipient.id(),
+                subject: wrap_subject(header.item, sealed.header.generation, recipient),
+            };
+            ItemKey(craft_keywrap::unwrap(secret, &wrap.wrap, &expected).map_err(ItemError::Unwrap)?)
+        }
+    };
+    let (data, tag) = sealed.ciphertext.split_at(sealed.ciphertext.len() - TAG_LEN);
+    let mut plaintext = Zeroizing::new(data.to_vec());
+    let aad = context.aad(CONTENT_CONTEXT, sealed.prefix);
+    open_in_place(&key.0, &sealed.nonce, &aad, &mut plaintext, tag)?;
+    Ok(OpenedItem { header: sealed.header, plaintext, key })
+}
+
+/// The wrap records a device keeps: one set per item version, found by the item and the wrap-set
+/// hash its entry carries. Every version keeps its own set, so a later version of the same key
+/// generation, whose wraps differ, does not replace an earlier one's. It holds sets the caller
+/// has checked with [`check_wraps`]; it does no I/O.
+#[derive(Clone, Debug, Default)]
+pub struct WrapStore {
+    sets: BTreeMap<(ItemId, EntryHash), Vec<WrapRecord>>,
+}
+
+impl WrapStore {
+    /// An empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keeps the wrap set of a version of `item` and returns its [`wrap_set_hash`], under which
+    /// [`Self::wraps`] finds it. A set with the same hash replaces the one held.
+    pub fn insert(&mut self, item: ItemId, wraps: Vec<WrapRecord>) -> EntryHash {
+        let hash = wrap_set_hash(&wraps);
+        self.sets.insert((item, hash), wraps);
+        hash
+    }
+
+    /// The records of the version of `item` whose entry carries `wrap_set`; empty when the store
+    /// holds no such set.
+    pub fn wraps(&self, item: ItemId, wrap_set: EntryHash) -> &[WrapRecord] {
+        self.sets.get(&(item, wrap_set)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Deletes `recipient`'s records from every set of `item`, of every key generation, as a
+    /// narrowing does for each device it removes, and returns how many it deleted. A set it
+    /// deletes a record from no longer matches its entry's wrap-set hash, so no one opens that
+    /// version from the store afterwards.
+    pub fn remove_recipient(&mut self, item: ItemId, recipient: Recipient) -> usize {
+        let mut removed = 0;
+        for ((i, _), set) in self.sets.iter_mut() {
+            if *i == item {
+                let before = set.len();
+                set.retain(|w| w.recipient != recipient);
+                removed += before - set.len();
+            }
+        }
+        removed
+    }
+
+    /// Deletes every record of `item`, which leaves every version of it unreadable, and returns
+    /// how many it deleted.
+    pub fn remove_item(&mut self, item: ItemId) -> usize {
+        let mut removed = 0;
+        self.sets.retain(|&(i, _), set| {
+            if i == item {
+                removed += set.len();
+            }
+            i != item
+        });
+        removed
+    }
+
+    /// The number of records.
+    pub fn len(&self) -> usize {
+        self.sets.values().map(Vec::len).sum()
+    }
+
+    /// Whether the store holds no record.
+    pub fn is_empty(&self) -> bool {
+        self.sets.values().all(Vec::is_empty)
+    }
+}
+
+/// Why an item could not be sealed, wrapped or opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemError {
+    /// The sealed body would be longer than [`MAX_BODY`] bytes.
+    BodyTooLarge(usize),
+    /// A device-list scope names no device.
+    EmptyScope,
+    /// A device-list scope names more than [`MAX_DEVICES`] devices.
+    ScopeTooLarge,
+    /// A device is not in the vault: a device of the scope, or the writer.
+    UnknownDevice(DeviceId),
+    /// The scope leaves the device, and the vault has no recovery key yet.
+    NoRecoveryKey,
+    /// The entry is not an item entry.
+    NotAnItem,
+    /// The log does not hold the entry.
+    NotInLog,
+    /// The sealed body could not be read.
+    Decode(DecodeError),
+    /// The wrap records do not hash to the entry's wrap-set hash, or a key under the vault key
+    /// came with wrap records or a wrap-set hash.
+    WrapSetMismatch,
+    /// A wrap record is for another vault, item or key generation, or was written by a device
+    /// other than the entry's.
+    WrapNotForEntry,
+    /// A wrap record's signature does not verify against the writer's key.
+    BadWrapSignature,
+    /// Two wrap records name the same recipient.
+    DuplicateRecipient,
+    /// A wrap is not made to the key the log holds for its recipient, or names another vault,
+    /// recipient or subject.
+    WrapKeyMismatch,
+    /// A wrap names a recipient outside the item's scope.
+    RecipientOutsideScope,
+    /// An item scoped to one device names a device other than the one that writes it.
+    NotTheWritingDevice,
+    /// A recipient that the item's scope needs has no wrap.
+    RecipientMissing(Recipient),
+    /// The item key is under the vault key, and no vault key was given.
+    NoVaultKey,
+    /// The holder has no wrap of the item key.
+    NotARecipient,
+    /// The holder's wrap did not unwrap.
+    Unwrap(UnwrapError),
+    /// The item key could not be wrapped.
+    Wrap(WrapError),
+    /// Sealing failed.
+    Seal,
+    /// The item key or the content did not open: it was changed, or sealed for another item,
+    /// version or vault key.
+    Open,
+}
+
+impl fmt::Display for ItemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BodyTooLarge(n) => write!(f, "the sealed item would be {n} bytes, more than {MAX_BODY} allowed"),
+            Self::EmptyScope => f.write_str("the scope names no device"),
+            Self::ScopeTooLarge => write!(f, "the scope names more than {MAX_DEVICES} devices"),
+            Self::UnknownDevice(_) => f.write_str("the device is not in the vault"),
+            Self::NoRecoveryKey => f.write_str("the vault has no recovery key"),
+            Self::NotAnItem => f.write_str("the entry is not an item"),
+            Self::NotInLog => f.write_str("the log does not hold the entry"),
+            Self::Decode(e) => write!(f, "the sealed item could not be read: {e}"),
+            Self::WrapSetMismatch => f.write_str("the wraps are not the ones the entry commits to"),
+            Self::WrapNotForEntry => f.write_str("a wrap record is for another item, generation or writer"),
+            Self::BadWrapSignature => f.write_str("a wrap record's signature does not verify"),
+            Self::DuplicateRecipient => f.write_str("two wrap records name the same recipient"),
+            Self::WrapKeyMismatch => f.write_str("a wrap is not made to the key the vault holds for its recipient"),
+            Self::RecipientOutsideScope => f.write_str("a wrap names a recipient outside the item's scope"),
+            Self::NotTheWritingDevice => f.write_str("an item scoped to one device names another device than the writer"),
+            Self::RecipientMissing(_) => f.write_str("a recipient in the item's scope has no wrap"),
+            Self::NoVaultKey => f.write_str("the item key is under the vault key, which is not available"),
+            Self::NotARecipient => f.write_str("the item key is not wrapped to this holder"),
+            Self::Unwrap(e) => write!(f, "the item key did not unwrap: {e}"),
+            Self::Wrap(e) => write!(f, "{e}"),
+            Self::Seal => f.write_str("the item could not be sealed"),
+            Self::Open => f.write_str("the item did not open"),
+        }
+    }
+}
+
+impl std::error::Error for ItemError {}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use rand_core::{TryCryptoRng, TryRng};
+
+    use super::*;
+    use crate::entry::EntryDraft;
+
+    struct TestRng(blake3::OutputReader);
+
+    impl TryRng for TestRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+            let mut b = [0u8; 4];
+            self.0.fill(&mut b);
+            Ok(u32::from_le_bytes(b))
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+            let mut b = [0u8; 8];
+            self.0.fill(&mut b);
+            Ok(u64::from_le_bytes(b))
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+            self.0.fill(dst);
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for TestRng {}
+
+    fn rng() -> TestRng {
+        TestRng(blake3::Hasher::new_derive_key("craft-vault item tests").finalize_xof())
+    }
+
+    const VAULT: VaultId = VaultId([0xA5; 16]);
+    const ITEM: ItemId = ItemId([0x11; 16]);
+
+    fn sign_next(log: &Log, device: DeviceId, key: &SigningKey, draft: &EntryDraft) -> Entry {
+        let (sequence, previous) = log.head().map_or((0, EntryHash::ZERO), |h| (h.sequence + 1, h.hash));
+        Entry::sign(log.vault(), sequence, previous, device, key, draft)
+    }
+
+    /// A record for `device`'s wrap of the item key, written and signed by `device`, whose wrap is
+    /// made with `context` to `to`, as a writer that builds its wraps wrongly would.
+    fn crafted(device: DeviceId, signing_key: &SigningKey, to: &WrapPublicKey, context: &Context) -> WrapRecord {
+        let wrap = craft_keywrap::wrap(&mut rng(), to, context, &[7; KEY_LEN]).unwrap();
+        let recipient = Recipient::Device(device);
+        let mut record = WrapRecord { vault: VAULT, item: ITEM, generation: 0, recipient, writer: device, wrap, signature: [0; 64] };
+        record.signature = signing_key.sign(&WrapRecord::signed_message(&record.signed_bytes())).to_bytes();
+        record
+    }
+
+    #[test]
+    fn a_signed_wrap_whose_header_does_not_match_its_record_or_the_logs_key_is_refused() {
+        let (a, b) = (DeviceId([1; 16]), DeviceId([2; 16]));
+        let (a_key, b_key) = (SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]));
+        let (a_wrap, b_wrap) = (WrapSecretKey::from_seed(&[1; 32]), WrapSecretKey::from_seed(&[2; 32]));
+        let mut log = Log::new(VAULT, a, a_key.verifying_key());
+        for (id, key, wrap) in [(a, &a_key, &a_wrap), (b, &b_key, &b_wrap)] {
+            let add = sign_next(&log, a, &a_key, &EntryDraft::device_add(id, &key.verifying_key(), wrap.public_key(), 0));
+            log.accept(&add).unwrap();
+        }
+        let scope = Scope::ThisDevice(b);
+        let item_key = ItemKey::generate(&mut rng());
+        let context = ItemContext { vault: VAULT, item: ITEM, counter: 1 };
+        let good = Context { vault: VAULT.0, epoch: 0, recipient: b.0, subject: wrap_subject(ITEM, 0, Recipient::Device(b)) };
+        let cases = [
+            ("made to a's key", a_wrap.public_key(), good),
+            ("another vault", b_wrap.public_key(), Context { vault: [0; 16], ..good }),
+            ("another recipient", b_wrap.public_key(), Context { recipient: a.0, ..good }),
+            ("another subject", b_wrap.public_key(), Context { subject: wrap_subject(ITEM, 1, Recipient::Device(b)), ..good }),
+        ];
+        for (name, to, wrap_context) in cases {
+            let wraps = [crafted(b, &b_key, to, &wrap_context)];
+            let body = seal_wrapped(&mut rng(), &context, Class::Secret, 0, &scope, &item_key, b"x").unwrap();
+            let entry = sign_next(&log, b, &b_key, &EntryDraft::item(ITEM, 1, wrap_set_hash(&wraps), body, 0).unwrap());
+            log.accept(&entry).unwrap();
+            assert_eq!(check_wraps(&log, &entry, &wraps), Err(ItemError::WrapKeyMismatch), "{name}");
+        }
+        let wraps = [crafted(b, &b_key, b_wrap.public_key(), &good)];
+        let body = seal_wrapped(&mut rng(), &context, Class::Secret, 0, &scope, &item_key, b"x").unwrap();
+        let entry = sign_next(&log, b, &b_key, &EntryDraft::item(ITEM, 1, wrap_set_hash(&wraps), body, 0).unwrap());
+        log.accept(&entry).unwrap();
+        assert!(check_wraps(&log, &entry, &wraps).is_ok());
+    }
+}

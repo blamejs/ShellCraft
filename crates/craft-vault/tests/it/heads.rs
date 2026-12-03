@@ -1,6 +1,6 @@
 use craft_vault::{
-    Comparison, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, Position, Recorded, SignedHead,
-    VaultId, ViewCheck,
+    Comparison, Entry, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, Position, Recorded, SignedHead, VaultId,
+    ViewCheck,
 };
 
 use crate::support::{Device, VAULT, append, item, new_log, sign_next};
@@ -13,7 +13,7 @@ fn two_devices() -> (Device, Device, Log, Vec<Entry>) {
     let a = Device::new(1);
     let b = Device::new(2);
     let (mut log, mut entries) = new_log(&a);
-    let add = sign_next(&log, &a, &EntryDraft::device_add(b.id, &b.key.verifying_key(), 0));
+    let add = sign_next(&log, &a, &b.add(0));
     append(&mut log, &mut entries, add);
     for n in 1..=3 {
         let e = sign_next(&log, &a, &item(n, b"x"));
@@ -243,7 +243,7 @@ fn a_book_holds_the_heads_of_one_vault_only() {
     // The same devices in another vault: its log and heads stay out of this book.
     let other = VaultId([3; 16]);
     let mut other_log = Log::new(other, a.id, a.key.verifying_key());
-    for draft in [EntryDraft::device_add(a.id, &a.key.verifying_key(), 0), EntryDraft::device_add(b.id, &b.key.verifying_key(), 0)] {
+    for draft in [a.add(0), b.add(0)] {
         let (sequence, previous) = other_log.head().map_or((0, EntryHash::ZERO), |h| (h.sequence + 1, h.hash));
         other_log.accept(&Entry::sign(other, sequence, previous, a.id, &a.key, &draft)).unwrap();
     }

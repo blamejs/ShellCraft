@@ -6,7 +6,7 @@ fn two_devices() -> (Device, Device, Log) {
     let a = Device::new(1);
     let b = Device::new(2);
     let (mut log, mut entries) = new_log(&a);
-    let add = sign_next(&log, &a, &EntryDraft::device_add(b.id, &b.key.verifying_key(), 0));
+    let add = sign_next(&log, &a, &b.add(0));
     append(&mut log, &mut entries, add);
     (a, b, log)
 }
@@ -105,7 +105,7 @@ fn the_first_device_can_send_the_first_entry_from_its_outbox() {
     let a = Device::new(1);
     let mut log = Log::new(VAULT, a.id, a.key.verifying_key());
     let mut outbox = Outbox::default();
-    outbox.push(EntryDraft::device_add(a.id, &a.key.verifying_key(), 0)).unwrap();
+    outbox.push(a.add(0)).unwrap();
     let batch = outbox.batch(&log, a.id, &a.key, BatchLimits::default()).unwrap();
     assert_eq!(log.accept(&batch[0]), Ok(Accepted::Appended));
 }

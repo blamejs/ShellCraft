@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use craft_vault::{
     BatchLimits, DeviceId, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, HeadBook, ItemId, Log, MAX_BODY, Outbox, SignedHead, SigningKey, VaultId,
+    WrapSecretKey,
 };
 
 const ENTRIES: usize = 10_000;
@@ -27,8 +28,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (sequence, previous) = log.head().map_or((0, EntryHash::ZERO), |h| (h.sequence + 1, h.hash));
         Entry::sign(vault, sequence, previous, device, key, draft)
     };
-    for (device, key) in &devices {
-        let add = sign_next(&log, *first, first_key, &EntryDraft::device_add(*device, &key.verifying_key(), 0));
+    for (n, (device, key)) in (1..=16u8).zip(&devices) {
+        let wrap_key = WrapSecretKey::from_seed(&[n; 32]);
+        let add = sign_next(&log, *first, first_key, &EntryDraft::device_add(*device, &key.verifying_key(), wrap_key.public_key(), 0));
         log.accept(&add)?;
     }
 

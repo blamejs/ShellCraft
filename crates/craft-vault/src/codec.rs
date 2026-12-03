@@ -2,7 +2,8 @@
 
 use std::fmt;
 
-/// Why bytes could not be decoded as an entry, a draft or a signed head.
+/// Why bytes could not be decoded as an entry, a draft, a signed head, a sealed item or a wrap
+/// record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     /// The bytes end before the record does.
@@ -17,6 +18,9 @@ pub enum DecodeError {
     BodyTooLarge(u32),
     /// The body does not hash to the body hash in the entry's header.
     BodyHashMismatch,
+    /// A field of a sealed item or a wrap record holds a value this crate does not write; the
+    /// text names the field.
+    Malformed(&'static str),
 }
 
 impl fmt::Display for DecodeError {
@@ -28,6 +32,7 @@ impl fmt::Display for DecodeError {
             Self::UnknownKind(k) => write!(f, "entry kind {k} is not known"),
             Self::BodyTooLarge(n) => write!(f, "the body is {n} bytes, more than {} allowed", crate::MAX_BODY),
             Self::BodyHashMismatch => f.write_str("the body does not match the body hash in the header"),
+            Self::Malformed(field) => write!(f, "the {field} is malformed"),
         }
     }
 }
@@ -57,6 +62,20 @@ impl<'a> Reader<'a> {
         let mut out = [0u8; N];
         out.copy_from_slice(self.take(N)?);
         Ok(out)
+    }
+
+    pub(crate) fn u8(&mut self) -> Result<u8, DecodeError> {
+        self.array().map(u8::from_be_bytes)
+    }
+
+    /// The bytes not read yet, which are then read.
+    pub(crate) fn rest(&mut self) -> &'a [u8] {
+        std::mem::take(&mut self.bytes)
+    }
+
+    /// The number of bytes not read yet.
+    pub(crate) fn rest_len(&self) -> usize {
+        self.bytes.len()
     }
 
     pub(crate) fn u16(&mut self) -> Result<u16, DecodeError> {

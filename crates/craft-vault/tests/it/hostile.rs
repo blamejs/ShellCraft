@@ -2,9 +2,42 @@
 //! copy; it must not panic or hang, and a log fed what decodes must stay consistent.
 
 use craft_testkit::hostile::{HammerConfig, hammer};
-use craft_vault::{Entry, EntryDraft, Log, SignedHead};
+use craft_vault::{
+    Class, Entry, EntryDraft, Holder, ItemContext, ItemId, ItemKey, Log, Opener, Scope, SignedHead, WrapRecord, Writer, open_item, read_item_header,
+    seal_wrapped, wrap_set_hash, wrap_to_scope,
+};
 
-use crate::support::{Device, VAULT, item, new_log, sign_next};
+use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
+
+#[test]
+fn sealed_items_and_wrap_records_survive_hostile_input() {
+    let a = Device::new(1);
+    let (mut log, mut entries) = new_log(&a);
+    let scope = Scope::ThisDevice(a.id);
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 1 };
+    let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &key, b"sealed content").unwrap();
+    let writer = Writer { log: &log, device: a.id, signing_key: &a.key, epoch: 0 };
+    let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, context.item, 0, &scope, &key).unwrap();
+    let entry = sign_next(&log, &a, &EntryDraft::item(context.item, 1, wrap_set_hash(&wraps), body.clone(), 0).unwrap());
+    append(&mut log, &mut entries, entry.clone());
+
+    hammer(&HammerConfig::new("craft-vault sealed item", 2_000), &body, |bytes| {
+        let _ = read_item_header(bytes);
+    });
+    let seed = wraps[0].to_bytes();
+    hammer(&HammerConfig::new("craft-vault wrap record", 500), &seed, move |bytes| {
+        if let Ok(record) = WrapRecord::from_bytes(bytes) {
+            assert_eq!(WrapRecord::from_bytes(&record.to_bytes()).as_ref(), Ok(&record));
+            let opener = Opener { log: &log, holder: Holder::Device(a.id, &a.wrap), vault_key: None, min_epoch: 0 };
+            // Only the record the entry committed to opens it.
+            if let Ok(opened) = open_item(&opener, &entry, std::slice::from_ref(&record)) {
+                assert_eq!(record, wraps[0]);
+                assert_eq!(&opened.plaintext[..], b"sealed content");
+            }
+        }
+    });
+}
 
 #[test]
 fn entries_survive_hostile_input() {
@@ -30,7 +63,7 @@ fn device_adds_survive_hostile_input() {
     let a = Device::new(1);
     let b = Device::new(2);
     let (log, _) = new_log(&a);
-    let seed = sign_next(&log, &a, &EntryDraft::device_add(b.id, &b.key.verifying_key(), 0)).to_bytes();
+    let seed = sign_next(&log, &a, &b.add(0)).to_bytes();
     hammer(&HammerConfig::new("craft-vault device add", 2_000), &seed, move |bytes| {
         if let Ok(entry) = Entry::from_bytes(bytes) {
             let mut fed = log.clone();

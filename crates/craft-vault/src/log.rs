@@ -1,9 +1,10 @@
 //! The verified log: a chain of signed entries that only grows, with the device keys its
-//! device-add entries carry.
+//! device-add entries carry and the recovery key its recovery-key entries set.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
+use craft_keywrap::{Fingerprint, PublicKey as WrapPublicKey};
 use ed25519_dalek::VerifyingKey;
 
 use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, ItemId, VaultId};
@@ -68,12 +69,16 @@ pub enum LogError {
     UnknownDevice(DeviceId),
     /// The signature does not verify against the signing device's key.
     BadSignature,
-    /// A device-add entry's body is not a device id and a usable Ed25519 public key, or it sets
-    /// an item, a counter or a wrap-set hash.
+    /// A device-add entry's body is not a device id, a usable Ed25519 public key and a valid wrap
+    /// key, or it sets an item, a counter or a wrap-set hash.
     BadDeviceAdd,
+    /// A recovery-key entry's body is not a valid wrap key, or it sets an item, a counter or a
+    /// wrap-set hash.
+    BadRecoveryKey,
     /// A device-add entry adds a device id that is already in the vault.
     DeviceAlreadyAdded(DeviceId),
-    /// A device-add entry adds a public key that another device in the vault already has.
+    /// A device-add or recovery-key entry adds a public key that another device in the vault, or
+    /// a recovery key the vault has held, already has.
     KeyAlreadyAdded,
     /// A device-add entry would make the vault hold more than [`MAX_DEVICES`] devices.
     TooManyDevices,
@@ -91,8 +96,9 @@ impl fmt::Display for LogError {
             Self::UnknownDevice(_) => f.write_str("the entry is signed by a device that is not in the vault"),
             Self::BadSignature => f.write_str("the entry's signature does not verify"),
             Self::BadDeviceAdd => f.write_str("the device-add entry is malformed"),
+            Self::BadRecoveryKey => f.write_str("the recovery-key entry is malformed"),
             Self::DeviceAlreadyAdded(_) => f.write_str("the device is already in the vault"),
-            Self::KeyAlreadyAdded => f.write_str("another device in the vault has the same key"),
+            Self::KeyAlreadyAdded => f.write_str("another device in the vault, or a recovery key it has held, has the same key"),
             Self::TooManyDevices => write!(f, "the vault already holds {MAX_DEVICES} devices"),
             Self::Full => f.write_str("the log holds the most entries it can"),
         }
@@ -105,23 +111,37 @@ impl std::error::Error for LogError {}
 ///
 /// The log takes the public keys it checks signatures against only from device-add entries it
 /// has verified, in a chain that starts at the vault's first device, whose id and key the caller
-/// supplies when it opens the log. It never takes a key from anywhere else. It keeps the hash of
-/// every entry, 32 bytes each, so that it can tell a fork or a rollback at any sequence; it does
-/// not keep entry bodies, which the caller stores.
+/// supplies when it opens the log. It never takes a key from anywhere else: the wrap keys that
+/// item keys are wrapped to come from the same device-add entries, and the recovery key from
+/// recovery-key entries signed by a device in the vault. It keeps the hash of every entry, 32
+/// bytes each, so that it can tell a fork or a rollback at any sequence; it does not keep entry
+/// bodies, which the caller stores.
 #[derive(Clone, Debug)]
 pub struct Log {
     vault: VaultId,
     first_device: DeviceId,
     first_key: VerifyingKey,
-    devices: BTreeMap<DeviceId, VerifyingKey>,
+    devices: BTreeMap<DeviceId, DeviceKeys>,
+    recovery: Option<WrapPublicKey>,
+    /// Every recovery key the log has held, as the sequence of the entry that set it and the
+    /// key's fingerprint, oldest first.
+    recovery_history: Vec<(u64, Fingerprint)>,
     hashes: Vec<EntryHash>,
+}
+
+/// A device's keys, from its verified device-add entry, and that entry's sequence.
+#[derive(Clone, Debug)]
+struct DeviceKeys {
+    signing: VerifyingKey,
+    wrap: WrapPublicKey,
+    added_at: u64,
 }
 
 impl Log {
     /// An empty log of `vault`, whose first entry must be `first_device` adding itself with
     /// `first_key`.
     pub fn new(vault: VaultId, first_device: DeviceId, first_key: VerifyingKey) -> Self {
-        Self { vault, first_device, first_key, devices: BTreeMap::new(), hashes: Vec::new() }
+        Self { vault, first_device, first_key, devices: BTreeMap::new(), recovery: None, recovery_history: Vec::new(), hashes: Vec::new() }
     }
 
     /// The vault.
@@ -152,7 +172,29 @@ impl Log {
 
     /// The key of `device`, if a verified device-add entry added it.
     pub fn device_key(&self, device: DeviceId) -> Option<&VerifyingKey> {
-        self.devices.get(&device)
+        self.devices.get(&device).map(|k| &k.signing)
+    }
+
+    /// The key that item keys are wrapped to for `device`, if a verified device-add entry added
+    /// it.
+    pub fn device_wrap_key(&self, device: DeviceId) -> Option<&WrapPublicKey> {
+        self.devices.get(&device).map(|k| &k.wrap)
+    }
+
+    /// The sequence of the device-add entry that added `device`, if one did.
+    pub fn device_added_at(&self, device: DeviceId) -> Option<u64> {
+        self.devices.get(&device).map(|k| k.added_at)
+    }
+
+    /// The vault's recovery public key, set by the latest recovery-key entry, if any.
+    pub fn recovery_key(&self) -> Option<&WrapPublicKey> {
+        self.recovery.as_ref()
+    }
+
+    /// The fingerprint of the recovery key in force for the entry at `sequence`: the key set by
+    /// the latest recovery-key entry before it, if any.
+    pub fn recovery_fingerprint_at(&self, sequence: u64) -> Option<Fingerprint> {
+        self.recovery_history.iter().rev().find(|(at, _)| *at < sequence).map(|(_, fingerprint)| *fingerprint)
     }
 
     /// The devices in the vault, in id order.
@@ -166,7 +208,7 @@ impl Log {
         if self.is_empty() {
             return device == self.first_device && key == &self.first_key;
         }
-        self.devices.get(&device) == Some(key)
+        self.device_key(device) == Some(key)
     }
 
     /// Checks `entry` and adds it at the end of the log.
@@ -207,20 +249,28 @@ impl Log {
             }
             self.first_key
         } else {
-            *self.devices.get(&header.device).ok_or(LogError::UnknownDevice(header.device))?
+            *self.device_key(header.device).ok_or(LogError::UnknownDevice(header.device))?
         };
         if !entry.signed_by(&signer) {
             return Err(LogError::BadSignature);
         }
-        if header.kind == EntryKind::DeviceAdd {
-            let (device, key) = self.check_device_add(entry)?;
-            self.devices.insert(device, key);
+        match header.kind {
+            EntryKind::DeviceAdd => {
+                let (device, keys) = self.check_device_add(entry)?;
+                self.devices.insert(device, keys);
+            }
+            EntryKind::RecoveryKey => {
+                let key = self.check_recovery_key(entry)?;
+                self.recovery_history.push((header.sequence, key.fingerprint()));
+                self.recovery = Some(key);
+            }
+            EntryKind::Item => {}
         }
         self.hashes.push(entry.hash());
         Ok(Accepted::Appended)
     }
 
-    fn check_device_add(&self, entry: &Entry) -> Result<(DeviceId, VerifyingKey), LogError> {
+    fn check_device_add(&self, entry: &Entry) -> Result<(DeviceId, DeviceKeys), LogError> {
         let header = entry.header();
         if header.item != ItemId::default() || header.counter != 0 || header.wrap_set != EntryHash::ZERO {
             return Err(LogError::BadDeviceAdd);
@@ -230,16 +280,36 @@ impl Log {
         if key.is_weak() {
             return Err(LogError::BadDeviceAdd);
         }
+        let wrap = entry.added_wrap_key().and_then(|b| WrapPublicKey::from_bytes(b).ok()).ok_or(LogError::BadDeviceAdd)?;
         if self.devices.contains_key(&device) {
             return Err(LogError::DeviceAlreadyAdded(device));
         }
-        if self.devices.values().any(|k| k == &key) {
+        if self.devices.values().any(|k| k.signing == key) || self.wrap_key_held(&wrap) {
             return Err(LogError::KeyAlreadyAdded);
         }
         if self.devices.len() >= MAX_DEVICES {
             return Err(LogError::TooManyDevices);
         }
-        Ok((device, key))
+        Ok((device, DeviceKeys { signing: key, wrap, added_at: header.sequence }))
+    }
+
+    fn check_recovery_key(&self, entry: &Entry) -> Result<WrapPublicKey, LogError> {
+        let header = entry.header();
+        if header.item != ItemId::default() || header.counter != 0 || header.wrap_set != EntryHash::ZERO {
+            return Err(LogError::BadRecoveryKey);
+        }
+        let key = WrapPublicKey::from_bytes(entry.body()).map_err(|_| LogError::BadRecoveryKey)?;
+        if self.wrap_key_held(&key) {
+            return Err(LogError::KeyAlreadyAdded);
+        }
+        Ok(key)
+    }
+
+    /// Whether a device in the vault, or a recovery key the vault has held, already has the wrap
+    /// key `key`.
+    fn wrap_key_held(&self, key: &WrapPublicKey) -> bool {
+        let fingerprint = key.fingerprint();
+        self.devices.values().any(|k| &k.wrap == key) || self.recovery_history.iter().any(|(_, f)| *f == fingerprint)
     }
 
     /// How a log whose head is `other` relates to this one. `None` stands for an empty log.
