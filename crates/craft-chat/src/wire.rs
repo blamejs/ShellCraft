@@ -3,6 +3,11 @@
 //! An adapter encodes a [`Request`] for its provider, decodes the provider's server-sent events
 //! into [`Event`]s, and turns a refused call into a [`CallError`]. A transport, such as the one in
 //! this crate's `http` feature, sends the bytes and reads the reply.
+//!
+//! A request that is not a streamed call, such as uploading or deleting a file, is built by the
+//! adapter as a [`Method`] and a [`Head`], with a [`Form`](crate::Form) when it carries one. The
+//! transport adds the credential with [`WireFormat::authorize`] and turns a refusal into an error
+//! with [`WireFormat::classify`], as it does for a call.
 
 use crate::credential::Token;
 use crate::error::CallError;
@@ -10,6 +15,15 @@ use crate::event::Event;
 use crate::reading::Reading;
 use crate::request::Request;
 use crate::sse::SseEvent;
+
+/// The method of a request that is not a streamed call. Streamed calls are always `POST`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Method {
+    /// `POST`.
+    Post,
+    /// `DELETE`.
+    Delete,
+}
 
 /// The path and headers of an encoded request. The body is written separately.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

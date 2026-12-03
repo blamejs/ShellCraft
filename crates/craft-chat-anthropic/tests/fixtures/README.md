@@ -14,6 +14,8 @@ call.
 | `rate-limit.json` | The body of a 429 `rate_limit_error` | https://platform.claude.com/docs/en/api/errors |
 | `spend-cap.json` | The body of a 429 with the `enforced_spend_limit_reached` code | https://platform.claude.com/docs/en/api/errors |
 | `file-gone.json` | The body of a 404 for a file id the workspace does not have | https://platform.claude.com/docs/en/build-with-claude/files |
+| `uploaded.json` | The file object of an upload's reply, with an expiry | https://platform.claude.com/docs/en/build-with-claude/files, https://platform.claude.com/docs/en/api/files/upload |
+| `deleted.json` | The reply to a delete | https://platform.claude.com/docs/en/api/files/delete |
 | `invalid.json` | The body of a 400 `invalid_request_error` | https://platform.claude.com/docs/en/api/errors |
 | `overloaded.json` | The body of a 529 `overloaded_error` | https://platform.claude.com/docs/en/api/errors |
 

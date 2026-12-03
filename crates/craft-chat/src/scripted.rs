@@ -97,6 +97,8 @@ impl Reply {
 /// A request the server received.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
+    /// The request method, such as `POST`.
+    pub method: String,
     /// The request path.
     pub path: String,
     /// The headers, as name in lowercase and value.
@@ -210,7 +212,7 @@ impl Connector for ScriptedServer {
 async fn read_request(io: &mut DuplexStream) -> Option<Result<Seen, u16>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8 << 10];
-    let (path, headers, start) = loop {
+    let (method, path, headers, start) = loop {
         let n = io.read(&mut chunk).await.ok()?;
         if n == 0 {
             return None;
@@ -220,10 +222,11 @@ async fn read_request(io: &mut DuplexStream) -> Option<Result<Seen, u16>> {
         let mut parsed = httparse::Request::new(&mut slots);
         match parsed.parse(&buf) {
             Ok(httparse::Status::Complete(start)) => {
+                let method = parsed.method.unwrap_or_default().to_owned();
                 let path = parsed.path.unwrap_or_default().to_owned();
                 let headers: Vec<(String, String)> =
                     parsed.headers.iter().map(|h| (h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).into_owned())).collect();
-                break (path, headers, start);
+                break (method, path, headers, start);
             }
             Ok(httparse::Status::Partial) if buf.len() < MAX_REQUEST => {}
             _ => return Some(Err(400)),
@@ -242,7 +245,7 @@ async fn read_request(io: &mut DuplexStream) -> Option<Result<Seen, u16>> {
         body.extend_from_slice(chunk.get(..n).unwrap_or_default());
     }
     body.truncate(length);
-    Some(Ok(Seen { path, headers, body }))
+    Some(Ok(Seen { method, path, headers, body }))
 }
 
 async fn write_reply(io: &mut DuplexStream, reply: &Reply) -> std::io::Result<()> {

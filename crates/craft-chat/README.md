@@ -30,6 +30,10 @@ and a user interface share:
   `CallError`.
 - `Provider` and `EventStream`: send a call and read its reply. Dropping the stream cancels the
   call.
+- `Method` and `Form`: a request that is not a streamed call, such as a file upload or delete. A
+  `Form` is a `multipart/form-data` body of text fields and one file part, described by the file's
+  name, media type and length; `Form::frame` writes the bytes before and after the file for one
+  boundary. The form never holds the file's bytes.
 
 Without features it does no I/O, holds no credential and no `unsafe`, and builds for
 `wasm32-unknown-unknown`. `Reading`, `TokenUsage`, `MeterId`, `Left` and the enums they use
@@ -48,6 +52,13 @@ when the connection is silent for 90 seconds after the first event. The clocks r
 task waits on the socket, so a caller that stops reading for a while does not make the call time
 out. Every limit is in `http::Limits`.
 
+`http::HttpTransport::send` sends one other request, such as an upload, on its own connection and
+returns the whole reply, up to 64 KiB. A form gets a new random boundary, and its file is read
+from the caller's reader in pieces of 64 KiB as the connection takes them. The request fails
+when the file holds fewer or more bytes than the form states. While the body is sent, the request
+times out only when 90 seconds pass with none of it taken; after that, the reply must start
+within 120 seconds. A reply that is not 2xx goes to the wire format's `classify`.
+
 `testing` adds the `scripted` module for tests: `ScriptedServer`, a provider server that answers
 each call with the next reply of its script (a stream of events that finishes, drops the
 connection or stalls; a refusal with any status, headers and body; or no head at all) over
@@ -57,7 +68,8 @@ in-memory connections; `ScriptedWire`, a small wire format for such scripts; and
 ## Benchmarks
 
 `cargo bench -p craft-chat` prints the throughput of `SseDecoder` on 4 KiB chunks and the cost per
-event of a reply streamed through `HttpTransport` from the scripted server.
+event of a reply streamed through `HttpTransport` from the scripted server, and the throughput of a
+32 MiB form sent with `HttpTransport::send`.
 
 ## Fuzzing
 

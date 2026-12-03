@@ -17,6 +17,14 @@ sends the bytes and reads the reply.
   `x-should-retry` headers and its error body.
 - `readings`: the `anthropic-ratelimit-*` headers as bucket readings, taken at the response's
   `date`.
+- `files`: uploads and deletes through the Files API. `upload_file` gives the head of
+  `POST /v1/files` and the form, with the file in the part named `file` and `expires_in_seconds`
+  when an expiry is set, and checks the documented limits before anything is sent: at most
+  500,000,000 bytes, a file name of 1 to 255 characters without `<>:"|?*\/` or control characters
+  U+0000 to U+001F, and an expiry from 3,600 to 7,776,000 seconds. `delete_file` gives the head of
+  `DELETE /v1/files/{file_id}`, with the id percent-encoded. `uploaded` reads the file object of
+  the reply, whose `file_ref` names the file by its id in a message, and `deleted` checks a
+  delete's reply. `craft-chat`'s `HttpTransport::send` sends both.
 
 The format follows the provider's public documentation: the API overview, versions, the Messages
 API reference, streaming, thinking, prompt caching, files, errors and rate limits, each cited by
@@ -26,7 +34,8 @@ pages; `tests/fixtures/README.md` lists the page behind each one.
 Values that are this crate's own: `max_tokens` of 16,384 for a request without an output limit,
 60 seconds as the longest `retry-after` of a brief limit, 10 minutes before an account is tried
 again after a 429 without `retry-after` or a spend limit, and a file id holding a digit or a
-capital letter after `file_`. A decoded reply holds at most 64 open content blocks and 16 MiB per
+capital letter after `file_`. The Files API page gives the file limit as 500 MB; this crate reads
+it as 500,000,000 bytes. A decoded reply holds at most 64 open content blocks and 16 MiB per
 reasoning block.
 
 It holds no `unsafe` and builds for `wasm32-unknown-unknown`.
@@ -38,8 +47,8 @@ JSON into a reused buffer, and the cost per event of decoding a stream of text d
 
 ## Fuzzing
 
-`fuzz/` holds the fuzz targets `stream` (the streamed events, split anywhere) and `refusal` (the
-status, headers and body of a refused call). Run one with `cargo fuzz run <target>` from this
+`fuzz/` holds the fuzz targets `stream` (the streamed events, split anywhere), `refusal` (the
+status, headers and body of a refused call) and `files` (the reply to an upload or a delete). Run one with `cargo fuzz run <target>` from this
 folder, with a nightly toolchain.
 
 ## License
