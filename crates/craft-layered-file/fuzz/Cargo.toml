@@ -1,0 +1,31 @@
+[package]
+name = "craft-layered-file-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+craft-layered-file = { path = ".." }
+
+[[bin]]
+name = "markers"
+path = "fuzz_targets/markers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "merge"
+path = "fuzz_targets/merge.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz needs nightly and sanitizer flags, so this crate stays out of the
+# main one.
+[workspace]
+members = ["."]

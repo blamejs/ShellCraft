@@ -1,0 +1,126 @@
+# craft-layered-file
+
+Text files assembled from a shared base and per-device sections, such as a user-level rules file
+that every machine shares except for a few lines of its own. The crate composes the file one device
+writes, reads it back, refuses to write over an edit made outside the program, and holds the
+three-way diff and the choices for a conflict.
+
+Every function except those of `RealFs` runs on the caller's thread, starts no thread, takes no
+lock and does no I/O.
+
+## Scopes
+
+| `Scope` | What each device writes |
+|---------|-------------------------|
+| `MachineSpecific` | its own text |
+| `Synced` | the same text as every other device |
+| `SharedBase` | the shared base, then its own section between a begin and an end marker |
+
+## Markers
+
+A `Markers` value is a program's tag (1 to 32 lowercase ASCII letters, digits and `-`, starting
+with a letter) and the file's `CommentSyntax`, so the programs that read the file skip the markers:
+
+```text
+<!-- app:v1 machine dev-1 begin -->
+<!-- app:v1 machine dev-1 end -->
+```
+
+in `CommentSyntax::Html` (Markdown), and `# app:v1 machine dev-1 begin` in `CommentSyntax::Hash`
+(ignore files). A marker names its device by a `DeviceId` only: 1 to 64 ASCII letters, digits,
+`-` and `_`. Pass the device's random id; every device that receives the file can read it.
+
+A line is marker-shaped when, after its leading and trailing white space, it opens a comment
+(`<!--`, or one or more `#`), then has optional white space, the tag in any letter case, optional
+white space and a `:`. Every marker-shaped line counts as a marker. `Markers::classify` reads one
+as `Begin`, `End`, `UnknownVersion` or `Unreadable`, and `Markers::check_text` refuses a text that
+holds one, naming the line.
+
+## Composing and reading back
+
+`compose(scope, base, section, device, markers)` returns the file the device writes. A base or
+section that does not end with a line break gets one, and the markers use `\r\n` when the base or
+the section does. It refuses a base or section with a marker-shaped line, a section for a scope
+without sections, and a file larger than `MAX_FILE_BYTES` (1 MiB).
+
+`read_file` reads a file back into the text before the section, the section and the text after it.
+A shared-base file holds at most one section, the device's own. These stop the read with a
+`Damaged` value that names the line: a marker in a file of another scope, a marker of another
+device or of another version, an unreadable marker, a second section, and a begin or end marker
+without its pair. A program writes nothing to a damaged file.
+
+`local_edit` compares the file with the base and section of the last write. An edit inside the
+section is `LocalEdit::Section` with the new section text. An edit elsewhere is
+`LocalEdit::Outside`, and the user picks where it belongs: `Parts::into_base` makes the text
+outside the section the new base, and `Parts::into_section` moves the text added after the base
+into the section, when the base itself did not change.
+
+## Checked writes
+
+`write_checked(fs, path, expect, bytes)` reads the file again before it writes. It writes only when
+the file is missing and `expect` is `Expect::Absent`, or when the file's `ContentHash` (SHA-256)
+is the expected one, the hash of the last write. Otherwise it writes nothing and returns
+`WriteOutcome::Changed` with what the file holds: its bytes, `Found::Missing`, or
+`Found::TooLarge` for a file over 1 MiB, which is not read into memory. A write by another program
+that lands between that read and the replacement is overwritten, and a change made after the
+replacement is found by the next write's check.
+
+`ManagedFileFs` is the file system it uses. `RealFs`, built for every target but `wasm32`, reads
+with a size check first and replaces a file through `craft-atomic`, which writes a temporary file
+beside it and renames it over the target.
+
+## Conflicts
+
+`assess(last_written, disk, item, theirs_device)` compares the file on disk (`None` when missing)
+and the item's text with the text last written:
+
+| Result | When |
+|--------|------|
+| `Clean` | the file and the item hold the last written text |
+| `Incoming` | only the item changed; its text waits for the user's review |
+| `Converged` | both changed, to the same text |
+| `Review(Conflict)` | the file changed or was deleted; `Conflict::kind` is `LocalEdit`, `Missing` or `Both` |
+
+Until the user picks a `Choice`, the file stays as it is. `Conflict::diff` gives the three-way line
+diff, `Conflict::merge_draft` a merged text with each conflict between `<<<<<<< mine`, `=======`
+and `>>>>>>> theirs` lines, and `Conflict::resolve` turns a choice into a `Resolution`:
+
+| `Choice` | `Resolution` |
+|----------|--------------|
+| `KeepMine` | `Adopt` the file's text into the item, or `Unmanage` a deleted file |
+| `TakeTheirs` | `Write` the item's text |
+| `Merge(text)` | `Write` the merged text; refused while it holds a `<<<<<<< mine` or `>>>>>>> theirs` line |
+| `KeepBoth` | `Sections`: an empty shared base with each device's text, without its markers, as its section; needs the file on disk and a change from another device |
+
+The texts are whole files, markers included. `Conflict::resolve` takes the file's scope and this
+device, and every text a resolution keeps must read back with `read_file` for them. A resolution
+that writes uses `Conflict::expect` with `write_checked`, so a file that changed again while the
+user chose is a new conflict.
+
+## Three-way diff
+
+`diff3(ancestor, mine, theirs)` returns hunks of whole lines borrowed from the input: `Same`,
+`Mine`, `Theirs`, `Both` (the same change on both sides) and `Conflict`. Changes of the two sides
+that overlap or touch in the ancestor, such as two insertions at the same line, form one hunk.
+Reading each side's lines from the hunks in order gives back that side's text. `merge` takes
+one-sided changes and equal changes and marks each conflict.
+
+The line diff is the Myers algorithm from `similar`. Its time grows with the length of the texts
+times the number of changed lines, so each text is capped at `MAX_DIFF_LINES` (10,000) lines. At
+that cap, with every line changed on both sides, one call takes over a second on a current x86_64
+core, so call it on a thread that is allowed to wait.
+
+## Costs
+
+`compose`, `read_file`, `local_edit` and `ContentHash::of` take time linear in the file. Run
+`cargo bench -p craft-layered-file` for the time per call on a 64 KiB file and for the diff.
+
+## Tests and fuzzing
+
+The tests are one binary, `tests/it`. `tests/it/diff3.rs` is the three-way diff test set, and
+`tests/it/hostile.rs` runs every parser on damaged input with `craft-testkit`. `fuzz/` has two
+`cargo fuzz` targets: `markers` (reading files back in both comment syntaxes) and `merge`.
+
+## License
+
+MIT OR Apache-2.0.

@@ -1,0 +1,211 @@
+//! Section markers in a file's own comment syntax.
+
+use std::fmt;
+
+use crate::device::DeviceId;
+
+/// The marker version this crate writes and reads.
+pub const MARKER_VERSION: u32 = 1;
+
+/// The most bytes a marker tag holds.
+pub const MAX_TAG_BYTES: usize = 32;
+
+/// The comment syntax of a file, which its markers use so that the programs reading the file skip
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CommentSyntax {
+    /// HTML comments, as in Markdown: `<!-- tag:v1 machine <id> begin -->`.
+    Html,
+    /// Lines that start with `#`, as in ignore files: `# tag:v1 machine <id> begin`.
+    Hash,
+}
+
+/// The markers of one kind of file: the program's tag and the file's comment syntax.
+///
+/// A begin marker is `<tag>:v1 machine <device id> begin` and an end marker is the same with
+/// `end`, inside the comment syntax. A line is *marker-shaped* when, after leading and trailing
+/// white space, it opens a comment (`<!--`, or one or more `#`) followed by optional white space,
+/// the tag in any letter case, optional white space and a `:`. Every marker-shaped line counts
+/// as a marker: one that does not read as a begin or end marker of version 1 is reported as
+/// [`MarkerLine::UnknownVersion`] or [`MarkerLine::Unreadable`], never as ordinary text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Markers {
+    tag: String,
+    syntax: CommentSyntax,
+}
+
+/// Why [`Markers::new`] refused a tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TagError {
+    /// The tag is empty.
+    Empty,
+    /// The tag is longer than [`MAX_TAG_BYTES`].
+    TooLong,
+    /// The tag holds a character other than a lowercase ASCII letter, a digit or `-`, or does
+    /// not start with a letter.
+    Character(char),
+}
+
+/// What a marker-shaped line is, from [`Markers::classify`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MarkerLine {
+    /// The start of the device's section.
+    Begin(DeviceId),
+    /// The end of the device's section.
+    End(DeviceId),
+    /// A marker of a version other than [`MARKER_VERSION`].
+    UnknownVersion,
+    /// A line in the marker shape that is not a begin or end marker.
+    Unreadable,
+}
+
+/// A marker-shaped line found in text that must not hold one, from [`Markers::check_text`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkerInText {
+    /// The line's number, counted from 1.
+    pub line: usize,
+    /// The line, without its line break.
+    pub text: String,
+}
+
+impl Markers {
+    /// Markers with `tag` (1 to 32 lowercase ASCII letters, digits and `-`, starting with a
+    /// letter) in `syntax`.
+    pub fn new(tag: &str, syntax: CommentSyntax) -> Result<Self, TagError> {
+        if tag.is_empty() {
+            return Err(TagError::Empty);
+        }
+        if tag.len() > MAX_TAG_BYTES {
+            return Err(TagError::TooLong);
+        }
+        for (i, c) in tag.chars().enumerate() {
+            let allowed = c.is_ascii_lowercase() || (i > 0 && (c.is_ascii_digit() || c == '-'));
+            if !allowed {
+                return Err(TagError::Character(c));
+            }
+        }
+        Ok(Self { tag: tag.to_owned(), syntax })
+    }
+
+    /// The tag.
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// The comment syntax.
+    pub fn syntax(&self) -> CommentSyntax {
+        self.syntax
+    }
+
+    /// The begin marker line of `device`'s section, without a line break.
+    pub fn begin(&self, device: &DeviceId) -> String {
+        self.render(device, "begin")
+    }
+
+    /// The end marker line of `device`'s section, without a line break.
+    pub fn end(&self, device: &DeviceId) -> String {
+        self.render(device, "end")
+    }
+
+    fn render(&self, device: &DeviceId, which: &str) -> String {
+        let body = format!("{}:v{MARKER_VERSION} machine {device} {which}", self.tag);
+        match self.syntax {
+            CommentSyntax::Html => format!("<!-- {body} -->"),
+            CommentSyntax::Hash => format!("# {body}"),
+        }
+    }
+
+    /// What `line` is when it is marker-shaped, or `None` for an ordinary line. A trailing line
+    /// break is ignored.
+    pub fn classify(&self, line: &str) -> Option<MarkerLine> {
+        let trimmed = line.trim();
+        let after_colon = self.after_tag(trimmed)?;
+        let rest = after_colon.trim_start();
+        let Some(version) = rest.strip_prefix('v').or_else(|| rest.strip_prefix('V')) else {
+            return Some(MarkerLine::Unreadable);
+        };
+        let digits = version.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return Some(MarkerLine::Unreadable);
+        }
+        let known = version.get(..digits).and_then(|d| d.parse::<u32>().ok()) == Some(MARKER_VERSION);
+        if !known {
+            return Some(MarkerLine::UnknownVersion);
+        }
+        Some(self.read_exact(trimmed).unwrap_or(MarkerLine::Unreadable))
+    }
+
+    /// The text after `<opener> <tag> :` when `trimmed` is marker-shaped.
+    fn after_tag<'a>(&self, trimmed: &'a str) -> Option<&'a str> {
+        let rest = match self.syntax {
+            CommentSyntax::Html => trimmed.strip_prefix("<!--")?,
+            CommentSyntax::Hash => trimmed.strip_prefix('#')?.trim_start_matches('#'),
+        };
+        let rest = rest.trim_start();
+        let head = rest.get(..self.tag.len())?;
+        if !head.eq_ignore_ascii_case(&self.tag) {
+            return None;
+        }
+        rest.get(self.tag.len()..)?.trim_start().strip_prefix(':')
+    }
+
+    /// The begin or end marker that `trimmed` is, written exactly as [`Markers::begin`] and
+    /// [`Markers::end`] write it.
+    fn read_exact(&self, trimmed: &str) -> Option<MarkerLine> {
+        let body = match self.syntax {
+            CommentSyntax::Html => trimmed.strip_prefix("<!-- ")?.strip_suffix(" -->")?,
+            CommentSyntax::Hash => trimmed.strip_prefix("# ")?,
+        };
+        let rest = body.strip_prefix(self.tag.as_str())?.strip_prefix(':')?;
+        let rest = rest.strip_prefix(&format!("v{MARKER_VERSION} machine "))?;
+        let (id, which) = rest.split_once(' ')?;
+        let device = DeviceId::parse(id).ok()?;
+        match which {
+            "begin" => Some(MarkerLine::Begin(device)),
+            "end" => Some(MarkerLine::End(device)),
+            _ => None,
+        }
+    }
+
+    /// Checks that `text` holds no marker-shaped line, as a base or a section body must not.
+    pub fn check_text(&self, text: &str) -> Result<(), MarkerInText> {
+        match lines(text).find(|(_, line)| self.classify(line).is_some()) {
+            Some((n, line)) => Err(MarkerInText { line: n, text: line.to_owned() }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The lines of `text` with their numbers from 1, without their line breaks (`\n` or `\r\n`).
+fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split_inclusive('\n').enumerate().map(|(i, line)| (i + 1, strip_break(line)))
+}
+
+/// `line` without a trailing `\n` or `\r\n`.
+pub(crate) fn strip_break(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+impl fmt::Display for TagError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the marker tag is empty"),
+            Self::TooLong => write!(f, "the marker tag is longer than {MAX_TAG_BYTES} bytes"),
+            Self::Character(c) => write!(f, "the marker tag holds {c:?}; it takes lowercase ASCII letters, digits and `-`, starting with a letter"),
+        }
+    }
+}
+
+impl std::error::Error for TagError {}
+
+impl fmt::Display for MarkerInText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {} is in the section marker syntax: {}", self.line, self.text)
+    }
+}
+
+impl std::error::Error for MarkerInText {}

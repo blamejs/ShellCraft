@@ -1,0 +1,231 @@
+//! The three-way line diff and merge.
+
+use std::fmt;
+use std::ops::Range;
+
+use similar::{Algorithm, DiffTag, capture_diff_slices};
+
+/// The most lines each text given to [`diff3`] or [`merge`] holds.
+pub const MAX_DIFF_LINES: usize = 10_000;
+
+/// The line that opens the conflict's own text in [`merge`]'s output.
+pub const MINE_MARK: &str = "<<<<<<< mine";
+/// The line between the two texts of a conflict in [`merge`]'s output.
+pub const SPLIT_MARK: &str = "=======";
+/// The line that closes the other side's text in [`merge`]'s output.
+pub const THEIRS_MARK: &str = ">>>>>>> theirs";
+
+/// One stretch of a three-way diff, from [`diff3`]. Each text is a run of whole lines, line
+/// breaks included, borrowed from the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Hunk<'a> {
+    /// Lines that all three texts hold.
+    Same(&'a str),
+    /// Lines only `mine` changed.
+    Mine { ancestor: &'a str, mine: &'a str },
+    /// Lines only `theirs` changed.
+    Theirs { ancestor: &'a str, theirs: &'a str },
+    /// Lines both sides changed in the same way.
+    Both { ancestor: &'a str, text: &'a str },
+    /// Lines both sides changed in different ways.
+    Conflict { ancestor: &'a str, mine: &'a str, theirs: &'a str },
+}
+
+/// Why [`diff3`] or [`merge`] did not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiffError {
+    /// A text holds more than [`MAX_DIFF_LINES`] lines.
+    TooManyLines,
+}
+
+/// A merged text from [`merge`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Merged {
+    /// The merged text, with each conflict between [`MINE_MARK`], [`SPLIT_MARK`] and
+    /// [`THEIRS_MARK`] lines.
+    pub text: String,
+    /// The number of conflicts in the text.
+    pub conflicts: usize,
+}
+
+/// A text split into lines, each with its line break.
+struct Lines<'a> {
+    text: &'a str,
+    lines: Vec<&'a str>,
+    /// The byte offset where each line starts, and the text's length after the last.
+    starts: Vec<usize>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(text: &'a str) -> Result<Self, DiffError> {
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        if lines.len() > MAX_DIFF_LINES {
+            return Err(DiffError::TooManyLines);
+        }
+        let mut starts = Vec::with_capacity(lines.len() + 1);
+        let mut at = 0;
+        for line in &lines {
+            starts.push(at);
+            at += line.len();
+        }
+        starts.push(at);
+        Ok(Self { text, lines, starts })
+    }
+
+    fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// The lines in `range` as one slice of the text.
+    fn slice(&self, range: Range<usize>) -> &'a str {
+        let at = |i: usize| self.starts.get(i).copied().unwrap_or(self.text.len());
+        self.text.get(at(range.start)..at(range.end)).unwrap_or_default()
+    }
+}
+
+/// One change of a side against the ancestor: the ancestor's lines `old` became the side's lines
+/// `new`.
+#[derive(Clone, Debug)]
+struct Change {
+    old: Range<usize>,
+    new: Range<usize>,
+}
+
+/// The changes from `ancestor` to `side`, in order, with touching changes joined.
+fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
+    let mut out: Vec<Change> = Vec::new();
+    for op in capture_diff_slices(Algorithm::Myers, &ancestor.lines, &side.lines) {
+        let (tag, old, new) = op.as_tag_tuple();
+        if tag == DiffTag::Equal {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.old.end == old.start && last.new.end == new.start => {
+                last.old.end = old.end;
+                last.new.end = new.end;
+            }
+            _ => out.push(Change { old, new }),
+        }
+    }
+    out
+}
+
+/// The side's text for the ancestor's lines `group`, given the side's changes inside it.
+fn side_text<'a>(ancestor: &Lines<'a>, side: &Lines<'a>, group: &Range<usize>, inside: &[Change]) -> (bool, &'a str) {
+    match (inside.first(), inside.last()) {
+        (Some(first), Some(last)) => {
+            let lo = first.new.start.saturating_sub(first.old.start.saturating_sub(group.start));
+            let hi = last.new.end + group.end.saturating_sub(last.old.end);
+            (true, side.slice(lo..hi))
+        }
+        _ => (false, ancestor.slice(group.clone())),
+    }
+}
+
+/// The three-way line diff of `mine` and `theirs` against their common `ancestor`.
+///
+/// Changes of the two sides that overlap or touch in the ancestor, such as two insertions at the
+/// same line, form one hunk. Each side's lines in order, read from the hunks (the ancestor's text
+/// for [`Hunk::Same`] and for the other side's changes), give back that side's text.
+pub fn diff3<'a>(ancestor: &'a str, mine: &'a str, theirs: &'a str) -> Result<Vec<Hunk<'a>>, DiffError> {
+    let (a, m, t) = (Lines::new(ancestor)?, Lines::new(mine)?, Lines::new(theirs)?);
+    let (cm, ct) = (changes(&a, &m), changes(&a, &t));
+    let (mut i, mut j, mut pos) = (0, 0, 0);
+    let mut out = Vec::new();
+    loop {
+        let start = match (cm.get(i), ct.get(j)) {
+            (None, None) => break,
+            (Some(x), None) => x.old.start,
+            (None, Some(y)) => y.old.start,
+            (Some(x), Some(y)) => x.old.start.min(y.old.start),
+        };
+        if start > pos {
+            out.push(Hunk::Same(a.slice(pos..start)));
+        }
+        let (i0, j0) = (i, j);
+        let mut end = start;
+        loop {
+            let mut grew = false;
+            while let Some(c) = cm.get(i).filter(|c| c.old.start <= end) {
+                end = end.max(c.old.end);
+                i += 1;
+                grew = true;
+            }
+            while let Some(c) = ct.get(j).filter(|c| c.old.start <= end) {
+                end = end.max(c.old.end);
+                j += 1;
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+        let group = start..end;
+        let anc = a.slice(group.clone());
+        let (mine_changed, mine_text) = side_text(&a, &m, &group, cm.get(i0..i).unwrap_or_default());
+        let (theirs_changed, theirs_text) = side_text(&a, &t, &group, ct.get(j0..j).unwrap_or_default());
+        out.push(match (mine_changed, theirs_changed) {
+            (true, false) => Hunk::Mine { ancestor: anc, mine: mine_text },
+            (false, _) => Hunk::Theirs { ancestor: anc, theirs: theirs_text },
+            (true, true) if mine_text == theirs_text => Hunk::Both { ancestor: anc, text: mine_text },
+            (true, true) => Hunk::Conflict { ancestor: anc, mine: mine_text, theirs: theirs_text },
+        });
+        pos = end;
+    }
+    if pos < a.len() {
+        out.push(Hunk::Same(a.slice(pos..a.len())));
+    }
+    Ok(out)
+}
+
+/// Merges `mine` and `theirs` against their common `ancestor`: changes of one side are taken,
+/// equal changes of both are taken once, and each conflict is written as a [`MINE_MARK`] line,
+/// `mine`'s lines, a [`SPLIT_MARK`] line, `theirs`' lines and a [`THEIRS_MARK`] line.
+pub fn merge(ancestor: &str, mine: &str, theirs: &str) -> Result<Merged, DiffError> {
+    let hunks = diff3(ancestor, mine, theirs)?;
+    let nl = if [ancestor, mine, theirs].iter().any(|t| t.contains("\r\n")) { "\r\n" } else { "\n" };
+    let mut text = String::with_capacity(mine.len().max(theirs.len()));
+    let mut conflicts = 0;
+    for hunk in hunks {
+        match hunk {
+            Hunk::Same(s) => text.push_str(s),
+            Hunk::Mine { mine, .. } => text.push_str(mine),
+            Hunk::Theirs { theirs, .. } => text.push_str(theirs),
+            Hunk::Both { text: s, .. } => text.push_str(s),
+            Hunk::Conflict { mine, theirs, .. } => {
+                conflicts += 1;
+                end_line(&mut text, nl);
+                for part in [MINE_MARK, nl, mine] {
+                    text.push_str(part);
+                }
+                end_line(&mut text, nl);
+                for part in [SPLIT_MARK, nl, theirs] {
+                    text.push_str(part);
+                }
+                end_line(&mut text, nl);
+                text.push_str(THEIRS_MARK);
+                text.push_str(nl);
+            }
+        }
+    }
+    Ok(Merged { text, conflicts })
+}
+
+/// Ends the text's last line, so the next mark starts a line.
+fn end_line(text: &mut String, nl: &str) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push_str(nl);
+    }
+}
+
+impl fmt::Display for DiffError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyLines => write!(f, "a text holds more than {MAX_DIFF_LINES} lines"),
+        }
+    }
+}
+
+impl std::error::Error for DiffError {}
