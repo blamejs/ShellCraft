@@ -180,6 +180,32 @@ fn an_account_listed_twice_is_tried_once_at_its_first_position() {
     let repeated = [list[2].clone(), list[0].clone(), list[2].clone(), list[1].clone()];
     let result = order(Binding::Ordered(&repeated), None, &[], clock.now, |a| states.get(a)).unwrap();
     assert_eq!(ids(&result), [&list[2], &list[0], &list[1]].map(Clone::clone));
+
+    // A sticky account listed twice is tried once, first.
+    let result = order(Binding::Balanced(&repeated), Some(&list[2]), &[], clock.now, |a| states.get(a)).unwrap();
+    assert_eq!(ids(&result), [&list[2], &list[0], &list[1]].map(Clone::clone));
+}
+
+#[test]
+fn an_account_listed_twice_is_tried_once_when_each_lookup_returns_a_separate_copy() {
+    let clock = Clock::new();
+    let (list, states) = accounts(3);
+    // The lookup returns the state from a different copy on each call, so the same account
+    // comes back at a different address each time.
+    let copies: Vec<BTreeMap<AccountId, AccountState>> = (0..8).map(|_| states.clone()).collect();
+    let calls = std::cell::Cell::new(0);
+    let lookup = |a: &AccountId| {
+        let n = calls.get();
+        calls.set(n + 1);
+        copies[n % copies.len()].get(a)
+    };
+    let repeated = [list[1].clone(), list[0].clone(), list[1].clone(), list[2].clone(), list[0].clone()];
+    for binding in [Binding::Ordered(&repeated), Binding::Balanced(&repeated)] {
+        calls.set(0);
+        let result = order(binding, None, &[], clock.now, lookup).unwrap();
+        assert_eq!(ids(&result), [&list[1], &list[0], &list[2]].map(Clone::clone));
+        assert_eq!(calls.get(), 3, "each distinct account is looked up once");
+    }
 }
 
 #[test]

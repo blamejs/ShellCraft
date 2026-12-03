@@ -72,9 +72,10 @@ list order. When no account is left, `order` returns `Unavailable::NoAccount`.
 
 Single and pinned bindings never fall back to another account. When their account has no state, is
 not signed in on this device, needs a new sign-in or is off, `order` returns the matching
-`Unavailable` value, so the caller can offer Sign in or Turn on. A limited account is still
-returned, with its limit, so the caller can wait out a brief limit or report a lasting one with its
-reset time.
+`Unavailable` value, so the caller can offer Sign in or Turn on. When more than one applies, the
+result is the first of `Missing`, `SignedOut`, `ReconnectNeeded` and `Off`. An empty single list
+gives `Unavailable::NoAccount`. A limited account is still returned, with its limit, so the caller
+can wait out a brief limit or report a lasting one with its reset time.
 
 The caller records the account it gives to a new conversation with `DeviceState::given_at`, which
 the balanced mode reads.
@@ -83,7 +84,10 @@ the balanced mode reads.
 
 `SyncedState::limit` does not allocate: it looks up each of the call's meters in a sorted map.
 Recording a limit for a meter allocates one map entry the first time the meter is seen and replaces
-it in place after that. `order` allocates its result once and sorts the bound accounts once.
+it in place after that. For a list of n accounts, an ordered or balanced `order` call allocates
+its result and a hash set of the account ids it has seen, hashes each id once, calls the caller's
+`state` function once per distinct id, and sorts the usable accounts once, so its time grows as
+n log n. A single or pinned call looks up one account and allocates a result of one entry.
 `cargo bench -p craft-accounts` prints the time per operation.
 
 ## License

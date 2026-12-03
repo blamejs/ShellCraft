@@ -1,5 +1,6 @@
 //! The order in which a call tries the accounts of a binding.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::id::{AccountId, MeterId};
@@ -42,7 +43,7 @@ pub enum Unavailable {
 impl fmt::Display for Unavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::NoAccount => "no account of the binding is on and signed in on this device",
+            Self::NoAccount => "no account of the binding can be used on this device",
             Self::Missing => "the account does not exist",
             Self::SignedOut => "the account is not signed in on this device",
             Self::ReconnectNeeded => "the account needs a new sign-in on this device",
@@ -82,12 +83,10 @@ pub struct Order<'a> {
     entries: Vec<Entry<'a>>,
 }
 
-/// One account of an [`Order`] with its sort key and the address of its state, which tells two
-/// list positions of the same account apart from two accounts without comparing their ids.
+/// One account of an [`Order`] with its sort key.
 #[derive(Debug, Clone, Copy)]
 struct Entry<'a> {
     key: Key,
-    state: usize,
     pick: Pick<'a>,
 }
 
@@ -128,21 +127,25 @@ impl<'a> Order<'a> {
 
 /// Orders the accounts of `binding` for a call that draws on `meters` at `now`.
 ///
-/// `state` returns an account's state, the same reference each time for the same account, or
-/// `None` for an account that no longer exists. `sticky`
+/// `state` returns an account's state, or `None` for an account that no longer exists. `sticky`
 /// is the account the conversation used last, if any; it goes first in an
 /// [`Binding::Ordered`] or [`Binding::Balanced`] order when it is in the list and available, and
 /// the other bindings ignore it.
 ///
 /// In [`Binding::Ordered`] and [`Binding::Balanced`] orders, an account that is off, not signed
 /// in on this device, needs a new sign-in on this device or has no state is left out, and an
-/// account listed more than once is taken at its first position. When no account is left, the
-/// result is [`Unavailable::NoAccount`]. A [`Binding::Single`] or [`Binding::Pinned`] binding
-/// never falls back to another account: when its account cannot be used on this device, the
-/// result says why.
+/// account listed more than once is taken at its first position and looked up once. When no
+/// account is left, the result is [`Unavailable::NoAccount`]. A [`Binding::Single`] or
+/// [`Binding::Pinned`] binding never falls back to another account: when its account cannot be
+/// used on this device, the result says why. When more than one reason applies, the result is
+/// the first of [`Unavailable::Missing`], [`Unavailable::SignedOut`],
+/// [`Unavailable::ReconnectNeeded`] and [`Unavailable::Off`]. An empty [`Binding::Single`] list
+/// gives [`Unavailable::NoAccount`].
 ///
-/// Ties keep list order, so the result is the same for the same input. The cost is one
-/// allocation for the result and one sort of the bound accounts.
+/// Ties keep list order, so the result is the same for the same input. For a list of n accounts,
+/// an ordered or balanced call allocates the result and a hash set of the ids seen, hashes each
+/// id once, calls `state` once per distinct id, checks the call's meters once per account that
+/// is on and usable here, and sorts those accounts once: O(n log n) in all.
 pub fn order<'a, 's>(
     binding: Binding<'a>,
     sticky: Option<&AccountId>,
@@ -157,29 +160,23 @@ pub fn order<'a, 's>(
         Binding::Pinned(id) => return one(id, meters, now, &state),
     };
     let mut entries: Vec<Entry<'a>> = Vec::with_capacity(list.len());
-    let mut sticky_taken = false;
+    let mut seen: HashSet<&AccountId> = HashSet::with_capacity(list.len());
     for (index, account) in list.iter().enumerate() {
-        let Some(account_state) = state(account) else { continue };
-        if !account_state.synced.enabled() || !account_state.device.can_call() {
+        if !seen.insert(account) {
             continue;
         }
-        // Comparing addresses first keeps the check for a repeated account cheap; the ids are
-        // compared only for a position whose state is the same value.
-        let address = std::ptr::from_ref(account_state).addr();
-        if entries.iter().any(|entry| entry.state == address && entry.pick.account == account) {
+        let Some(account_state) = state(account) else { continue };
+        if !account_state.synced.enabled() || !account_state.device.can_call() {
             continue;
         }
         let limit = account_state.synced.limit(meters, now);
         let key = match limit {
             Some(limit) => (LIMITED, limit.until.unix_millis(), index),
-            None if !sticky_taken && sticky == Some(account) => {
-                sticky_taken = true;
-                (STICKY, 0, index)
-            }
+            None if sticky == Some(account) => (STICKY, 0, index),
             None if balanced => (AVAILABLE, account_state.device.last_given().map_or(i64::MIN, Timestamp::unix_millis), index),
             None => (AVAILABLE, 0, index),
         };
-        entries.push(Entry { key, state: address, pick: Pick { account, limit } });
+        entries.push(Entry { key, pick: Pick { account, limit } });
     }
     if entries.is_empty() {
         return Err(Unavailable::NoAccount);
@@ -209,6 +206,5 @@ fn one<'a, 's>(
     }
     let limit = account_state.synced.limit(meters, now);
     let group = if limit.is_some() { LIMITED } else { AVAILABLE };
-    let state = std::ptr::from_ref(account_state).addr();
-    Ok(Order { entries: vec![Entry { key: (group, 0, 0), state, pick: Pick { account, limit } }] })
+    Ok(Order { entries: vec![Entry { key: (group, 0, 0), pick: Pick { account, limit } }] })
 }
