@@ -69,6 +69,8 @@
 //!   variants;
 //! * `fixture-only`: every assertion reads only constants, literals and immutable locals of the
 //!   test bound (in scope) to such values, so nothing the code under test returned is checked;
+//!   `into`, and a method such as `to_string` on a value of a type the test names (`Input { n: 5 }`),
+//!   run code of that type and do not count as reading a fixture;
 //! * `never-run`: a test that the `cfg` attributes on it, on the items around it or on the `mod`
 //!   declarations above its file leave out of every target CI runs tests on (Linux and Windows on
 //!   x86_64, macOS on aarch64). A test that still builds on another release target (Linux or
@@ -674,6 +676,15 @@ fn read_git_blob(root: &Path, rev: &str, path: &str, limit: u64) -> Option<Strin
     read_blob(rev, path, limit, size, |spec| git(root, &["show", spec]).ok())
 }
 
+/// Reads a base blob without trimming whitespace, so source line numbers stay intact.
+fn read_git_blob_verbatim(root: &Path, rev: &str, path: &str, limit: u64) -> Option<String> {
+    let size = |spec: &str| git(root, &["cat-file", "-s", spec]).ok()?.parse().ok();
+    read_blob(rev, path, limit, size, |spec| {
+        let out = Command::new("git").current_dir(root).args(["cat-file", "blob", spec]).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    })
+}
+
 fn read_base_blob(root: &Path, rev: &str, path: &str, limit: u64, sizes: Option<&HashMap<String, u64>>) -> Option<String> {
     match sizes.and_then(|sizes| sizes.get(path)).copied() {
         Some(size) => read_blob(rev, path, limit, |_| Some(size), |spec| git(root, &["show", spec]).ok()),
@@ -770,7 +781,16 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
             "*.rs",
         ],
     )?;
-    let mut out = parse_diff(&diff);
+    // The lines of each base file that start inside a string literal; a file that cannot be read
+    // counts as all such lines.
+    let literal_lines: RefCell<HashMap<String, Option<BTreeSet<usize>>>> = RefCell::default();
+    let in_literal = |path: &str, line: usize| {
+        let mut cache = literal_lines.borrow_mut();
+        let lines =
+            cache.entry(path.to_owned()).or_insert_with(|| read_git_blob_verbatim(root, base, path, MAX_FILE).map(|src| lines_in_literals(&src)));
+        lines.as_ref().is_none_or(|l| l.contains(&line))
+    };
+    let mut out = parse_diff(&diff, &in_literal);
     for path in git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", "*.rs"])?.split('\0').filter(|p| !p.is_empty()) {
         out.insert(path.to_owned(), None);
     }
@@ -778,14 +798,34 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
 }
 
 /// The changed new-side lines in each file. A pure deletion includes its anchor and the following
-/// line, or just line 1 when the anchor is 0.
-fn parse_diff(diff: &str) -> BTreeMap<String, Option<BTreeSet<usize>>> {
+/// line, or just line 1 when the anchor is 0, unless it deletes only blank lines and line comments
+/// ([`inert_deleted_line`]) that `in_literal(path, old line)` places outside string literals.
+fn parse_diff(diff: &str, in_literal: &dyn Fn(&str, usize) -> bool) -> BTreeMap<String, Option<BTreeSet<usize>>> {
     let mut out: BTreeMap<String, Option<BTreeSet<usize>>> = BTreeMap::new();
     let mut current: Option<String> = None;
     // Inside a file's header (from `diff --git` to its first hunk), where `+++ ` names the file.
     let (mut header, mut new_file) = (false, false);
     let mut old: Option<String> = None;
+    // The pure deletion being read: its anchor, whether a deleted line so far can change code, and
+    // the old line number of the next deleted line.
+    let mut deletion: Option<(usize, bool, usize)> = None;
+    let flush = |deletion: &mut Option<(usize, bool, usize)>, current: &Option<String>, out: &mut BTreeMap<String, Option<BTreeSet<usize>>>| {
+        if let (Some((start, true, _)), Some(Some(lines))) = (deletion.take(), current.as_ref().and_then(|p| out.get_mut(p))) {
+            lines.extend(start.max(1)..=start.saturating_add(1));
+        }
+    };
     for line in diff.lines() {
+        if let (Some((_, significant, old_line)), false, Some(path)) = (deletion.as_mut(), header, current.as_deref()) {
+            if let Some(deleted) = line.strip_prefix('-') {
+                *significant |= !inert_deleted_line(deleted) || in_literal(path, *old_line);
+                *old_line += 1;
+                continue;
+            }
+            if line.starts_with('\\') {
+                continue;
+            }
+        }
+        flush(&mut deletion, &current, &mut out);
         if line.starts_with("diff --git ") {
             (header, new_file, old) = (true, false, None);
         } else if header && line.starts_with("new file mode") {
@@ -804,14 +844,46 @@ fn parse_diff(diff: &str) -> BTreeMap<String, Option<BTreeSet<usize>>> {
             header = false;
             if let (Some((start, count)), Some(Some(lines))) = (hunk_range(hunk), out.get_mut(path)) {
                 if count == 0 {
-                    lines.extend(start.max(1)..=start.saturating_add(1));
+                    deletion = Some((start, false, hunk_old_start(hunk).unwrap_or(0)));
                 } else {
                     lines.extend(start..start + count);
                 }
             }
         }
     }
+    flush(&mut deletion, &current, &mut out);
     out
+}
+
+/// The first old line of a hunk header's `-a,b +c,d @@`.
+fn hunk_old_start(hunk: &str) -> Option<usize> {
+    let old = hunk.split_whitespace().find(|w| w.starts_with('-'))?.trim_start_matches('-');
+    old.split(',').next()?.parse().ok()
+}
+
+/// The 1-based lines of `src` that start inside a string or character literal, where a blank line
+/// or a `//` line is part of the literal's value.
+fn lines_in_literals(src: &str) -> BTreeSet<usize> {
+    // A marker byte at the start of each line stays in the masked text outside literals and is
+    // blanked inside one.
+    let marked: String = src.split('\n').map(|l| format!("\u{1}{l}")).collect::<Vec<_>>().join("\n");
+    let m = mask_parts(&marked, false, true);
+    let mut out = BTreeSet::new();
+    let mut at = 0;
+    for (n, l) in marked.split('\n').enumerate() {
+        if m.get(at) == Some(&b' ') {
+            out.insert(n + 1);
+        }
+        at += l.len() + 1;
+    }
+    out
+}
+
+/// Whether a deleted line cannot change what the code around it does: a blank line, or a line
+/// comment that is not a `test-lint: allow` marker and does not open or close a block comment.
+fn inert_deleted_line(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty() || (t.starts_with("//") && !t.contains(ALLOW.trim_end()) && !t.contains("/*") && !t.contains("*/"))
 }
 
 /// The path in a `+++ ` label: git ends a label that contains a space with a tab, and writes a
@@ -885,7 +957,13 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
         let assignments = line.match_indices('=').filter_map(move |(at, _)| {
             let name = line[..at].rsplit(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).next().unwrap_or_default();
             let from = at - name.len();
-            let boundary = from == 0 || line.as_bytes().get(from - 1).is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'\'' | b'"' | b';'));
+            let word_start = |p: usize| p == 0 || line.as_bytes().get(p - 1).is_some_and(|c| c.is_ascii_whitespace() || *c == b';');
+            // Inside quotes, only a quote that opens a whole word right before the name starts an
+            // assignment (`echo "NAME=x" >> "$GITHUB_ENV"`), not one inside a value (`m="NAME=x"`).
+            let boundary = match open_quote(line, from) {
+                None => word_start(from),
+                Some(q) => q + 1 == from && word_start(q),
+            };
             (boundary && env_assignment_name(name) && !line[at + 1..].starts_with(['=', '>']) && !printed(line, from)).then(|| name.to_owned())
         });
         mapping.map(|(name, _)| name.to_owned()).into_iter().chain(assignments)
@@ -902,6 +980,24 @@ fn printed(line: &str, from: usize) -> bool {
 
 fn env_assignment_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_uppercase()) && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// The offset of the quote that is still open at `at` in a workflow line, read as
+/// [`workflow_code`] reads quotes.
+fn open_quote(line: &str, at: usize) -> Option<usize> {
+    let (mut quote, mut escaped) = (None, false);
+    for (i, c) in line[..at].char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote.is_none_or(|(q, _)| q != '\'') {
+            escaped = true;
+        } else if quote.is_some_and(|(q, _)| q == c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some((c, i));
+        }
+    }
+    quote.map(|(_, i)| i)
 }
 
 /// Removes comment text outside quotes from a workflow line.
@@ -2783,7 +2879,7 @@ fn strip_closure_keywords(head: &str) -> (&str, bool) {
 }
 
 /// Where `b[after..to]` calls the closure that the `let` at `bound` binds to `name`: `name(…)`, not
-/// a method (`other.run()`), and not after a later `let` of the same name that is still in scope.
+/// a method (`other.run()`) or a path (`other::run()`), and not after a later `let` of the same name that is still in scope.
 /// Calling an async closure only makes a future, so its call counts only when the future is
 /// awaited (`run().await`) or passed to `block_on`.
 fn closure_calls(b: &[u8], name: &str, bound: usize, after: usize, to: usize, asynchronous: bool) -> Vec<usize> {
@@ -2798,7 +2894,8 @@ fn closure_calls(b: &[u8], name: &str, bound: usize, after: usize, to: usize, as
         .into_iter()
         .filter(|&at| {
             let open = skip_ws(b, at + name.len());
-            if b[..at].trim_ascii_end().last() == Some(&b'.') || b.get(open) != Some(&b'(') {
+            let before = b[..at].trim_ascii_end();
+            if before.last() == Some(&b'.') || before.ends_with(b"::") || b.get(open) != Some(&b'(') {
                 return false;
             }
             if words(b, b"let", bound + 3, at).into_iter().any(|l| rebinds(l, at)) {
@@ -3431,6 +3528,7 @@ fn pinned_source(receiver: &str, body: &[u8], sizes: &Sizes) -> bool {
                         && !touched_after(&body[..a.at], pinned, bound, pinned)
                         && !touched_after(body, root, bound, r)
                         && !gives_alias(&body[..at], root, root_from)
+                        && receiver_locals(r).iter().all(|s| *s == root || !may_change(body, s.as_bytes(), bound, false))
                 });
             // The assertion compares the same call the receiver is bound to (`gaps(&word)`), so its
             // literal is what the receiver holds.
@@ -3442,7 +3540,9 @@ fn pinned_source(receiver: &str, body: &[u8], sizes: &Sizes) -> bool {
     })
 }
 
-/// Whether an expression starts a statement of the test body or a plain nested block.
+/// Whether an expression starts a statement of the test body or a plain nested block. A block
+/// still open at the end of `body` also holds the code that follows `body` (the assertion a caller
+/// passes `body` up to), so a statement in it runs whenever that code runs.
 fn body_level_statement(body: &[u8], mut at: usize) -> bool {
     while body[..at].trim_ascii_end().ends_with(b"::") {
         at = body[..at].trim_ascii_end().len() - 2;
@@ -3456,12 +3556,15 @@ fn body_level_statement(body: &[u8], mut at: usize) -> bool {
     while i < at {
         match body[i] {
             b'{' if statement => {}
-            b'(' | b'[' | b'{' => {
-                let Some(close) = matching(body, i).filter(|&close| close < at) else { return false };
-                statement = body[i] == b'{';
-                i = close + 1;
-                continue;
-            }
+            b'(' | b'[' | b'{' => match matching(body, i) {
+                Some(close) if close < at => {
+                    statement = body[i] == b'{';
+                    i = close + 1;
+                    continue;
+                }
+                None => statement = body[i] == b'{',
+                Some(_) => return false,
+            },
             b';' | b'}' => statement = true,
             c if c.is_ascii_whitespace() => {}
             _ => statement = false,
@@ -3529,6 +3632,29 @@ fn gives_alias(body: &[u8], name: &str, from: usize) -> bool {
                 .any(|use_at| body[..use_at].trim_ascii_end().strip_suffix(b"(").is_some_and(|h| h.trim_ascii_end().ends_with(b"drop")));
         !dropped_later
     })
+}
+
+/// The lowercase names a whitespace-free receiver reads as values: `r` and `mode` of
+/// `r.items(mode)`, not methods, path segments, macros or called functions.
+fn receiver_locals(receiver: &str) -> Vec<&str> {
+    let b = receiver.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if !is_ident(b[i]) || (i > 0 && is_ident(b[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let end = i + b[i..].iter().take_while(|&&c| is_ident(c)).count();
+        let (name, before, after) = (&receiver[i..end], &receiver[..i], &receiver[end..]);
+        let value = b[i].is_ascii_lowercase() || b[i] == b'_';
+        let member = (before.ends_with('.') && !before.ends_with("..")) || before.ends_with("::");
+        if value && !member && !after.starts_with(['(', '!', ':']) && !PLAIN_NAMES.contains(&name) {
+            out.push(name);
+        }
+        i = end;
+    }
+    out
 }
 
 /// The local a receiver path starts from: `r` of `r.items()`.
@@ -3899,15 +4025,17 @@ fn receiver_need<'a>(receiver: &'a str, sizes: &Sizes) -> (&'a str, usize) {
     (r, 1)
 }
 
-/// The length of the non-empty literal an earlier equality assertion compares this plain local
-/// receiver with, or 0. For a derived local, its binding must reach the assertion unchanged.
+/// The length of the non-empty literal an equality assertion at the level of the test body compares
+/// this plain local receiver with, or 0. For a derived local, its binding must reach the assertion
+/// unchanged.
 fn equal_len(receiver: &str, body: &[u8], sizes: &Sizes, binding: Option<usize>) -> usize {
     let name = array_receiver(receiver);
     if !plain_local(name) {
         return 0;
     }
     let lens = macro_calls(body, 0, body.len()).into_iter().filter_map(|a| {
-        if !["assert_eq", "debug_assert_eq", "prop_assert_eq"].contains(&a.name.as_str()) {
+        // Only an assertion that always runs, not one under an `if` or in a closure, pins the length.
+        if !["assert_eq", "debug_assert_eq", "prop_assert_eq"].contains(&a.name.as_str()) || !body_level_statement(body, a.at) {
             return None;
         }
         let &(lf, lt) = a.args.first()?;
@@ -4267,7 +4395,8 @@ fn may_shrink(body: &[u8], name: &[u8], from: usize) -> bool {
 }
 
 /// Whether code after `from` may change the item count of `name`: an unknown method call,
-/// an assignment, or a `&mut` borrow. Growth is harmless only for the source collection.
+/// an assignment, a `&mut` borrow, or passing it to a call when it holds a `&mut` reference.
+/// Growth is harmless only for the source collection.
 fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool {
     const PRESERVING: &[&str] = &[
         "iter",
@@ -4309,24 +4438,61 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
         "values",
     ];
     const ADDING: &[&str] = &["push", "push_back", "push_front", "insert", "extend"];
+    let mut_ref = binds_mut_ref(body, name);
     words(body, name, from, body.len()).into_iter().any(|p| {
         let after = &body[skip_ws(body, p + name.len())..];
         let assigned = (after.starts_with(b"=") && !after.starts_with(b"==") && !after.starts_with(b"=>"))
             || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|op| after.starts_with(op.as_bytes()));
         let before = body[from..p].trim_ascii_end();
         let borrowed = before.strip_suffix(b"mut").is_some_and(|b| b.trim_ascii_end().ends_with(b"&"));
-        let called = if after.first() == Some(&b'.') {
-            let start = skip_ws(after, 1);
-            let end = start + after[start..].iter().copied().take_while(|&c| is_ident(c)).count();
-            let rest = &after[skip_ws(after, end)..];
-            let method = &after[start..end];
+        let mut start = p;
+        let mut end = skip_ws(body, p + name.len());
+        while let Some(open) = enclosing_open(body, start) {
+            let callee = body[..open].trim_ascii_end().last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']' | b'}' | b'>'));
+            if body[open] != b'(' || callee || skip_ws(body, open + 1) != start || matching(body, open) != Some(end) {
+                break;
+            }
+            start = open;
+            end = skip_ws(body, end + 1);
+        }
+        let method_call = &body[end..];
+        let called = if method_call.first() == Some(&b'.') {
+            let start = skip_ws(method_call, 1);
+            let end = start + method_call[start..].iter().copied().take_while(|&c| is_ident(c)).count();
+            let rest = &method_call[skip_ws(method_call, end)..];
+            let method = &method_call[start..end];
             (rest.starts_with(b"(") || rest.starts_with(b"::<"))
                 && !PRESERVING.iter().any(|m| method == m.as_bytes())
                 && !(allow_growth && ADDING.iter().any(|m| method == m.as_bytes()))
         } else {
             false
         };
-        assigned || borrowed || called
+        // A local that already holds a `&mut` reborrows it when passed to a function or method
+        // (`std::mem::take(xs)`), which can change it; a macro such as `assert_eq!` only reads it.
+        let passed = mut_ref
+            && (before.ends_with(b"(") || before.ends_with(b","))
+            && matches!(after.first(), Some(b')' | b','))
+            && enclosing_open(body, p).is_some_and(|open| {
+                body[open] == b'(' && body[..open].trim_ascii_end().last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']' | b'}' | b'>'))
+            });
+        assigned || borrowed || called || passed
+    })
+}
+
+/// Whether `body` has a `let` that binds `name` to a mutable reference (`let xs = &mut v;`,
+/// `let xs: &mut Vec<u8> = …;`).
+fn binds_mut_ref(body: &[u8], name: &[u8]) -> bool {
+    words(body, b"let", 0, body.len()).into_iter().any(|at| {
+        let mut start = skip_ws(body, at + 3);
+        if body[start..].starts_with(b"mut") && body.get(start + 3).is_some_and(u8::is_ascii_whitespace) {
+            start = skip_ws(body, start + 3);
+        }
+        let end = start + name.len();
+        if !body[start..].starts_with(name) || body.get(end).copied().is_some_and(is_ident) {
+            return false;
+        }
+        let rest = norm(&body[end..statement_end(body, end)]);
+        rest.starts_with("=&mut") || rest.starts_with(":&mut")
     })
 }
 
@@ -5145,7 +5311,7 @@ fn counted_while(m: &[u8], head: &[u8], open: usize, close: usize) -> bool {
 /// body calls a function or method other than [`TIME_CALLS`] and [`PASS_THROUGH_CALLS`] (a
 /// flag's `load`, a `poll`, a progress read). A macro such as `println!`, a call inside the
 /// arguments of `stringify!`, of a [`LOG_MACROS`] macro or of the sleep itself, a nested `fn` name
-/// and `Duration::new` do not count. A closure passed directly to a `thread::spawn` call whose
+/// and the calls in its body, and `Duration::new` do not count. A closure passed directly to a `thread::spawn` call whose
 /// handle is dropped runs beside the test, which does not wait for it. In `while n < bound` with
 /// `n += 1`, `n -= 1`, `n = n + 1` or `n = n - 1` in the body, the loop counts its own passes, so
 /// only calls in the body count.
@@ -5187,14 +5353,58 @@ fn polls_or_releases(m: &[u8], at: usize, imports: Imports) -> bool {
         let b = before(p);
         b.ends_with(b"fn") && !b.len().checked_sub(3).is_some_and(|j| is_ident(b[j]))
     };
+    // A nested `fn` item runs only where something calls it, so its signature and body do not poll.
+    let items: Vec<(usize, usize)> = words(m, b"fn", from, close).into_iter().filter_map(|kw| fn_item_span(m, kw, close)).collect();
     found.iter().any(|&(p, ref name, method)| {
         !name.ends_with('!')
             && !TIME_CALLS.contains(&name.as_str())
             && !PASS_THROUGH_CALLS.contains(&name.as_str())
             && !skipped.iter().any(|&(o, c)| o < p && p < c)
+            && !items.iter().any(|&(o, c)| o < p && p < c)
             && !(name == "new" && !method && duration_new(p))
             && !(!method && declared(p))
     })
+}
+
+/// The span of the `fn` item whose keyword is at `kw`, from the keyword to the brace that closes
+/// its body, when that brace comes before `to`: the name, any generic parameters (`<F: Fn(u8)>`),
+/// the parameter list, the return type and the body. `None` for a `fn` pointer type (`fn(u8)`) or a
+/// declaration without a body.
+fn fn_item_span(m: &[u8], kw: usize, to: usize) -> Option<(usize, usize)> {
+    let name = skip_ws(m, kw + 2);
+    let name_end = name + m[name..to].iter().take_while(|&&c| is_ident(c)).count();
+    if name_end == name {
+        return None;
+    }
+    let mut i = skip_ws(m, name_end);
+    if m.get(i) == Some(&b'<') {
+        let mut depth = 0usize;
+        while i < to {
+            match m[i] {
+                b'<' => depth += 1,
+                b'>' if m[i - 1] != b'-' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                b'(' | b'[' | b'{' => i = matching(m, i)?,
+                _ => {}
+            }
+            i += 1;
+        }
+        i = skip_ws(m, i + 1);
+    }
+    if m.get(i) != Some(&b'(') {
+        return None;
+    }
+    let params_close = matching(m, i)?;
+    let open = params_close + m.get(params_close..to)?.iter().position(|&c| matches!(c, b'{' | b';'))?;
+    if m[open] != b'{' {
+        return None;
+    }
+    let close = matching(m, open)?;
+    (close < to).then_some((kw, close))
 }
 
 /// The start of the name of the `spawn(…)` call that takes the closure whose head is `m[start..open]`
@@ -5756,8 +5966,13 @@ fn mirrors(v: &View) -> Vec<Hit> {
         .collect()
 }
 
-/// Methods that only read a value the test built itself.
-const FIXTURE_READS: &[&str] = &["len", "is_empty", "clone", "to_string", "to_owned", "as_str", "as_ref", "as_slice", "to_vec", "into"];
+/// Methods that only read a value the test built itself, when that value holds no type of the code
+/// under test ([`inert`]). `into` is not one: its target can be any type with a `From` impl.
+const FIXTURE_READS: &[&str] = &["len", "is_empty", "clone", "to_string", "to_owned", "as_str", "as_ref", "as_slice", "to_vec"];
+
+/// Capitalized names from the standard library that an operand may build or read without reaching
+/// code under test.
+const STD_TYPES: &[&str] = &["Some", "None", "Ok", "Err", "Box", "String", "Vec", "Option", "Result"];
 
 /// Lowercase names that are types or keywords, not locals.
 const PLAIN_NAMES: &[&str] = &[
@@ -5769,10 +5984,21 @@ fn screaming_or_camel(name: &str) -> bool {
     name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
 }
 
+/// Whether a name is a capitalized type, struct or enum of the code under test: `Input`, `Kind`, not
+/// an all-capitals constant (`MAX_ZOOM`) or one of [`STD_TYPES`].
+fn user_type(name: &str) -> bool {
+    screaming_or_camel(name) && name.bytes().any(|c| c.is_ascii_lowercase()) && !STD_TYPES.contains(&name)
+}
+
 /// Whether a (whitespace-free, masked) operand reads only literals, constants, enum variants and the
-/// test's own locals bound to such values: `Some(true)` when it reads such a local, `Some(false)`
-/// when it reads none, `None` when it calls or reads anything else.
-fn inert(op: &str, local: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
+/// test's own locals bound to such values: `Some((reads_local, user))`, where `reads_local` says
+/// whether it reads such a local and `user` whether its value is one of a [`user_type`]
+/// ([`user_value`]); `None` when it calls or reads anything else. A [`FIXTURE_READS`] method called
+/// on a value of a user type can run that type's own `Display` or `Clone`, so such an operand is
+/// `None`; on a container of such values (`vec![Input { n: 5 }].len()`) it is a fixture read.
+/// `local` gives, for a local whose reaching binding is inert at a position, its `user`, initializer
+/// and binding position.
+fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> Option<(bool, bool)> {
     let b = op.as_bytes();
     let ident = |c: u8| is_ident(c) || c >= 0x80;
     let mut reads_local = false;
@@ -5793,7 +6019,7 @@ fn inert(op: &str, local: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
         let method = op[..i].ends_with('.') && !op[..i].ends_with("..");
         let path_tail = op[..i].ends_with("::");
         if method {
-            if after.starts_with('(') && !FIXTURE_READS.contains(&name) {
+            if after.starts_with('(') && (!FIXTURE_READS.contains(&name) || user_value(&op[receiver_start(b, i - 1)..i - 1], pos, local)) {
                 return None;
             }
         } else if after.starts_with("::") || PLAIN_NAMES.contains(&name) {
@@ -5814,14 +6040,123 @@ fn inert(op: &str, local: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
         } else if path_tail {
             return None;
         } else {
-            match local(name) {
-                Some(true) => reads_local = true,
-                _ => return None,
-            }
+            reads_local = true;
+            local(name, pos)?;
         }
         i = end;
     }
-    Some(reads_local)
+    Some((reads_local, user_value(op, pos, local)))
+}
+
+/// Where the receiver of the method call whose `.` is at `dot` starts in a whitespace-free operand:
+/// back over names, paths, field and method accesses, bracketed groups, macro names and string
+/// literals.
+fn receiver_start(op: &[u8], dot: usize) -> usize {
+    let ident = |c: u8| is_ident(c) || c >= 0x80;
+    let mut j = dot;
+    while j > 0 {
+        let c = op[j - 1];
+        if matches!(c, b')' | b']' | b'}') {
+            let mut depth = 0usize;
+            let mut k = j;
+            while k > 0 {
+                k -= 1;
+                match op[k] {
+                    b')' | b']' | b'}' => depth += 1,
+                    b'(' | b'[' | b'{' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j = k;
+        } else if ident(c) {
+            while j > 0 && ident(op[j - 1]) {
+                j -= 1;
+            }
+        } else if c == b'"' {
+            j = op[..j - 1].iter().rposition(|&q| q == b'"').unwrap_or(0);
+        } else if (c == b'.' && !(j >= 2 && op[j - 2] == b'.')) || (c == b'!' && j >= 2 && ident(op[j - 2])) {
+            j -= 1;
+        } else if c == b':' && j >= 2 && op[j - 2] == b':' {
+            j -= 2;
+        } else {
+            break;
+        }
+    }
+    j
+}
+
+/// Whether a whitespace-free expression is a value of a [`user_type`]: it starts with such a name
+/// (`Input { n: 5 }`, `Kind::A`, `Input(5)`), or with a local whose reaching binding is one (`local`).
+/// A literal, a macro such as `vec!` and a standard builder such as `Some(…)` are not. A field read
+/// (`input.n`, `pair.0`) is the value the struct literal or constructor it reads gives that field,
+/// and not a user value when the test does not show it.
+fn user_value(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> bool {
+    let expr = expr.trim_start_matches(['&', '*']);
+    if let Some((base, field)) = last_field(expr) {
+        return field_value(base, field, pos, local).is_some_and(|(v, at)| user_value(&v, at, local));
+    }
+    if expr.starts_with('(') {
+        return matching(expr.as_bytes(), 0) == Some(expr.len() - 1) && user_value(&expr[1..expr.len() - 1], pos, local);
+    }
+    let n = expr.bytes().take_while(|&c| is_ident(c) || c >= 0x80).count();
+    if n == 0 || expr.as_bytes()[0].is_ascii_digit() {
+        return false;
+    }
+    let (name, after) = expr.split_at(n);
+    if user_type(name) {
+        return true;
+    }
+    if after.starts_with(['(', '!', ':']) || screaming_or_camel(name) || PLAIN_NAMES.contains(&name) {
+        return false;
+    }
+    local(name, pos).is_some_and(|(user, _, _)| user)
+}
+
+/// The base and the field of a whitespace-free expression that ends with a field read: `input` and
+/// `n` of `input.n`, `pair` and `0` of `pair.0`. Not a range (`0..n`).
+fn last_field(expr: &str) -> Option<(&str, &str)> {
+    let n = expr.bytes().rev().take_while(|&c| is_ident(c) || c >= 0x80).count();
+    let dot = expr.len().checked_sub(n + 1)?;
+    (n > 0 && expr.as_bytes()[dot] == b'.' && dot > 0 && expr.as_bytes()[dot - 1] != b'.').then(|| (&expr[..dot], &expr[dot + 1..]))
+}
+
+/// The expression a struct literal or tuple constructor gives `field` when `base` (a local, a field
+/// read or the literal itself) is one: `5` for `input.n` after `let input = Input { n: 5 };`.
+/// Local aliases resolve at their own binding positions. The expression comes with the position
+/// where its names are resolved.
+fn field_value(base: &str, field: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> Option<(String, usize)> {
+    let base = base.trim_start_matches(['&', '*']);
+    let (value, at) = if let Some((b, f)) = last_field(base) {
+        field_value(b, f, pos, local)?
+    } else if plain_local(base) && base.as_bytes()[0].is_ascii_lowercase() {
+        let (_, init, at) = local(base, pos)?;
+        return field_value(&init, field, at, local);
+    } else {
+        (base.to_owned(), pos)
+    };
+    let v = value.as_bytes();
+    let open = v.iter().take_while(|&&c| is_ident(c) || c == b':').count();
+    if open == 0 || !matches!(v.get(open), Some(b'{' | b'(')) || matching(v, open) != Some(v.len() - 1) {
+        return None;
+    }
+    let args = split_args(v, open + 1, v.len() - 1);
+    let text = |&(a, b): &(usize, usize)| value[a..b].to_owned();
+    if v[open] == b'(' {
+        return args.get(field.parse::<usize>().ok()?).map(|arg| (text(arg), at));
+    }
+    args.iter()
+        .map(text)
+        .find_map(|arg| match arg.split_once(':') {
+            Some((name, rest)) if name == field && !rest.starts_with(':') => Some(rest.to_owned()),
+            None if arg == field => Some(arg),
+            _ => None,
+        })
+        .map(|value| (value, at))
 }
 
 /// The initializer of the last immutable `let <name> = …;` in `body[..before]`: `None` when there is
@@ -6087,15 +6422,15 @@ fn block_close(body: &[u8], at: usize) -> usize {
 }
 
 /// `inert` for an operand of the test at `pos`, resolving locals through their initializers.
-fn inert_at(body: &[u8], op: &str, pos: usize, depth: usize) -> Option<bool> {
-    let local = |name: &str| -> Option<bool> {
+fn inert_at(body: &[u8], op: &str, pos: usize, depth: usize) -> Option<(bool, bool)> {
+    let local = |name: &str, before: usize| -> Option<(bool, String, usize)> {
         if depth > 8 {
             return None;
         }
-        let (init, at) = reaching_init(body, name, pos)??;
-        inert_at(body, &init, at, depth + 1).map(|_| true)
+        let (init, at) = reaching_init(body, name, before)??;
+        inert_at(body, &init, at, depth + 1).map(|(_, user)| (user, init, at))
     };
-    inert(op, &local)
+    inert(op, pos, &local)
 }
 
 /// `constant-echo` and `fixture-only`: every assertion of the test reads only constants and
@@ -6116,7 +6451,7 @@ fn echoes(v: &View) -> Option<Hit> {
         }
         for &(from, to) in a.args.iter().take(n) {
             let op = norm(&body[from - v.t.open..to - v.t.open]);
-            reads_local |= inert_at(&body, &op, from - v.t.open, 0)?;
+            reads_local |= inert_at(&body, &op, from - v.t.open, 0)?.0;
         }
     }
     Some(if reads_local {
@@ -6676,16 +7011,31 @@ fn cfg_attr_paths(m: &[u8], src: &[u8], from: usize, to: usize) -> Vec<(String, 
         let open = skip_ws(m, at + "cfg_attr".len());
         let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { continue };
         let text = norm_outside_literals(&mask_parts(&String::from_utf8_lossy(&src[open + 1..close]), true, false));
-        let cuts = attr_commas(&text);
-        let Some(&first) = cuts.first() else { continue };
-        let mut start = first + 1;
-        for cut in cuts[1..].iter().copied().chain([text.len()]) {
-            let arg = text.get(start..cut).unwrap_or("");
-            if let Some(rel) = path_arg(arg) {
-                out.push((text[..first].to_owned(), rel));
-            }
-            start = cut + 1;
+        out.extend(cfg_attr_path_args(&text, None));
+    }
+    out
+}
+
+/// The `path` overrides in the arguments of a `cfg_attr(<condition>, …)`, each with its condition. A
+/// nested `cfg_attr` adds its condition to the enclosing ones, as in [`cfg_attr_preds`]:
+/// `cfg_attr(unix, cfg_attr(target_os = "linux", path = "a.rs"))` gives `all(unix,target_os="linux")`.
+fn cfg_attr_path_args(text: &str, outer: Option<&str>) -> Vec<(String, String)> {
+    let cuts = attr_commas(text);
+    let Some(&first) = cuts.first() else { return vec![] };
+    let cond = match outer {
+        Some(o) => format!("all({o},{})", &text[..first]),
+        None => text[..first].to_owned(),
+    };
+    let mut out = vec![];
+    let mut start = first + 1;
+    for cut in cuts[1..].iter().copied().chain([text.len()]) {
+        let arg = text.get(start..cut).unwrap_or("");
+        if let Some(rel) = path_arg(arg) {
+            out.push((cond.clone(), rel));
+        } else if let Some(nested) = arg.strip_prefix("cfg_attr(").and_then(|a| a.strip_suffix(')')) {
+            out.extend(cfg_attr_path_args(nested, Some(&cond)));
         }
+        start = cut + 1;
     }
     out
 }
@@ -7889,6 +8239,12 @@ mod tests {
     }
 
     #[test]
+    fn a_first_callback_call_guards_the_callback_collection() {
+        let src = "#[test]\nfn t() {\n    let callbacks = callbacks();\n    callbacks[0]();\n    assert!(callbacks.iter().all(|f| f() > 0));\n}\n";
+        assert_eq!(only("all-unguarded", src), []);
+    }
+
+    #[test]
     fn all_hits_count_changes_anywhere_in_their_test() {
         let src = "#[should_panic]\n#[test]\nfn t() {\n    let xs = f();\n    assert!(xs.iter().all(|x| *x > 0));\n}\nfn other() {}\n";
         let found = lint_file("crates/x/src/tests.rs", src, &ctx());
@@ -7901,7 +8257,7 @@ mod tests {
         }
         assert!(!touches(&found[0], Some(&[7].into_iter().collect())), "another function is outside the test");
         let diff = "diff --git a/crates/x/src/tests.rs b/crates/x/src/tests.rs\n--- a/crates/x/src/tests.rs\n+++ b/crates/x/src/tests.rs\n@@ -5 +4,0 @@\n-    assert!(!xs.is_empty());\n";
-        let changed = parse_diff(diff);
+        let changed = parse_diff(diff, &|_, _| false);
         assert!(touches(&found[0], changed["crates/x/src/tests.rs"].as_ref()), "removing a guard changes the test");
     }
 
@@ -8368,7 +8724,7 @@ mod tests {
     #[test]
     fn changed_lines_come_from_the_new_side_of_each_hunk() {
         let diff = "diff --git a/crates/x/src/a.rs b/crates/x/src/a.rs\nindex 1..2 100644\n--- a/crates/x/src/a.rs\n+++ b/crates/x/src/a.rs\n@@ -3,0 +4,2 @@ fn f() {\n+a\n+b\n@@ -10 +12 @@\n-c\n+d\n@@ -20,2 +21,0 @@\n-e\ndiff --git a/crates/x/src/n.rs b/crates/x/src/n.rs\nnew file mode 100644\n--- /dev/null\n+++ b/crates/x/src/n.rs\n@@ -0,0 +1,3 @@\n";
-        let got = parse_diff(diff);
+        let got = parse_diff(diff, &|_, _| false);
         assert_eq!(got.len(), 2);
         assert_eq!(got["crates/x/src/a.rs"], Some([4, 5, 12, 21, 22].into_iter().collect()));
         assert_eq!(got["crates/x/src/n.rs"], None);
@@ -8385,7 +8741,7 @@ mod tests {
             assert_eq!(found.len(), 2);
             let old = anchor + 1;
             let diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -{old} +{anchor},0 @@\n-#[should_panic]\n");
-            let changed = parse_diff(&diff);
+            let changed = parse_diff(&diff, &|_, _| false);
             let expected = if anchor == 0 { vec![1] } else { vec![anchor, anchor + 1] };
             assert_eq!(changed[path], Some(expected.into_iter().collect()));
             assert_eq!(found[0].rule, Rule::NoAssertion);
@@ -8505,7 +8861,7 @@ mod tests {
     #[test]
     fn patch_labels_are_decoded_before_filtering() {
         let diff = "diff --git a/crates/x/tests/two words.rs b/crates/x/tests/two words.rs\n--- a/crates/x/tests/two words.rs\t\n+++ b/crates/x/tests/two words.rs\t\n@@ -1 +1 @@\n-a\n+b\ndiff --git \"a/crates/x/tests/q\\\"t.rs\" \"b/crates/x/tests/q\\\"t.rs\"\n--- \"a/crates/x/tests/q\\\"t.rs\"\n+++ \"b/crates/x/tests/q\\\"t.rs\"\n@@ -2 +2 @@\n-a\n+b\ndiff --git \"a/crates/x/tests/caf\\303\\251.rs\" \"b/crates/x/tests/caf\\303\\251.rs\"\n--- \"a/crates/x/tests/caf\\303\\251.rs\"\n+++ \"b/crates/x/tests/caf\\303\\251.rs\"\n@@ -3 +3 @@\n-a\n+b\n";
-        let got = parse_diff(diff);
+        let got = parse_diff(diff, &|_, _| false);
         assert_eq!(got.get("crates/x/tests/two words.rs"), Some(&Some([1].into_iter().collect())), "{got:?}");
         assert_eq!(got.get("crates/x/tests/q\"t.rs"), Some(&Some([2].into_iter().collect())), "{got:?}");
         assert_eq!(got.get("crates/x/tests/caf\u{e9}.rs"), Some(&Some([3].into_iter().collect())), "{got:?}");
@@ -8746,6 +9102,16 @@ mod tests {
         assert_eq!(hits(src), []);
         let cleared = src.replace("    assert_eq!(n, 1);", "    xs.clear();\n    assert_eq!(n, 1);");
         assert_eq!(hits(&cleared), [(7, "all-unguarded")]);
+    }
+
+    #[test]
+    fn a_count_stops_guarding_when_its_grouped_collection_changes() {
+        let src =
+            "#[test]\nfn t() {\n    let mut xs = f();\n    let n = xs.len();\n    assert_eq!(n, 1);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        for call in ["(xs).clear();", "((xs)).clear();"] {
+            let changed = src.replace("    assert!(xs", &format!("    {call}\n    assert!(xs"));
+            assert_eq!(only("all-unguarded", &changed), [(7, "all-unguarded")], "{call}");
+        }
     }
 
     #[test]
@@ -9342,6 +9708,25 @@ mod tests {
     }
 
     #[test]
+    fn verbatim_base_blobs_preserve_literal_line_numbers_after_blank_lines() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("test-lint-verbatim-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(root.join("crates/x/src")).unwrap();
+        git(&root, &["init", "--quiet"]).unwrap();
+        let path = "crates/x/src/tests.rs";
+        let src = "\n\n#[test]\nfn t() {\n    let s = \"a\n// b\n\";\n}\n";
+        std::fs::write(root.join(path), src).unwrap();
+        git(&root, &["add", "."]).unwrap();
+        let base = git(&root, &["write-tree"]).unwrap();
+        let read = read_git_blob_verbatim(&root, &base, path, MAX_FILE).unwrap();
+        assert_eq!(read, src);
+        assert_eq!(lines_in_literals(&read), [6, 7].into_iter().collect());
+        assert_eq!(read_git_blob_verbatim(&root, &base, path, 8), None);
+        assert_eq!(read_git_blob_verbatim(&root, &base, "missing.rs", MAX_FILE), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn base_blobs_over_the_limit_are_not_read() {
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("test-lint-blob-{}-{unique}", std::process::id()));
@@ -9636,7 +10021,7 @@ mod tests {
     #[test]
     fn deleted_files_are_kept_as_changed() {
         let diff = "diff --git a/crates/x/src/bin/tool.rs b/crates/x/src/bin/tool.rs\ndeleted file mode 100644\n--- a/crates/x/src/bin/tool.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-#[path = \"../shared.rs\"]\n-mod shared;\n";
-        let got = parse_diff(diff);
+        let got = parse_diff(diff, &|_, _| false);
         assert_eq!(got.get("crates/x/src/bin/tool.rs"), Some(&None), "{got:?}");
         let base: Overrides = [("crates/x/src/shared.rs".to_owned(), vec![("crates/x/src/bin/tool.rs".to_owned(), vec![])])].into_iter().collect();
         let seeds: Vec<String> = got.keys().cloned().collect();
@@ -10988,5 +11373,153 @@ mod tests {
         assert!(lost_routes(&paths, &read, &Overrides::new(), &read, &Overrides::new()).is_empty(), "a file no target loaded at the base either");
         let ctx = Ctx { module_cfgs: [(child.to_owned(), vec!["any()".to_owned()])].into_iter().collect(), ..ctx() };
         assert_eq!(hits_in(child, "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n", &ctx), [(2, "never-run")]);
+    }
+
+    #[test]
+    fn deleting_only_comments_or_blank_lines_changes_no_test() {
+        let path = "crates/x/src/tests.rs";
+        let found = lint_file(path, "#[test]\nfn t() {}\n#[test]\nfn other() {}\n", &ctx());
+        assert_eq!(found[0].test, "t");
+        let diff = |deleted: &str| format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -3,2 +2,0 @@\n{deleted}");
+        let changed = |deleted: &str| parse_diff(&diff(deleted), &|_, _| false);
+        for deleted in ["-// a note after the test\n", "-\n-    // and a blank line\n"] {
+            assert!(!touches(&found[0], changed(deleted)[path].as_ref()), "{deleted:?}");
+        }
+        for deleted in ["-    assert_eq!(f(), 1);\n", "-// test-lint: allow no-assertion checked by hand\n", "-/* x\n", "-// note\n-x();\n"] {
+            assert!(touches(&found[0], changed(deleted)[path].as_ref()), "{deleted:?}");
+        }
+        let base = "#[test]\nfn t() {\n    let s = \"a\n// b\n\";\n    let r = r#\"\n\n\"#;\n}\n// after\n";
+        assert_eq!(lines_in_literals(base), [4, 5, 7, 8].into_iter().collect());
+        let in_base = |p: &str, line: usize| p == path && lines_in_literals(base).contains(&line);
+        let in_string = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -4 +3,0 @@\n-// b\n");
+        assert_eq!(parse_diff(&in_string, &in_base)[path], Some([3, 4].into_iter().collect()), "a line of a string literal");
+        let after = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -10 +9,0 @@\n-// after\n");
+        assert_eq!(parse_diff(&after, &in_base)[path], Some(BTreeSet::new()), "a comment outside every literal");
+    }
+
+    #[test]
+    fn assignment_text_inside_a_quoted_value_sets_no_variable() {
+        for line in ["  message=\"MY_SAMPLES=fixtures\"", "  echo \"A=1 MY_SAMPLES=2\" >> \"$GITHUB_ENV\""] {
+            assert!(!upper_words(line).any(|n| n == "MY_SAMPLES"), "{line}");
+        }
+        assert_eq!(upper_words("  message=\"x\" MY_SAMPLES=y cargo test").collect::<Vec<_>>(), ["MY_SAMPLES"]);
+    }
+
+    #[test]
+    fn a_path_call_of_the_same_name_does_not_call_the_closure() {
+        let loop_of = |body: &str| format!("#[test]\nfn t() {{\n    let mut app = app();\n    for c in COMMANDS {{\n        {body}\n    }}\n}}\n");
+        let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        assert_eq!(census("let run = || app.run(c); other::run(); assert!(menu(c).is_some());"), [(2, "census")]);
+        assert_eq!(census("let run = || app.run(c); run(); assert!(menu(c).is_some());"), []);
+    }
+
+    #[test]
+    fn a_pinned_snapshot_stops_guarding_when_its_selector_changes() {
+        let src = "#[test]\nfn t() {\n    let mut mode = active();\n    let got: Vec<u32> = r.items(mode).iter().map(|j| j.n).collect();\n    assert_eq!(got, vec![1]);\n    assert!(r.items(mode).iter().all(|j| j.ok));\n}\n";
+        assert_eq!(only("all-unguarded", src), []);
+        let changed = src.replace("    assert!(r.items", "    mode = archived();\n    assert!(r.items");
+        assert_eq!(only("all-unguarded", &changed), [(7, "all-unguarded")]);
+    }
+
+    #[test]
+    fn a_conditional_equality_does_not_guard_all() {
+        let src = "#[test]\nfn t() {\n    assert_eq!(xs, [1]);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(hits(src), []);
+        let conditional = src.replace("    assert_eq!(xs, [1]);", "    if check_first { assert_eq!(xs, [1]); }");
+        assert_eq!(only("all-unguarded", &conditional), [(4, "all-unguarded")]);
+        let same_branch =
+            "#[test]\nfn t() {\n    if check_first {\n        assert_eq!(xs, [1]);\n        assert!(xs.iter().all(|x| *x > 0));\n    }\n}\n";
+        assert_eq!(hits(same_branch), [], "the equality runs whenever the assertion in its branch does");
+    }
+
+    #[test]
+    fn a_count_stops_guarding_when_a_mutable_reference_is_passed_on() {
+        let src =
+            "#[test]\nfn t() {\n    let xs = &mut f();\n    let n = xs.len();\n    assert_eq!(n, 1);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(hits(src), []);
+        let taken = src.replace("    assert!(xs", "    std::mem::take(xs);\n    assert!(xs");
+        assert_eq!(hits(&taken), [(7, "all-unguarded")]);
+        let printed = src.replace("    assert!(xs", "    println!(\"{:?}\", xs);\n    assert!(xs");
+        assert_eq!(hits(&printed), [], "a macro only reads it");
+    }
+
+    #[test]
+    fn a_grouped_read_preserves_a_mutable_references_count_guard() {
+        let src =
+            "#[test]\nfn t() {\n    let xs = &mut f();\n    let n = xs.len();\n    assert_eq!(n, 1);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        for read in ["(xs).len();", "(a, xs);", "println!(\"{:?}\", xs);"] {
+            let grouped = src.replace("    assert!(xs", &format!("    {read}\n    assert!(xs"));
+            assert_eq!(only("all-unguarded", &grouped), [], "{read}");
+        }
+        for call in ["std::mem::take(xs);", "consume(a, xs);", "consumer.consume(xs);", "(consumer)(xs);"] {
+            let passed = src.replace("    assert!(xs", &format!("    {call}\n    assert!(xs"));
+            assert_eq!(only("all-unguarded", &passed), [(7, "all-unguarded")], "{call}");
+        }
+    }
+
+    #[test]
+    fn calls_in_a_nested_fn_body_do_not_poll() {
+        for item in ["fn unused() {\n            probe();\n        }", "fn unused<F: Fn(u8)>(f: F) -> u8 {\n            probe()\n        }"] {
+            let src = format!(
+                "fn wait() {{\n    let t0 = Instant::now();\n    while t0.elapsed() < D {{\n        {item}\n        thread::sleep(D);\n    }}\n}}\n"
+            );
+            assert_eq!(hits(&src).iter().filter(|h| h.1 == "sleep").count(), 1, "{src}");
+        }
+        let direct =
+            "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed() < D {\n        probe();\n        thread::sleep(D);\n    }\n}\n";
+        assert_eq!(hits(direct).iter().filter(|h| h.1 == "sleep").count(), 0);
+    }
+
+    #[test]
+    fn never_run_follows_a_path_in_a_nested_cfg_attr() {
+        let lib =
+            "#[cfg(target_os = \"freebsd\")]\nmod shared;\n#[cfg_attr(unix, cfg_attr(target_os = \"linux\", path = \"shared.rs\"))]\nmod platform;\n";
+        assert_eq!(cfg_attr_paths(&mask(lib), lib.as_bytes(), 0, lib.len()), [("all(unix,target_os=\"linux\")".to_owned(), "shared.rs".to_owned())]);
+        let files: HashMap<&str, &str> =
+            [("crates/x/src/lib.rs", lib), ("crates/x/src/shared.rs", ""), ("crates/x/src/platform.rs", "")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let overrides = path_overrides(files.iter().map(|(p, s)| (*p, *s)));
+        let shared = "crates/x/src/shared.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&shared), &read, &overrides), ..ctx() };
+        assert_eq!(hits_in(&shared, "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n", &ctx), [], "Linux loads shared.rs through the nested path");
+    }
+
+    #[test]
+    fn conversions_of_types_the_test_names_are_not_fixture_reads() {
+        for src in [
+            "#[test]\nfn t() {\n    let result = Input { n: 5 }.to_string();\n    assert_eq!(result, \"5\");\n}\n",
+            "#[test]\nfn t() {\n    let input = Input { n: 5 };\n    let shown = input.to_string();\n    assert_eq!(shown, \"5\");\n}\n",
+            "#[test]\nfn t() {\n    let shown = Kind::A.to_string();\n    assert_eq!(shown, \"a\");\n}\n",
+            "#[test]\nfn t() {\n    let c: u8 = 5.into();\n    assert_eq!(c, 5);\n}\n",
+            "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.1.to_string(), \"a\");\n}\n",
+        ] {
+            assert_eq!(only("fixture-only", src), [], "{src}");
+        }
+        for src in [
+            "#[test]\nfn t() {\n    let name = \"x\".to_string();\n    assert_eq!(name, \"x\");\n}\n",
+            "#[test]\nfn t() {\n    let xs = vec![Input { n: 5 }];\n    assert_eq!(xs.len(), 1);\n}\n",
+            "#[test]\nfn t() {\n    let input = Input { n: 5 };\n    assert_eq!(input.n.to_string(), \"5\");\n}\n",
+            "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n",
+        ] {
+            assert_eq!(only("fixture-only", src), [(2, "fixture-only")], "{src}");
+        }
+    }
+
+    #[test]
+    fn field_initializers_resolve_names_before_their_binding() {
+        let src = "#[test]\nfn t() {\n    let input = Input { n: 5 };\n    let input = Input { n: input.n };\n    assert_eq!(input.n.to_string(), \"5\");\n}\n";
+        assert_eq!(only("fixture-only", src), [(2, "fixture-only")]);
+        let user_field = src.replace("n: 5", "n: Kind::A");
+        assert_eq!(only("fixture-only", &user_field), [], "the earlier field holds a user type");
+        let aliased = src.replace(
+            "    assert_eq!(input.n",
+            "    let alias = input;\n    let alias = alias;\n    let input = Input { n: Kind::A };\n    assert_eq!(alias.n",
+        );
+        assert_eq!(only("fixture-only", &aliased), [(2, "fixture-only")], "the alias resolves before the later binding");
+        let user_alias = user_field.replace(
+            "    assert_eq!(input.n",
+            "    let alias = input;\n    let alias = alias;\n    let input = Input { n: 5 };\n    assert_eq!(alias.n",
+        );
+        assert_eq!(only("fixture-only", &user_alias), [], "the aliased field holds a user type");
     }
 }
