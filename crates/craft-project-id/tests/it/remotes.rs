@@ -74,6 +74,32 @@ fn escapes_are_decoded_in_urls_and_kept_in_the_scp_form() {
 }
 
 #[test]
+fn escaped_slashes_and_literal_percent_signs_stay_distinct() {
+    let split = normalize_remote("https://host.example/team/app.git").unwrap();
+    let joined = normalize_remote("https://host.example/team%2Fapp.git").unwrap();
+    assert_ne!(joined, split);
+    assert_eq!(joined.path(), "team%2Fapp");
+    for scheme in ["http", "https"] {
+        assert_eq!(normalize_remote(&format!("{scheme}://host.example/team%2fapp")).unwrap(), joined);
+        assert_eq!(normalize_remote(&format!("{scheme}://host.example/team%2Fapp")).unwrap(), joined);
+    }
+    for scheme in ["ssh", "git+ssh", "ssh+git", "git"] {
+        assert_eq!(normalize_remote(&format!("{scheme}://host.example/team%2Fapp")).unwrap(), split);
+    }
+
+    let percent = normalize_remote("https://host.example/team/50%25off").unwrap();
+    assert_eq!(percent.path(), "team/50%25off");
+    assert_eq!(percent, normalize_remote("host.example:team/50%off").unwrap());
+    assert_eq!(percent, normalize_remote("ssh://host.example/team/50%25off").unwrap());
+    assert_ne!(percent, normalize_remote("https://host.example/team/50off").unwrap());
+
+    let literal_escape = normalize_remote("https://host.example/a%252Fb").unwrap();
+    assert_eq!(literal_escape.path(), "a%252Fb");
+    assert_ne!(literal_escape, normalize_remote("https://host.example/a%2Fb").unwrap());
+    assert_eq!(literal_escape, normalize_remote("host.example:a%2Fb").unwrap());
+}
+
+#[test]
 fn credentials_never_reach_the_normalized_form() {
     let url = normalize_remote("https://alice:hunter2-token@example.com/team/app").unwrap();
     let shown = url.to_string();

@@ -32,6 +32,7 @@ impl RemoteUrl {
     }
 
     /// The path, without a leading `/`, a trailing `/` or a trailing `.git`.
+    /// A literal `%` is written as `%25`, and an escaped HTTP `/` is written as `%2F`.
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -160,13 +161,14 @@ fn with_scheme(scheme: &str, rest: &str) -> Result<RemoteUrl, UrlError> {
     };
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let (host, port) = host_and_port(host_port)?;
-    let path = repository_path(&percent_decode(path)?)?;
+    let path = repository_path(&percent_decode(path, matches!(scheme, "http" | "https"))?)?;
     Ok(RemoteUrl { host, port: port.filter(|&p| p != default_port), path })
 }
 
-/// The path of a `scheme://` URL with its `%XX` escapes decoded, as Git decodes it. A `%` that
-/// does not start a valid escape stays as it is. The `scp` form is not decoded.
-fn percent_decode(path: &str) -> Result<String, UrlError> {
+/// Decodes a URL path's valid `%XX` escapes. HTTP paths keep escaped `/` as `%2F`; SSH and Git
+/// paths decode every escape. A literal `%`, including one that starts no valid escape, is
+/// written as `%25`. The `scp` form is not decoded.
+fn percent_decode(path: &str, preserve_slashes: bool) -> Result<String, UrlError> {
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -174,11 +176,19 @@ fn percent_decode(path: &str) -> Result<String, UrlError> {
         let escape = (b == b'%').then(|| Some((hex_digit(*bytes.get(i + 1)?)? << 4) | hex_digit(*bytes.get(i + 2)?)?)).flatten();
         match escape {
             Some(decoded) => {
-                out.push(decoded);
+                match decoded {
+                    b'/' if preserve_slashes => out.extend_from_slice(b"%2F"),
+                    b'%' => out.extend_from_slice(b"%25"),
+                    _ => out.push(decoded),
+                }
                 i += 3;
             }
             None => {
-                out.push(b);
+                if b == b'%' {
+                    out.extend_from_slice(b"%25");
+                } else {
+                    out.push(b);
+                }
                 i += 1;
             }
         }
@@ -237,7 +247,7 @@ fn finish_scp(host: String, port: Option<u16>, path: &str) -> Result<RemoteUrl, 
     if path.contains(['?', '#']) {
         return Err(UrlError::QueryOrFragment);
     }
-    let path = repository_path(path)?;
+    let path = repository_path(&path.replace('%', "%25"))?;
     Ok(RemoteUrl { host, port: port.filter(|&p| p != 22), path })
 }
 

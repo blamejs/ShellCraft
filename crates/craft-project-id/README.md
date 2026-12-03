@@ -19,9 +19,13 @@ O(n log n) time; every other function takes time linear in the size of its input
 - the host in lowercase, without a trailing `.`, and an IPv6 address in brackets in its
   canonical form (`[2001:db8::1]` for `[2001:0DB8:0:0:0:0:0:1]`);
 - the port, only when it is not the scheme's default (443, 80, 22 or 9418);
-- the path without its leading and trailing `/`, empty segments or a trailing `.git`. In a
-  `scheme://` URL the path's `%XX` escapes are decoded, as Git decodes them; in the `scp` form a
-  `%` is part of the path.
+- the path without its leading and trailing `/`, empty segments or a trailing `.git`.
+
+HTTP and HTTPS paths decode valid `%XX` escapes except `%2F` and `%25`, which are kept in
+uppercase. SSH and Git URL paths (`ssh://`, `git+ssh://`, `ssh+git://` and `git://`) decode every
+valid escape. The `scp` form does not decode escapes. In every form, the stored path writes a
+literal `%` as `%25`, including a `%` that starts no valid escape. An escaped HTTP `/` is written
+as `%2F` and stays inside its path segment.
 
 The scheme, the user name and any password are dropped, so `https://host/team/app.git`,
 `git@host:team/app` and `ssh://git@host:22/team/app/` give the same `RemoteUrl`. In the `scp` form
