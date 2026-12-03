@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use craft_vault::{
-    Accepted, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError, MAX_BODY, Opener,
-    Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps, open_item,
+    Accepted, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError, MAX_BODY,
+    Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps, open_item,
     seal_under_vault_key, seal_wrapped, wrap_to_scope,
 };
 
@@ -160,7 +160,7 @@ impl Wrapped {
     /// the devices in `a`'s log, keeps the wraps, and returns the draft.
     fn draft(&mut self, counter: u64, text: &[u8]) -> EntryDraft {
         let mut rng = TestRng::new(counter as u8);
-        let context = ItemContext { vault: VAULT, item: ITEM, counter };
+        let context = ItemContext { vault: VAULT, item: ITEM, counter, basis: Basis::default() };
         let body = seal_wrapped(&mut rng, &context, Class::Secret, 0, &Scope::AllDevices, &self.key, text).unwrap();
         let wrap_set = self.wrap(counter);
         EntryDraft::item(ITEM, counter, wrap_set, body, 0).unwrap()
@@ -327,11 +327,11 @@ fn items_under_the_vault_key_or_scoped_to_listed_devices_are_never_stale() {
     let mut v = wrapped();
     let mut outbox = Outbox::default();
     let vault_key = VaultKey::from_bytes(&[0x77; 32]);
-    let context = ItemContext { vault: VAULT, item: ITEM, counter: 1 };
+    let context = ItemContext { vault: VAULT, item: ITEM, counter: 1, basis: Basis::default() };
     let body = seal_under_vault_key(&mut TestRng::new(1), &vault_key, &context, Class::Settings, 0, &v.key, b"x").unwrap();
     outbox.push(EntryDraft::item(ITEM, 1, EntryHash::ZERO, body, 0).unwrap()).unwrap();
     for scope in [Scope::Devices(ids(&[&v.a, &v.b])), Scope::ThisDevice(v.a.id)] {
-        let context = ItemContext { vault: VAULT, item: ITEM, counter: 2 };
+        let context = ItemContext { vault: VAULT, item: ITEM, counter: 2, basis: Basis::default() };
         let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &v.key, b"x").unwrap();
         let writer = Writer { log: &v.a_log, device: v.a.id, signing_key: &v.a.key, epoch: 0 };
         let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, ITEM, 0, &scope, &v.key).unwrap();
