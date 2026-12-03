@@ -93,7 +93,8 @@ The relay does not define the log's entries. An `EntryFormat` reads an entry's v
 previous hash, hash, signing device and the device it enrolls, if any, and checks its signature;
 the rest of the entry stays opaque. An append holds 1 to 32 entries signed by the device that sends
 it. An entry that enrolls a device adds it to the device list in the same transaction, up to 16
-devices. Clients do not trust the device list the relay serves; they take keys only from the
+devices. Its key must be a valid Ed25519 public key in its canonical encoding, not of small order,
+and not held by another device. Clients do not trust the device list the relay serves; they take keys only from the
 device-add entries they verify themselves.
 
 | Endpoint | Body | Reply |
@@ -108,9 +109,12 @@ device-add entries they verify themselves.
 
 Object uploads and downloads are refused with 501. A list of records is each record's length as a
 big-endian `u32`, then its bytes (`frame::split` and `frame::join`). `RelayError::status` gives
-the HTTP status of each refusal: 401 for a request from a device that is not enrolled, whether or
-not the vault exists, and for a bad signature, a stale time or a replayed counter; 409 for an
-append after another one moved the head; 503 when the store fails.
+the HTTP status of each refusal: 413 for a body over 1 MiB, whatever device it names; 401 for a
+request that is not signed by a device the vault has enrolled, whether or not the vault exists, and
+for a stale time or a replayed counter in a request that is; 409 for an append after another one
+moved the head; 503 when the store fails. A request that is not signed by an enrolled device gets
+`RelayError::UnknownDevice` in every case, after the same signature check, so it does not show
+which vaults and devices exist.
 
 ## Fuzzing
 

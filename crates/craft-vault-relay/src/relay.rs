@@ -19,9 +19,15 @@
 //! An appended entry must be signed by the device that sends the request, belong to the request's
 //! vault, and follow the log's head, or the entry before it in the batch, by position and previous
 //! hash. An entry that enrolls a device adds that device and its key to the device list in the same
-//! transaction; a device already in the list, a malformed key and a device past [`MAX_DEVICES`] are
-//! refused. The relay serves a device list but signs nothing: clients take keys only from the
-//! device-add entries they verify themselves.
+//! transaction; a device already in the list, a key another device holds, a key that is not a
+//! valid Ed25519 public key and a device past [`MAX_DEVICES`] are refused. The relay serves a device
+//! list but signs nothing: clients take keys only from the device-add entries they verify
+//! themselves.
+//!
+//! A request whose body is longer than [`crate::auth::MAX_BODY_LEN`] is refused before the relay
+//! reads the vault. A request that names a vault the store does not hold, a device the vault has
+//! not enrolled, or an enrolled device whose key its signature does not match is refused as
+//! [`RelayError::UnknownDevice`], after one signature check in each case.
 //!
 //! # Thread model and costs
 //!
@@ -37,7 +43,7 @@ use std::fmt;
 
 use ed25519_dalek::VerifyingKey;
 
-use crate::auth::{AuthError, Authorization, Verifier};
+use crate::auth::{AuthError, Authorization, Verifier, check_body_len};
 use crate::entry::{EntryFormat, EntryView};
 use crate::frame::{self, FrameError};
 use crate::id::{DeviceId, VaultId};
@@ -76,8 +82,12 @@ pub enum EntryFault {
     BadSignature,
     /// The entry enrolls a device that is already enrolled, or a first entry enrolls none.
     DeviceExists,
-    /// The entry enrolls a key that is not an Ed25519 public key.
+    /// The entry enrolls a key that is not an Ed25519 public key in its canonical encoding, or a
+    /// key of small order, which no signature check accepts.
     BadKey,
+    /// The entry enrolls a key that an enrolled device holds, or that an earlier entry of the
+    /// batch enrolls.
+    KeyInUse,
 }
 
 impl fmt::Display for EntryFault {
@@ -89,7 +99,8 @@ impl fmt::Display for EntryFault {
             EntryFault::WrongDevice => "it is signed by another device",
             EntryFault::BadSignature => "its signature does not match",
             EntryFault::DeviceExists => "it enrolls a device that is already enrolled, or none",
-            EntryFault::BadKey => "it enrolls a key that is not an Ed25519 public key",
+            EntryFault::BadKey => "it enrolls a key that is not a valid Ed25519 public key",
+            EntryFault::KeyInUse => "it enrolls a key another device holds",
         })
     }
 }
@@ -98,12 +109,14 @@ impl fmt::Display for EntryFault {
 /// after [`RelayError::Store`], where the store cannot say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayError {
-    /// The authorization header is malformed, or the request is too large, stale, badly signed or
-    /// replayed.
+    /// The authorization header is malformed, the body is too large, or a request signed by an
+    /// enrolled device is stale or replayed.
     Auth(AuthError),
-    /// The device is not enrolled in the vault, or the store holds no such vault. The two are not
-    /// told apart, so that a request naming a device the vault has not enrolled learns nothing
-    /// about which vaults exist.
+    /// The request is not signed by a device enrolled in the vault: the store holds no such vault,
+    /// the vault has not enrolled the device the request names, or the signature does not match
+    /// that device's key. The three are not told apart, and the relay checks a signature in each,
+    /// so a request that its device did not sign learns nothing about which vaults exist or which
+    /// devices they have enrolled.
     UnknownDevice,
     /// The body is not what the endpoint takes.
     BadBody,
@@ -148,7 +161,7 @@ impl fmt::Display for RelayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RelayError::Auth(error) => error.fmt(f),
-            RelayError::UnknownDevice => f.write_str("the device is not enrolled in the vault"),
+            RelayError::UnknownDevice => f.write_str("the request is not signed by a device enrolled in the vault"),
             RelayError::BadBody => f.write_str("the body is not what the endpoint takes"),
             RelayError::BadEntry { index, fault } => write!(f, "entry {index} of the append is refused: {fault}"),
             RelayError::NotHead(head) => write!(f, "the append does not follow the log's head, which is at {} entries", head.len),
@@ -287,7 +300,7 @@ impl<S: RelayStore, C: Clock, F: EntryFormat> Relay<S, C, F> {
         if device != view.device {
             return Err(fault(EntryFault::WrongDevice));
         }
-        let public = VerifyingKey::from_bytes(&key).map_err(|_| fault(EntryFault::BadKey))?;
+        let public = enrollable(&key).ok_or(fault(EntryFault::BadKey))?;
         if !self.format.signed_by(genesis, &public) {
             return Err(fault(EntryFault::BadSignature));
         }
@@ -299,14 +312,29 @@ impl<S: RelayStore, C: Clock, F: EntryFormat> Relay<S, C, F> {
     /// `authorization` and `body`.
     pub async fn handle(&self, route: &Route, authorization: &str, body: &[u8]) -> Result<Reply, RelayError> {
         let auth = Authorization::parse(authorization)?;
-        let state = self.store.state(route.vault).await?.ok_or(RelayError::UnknownDevice)?;
-        let record = state.devices.iter().find(|d| d.device == auth.device).ok_or(RelayError::UnknownDevice)?;
-        let key = VerifyingKey::from_bytes(&record.key).map_err(|_| RelayError::UnknownDevice)?;
-        self.verifier.check(route, body, &auth, &key, self.clock.now(), record.last_counter)?;
+        check_body_len(body.len())?;
+        let state = self.store.state(route.vault).await?;
+        let enrolled = state.as_ref().and_then(|state| {
+            let record = state.devices.iter().find(|d| d.device == auth.device)?;
+            Some((state, VerifyingKey::from_bytes(&record.key).ok()?, record.last_counter))
+        });
+        let now = self.clock.now();
+        let Some((state, key, last_counter)) = enrolled else {
+            // The request gets the same signature check as a request from an enrolled device,
+            // against a fixed key.
+            if let Ok(stand_in) = VerifyingKey::from_bytes(&STAND_IN_KEY) {
+                let _ = self.verifier.check(route, body, &auth, &stand_in, now, 0);
+            }
+            return Err(RelayError::UnknownDevice);
+        };
+        self.verifier.check(route, body, &auth, &key, now, last_counter).map_err(|error| match error {
+            AuthError::BadSignature => RelayError::UnknownDevice,
+            error => RelayError::Auth(error),
+        })?;
         let stamp = CounterStamp { device: auth.device, counter: auth.counter };
         let vault = route.vault;
         match route.endpoint {
-            Endpoint::Append => self.append(vault, &state, &key, stamp, body).await,
+            Endpoint::Append => self.append(vault, state, &key, stamp, body).await,
             Endpoint::PutObject(_) | Endpoint::GetObject(_) => Err(RelayError::NotServed),
             Endpoint::PublishHead => {
                 let body = bounded(body, MAX_HEAD_LEN)?;
@@ -362,8 +390,11 @@ impl<S: RelayStore, C: Clock, F: EntryFormat> Relay<S, C, F> {
                 if state.devices.iter().any(|d| d.device == device) || added.iter().any(|(d, _)| *d == device) {
                     return Err(fault(EntryFault::DeviceExists));
                 }
-                if VerifyingKey::from_bytes(&new_key).is_err() {
+                if enrollable(&new_key).is_none() {
                     return Err(fault(EntryFault::BadKey));
+                }
+                if state.devices.iter().any(|d| d.key == new_key) || added.iter().any(|(_, k)| *k == new_key) {
+                    return Err(fault(EntryFault::KeyInUse));
                 }
                 if state.devices.len() + added.len() >= MAX_DEVICES {
                     return Err(RelayError::TooManyDevices);
@@ -375,6 +406,20 @@ impl<S: RelayStore, C: Clock, F: EntryFormat> Relay<S, C, F> {
         let batch = AppendBatch { expected: state.head, entries, head, added, counter: stamp };
         settle(self.store.append(vault, &batch).await?, stamp).map(|()| Reply::Appended(head))
     }
+}
+
+/// The key a request naming no enrolled device is checked against: the Ed25519 base point.
+const STAND_IN_KEY: [u8; 32] = {
+    let mut key = [0x66; 32];
+    key[0] = 0x58;
+    key
+};
+
+/// The key an entry enrolls: a point in its canonical encoding that is not of small order. Two
+/// keys enroll the same point only when their bytes are equal.
+fn enrollable(key: &[u8; 32]) -> Option<VerifyingKey> {
+    let public = VerifyingKey::from_bytes(key).ok()?;
+    (!public.is_weak() && public.to_edwards().compress().to_bytes() == *key).then_some(public)
 }
 
 /// A body of 1 to `max` bytes.

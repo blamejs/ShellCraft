@@ -2,13 +2,17 @@ use std::pin::pin;
 use std::slice;
 use std::task::Poll;
 
+use craft_vault_relay::auth::{MAX_BODY_LEN, MAX_SKEW_SECS};
 use craft_vault_relay::frame;
-use craft_vault_relay::relay::{MAX_BATCH, MAX_HEAD_LEN, MAX_READ_BYTES, MAX_WRAPS_LEN};
+use craft_vault_relay::relay::{MAX_BATCH, MAX_HEAD_LEN, MAX_READ_BYTES, MAX_READ_ENTRIES, MAX_WRAPS_LEN};
 use craft_vault_relay::store::MAX_DEVICES;
-use craft_vault_relay::{AuthError, Endpoint, EntryFault, ItemId, LogHead, ObjectHash, Relay, RelayError, RelayStore, Reply, Route, VaultId};
-use ed25519_dalek::VerifyingKey;
+use craft_vault_relay::{
+    AuthError, Endpoint, EntryFault, Environment, ItemId, LogHead, ObjectHash, Relay, RelayError, RelayStore, Reply, Request, Route, VaultId,
+    body_hash, sign,
+};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 
-use crate::support::{Device, EMPTY, START, TestClock, TestFormat, TestStore, after, block_on, interleave, poll, verifier};
+use crate::support::{Device, EMPTY, HOST, START, TestClock, TestFormat, TestStore, after, block_on, interleave, poll, verifier};
 
 const VAULT: VaultId = VaultId::from_bytes([0xa7; 16]);
 
@@ -308,6 +312,43 @@ fn only_enrolled_devices_are_served_and_a_missing_vault_looks_the_same() {
 }
 
 #[test]
+fn a_request_its_device_did_not_sign_learns_nothing_about_enrollment() {
+    let (store, clock) = (TestStore::default(), TestClock::at(START));
+    let relay = relay(&store, &clock);
+    let (first, stranger) = (Device::new(1), Device::new(3));
+    create(&relay, &first);
+    let forger = SigningKey::from_bytes(&[9; 32]);
+    let elsewhere = VaultId::from_bytes([0xa8; 16]);
+    let large = vec![0; MAX_BODY_LEN + 1];
+    let bodies: [&[u8]; 3] = [b"", b"sealed", &large];
+    let times = [START, START - MAX_SKEW_SECS - 1, START + MAX_SKEW_SECS + 1, 0, u64::MAX];
+    for endpoint in [Endpoint::Append, Endpoint::Devices] {
+        for body in bodies {
+            for time in times {
+                // The same forged request naming an enrolled device, a device the vault has not
+                // enrolled, and an enrolled device in a vault the store does not hold.
+                let answers = [(VAULT, first.id), (VAULT, stranger.id), (elsewhere, first.id)].map(|(vault, device)| {
+                    let route = Route::new(vault, endpoint);
+                    let request = Request { environment: Environment::Staging, host: HOST, route: &route, body_hash: body_hash(body) };
+                    let header = sign(&forger, device, &request, time, 1).unwrap().header_value();
+                    block_on(relay.handle(&route, &header, body))
+                });
+                let case = format!("{endpoint:?}, {} bytes, time {time}", body.len());
+                assert_eq!(answers[0], answers[1], "{case}");
+                assert_eq!(answers[0], answers[2], "{case}");
+                let expected =
+                    if body.len() > MAX_BODY_LEN { RelayError::Auth(AuthError::BodyTooLarge { len: body.len() }) } else { RelayError::UnknownDevice };
+                assert_eq!(answers[0], Err(expected), "{case}");
+            }
+        }
+    }
+    // The device's own requests still reach the time check.
+    let route = Route::new(VAULT, Endpoint::Devices);
+    clock.0.set(START + MAX_SKEW_SECS + 1);
+    assert!(matches!(block_on(relay.handle(&route, &first.sign(&route, b"", START), b"")), Err(RelayError::Auth(AuthError::Stale { .. }))));
+}
+
+#[test]
 fn every_entry_of_a_refused_batch_leaves_the_log_as_it_was() {
     let (store, clock) = (TestStore::default(), TestClock::at(START));
     let relay = relay(&store, &clock);
@@ -347,6 +388,83 @@ fn every_entry_of_a_refused_batch_leaves_the_log_as_it_was() {
         assert_eq!(append(&relay, &first, &[good.clone(), second_entry]), Err(expected), "{name}");
         assert_eq!(store.head(VAULT), Some(head), "{name}");
     }
+}
+
+/// Keys that decode to a point but that no device can enroll: two of small order, and another
+/// encoding of a key of large order.
+fn unusable_keys() -> [(&'static str, [u8; 32]); 3] {
+    let mut identity = [0; 32];
+    identity[0] = 1;
+    // A point whose y coordinate is below 19 has a second encoding, y + 2^255 - 19.
+    let (y, point) = (2..19u8)
+        .find_map(|y| {
+            let mut bytes = [0; 32];
+            bytes[0] = y;
+            VerifyingKey::from_bytes(&bytes).ok().filter(|key| !key.is_weak()).map(|key| (y, key))
+        })
+        .unwrap();
+    let mut other_encoding = [0xff; 32];
+    other_encoding[0] = 0xed + y;
+    other_encoding[31] = 0x7f;
+    assert_eq!(VerifyingKey::from_bytes(&other_encoding).ok().map(|key| key.to_edwards()), Some(point.to_edwards()));
+    [("the identity", identity), ("of order 4", [0; 32]), ("a second encoding", other_encoding)]
+}
+
+#[test]
+fn a_device_add_needs_a_valid_key_that_no_device_holds() {
+    let (store, clock) = (TestStore::default(), TestClock::at(START));
+    let relay = relay(&store, &clock);
+    let (first, second, third) = (Device::new(1), Device::new(2), Device::new(3));
+    let head = enroll(&relay, &first, create(&relay, &first), &second);
+    let fault = |fault| Err(RelayError::BadEntry { index: 0, fault });
+    for (name, key) in unusable_keys() {
+        let add = first.entry(VAULT, head, Some((third.id, key)), b"");
+        assert_eq!(append(&relay, &first, &[add]), fault(EntryFault::BadKey), "{name}");
+    }
+    for (name, key) in [("the sender's key", first.enrollment().1), ("another device's key", second.enrollment().1)] {
+        let add = first.entry(VAULT, head, Some((third.id, key)), b"");
+        assert_eq!(append(&relay, &first, &[add]), fault(EntryFault::KeyInUse), "{name}");
+    }
+    // Two adds of one key in one batch.
+    let key = third.enrollment().1;
+    let one = first.entry(VAULT, head, Some((third.id, key)), b"");
+    let two = first.entry(VAULT, after(head, &one), Some((Device::new(4).id, key)), b"");
+    assert_eq!(append(&relay, &first, &[one, two]), Err(RelayError::BadEntry { index: 1, fault: EntryFault::KeyInUse }));
+    assert_eq!(store.head(VAULT), Some(head));
+    // A vault's first device is held to the same rule.
+    let (store, clock) = (TestStore::default(), TestClock::at(START));
+    let relay = crate::relay::relay(&store, &clock);
+    for (name, key) in unusable_keys() {
+        let genesis = first.entry(VAULT, EMPTY, Some((first.id, key)), b"");
+        assert_eq!(block_on(relay.create(VAULT, &genesis)), Err(RelayError::BadEntry { index: 0, fault: EntryFault::BadKey }), "{name}");
+    }
+    assert_eq!(store.head(VAULT), None);
+}
+
+#[test]
+fn a_read_holds_at_most_the_entry_limit() {
+    let (store, clock) = (TestStore::default(), TestClock::at(START));
+    let relay = relay(&store, &clock);
+    let first = Device::new(1);
+    let mut head = create(&relay, &first);
+    // More entries than one read returns: 32 full batches after the first entry.
+    for _ in 0..32 {
+        let entries: Vec<Vec<u8>> = (0..MAX_BATCH)
+            .map(|_| {
+                let entry = first.entry(VAULT, head, None, b"");
+                head = after(head, &entry);
+                entry
+            })
+            .collect();
+        append(&relay, &first, &entries).unwrap();
+    }
+    let all = store.all_entries(VAULT);
+    let Reply::Entries(page) = block_on(send(&relay, &first, Endpoint::Read { after: 0 }, b"")).unwrap() else { panic!() };
+    // The page stops at the entry limit, far below the byte limit.
+    assert_eq!(page.len(), MAX_READ_ENTRIES);
+    assert!(page.iter().map(Vec::len).sum::<usize>() < MAX_READ_BYTES);
+    let Reply::Entries(rest) = block_on(send(&relay, &first, Endpoint::Read { after: page.len() as u64 }, b"")).unwrap() else { panic!() };
+    assert_eq!([page, rest].concat(), all);
 }
 
 #[test]
