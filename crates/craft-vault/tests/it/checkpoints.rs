@@ -599,6 +599,43 @@ fn a_tombstone_needs_a_checkpoint_that_two_of_the_logs_devices_signed_over_the_e
 }
 
 #[test]
+fn a_tracker_starts_only_from_a_checkpoint_that_two_of_the_logs_devices_signed_or_that_the_log_started_from() {
+    let s = scene();
+    let e = &s.entries;
+    // a adds d at 12; d enrolls a new device at its head.
+    let d = Device::new(4);
+    let mut later = scene();
+    let add = sign_next(&later.log, &later.a, &d.add(0));
+    append(&mut later.log, &mut later.entries, add);
+    let at_d = enrolled(&s.a, &d, later.log.head().unwrap());
+    let holder = later.log.clone();
+
+    // A checkpoint at the honest head with no item, signed with c's stolen key and a rogue key
+    // that a forged enrollment gives d.
+    let emptied = Checkpoint::from_bytes(&checkpoint_bytes(&e[11], &[&e[0], &e[1], &e[2], &e[3]])).unwrap();
+    let rogue = Device::new(9);
+    let forged = Enrollment { key: rogue.key.verifying_key(), ..at_d };
+    let for_forged = emptied.verify(&forged, &[emptied.sign(d.id, &rogue.key), emptied.sign(s.c.id, &s.c.key)]).unwrap();
+    assert!(holder.holds(for_forged.position()));
+    assert_eq!(holder.clone().accept_tombstone(&e[7].tombstone(), &for_forged), Err(LogError::CheckpointSigners(1)));
+    let refused = Err(MergeError::CheckpointNotForLog(LogError::CheckpointSigners(1)));
+    assert_eq!(ItemVersions::from_checkpoint(&for_forged, &holder, X), refused);
+
+    // The honest checkpoint verified for the same new device: d is not a device of a log at the
+    // checkpoint, but the log started from it takes its trackers from it.
+    let cp = s.checkpoint();
+    let for_d = cp.verify(&at_d, &[cp.sign(d.id, &d.key), cp.sign(s.c.id, &s.c.key)]).unwrap();
+    let started = Log::from_checkpoint(&for_d);
+    assert_eq!(started.device_key(d.id), None);
+    let tracker = ItemVersions::from_checkpoint(&for_d, &started, X).unwrap();
+    assert_eq!(tracker.current(), s.track(&s.log, X).current());
+    assert_eq!(ItemVersions::from_checkpoint(&for_forged, &started, X), refused);
+    // A log that holds d's add counts d's signature with d's key.
+    let tracker = ItemVersions::from_checkpoint(&for_d, &holder, X).unwrap();
+    assert_eq!(tracker.current(), s.track(&s.log, X).current());
+}
+
+#[test]
 fn an_already_held_tombstone_binds_the_checkpoint_at_the_next_sequence() {
     let s = scene();
     let cp = s.checkpoint();

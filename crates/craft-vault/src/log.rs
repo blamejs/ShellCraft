@@ -106,8 +106,8 @@ pub enum LogError {
     /// is another one.
     OtherCheckpoint,
     /// Fewer than [`MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted for the
-    /// checkpoint passed with a tombstone are devices the log adds with the same keys: the number
-    /// that are.
+    /// checkpoint passed with a tombstone, or to start a tracker, are devices the log adds with the
+    /// same keys: the number that are.
     CheckpointSigners(usize),
     /// The log already holds `u64::MAX` entries.
     Full,
@@ -173,6 +173,8 @@ pub struct Log {
     /// checkpoints given with tombstones, and the enrolling device's head for a log started from a
     /// checkpoint. The entry the log takes at each sequence must have that position's hash.
     expected: BTreeMap<u64, EntryHash>,
+    /// For a log started from a checkpoint, the digest of that checkpoint.
+    origin: Option<EntryHash>,
 }
 
 /// A device's keys, from its verified device-add entry, and that entry's sequence.
@@ -198,6 +200,7 @@ impl Log {
             before_start: BTreeMap::new(),
             key_entries: Vec::new(),
             expected: BTreeMap::new(),
+            origin: None,
         }
     }
 
@@ -213,6 +216,17 @@ impl Log {
     /// it.
     pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint) -> Self {
         checkpoint.log().clone()
+    }
+
+    /// Records `digest` as the digest of the checkpoint the log starts from.
+    pub(crate) fn set_origin(&mut self, digest: EntryHash) {
+        self.origin = Some(digest);
+    }
+
+    /// The digest of the checkpoint the log started from, or `None` for a log started from the
+    /// vault's first entry.
+    pub(crate) fn origin(&self) -> Option<EntryHash> {
+        self.origin
     }
 
     /// Makes the log refuse, at `position`'s sequence, an entry with another hash than
@@ -409,11 +423,12 @@ impl Log {
     /// checkpoint that two devices signed, so the log takes it only with such a `checkpoint`, of
     /// this log's vault and first device. However the checkpoint was verified, it is checked
     /// against this log as [`crate::Checkpoint::verify_with_log`] checks it: every key entry
-    /// before the log's length must be the entry the log holds at its sequence, and at least
-    /// [`MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices this log
-    /// adds, each with the key its signature verified with. The version must be before the
-    /// checkpoint and below the delete bound the checkpoint holds for its item. The log then
-    /// expects to reach the checkpoint's head: the entry it takes at the
+    /// before the log's length must be the entry the log holds at its sequence, and, unless the log
+    /// started from that checkpoint, at least [`MIN_CHECKPOINT_SIGNERS`] of the devices whose
+    /// signatures counted must be devices this log adds, each with the key its signature verified
+    /// with. [`crate::ItemVersions::from_checkpoint`] applies the same check. The version must be
+    /// before the checkpoint and below the delete bound the checkpoint holds for its item. The log
+    /// then expects to reach the checkpoint's head: the entry it takes at the
     /// checkpoint's sequence must have the checkpoint's hash, and a log already past it must hold
     /// that hash there. The log keeps this for every checkpoint it is given, also with a tombstone
     /// it already holds.

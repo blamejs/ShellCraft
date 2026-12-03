@@ -157,7 +157,8 @@ impl Checkpoint {
         if log.devices().any(|d| (d == enroller) != (log.device_key(d) == Some(&enrollment.key))) {
             return Err(CheckpointError::EnrollerKey(enroller));
         }
-        let message = signed_message(&self.digest());
+        let digest = self.digest();
+        let message = signed_message(&digest);
         let mut signers = BTreeMap::new();
         for s in signatures {
             let key =
@@ -174,6 +175,7 @@ impl Checkpoint {
             return Err(CheckpointError::EnrollerDidNotSign(enroller));
         }
         log.expect(head);
+        log.set_origin(digest);
         Ok(VerifiedCheckpoint { checkpoint: self.clone(), log, signers })
     }
 
@@ -190,9 +192,10 @@ impl Checkpoint {
     /// checkpoint adds after `log`'s head cannot vouch for that checkpoint.
     pub fn verify_with_log(&self, log: &Log, signatures: &[CheckpointSignature]) -> Result<VerifiedCheckpoint, CheckpointError> {
         let (first_device, first_key) = log.first_device();
-        let chain = self.key_chain(first_device, first_key, signatures)?;
+        let mut chain = self.key_chain(first_device, first_key, signatures)?;
         self.check_held(log).map_err(CheckpointError::KeyChain)?;
-        let message = signed_message(&self.digest());
+        let digest = self.digest();
+        let message = signed_message(&digest);
         let mut signers = BTreeMap::new();
         for s in signatures {
             let held = log.device_key(s.device);
@@ -207,6 +210,7 @@ impl Checkpoint {
         if signers.len() < MIN_CHECKPOINT_SIGNERS {
             return Err(CheckpointError::NotEnoughSigners(signers.len()));
         }
+        chain.set_origin(digest);
         Ok(VerifiedCheckpoint { checkpoint: self.clone(), log: chain, signers })
     }
 
@@ -456,13 +460,16 @@ impl VerifiedCheckpoint {
         self.signers.keys().copied()
     }
 
-    /// Checks that `log` may take tombstones with the checkpoint, whichever way it was verified:
-    /// the key entries and head must match the entries `log` holds, as in
-    /// [`Checkpoint::verify_with_log`], and at least [`MIN_CHECKPOINT_SIGNERS`] of the devices
-    /// whose signatures counted must be devices `log` adds, each with the key its signature
-    /// verified with.
+    /// Checks that `log` may use the checkpoint, whichever way it was verified, to take tombstones
+    /// or start trackers: the key entries and head must match the entries `log` holds, as in
+    /// [`Checkpoint::verify_with_log`], and, unless `log` started from this checkpoint, at least
+    /// [`MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices `log`
+    /// adds, each with the key its signature verified with.
     pub(crate) fn check_for(&self, log: &Log) -> Result<(), LogError> {
         self.checkpoint.check_held(log)?;
+        if log.origin().is_some() && log.origin() == self.log.origin() {
+            return Ok(());
+        }
         let held = self.signers.iter().filter(|&(&device, key)| log.device_key(device) == Some(key)).count();
         if held < MIN_CHECKPOINT_SIGNERS {
             return Err(LogError::CheckpointSigners(held));

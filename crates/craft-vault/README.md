@@ -215,13 +215,17 @@ reports those conflicts as forks; a head before the start never confirms the vie
 ahead. For a checkpoint from `Checkpoint::verify`, the entry the log takes at the enrolling
 device's head must have the head's hash, and `Log::holds` tells when the log has reached it.
 `ItemVersions::from_checkpoint` starts a tracker from the checkpoint's state of
-one item, on a log that holds the checkpoint's entry; it then takes the entries after it.
+one item, on a log that holds the checkpoint's entry; it then takes the entries after it. On a log
+that started from that checkpoint, holding its entry is enough. On any other log, the checkpoint
+must also pass the check `Log::accept_tombstone` makes, described below; otherwise it returns
+`CheckpointNotForLog` with the log's `Fork` or `CheckpointSigners` error.
 
 A device that is behind a delete takes tombstones with `Log::accept_tombstone`, which needs a
 verified checkpoint of the same vault and first device. However the checkpoint was verified, it
 checks it against its own log as `Checkpoint::verify_with_log` does: every key entry before the
-log's length must be the entry the log holds, and at least 2 of the devices whose signatures counted
-must be devices the log adds, each with the key its signature was checked with. Otherwise it refuses
+log's length must be the entry the log holds, and, unless the log started from that checkpoint, at
+least 2 of the devices whose signatures counted must be devices the log adds, each with the key its
+signature was checked with. Otherwise it refuses
 the tombstone with `Fork` or `CheckpointSigners`. It accepts a tombstone only of an item
 version that a delete removed before the checkpoint's entry, at the next sequence of the log, and
 signed by a device the log holds. For every checkpoint a tombstone is given with, also one the log

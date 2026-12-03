@@ -9,7 +9,7 @@ use crate::checkpoint::{ItemState, VerifiedCheckpoint};
 use crate::codec::{DecodeError, Reader};
 use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, ItemId};
 use crate::item::read_item_header;
-use crate::log::{Log, MAX_DEVICES};
+use crate::log::{Log, LogError, MAX_DEVICES};
 
 /// The most versions a [`Basis`] names: one current version for each of [`MAX_DEVICES`] devices.
 pub const MAX_BASIS: usize = MAX_DEVICES;
@@ -205,12 +205,17 @@ impl ItemVersions {
     }
 
     /// The tracker of `item` as `checkpoint` holds it, for a log that holds the checkpoint's head:
-    /// a log started from the checkpoint, or one that has reached it. An item the checkpoint does
+    /// a log started from the checkpoint, or one that has reached it. For a log that has reached
+    /// it, the checkpoint is checked against the log as [`Log::accept_tombstone`] checks it: every
+    /// key entry must be the entry the log holds at its sequence, and at least
+    /// [`crate::MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices
+    /// the log adds, each with the key its signature verified with. An item the checkpoint does
     /// not hold starts with no version. The tracker applies only entries after the checkpoint.
     pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint, log: &Log, item: ItemId) -> Result<Self, MergeError> {
         if checkpoint.vault() != log.vault() || !log.holds(checkpoint.position()) {
             return Err(MergeError::CheckpointNotInLog);
         }
+        checkpoint.check_for(log).map_err(MergeError::CheckpointNotForLog)?;
         let mut tracker = Self::new(item);
         if let Some(state) = checkpoint.item_state(item) {
             tracker.current = state.current.clone();
@@ -372,6 +377,10 @@ pub enum MergeError {
     CounterExhausted,
     /// The checkpoint is of another vault, or the log does not hold its head.
     CheckpointNotInLog,
+    /// The log holds the checkpoint's head but does not take the checkpoint: a key entry is not
+    /// the entry the log holds at its sequence, or too few of its signers are devices of the log.
+    /// The log's error.
+    CheckpointNotForLog(LogError),
 }
 
 impl fmt::Display for MergeError {
@@ -388,6 +397,7 @@ impl fmt::Display for MergeError {
             Self::TooManyReplaced(n) => write!(f, "the basis names {n} versions, more than {MAX_BASIS} allowed"),
             Self::CounterExhausted => f.write_str("the item's counter cannot go higher"),
             Self::CheckpointNotInLog => f.write_str("the log does not hold the checkpoint's head"),
+            Self::CheckpointNotForLog(e) => write!(f, "the log does not take the checkpoint: {e}"),
         }
     }
 }
