@@ -105,8 +105,9 @@ impl std::error::Error for UrlError {}
 /// Normalizes a remote URL as Git reads it from a remote's `url` setting.
 ///
 /// The forms `scheme://[user[:password]@]host[:port]/path` and `[user@]host:path` (the `scp`
-/// form, which Git uses when a `:` comes before any `/`) are read. A one-letter host before the
-/// `:` is read as a Windows drive, so `C:/repo` is a local path.
+/// form, which Git uses when a `:` comes before any `/`) are read. A single letter before the
+/// `:` is read as a Windows drive, so `C:/repo` is a local path, while `git@x:repo` names the
+/// host `x`.
 ///
 /// In the `scp` form `host:team/app` and `host:/team/app` give the same path, as hosting services
 /// serve both forms from one repository; a path that starts with `~` keeps it.
@@ -269,11 +270,11 @@ fn scp_form(text: &str) -> Result<RemoteUrl, UrlError> {
         }
         let (host_part, path) = text.split_at(colon);
         let path = path.strip_prefix(':').unwrap_or(path);
-        let host_part = host_part.rsplit_once('@').map_or(host_part, |(_, h)| h);
         // A Windows drive such as `C:\repo` or `C:/repo`.
         if host_part.len() == 1 && host_part.chars().all(|c| c.is_ascii_alphabetic()) {
             return Err(UrlError::LocalPath);
         }
+        let host_part = host_part.rsplit_once('@').map_or(host_part, |(_, h)| h);
         (host_part, path)
     };
     let (host, port) = host_and_port(host_part)?;

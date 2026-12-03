@@ -147,6 +147,8 @@ fn paths_on_this_machine_are_not_remotes() {
     for local in ["/srv/git/app.git", "../app", "./app", "app", r"C:\repos\app", "C:/repos/app", "d:app", "file:///srv/git/app.git", "./a:b"] {
         assert_eq!(normalize_remote(local), Err(UrlError::LocalPath), "{local}");
     }
+    // A user name before a one-letter host makes it a remote, as it does for Git.
+    assert_eq!(normalize_remote("git@x:team/app.git").unwrap(), normalize_remote("ssh://git@x/team/app.git").unwrap());
 }
 
 #[test]
