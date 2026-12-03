@@ -264,9 +264,28 @@ impl EntryDraft {
         self.item
     }
 
+    /// The hash of the item's key-wrap set; zero for a device add, a recovery key and an item
+    /// under the vault key.
+    pub fn wrap_set(&self) -> EntryHash {
+        self.wrap_set
+    }
+
     /// The body.
     pub fn body(&self) -> &[u8] {
         &self.body
+    }
+
+    /// Replaces the hash of the item's key-wrap set, after its item key was wrapped again.
+    pub(crate) fn set_wrap_set(&mut self, wrap_set: EntryHash) {
+        self.wrap_set = wrap_set;
+    }
+
+    /// The device a device-add draft adds, or `None` for another kind or a malformed body.
+    pub(crate) fn added_device(&self) -> Option<DeviceId> {
+        if self.kind != EntryKind::DeviceAdd || self.body.len() != DEVICE_ADD_BODY_LEN {
+            return None;
+        }
+        Some(DeviceId(self.body.get(..16)?.try_into().ok()?))
     }
 
     /// The length of the entry this draft signs into, in bytes.
