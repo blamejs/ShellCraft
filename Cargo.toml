@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["xtask"]
+members = ["crates/*", "xtask"]
 
 # Inherited by the `shellcraft-*` crates and `xtask`. The standalone `craft-<name>` crates set their own
 # package fields (AGENTS.md › `craft-<name>` crates).
@@ -15,6 +15,7 @@ repository = "https://github.com/blamejs/ShellCraft"
 # Shared Craft crates: storytold/craft-libs, MIT OR Apache-2.0, pinned to one rev.
 craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "6a423aee8b0f7f9b57673bef12da29b81269b113", features = ["report"] }
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "6a423aee8b0f7f9b57673bef12da29b81269b113" }
+craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "6a423aee8b0f7f9b57673bef12da29b81269b113" }
 
 # The `cargo metadata` output that xtask reads.
 serde_json = "1"

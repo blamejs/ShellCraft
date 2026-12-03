@@ -1,0 +1,526 @@
+//! Absolute paths in POSIX and Windows styles, and paths relative to a project root.
+//!
+//! Paths are handled as text: `.` and `..` are resolved by removing names, not by asking the file
+//! system, so a `..` after a symbolic link leads to the link's parent folder.
+
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
+/// The longest path text the parsers read, in bytes.
+pub const MAX_PATH_BYTES: usize = 32 * 1024;
+
+/// How a path is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PathStyle {
+    /// `/` separates names, every absolute path starts at `/`, and names compare byte for byte.
+    Posix,
+    /// `\` or `/` separates names, an absolute path starts at a drive (`C:\`) or a share
+    /// (`\\server\share`), and names compare without regard to letter case.
+    Windows,
+}
+
+impl PathStyle {
+    /// The style of the machine the code runs on.
+    pub const fn native() -> Self {
+        if cfg!(windows) { Self::Windows } else { Self::Posix }
+    }
+
+    fn is_separator(self, c: char) -> bool {
+        c == '/' || (self == Self::Windows && c == '\\')
+    }
+}
+
+/// Why a path was not accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PathError {
+    /// The path is empty.
+    Empty,
+    /// The path is longer than [`MAX_PATH_BYTES`].
+    TooLong,
+    /// The path holds a NUL character.
+    Nul,
+    /// The path is not absolute in its style. In the Windows style that includes `\dir`, which
+    /// names no drive, and `C:dir`, which is relative to the drive's current folder.
+    NotAbsolute,
+    /// The path is a Windows device path (`\\.\`), a `\\?\` form other than a drive or a share,
+    /// or a `\\?\` path with a name that means something else without the prefix (`.`, `..`, a
+    /// trailing dot or space, a device name).
+    Unsupported,
+    /// A relative path starts with `/`.
+    Absolute,
+    /// A relative path leads above the folder it is relative to.
+    Escapes,
+    /// A relative path holds a `\`. Relative paths use `/` as their only separator.
+    Backslash,
+    /// A name cannot be used in a Windows path: it holds `<>:"|?*` or a control character, ends
+    /// with a dot or a space, or is a device name such as `CON`, `COM1` or `LPT²`.
+    NotRepresentable(String),
+}
+
+impl fmt::Display for PathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("the path is empty"),
+            Self::TooLong => write!(f, "the path is longer than {MAX_PATH_BYTES} bytes"),
+            Self::Nul => f.write_str("the path holds a NUL character"),
+            Self::NotAbsolute => f.write_str("the path is not absolute"),
+            Self::Unsupported => f.write_str("the path is a Windows device or namespace path, which is not supported"),
+            Self::Absolute => f.write_str("the relative path starts with `/`"),
+            Self::Escapes => f.write_str("the relative path leads above the folder it is relative to"),
+            Self::Backslash => f.write_str("the relative path holds a `\\`; relative paths use `/` separators"),
+            Self::NotRepresentable(name) => write!(f, "the name `{name}` cannot be used in a Windows path"),
+        }
+    }
+}
+
+impl std::error::Error for PathError {}
+
+fn check_text(text: &str) -> Result<(), PathError> {
+    if text.is_empty() {
+        Err(PathError::Empty)
+    } else if text.len() > MAX_PATH_BYTES {
+        Err(PathError::TooLong)
+    } else if text.contains('\0') {
+        Err(PathError::Nul)
+    } else {
+        Ok(())
+    }
+}
+
+/// Where an absolute path starts.
+#[derive(Clone, Debug)]
+enum Prefix {
+    /// `/`.
+    Root,
+    /// A drive letter, stored in uppercase.
+    Drive(char),
+    /// `\\server\share`.
+    Share { server: String, share: String },
+}
+
+/// An absolute path in one [`PathStyle`], with `.` and `..` resolved.
+///
+/// Two paths are equal when they have the same style and name the same location in it: in the
+/// Windows style `C:\Work\App`, `c:/work/app` and `\\?\C:\work\app` are equal. `Hash` agrees with
+/// equality. `Display` writes the path with the style's separator (`\` for Windows), without a
+/// `\\?\` prefix and without a trailing separator.
+///
+/// In the Windows forms without `\\?\`, trailing dots and spaces are removed from each name, the
+/// server and share names included, as Windows removes them, and a name that becomes empty is
+/// dropped: `C:\work\app.` is `C:\work\app`.
+#[derive(Clone, Debug)]
+pub struct AbsPath {
+    style: PathStyle,
+    prefix: Prefix,
+    names: Vec<String>,
+}
+
+impl AbsPath {
+    /// Parses an absolute path written in `style`.
+    ///
+    /// ```
+    /// use craft_project_id::{AbsPath, PathStyle};
+    ///
+    /// let a = AbsPath::parse(r"C:\Work\App\.\src\..", PathStyle::Windows).unwrap();
+    /// let b = AbsPath::parse("c:/work/app", PathStyle::Windows).unwrap();
+    /// assert_eq!(a, b);
+    /// assert_eq!(a.to_string(), r"C:\Work\App");
+    /// ```
+    pub fn parse(text: &str, style: PathStyle) -> Result<Self, PathError> {
+        check_text(text)?;
+        match style {
+            PathStyle::Posix => {
+                let rest = text.strip_prefix('/').ok_or(PathError::NotAbsolute)?;
+                let mut path = Self { style, prefix: Prefix::Root, names: Vec::new() };
+                path.push_names(rest.split('/'));
+                Ok(path)
+            }
+            PathStyle::Windows => parse_windows(text),
+        }
+    }
+
+    /// The style the path is written in.
+    pub fn style(&self) -> PathStyle {
+        self.style
+    }
+
+    /// The names after the drive, share or `/`, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(String::as_str)
+    }
+
+    /// The path of `self` relative to `root`, or `None` when `self` is not `root` or a path
+    /// inside it, or when one of its names holds a `\` and so cannot be part of a [`RelPath`].
+    ///
+    /// The names below `root` keep their letter case as `self` writes them.
+    pub fn relative_to(&self, root: &AbsPath) -> Option<RelPath> {
+        let depth = self.depth_under(root)?;
+        let names = self.names.get(depth..)?;
+        if names.iter().any(|n| n.contains('\\')) {
+            return None;
+        }
+        Some(RelPath { names: names.to_vec() })
+    }
+
+    /// Whether `self` is `root` or a path inside it.
+    pub fn starts_with(&self, root: &AbsPath) -> bool {
+        self.depth_under(root).is_some()
+    }
+
+    /// The number of names in `root`, when `self` is `root` or a path inside it.
+    fn depth_under(&self, root: &AbsPath) -> Option<usize> {
+        if self.style != root.style || !prefix_eq(self.style, &self.prefix, &root.prefix) || self.names.len() < root.names.len() {
+            return None;
+        }
+        let same = root.names.iter().zip(&self.names).all(|(a, b)| name_eq(self.style, a, b));
+        same.then_some(root.names.len())
+    }
+
+    /// `rel` resolved under `self`. In the Windows style every name of `rel` must be one a
+    /// Windows path can hold.
+    pub fn join(&self, rel: &RelPath) -> Result<AbsPath, PathError> {
+        if self.style == PathStyle::Windows
+            && let Some(bad) = rel.names.iter().find(|n| !windows_name_ok(n))
+        {
+            return Err(PathError::NotRepresentable(bad.clone()));
+        }
+        let mut path = self.clone();
+        path.names.extend(rel.names.iter().cloned());
+        Ok(path)
+    }
+
+    /// `text` resolved against `self` the way Git resolves the path in a `.git` file or a
+    /// `commondir` file: an absolute path stands on its own, and any other path is relative to
+    /// `self`. In the Windows style a path that starts with one separator starts at the drive or
+    /// share of `self`, and a path such as `D:dir` is refused.
+    pub fn resolve(&self, text: &str) -> Result<AbsPath, PathError> {
+        check_text(text)?;
+        match AbsPath::parse(text, self.style) {
+            Ok(path) => return Ok(path),
+            Err(PathError::NotAbsolute) => {}
+            Err(e) => return Err(e),
+        }
+        let style = self.style;
+        let mut path = self.clone();
+        let mut rest = text;
+        if style == PathStyle::Windows {
+            if drive_prefix(text).is_some() {
+                return Err(PathError::Unsupported);
+            }
+            // A share path without its share name, such as `\\server`.
+            if text.len() >= 2 && text.chars().take(2).all(|c| style.is_separator(c)) {
+                return Err(PathError::NotAbsolute);
+            }
+            if text.starts_with(|c| style.is_separator(c)) {
+                path.names.clear();
+                rest = text.trim_start_matches(|c| style.is_separator(c));
+            }
+        }
+        path.push_names(rest.split(|c| style.is_separator(c)));
+        Ok(path)
+    }
+
+    /// Appends names, skipping empty names and `.` and removing a name for each `..`. A `..` at
+    /// the root stays at the root.
+    fn push_names<'a>(&mut self, parts: impl Iterator<Item = &'a str>) {
+        for part in parts {
+            let part = if self.style == PathStyle::Windows { ordinary_windows_name(part) } else { part };
+            match part {
+                "" | "." => {}
+                ".." => {
+                    self.names.pop();
+                }
+                name => self.names.push(name.to_owned()),
+            }
+        }
+    }
+}
+
+/// A Windows absolute path: `C:\...`, `\\server\share\...`, or their `\\?\` forms.
+fn parse_windows(text: &str) -> Result<AbsPath, PathError> {
+    let style = PathStyle::Windows;
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        // In this form only `\` separates names.
+        let (prefix, tail) = if let Some(unc) = strip_prefix_ignore_case(rest, r"UNC\") {
+            let mut parts = unc.splitn(3, '\\');
+            let server = parts.next().unwrap_or("");
+            let share = parts.next().unwrap_or("");
+            if [server, share].iter().any(|name| *name == "." || *name == ".." || !windows_name_ok(name)) {
+                return Err(PathError::Unsupported);
+            }
+            (share_prefix(server, share)?, parts.next().unwrap_or(""))
+        } else {
+            let (prefix, tail) = drive_prefix(rest).ok_or(PathError::Unsupported)?;
+            if !(tail.is_empty() || tail.starts_with('\\')) {
+                return Err(PathError::Unsupported);
+            }
+            (prefix, tail)
+        };
+        // Names that mean something else without the prefix (`.`, `..`, a trailing dot or space,
+        // a device name, a `/`) are refused, since `Display` writes the path without it.
+        if tail.split('\\').any(|name| !name.is_empty() && (name == "." || name == ".." || !windows_name_ok(name))) {
+            return Err(PathError::Unsupported);
+        }
+        let mut path = AbsPath { style, prefix, names: Vec::new() };
+        path.push_names(tail.split('\\'));
+        return Ok(path);
+    }
+    let is_sep = |c: char| style.is_separator(c);
+    let mut chars = text.chars();
+    if chars.next().is_some_and(is_sep) && chars.next().is_some_and(is_sep) {
+        let rest = text.get(2..).unwrap_or("");
+        let mut parts = rest.splitn(3, is_sep);
+        let server = ordinary_windows_name(parts.next().unwrap_or(""));
+        let share = ordinary_windows_name(parts.next().unwrap_or(""));
+        let mut path = AbsPath { style, prefix: share_prefix(server, share)?, names: Vec::new() };
+        path.push_names(parts.next().unwrap_or("").split(is_sep));
+        return Ok(path);
+    }
+    match drive_prefix(text) {
+        Some((prefix, tail)) if tail.starts_with(is_sep) => {
+            let mut path = AbsPath { style, prefix, names: Vec::new() };
+            path.push_names(tail.split(is_sep));
+            Ok(path)
+        }
+        _ => Err(PathError::NotAbsolute),
+    }
+}
+
+fn ordinary_windows_name(name: &str) -> &str {
+    match name {
+        "." | ".." => name,
+        _ => name.trim_end_matches(['.', ' ']),
+    }
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| text.get(prefix.len()..)).flatten()
+}
+
+/// `X:` at the start of `text`, and the text after it.
+fn drive_prefix(text: &str) -> Option<(Prefix, &str)> {
+    let mut chars = text.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    (chars.next() == Some(':')).then(|| (Prefix::Drive(letter.to_ascii_uppercase()), text.get(2..).unwrap_or("")))
+}
+
+fn share_prefix(server: &str, share: &str) -> Result<Prefix, PathError> {
+    if server.is_empty() || share.is_empty() {
+        return Err(PathError::NotAbsolute);
+    }
+    // `\\.\` and `\\?\` written with other separators are device paths.
+    if server == "." || server == "?" {
+        return Err(PathError::Unsupported);
+    }
+    Ok(Prefix::Share { server: server.to_owned(), share: share.to_owned() })
+}
+
+/// The letter Windows compares names by: the single uppercase form of `c`, or `c` itself when
+/// its uppercase form is more than one character.
+fn fold(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(u), None) => u,
+        _ => c,
+    }
+}
+
+fn name_eq(style: PathStyle, a: &str, b: &str) -> bool {
+    match style {
+        PathStyle::Posix => a == b,
+        PathStyle::Windows => a.chars().map(fold).eq(b.chars().map(fold)),
+    }
+}
+
+fn hash_name<H: Hasher>(style: PathStyle, name: &str, state: &mut H) {
+    match style {
+        PathStyle::Posix => name.hash(state),
+        PathStyle::Windows => {
+            for c in name.chars() {
+                fold(c).hash(state);
+            }
+            state.write_u8(0xff);
+        }
+    }
+}
+
+fn prefix_eq(style: PathStyle, a: &Prefix, b: &Prefix) -> bool {
+    match (a, b) {
+        (Prefix::Root, Prefix::Root) => true,
+        (Prefix::Drive(x), Prefix::Drive(y)) => x == y,
+        (Prefix::Share { server: s1, share: h1 }, Prefix::Share { server: s2, share: h2 }) => name_eq(style, s1, s2) && name_eq(style, h1, h2),
+        _ => false,
+    }
+}
+
+impl PartialEq for AbsPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.style == other.style
+            && prefix_eq(self.style, &self.prefix, &other.prefix)
+            && self.names.len() == other.names.len()
+            && self.names.iter().zip(&other.names).all(|(a, b)| name_eq(self.style, a, b))
+    }
+}
+
+impl Eq for AbsPath {}
+
+impl Hash for AbsPath {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.style.hash(state);
+        match &self.prefix {
+            Prefix::Root => state.write_u8(0),
+            Prefix::Drive(d) => {
+                state.write_u8(1);
+                d.hash(state);
+            }
+            Prefix::Share { server, share } => {
+                state.write_u8(2);
+                hash_name(self.style, server, state);
+                hash_name(self.style, share, state);
+            }
+        }
+        state.write_usize(self.names.len());
+        for name in &self.names {
+            hash_name(self.style, name, state);
+        }
+    }
+}
+
+impl fmt::Display for AbsPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sep = match self.style {
+            PathStyle::Posix => "/",
+            PathStyle::Windows => "\\",
+        };
+        match &self.prefix {
+            Prefix::Root => f.write_str("/")?,
+            Prefix::Drive(d) => write!(f, "{d}:\\")?,
+            Prefix::Share { server, share } => {
+                write!(f, "\\\\{server}\\{share}")?;
+                if !self.names.is_empty() {
+                    f.write_str("\\")?;
+                }
+            }
+        }
+        for (i, name) in self.names.iter().enumerate() {
+            if i > 0 {
+                f.write_str(sep)?;
+            }
+            f.write_str(name)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a Windows path can hold `name`.
+fn windows_name_ok(name: &str) -> bool {
+    if name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '/')) {
+        return false;
+    }
+    if name.ends_with(['.', ' ']) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let numbered = ["COM", "LPT"].iter().any(|d| {
+        let mut digits = strip_prefix_ignore_case(stem, d).unwrap_or("").chars();
+        digits.next().is_some_and(|c| matches!(c, '1'..='9' | '¹' | '²' | '³')) && digits.next().is_none()
+    });
+    let device = numbered || ["CON", "PRN", "AUX", "NUL"].iter().any(|d| stem.eq_ignore_ascii_case(d));
+    !device
+}
+
+/// A path relative to a folder, written with `/` separators and without `.`, `..` or empty
+/// names. The folder itself is the path with no names, written `.`.
+///
+/// A `RelPath` is the form a path inside a project is stored in, so that it resolves under the
+/// project's folder on any machine and in either [`PathStyle`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RelPath {
+    names: Vec<String>,
+}
+
+impl RelPath {
+    /// Parses a relative path written with `/` separators. `.` names are dropped and each `..`
+    /// removes the name before it.
+    ///
+    /// ```
+    /// use craft_project_id::RelPath;
+    ///
+    /// let p = RelPath::parse("docs/./notes/../guide.md").unwrap();
+    /// assert_eq!(p.to_string(), "docs/guide.md");
+    /// assert!(RelPath::parse("../outside").is_err());
+    /// ```
+    pub fn parse(text: &str) -> Result<Self, PathError> {
+        check_text(text)?;
+        if text.contains('\\') {
+            return Err(PathError::Backslash);
+        }
+        if text.starts_with('/') {
+            return Err(PathError::Absolute);
+        }
+        let mut names: Vec<String> = Vec::new();
+        for part in text.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if names.pop().is_none() {
+                        return Err(PathError::Escapes);
+                    }
+                }
+                name => names.push(name.to_owned()),
+            }
+        }
+        Ok(Self { names })
+    }
+
+    /// Whether the path is the folder itself.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The names, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(String::as_str)
+    }
+}
+
+impl fmt::Display for RelPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.names.is_empty() {
+            return f.write_str(".");
+        }
+        f.write_str(&self.names.join("/"))
+    }
+}
+
+/// A path as it is stored in a record that other machines read: relative to the project root
+/// when it is inside the project, and otherwise as written, marked as specific to the machine
+/// that wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoredPath {
+    /// A path inside the project, relative to its root.
+    InProject(RelPath),
+    /// A path outside the project, in the text and style of the machine that recorded it.
+    MachineSpecific(String),
+}
+
+impl StoredPath {
+    /// The stored form of `path` for a project whose root on this machine is `root`.
+    pub fn record(root: &AbsPath, path: &AbsPath) -> Self {
+        match path.relative_to(root) {
+            Some(rel) => Self::InProject(rel),
+            None => Self::MachineSpecific(path.to_string()),
+        }
+    }
+
+    /// The path on a machine where the project's root is `root`. A machine-specific path is
+    /// parsed in `root`'s style, so one written on a machine of the other style is refused.
+    pub fn resolve(&self, root: &AbsPath) -> Result<AbsPath, PathError> {
+        match self {
+            Self::InProject(rel) => root.join(rel),
+            Self::MachineSpecific(text) => AbsPath::parse(text, root.style()),
+        }
+    }
+}

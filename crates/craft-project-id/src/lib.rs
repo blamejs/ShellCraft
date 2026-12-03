@@ -1,0 +1,35 @@
+//! Project identity that does not depend on where a project is checked out.
+//!
+//! A Git repository is identified by its root commits (the commits with no parent that its
+//! default branch reaches) and the normalized URLs of its remotes. Two folders hold the same
+//! project when their root commit sets share a commit and at least one remote matches; see
+//! [`Identity::compare`] for the cases where one side has no remote or no known roots.
+//!
+//! The crate holds the rules only. It reads no files and runs no Git command: the caller reads
+//! the remote URLs, walks the history for root commits and reads the `.git` file of a folder, and
+//! passes what it read to these functions.
+//!
+//! - [`normalize_remote`] turns the `https`, `ssh://`, `git://` and `scp`-style forms of a remote
+//!   URL into one [`RemoteUrl`], without the user name, the password, the default port, the host's
+//!   letter case or a trailing `.git`.
+//! - [`RootSet`] is a sorted set of [`CommitId`]s, and [`RootRecord`] keeps the default branch tip
+//!   a walk reached, so the next walk covers only the new commits.
+//! - [`locate`] finds a folder's Git directory and common Git directory from its `.git` entry. A
+//!   linked worktree and its main clone share the common directory.
+//! - [`AbsPath`] parses absolute paths in [`PathStyle::Posix`] and [`PathStyle::Windows`] form,
+//!   and [`RelPath`] and [`StoredPath`] record a path relative to a project root so that it
+//!   resolves under the project's folder on another machine.
+//!
+//! Every function runs on the caller's thread, does no I/O and takes time linear in its input.
+
+mod gitdir;
+mod identity;
+mod path;
+mod roots;
+mod url;
+
+pub use gitdir::{DotGit, GitDirError, GitDirs, MAX_GITFILE_BYTES, locate, parse_gitfile};
+pub use identity::{Identity, Match};
+pub use path::{AbsPath, MAX_PATH_BYTES, PathError, PathStyle, RelPath, StoredPath};
+pub use roots::{CommitId, CommitIdError, RootRecord, RootSet, WalkPlan};
+pub use url::{MAX_URL_BYTES, RemoteUrl, UrlError, normalize_remote};

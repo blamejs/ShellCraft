@@ -1,0 +1,106 @@
+# craft-project-id
+
+Project identity that does not depend on the folder a project is checked out in. The same Git
+repository is recognized in any folder, on any machine, in POSIX and Windows path styles, in each
+linked worktree and in a fresh clone.
+
+The crate holds the rules only. It reads no files and runs no Git command: the caller reads the
+remote URLs, walks the history for root commits and reads a folder's `.git` entry, and passes what
+it read to these functions. Every function runs on the caller's thread, starts no thread, takes no
+lock, and takes time linear in the size of its input.
+
+## Remote URLs
+
+`normalize_remote` reads a remote URL in the forms Git accepts for a network remote:
+`https://`, `http://`, `ssh://`, `git+ssh://`, `ssh+git://`, `git://` and the `scp` form
+`[user@]host:path`. The result, a `RemoteUrl`, keeps:
+
+- the host in lowercase, without a trailing `.`, and an IPv6 address in brackets in its
+  canonical form (`[2001:db8::1]` for `[2001:0DB8:0:0:0:0:0:1]`);
+- the port, only when it is not the scheme's default (443, 80, 22 or 9418);
+- the path without its leading and trailing `/`, empty segments or a trailing `.git`. In a
+  `scheme://` URL the path's `%XX` escapes are decoded, as Git decodes them; in the `scp` form a
+  `%` is part of the path.
+
+The scheme, the user name and any password are dropped, so `https://host/team/app.git`,
+`git@host:team/app` and `ssh://git@host:22/team/app/` give the same `RemoteUrl`. In the `scp` form
+`host:team/app` and `host:/team/app` give the same path. A path in the user's home folder on the
+server (`host:~/app` or `ssh://host/~/app`) keeps its leading `~`. The path's letter case is kept.
+
+A local path (`/srv/app.git`, `../app`, `C:\app`, `file://...`) returns `UrlError::LocalPath`,
+since it does not name the repository on another machine. A URL with a query or a fragment, a `.`
+or `..` path segment, a control character, or more than 4,096 bytes is refused.
+
+## Root commits
+
+A `CommitId` is a 20-byte (SHA-1) or 32-byte (SHA-256) object id. A `RootSet` holds the commits
+with no parent that the default branch reaches, sorted and without repeats; `shares_root` steps
+through two sets once and does not allocate.
+
+A `RootRecord` keeps a set together with the branch tip its walk reached. `plan` tells the caller
+what to walk when the tip moves: nothing when it has not moved, only the new commits when the old
+tip is still an ancestor (`WalkPlan::Since`), and the whole history after a rewrite
+(`WalkPlan::Full`). `advance` adds the roots a `Since` walk found.
+
+## Identity
+
+An `Identity` is a root set, or none when the roots are unknown, together with a set of
+`RemoteUrl`s. `Identity::compare` returns:
+
+| Result | When |
+|--------|------|
+| `RootsAndRemote` | the root sets share a commit and a remote matches |
+| `RootsOnly` | the root sets share a commit and one side has no remote |
+| `RemoteOnly` | one side's roots are unknown (a shallow clone, an empty repository, a walk still running) and a remote matches |
+| `None` | anything else, including a fork clone and its upstream clone that share roots but no remote |
+
+Remote URLs are local settings that any repository can change, and any repository can carry
+another project's root commit, so a match means the folders hold the same project if the user
+agrees. When to ask the user is for the caller to decide.
+
+## Worktrees
+
+`locate` takes a folder, what its `.git` entry is (`DotGit::Directory`, or `DotGit::File` with the
+file's contents) and the contents of the Git directory's `commondir` file, if there is one. It
+returns the folder's Git directory and its common Git directory. A linked worktree has its own Git
+directory and shares the common directory with its main clone, so the common directory is the key
+for anything kept once per clone. A submodule has a `.git` file but no `commondir` file, and is not
+a linked worktree. Only the line feeds and carriage returns at the end of either file are removed,
+and a relative path in it is resolved against the folder that holds the file, as Git reads them.
+Files over 8 KiB are refused.
+
+## Paths
+
+`AbsPath::parse` reads an absolute path in `PathStyle::Posix` or `PathStyle::Windows`. In the
+Windows style it reads `C:\...`, `\\server\share\...`, both with `\` or `/` separators, and their
+`\\?\` and `\\?\UNC\` forms; it refuses device paths (`\\.\`), `\dir` (no drive), `C:dir`
+(relative to the drive's current folder), and a `\\?\` path with a name that names another file
+once the prefix is removed (`.`, `..`, a trailing dot or space, a device name). `.` and `..` are
+resolved as text. In the Windows forms without `\\?\`, trailing dots and spaces are removed from
+each name, the server and share names included, as Windows removes them, so `C:\work\app.` is
+`C:\work\app`; a name that becomes empty is dropped. Windows paths compare without regard to letter
+case and POSIX paths compare byte for byte, and `Hash` agrees with equality.
+
+A `RelPath` is a path relative to a folder, written with `/` and never leading above the folder.
+`StoredPath::record` stores a path inside a project root as a `RelPath` and any other path as
+written, marked machine specific. `StoredPath::resolve` resolves it under the root the project has
+on the reading machine, in either style; in the Windows style it refuses names Windows paths
+cannot hold (`<>:"|?*`, control characters, a trailing dot or space, and device names such as
+`CON`, `COM1` and `LPT²`).
+
+## Tests and fuzzing
+
+`tests/it/hostile.rs` runs every parser on damaged copies of valid input with
+`craft_testkit::hostile`. The fuzz targets in `fuzz/` cover the URL and path parsers, the commit id
+parsers, and the `.git` file reader. They need a nightly toolchain and run from the crate's folder:
+
+```sh
+cargo +nightly fuzz run remote_url
+cargo +nightly fuzz run paths
+```
+
+`cargo bench -p craft-project-id` prints the time per call of each operation.
+
+## License
+
+MIT OR Apache-2.0.
