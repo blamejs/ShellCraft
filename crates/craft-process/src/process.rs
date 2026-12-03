@@ -1,0 +1,874 @@
+//! Starting, supervising, capturing and stopping a program.
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::cancel::CancelToken;
+use crate::capture::{Capped, Lines, Stream};
+use crate::platform::{self, Group};
+
+/// Receives each line of a stream, without its line ending, with invalid UTF-8 replaced. It is
+/// called on the stream's reader thread; a panic in it is caught, and the capture goes on.
+pub type LineSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The wall-clock deadline when none is set.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The stdout cap when none is set.
+pub const DEFAULT_STDOUT_CAP: usize = 16 * 1024 * 1024;
+/// The stderr cap when none is set.
+pub const DEFAULT_STDERR_CAP: usize = 1024 * 1024;
+/// The longest line a line callback gets in one piece when no limit is set.
+pub const DEFAULT_MAX_LINE: usize = 1024 * 1024;
+
+/// How long the output pipes may stay open after the run ends before the result is given without
+/// waiting for them.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// How long cleanup waits for a killed program before a thread of its own reaps it once it exits.
+const REAP_GRACE: Duration = Duration::from_secs(5);
+/// The longest wait between two checks of the exit status, the cancel token and the deadlines.
+const MAX_TICK: Duration = Duration::from_millis(25);
+/// The read buffer of each output stream.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// What the program's stdin is connected to.
+#[derive(Debug, Clone, Default)]
+pub enum Stdin {
+    /// The null device: a read gets end-of-file at once.
+    #[default]
+    Null,
+    /// These bytes are written from a thread of their own, then the pipe is closed.
+    ///
+    /// When the program exits before it reads them all, the write fails with a broken pipe and
+    /// the thread ends. On Unix that needs `SIGPIPE` ignored in this process, which the Rust
+    /// runtime sets at start; a process that restores the default `SIGPIPE` action is killed by
+    /// the signal instead. The thread also stays blocked for as long as a process outside the
+    /// group or job holds the pipe's read end without reading it.
+    Bytes(Vec<u8>),
+    /// A pipe the caller writes to, from [`RunningProcess::take_stdin`]. It closes when the caller
+    /// drops it, or when [`RunningProcess::wait`] is called while the process still holds it.
+    Piped,
+}
+
+/// A program to run, set up with builder methods, then started with [`Command::spawn`] or run to
+/// the end with [`Command::run`].
+#[derive(Clone)]
+pub struct Command {
+    program: OsString,
+    args: Vec<OsString>,
+    env: Vec<(OsString, Option<OsString>)>,
+    env_clear: bool,
+    cwd: Option<PathBuf>,
+    stdin: Stdin,
+    wall: Duration,
+    idle: Option<Duration>,
+    stdout_cap: usize,
+    stderr_cap: usize,
+    max_line: usize,
+    cancel: Option<CancelToken>,
+    on_stdout: Option<LineSink>,
+    on_stderr: Option<LineSink>,
+}
+
+impl fmt::Debug for Command {
+    /// Shows the program only: arguments can hold prompts and the environment can hold secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Command").field("program", &self.program).field("args", &self.args.len()).field("timeout", &self.wall).finish_non_exhaustive()
+    }
+}
+
+impl Command {
+    /// `program` is a path, or a name that the system looks up on `PATH` when the program starts.
+    pub fn new(program: impl AsRef<OsStr>) -> Self {
+        Command {
+            program: program.as_ref().to_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+            env_clear: false,
+            cwd: None,
+            stdin: Stdin::Null,
+            wall: DEFAULT_TIMEOUT,
+            idle: None,
+            stdout_cap: DEFAULT_STDOUT_CAP,
+            stderr_cap: DEFAULT_STDERR_CAP,
+            max_line: DEFAULT_MAX_LINE,
+            cancel: None,
+            on_stdout: None,
+            on_stderr: None,
+        }
+    }
+
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(arg.as_ref().to_owned());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.args.extend(args.into_iter().map(|a| a.as_ref().to_owned()));
+        self
+    }
+
+    /// Sets an environment variable for the program.
+    pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+        self.env.push((key.as_ref().to_owned(), Some(value.as_ref().to_owned())));
+        self
+    }
+
+    /// Removes an environment variable for the program.
+    pub fn env_remove(mut self, key: impl AsRef<OsStr>) -> Self {
+        self.env.push((key.as_ref().to_owned(), None));
+        self
+    }
+
+    /// Starts the program with an empty environment, to which [`Command::env`] adds.
+    pub fn env_clear(mut self) -> Self {
+        self.env_clear = true;
+        self
+    }
+
+    pub fn current_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    pub fn stdin(mut self, stdin: Stdin) -> Self {
+        self.stdin = stdin;
+        self
+    }
+
+    /// [`Stdin::Bytes`].
+    pub fn stdin_bytes(self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.stdin(Stdin::Bytes(bytes.into()))
+    }
+
+    /// The wall-clock deadline of the whole run, counted from the start.
+    pub fn timeout(mut self, deadline: Duration) -> Self {
+        self.wall = deadline;
+        self
+    }
+
+    /// Stops the run when the program writes nothing to stdout or stderr for this long.
+    pub fn idle_timeout(mut self, quiet: Duration) -> Self {
+        self.idle = Some(quiet);
+        self
+    }
+
+    /// The most bytes of stdout kept from the start of the stream.
+    pub fn stdout_cap(mut self, bytes: usize) -> Self {
+        self.stdout_cap = bytes;
+        self
+    }
+
+    /// The most bytes of stderr kept from the start of the stream.
+    pub fn stderr_cap(mut self, bytes: usize) -> Self {
+        self.stderr_cap = bytes;
+        self
+    }
+
+    /// The longest line a line callback gets in one piece; a longer line arrives in pieces of at
+    /// most this length, cut before a UTF-8 character that would cross it. Values below 4, the
+    /// length of the longest UTF-8 character, count as 4.
+    pub fn max_line(mut self, bytes: usize) -> Self {
+        self.max_line = bytes;
+        self
+    }
+
+    /// Stops the run once `token` is canceled.
+    pub fn cancel(mut self, token: CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    /// Calls `sink` with each line of stdout. The output is still captured up to the cap. No call
+    /// starts after the result is made, but `sink` is dropped only when the stdout reader ends,
+    /// which can be after the result when a process outside the group holds the pipe.
+    pub fn on_stdout_line(mut self, sink: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.on_stdout = Some(Arc::new(sink));
+        self
+    }
+
+    /// Calls `sink` with each line of stderr, as [`Command::on_stdout_line`] does for stdout.
+    pub fn on_stderr_line(mut self, sink: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.on_stderr = Some(Arc::new(sink));
+        self
+    }
+
+    /// Starts the program and blocks until the run ends. A program that exits with a failure
+    /// status, or that a deadline or a cancel stops, is an `Ok` [`Output`]; its [`Output::end`]
+    /// says how the run ended.
+    pub fn run(self) -> Result<Output, Error> {
+        self.spawn()?.wait()
+    }
+
+    /// Starts the program and returns at once; supervisor and reader threads watch it from there.
+    pub fn spawn(mut self) -> Result<RunningProcess, Error> {
+        let mut cmd = std::process::Command::new(&self.program);
+        cmd.args(&self.args);
+        if self.env_clear {
+            cmd.env_clear();
+        }
+        for (key, value) in &self.env {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        if let Some(dir) = &self.cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(match self.stdin {
+            Stdin::Null => Stdio::null(),
+            Stdin::Bytes(_) | Stdin::Piped => Stdio::piped(),
+        });
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        platform::prepare(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| Error::start(&self.program, e))?;
+        let mut group = match Group::new(&mut child) {
+            Ok(group) => group,
+            Err(e) => {
+                let _ = child.kill();
+                release(child);
+                return Err(Error::new(ErrorKind::Start, &self.program, Some(e)));
+            }
+        };
+
+        let start = Instant::now();
+        let pid = child.id();
+        let activity = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let (events_tx, events_rx) = mpsc::channel();
+        let out = Arc::new(Mutex::new(Capped::new(self.stdout_cap)));
+        let err = Arc::new(Mutex::new(Capped::new(self.stderr_cap)));
+        let stdin = std::mem::take(&mut self.stdin);
+        let threads = (|| -> io::Result<(Vec<JoinHandle<()>>, Option<ChildStdin>)> {
+            let mut readers = Vec::new();
+            if let Some(pipe) = child.stdout.take() {
+                let sink = self.on_stdout.take().map(|s| (s, self.max_line));
+                let reader =
+                    Reader { buf: out.clone(), sink, activity: activity.clone(), start, finished: finished.clone(), events: events_tx.clone() };
+                readers.push(spawn_reader("craft-process-stdout", pipe, reader)?);
+            }
+            if let Some(pipe) = child.stderr.take() {
+                let sink = self.on_stderr.take().map(|s| (s, self.max_line));
+                let reader =
+                    Reader { buf: err.clone(), sink, activity: activity.clone(), start, finished: finished.clone(), events: events_tx.clone() };
+                readers.push(spawn_reader("craft-process-stderr", pipe, reader)?);
+            }
+            let mut user_stdin = None;
+            match stdin {
+                Stdin::Bytes(bytes) => {
+                    if let Some(pipe) = child.stdin.take() {
+                        spawn_writer(pipe, bytes)?;
+                    }
+                }
+                Stdin::Piped => user_stdin = child.stdin.take(),
+                Stdin::Null => {}
+            }
+            Ok((readers, user_stdin))
+        })();
+        let (readers, user_stdin) = match threads {
+            Ok(started) => started,
+            Err(e) => {
+                group.kill(&mut child);
+                release(child);
+                return Err(Error::new(ErrorKind::Thread, &self.program, Some(e)));
+            }
+        };
+
+        let (result_tx, result_rx) = mpsc::channel();
+        let supervisor = Supervisor {
+            child: Some(child),
+            group,
+            program: self.program.clone(),
+            start,
+            wall: self.wall,
+            idle: self.idle,
+            cancel: self.cancel.take(),
+            events: events_rx,
+            open: readers.len(),
+            activity,
+            finished,
+            readers,
+            out,
+            err,
+        };
+        // When the thread cannot start, the closure and the supervisor in it are dropped, and the
+        // supervisor's `Drop` stops the program.
+        thread::Builder::new()
+            .name("craft-process-supervisor".to_owned())
+            .spawn(move || {
+                let mut supervisor = supervisor;
+                let _ = result_tx.send(supervisor.run());
+            })
+            .map_err(|e| Error::new(ErrorKind::Thread, &self.program, Some(e)))?;
+        Ok(RunningProcess {
+            pid,
+            program: self.program,
+            stdin: user_stdin,
+            control: events_tx,
+            kill_sent: AtomicBool::new(false),
+            results: result_rx,
+            result: None,
+        })
+    }
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The program exited, with this status.
+    Exited(ExitStatus),
+    /// The wall-clock deadline passed.
+    TimedOut,
+    /// The program wrote nothing for the idle deadline.
+    Idle,
+    /// The cancel token was canceled.
+    Canceled,
+    /// [`RunningProcess::kill`] was called, or the [`RunningProcess`] was dropped.
+    Killed,
+}
+
+/// What a run produced.
+#[derive(Debug, Clone)]
+pub struct Output {
+    pub end: End,
+    pub stdout: Stream,
+    pub stderr: Stream,
+    /// Whether both output pipes had closed when the result was made. They stay open only when
+    /// a process outside the program's group or job holds them, and the result then holds what
+    /// was read until the drain grace of 2 s ran out.
+    pub streams_closed: bool,
+    /// From the start to the end of the run.
+    pub duration: Duration,
+}
+
+impl Output {
+    /// Whether the program exited with a success status.
+    pub fn success(&self) -> bool {
+        matches!(self.end, End::Exited(status) if status.success())
+    }
+
+    /// The exit code, when the program exited with one.
+    pub fn code(&self) -> Option<i32> {
+        match self.end {
+            End::Exited(status) => status.code(),
+            _ => None,
+        }
+    }
+}
+
+/// What kind of failure an [`Error`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// The program, or something the system needs to start it, was not found.
+    NotFound,
+    /// The system refused to start the program.
+    PermissionDenied,
+    /// The program could not be started for another reason, or could not be put in a group.
+    Start,
+    /// A thread to supervise the run could not be started; the program was stopped.
+    Thread,
+    /// The system could not say whether the program was still running; it was stopped.
+    Wait,
+    /// The supervisor ended without a result.
+    Lost,
+}
+
+/// A run that failed to start or to be supervised. A program that ran and failed is an
+/// [`Output`], not an error.
+///
+/// `Display` gives an English message for logs; a caller that shows the failure to a person maps
+/// [`Error::kind`] to its own translated text.
+#[derive(Debug)]
+pub struct Error {
+    kind: ErrorKind,
+    program: OsString,
+    source: Option<io::Error>,
+}
+
+impl Error {
+    fn new(kind: ErrorKind, program: &OsStr, source: Option<io::Error>) -> Self {
+        Error { kind, program: program.to_owned(), source }
+    }
+
+    fn start(program: &OsStr, e: io::Error) -> Self {
+        let kind = match e.kind() {
+            io::ErrorKind::NotFound => ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+            _ => ErrorKind::Start,
+        };
+        Error::new(kind, program, Some(e))
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// The program as the [`Command`] named it.
+    pub fn program(&self) -> &OsStr {
+        &self.program
+    }
+
+    /// The system error, when there is one.
+    pub fn io_error(&self) -> Option<&io::Error> {
+        self.source.as_ref()
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let program = Path::new(&self.program).display();
+        match self.kind {
+            ErrorKind::NotFound => write!(f, "`{program}` was not found")?,
+            ErrorKind::PermissionDenied => write!(f, "`{program}` could not be started: permission denied")?,
+            ErrorKind::Start => write!(f, "`{program}` could not be started")?,
+            ErrorKind::Thread => write!(f, "no thread could be started to supervise `{program}`")?,
+            ErrorKind::Wait => write!(f, "lost track of whether `{program}` is running")?,
+            ErrorKind::Lost => write!(f, "the supervisor of `{program}` ended without a result")?,
+        }
+        match &self.source {
+            Some(e) => write!(f, ": {e}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_ref().map(|e| e as _)
+    }
+}
+
+/// What the readers and the [`RunningProcess`] tell the supervisor.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Event {
+    Kill,
+    /// A reader reached the end of its pipe.
+    Closed,
+}
+
+/// A started program. Dropping it stops the program and everything it started.
+pub struct RunningProcess {
+    pid: u32,
+    program: OsString,
+    stdin: Option<ChildStdin>,
+    control: Sender<Event>,
+    /// Whether a kill has been sent on `control`.
+    kill_sent: AtomicBool,
+    results: Receiver<Result<Output, Error>>,
+    result: Option<Result<Output, Error>>,
+}
+
+impl fmt::Debug for RunningProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunningProcess").field("pid", &self.pid).field("program", &self.program).finish_non_exhaustive()
+    }
+}
+
+impl RunningProcess {
+    /// The program's process id, which on Unix is also the id of its process group.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The stdin pipe of a program started with [`Stdin::Piped`], once. Dropping it closes stdin.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+
+    /// Asks the supervisor to stop the program and everything it started. It returns at once;
+    /// the result then has [`End::Killed`], unless the program had already exited.
+    pub fn kill(&self) {
+        request_kill(&self.kill_sent, &self.control);
+    }
+
+    /// The result once the run has ended, without blocking.
+    pub fn try_result(&mut self) -> Option<&Result<Output, Error>> {
+        if self.result.is_none() {
+            self.result = match self.results.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(self.lost())),
+            };
+        }
+        self.result.as_ref()
+    }
+
+    /// The result once the run has ended, blocking for at most `limit`.
+    pub fn wait_timeout(&mut self, limit: Duration) -> Option<&Result<Output, Error>> {
+        if self.result.is_none() {
+            self.result = match self.results.recv_timeout(limit) {
+                Ok(r) => Some(r),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(Err(self.lost())),
+            };
+        }
+        self.result.as_ref()
+    }
+
+    /// Closes stdin if it was not taken, and blocks until the run ends. The deadlines still apply.
+    pub fn wait(mut self) -> Result<Output, Error> {
+        self.stdin = None;
+        if let Some(result) = self.result.take() {
+            return result;
+        }
+        self.results.recv().unwrap_or_else(|_| Err(self.lost()))
+    }
+
+    fn lost(&self) -> Error {
+        Error::new(ErrorKind::Lost, &self.program, None)
+    }
+}
+
+impl Drop for RunningProcess {
+    fn drop(&mut self) {
+        request_kill(&self.kill_sent, &self.control);
+    }
+}
+
+/// Sends the supervisor one [`Event::Kill`], however often it is called, so the control channel
+/// holds at most one kill and one [`Event::Closed`] for each reader.
+fn request_kill(sent: &AtomicBool, control: &Sender<Event>) {
+    if !sent.swap(true, Ordering::Relaxed) {
+        let _ = control.send(Event::Kill);
+    }
+}
+
+/// Watches one run on its own thread, then stops the group and collects the output.
+struct Supervisor {
+    child: Option<Child>,
+    group: Group,
+    program: OsString,
+    start: Instant,
+    wall: Duration,
+    idle: Option<Duration>,
+    cancel: Option<CancelToken>,
+    events: Receiver<Event>,
+    /// Readers that have not reported the end of their pipe.
+    open: usize,
+    activity: Arc<AtomicU64>,
+    /// Set once the result is made; a reader still running then discards what it reads.
+    finished: Arc<AtomicBool>,
+    readers: Vec<JoinHandle<()>>,
+    out: Arc<Mutex<Capped>>,
+    err: Arc<Mutex<Capped>>,
+}
+
+impl Supervisor {
+    fn run(&mut self) -> Result<Output, Error> {
+        let end = self.watch();
+        // However the run ended, nothing in the group may outlive it or hold its pipes.
+        let status = self.child.take().and_then(|mut child| {
+            self.group.kill(&mut child);
+            reap(child)
+        });
+        let end = match end.map_err(|e| Error::new(ErrorKind::Wait, &self.program, Some(e)))? {
+            Some(end) => end,
+            // The program exited by itself; its status comes from the reap after the group kill.
+            None => End::Exited(status.ok_or_else(|| Error::new(ErrorKind::Wait, &self.program, None))?),
+        };
+        let streams_closed = self.drain();
+        Ok(Output { end, stdout: take(&self.out), stderr: take(&self.err), streams_closed, duration: self.start.elapsed() })
+    }
+
+    /// Returns no stop reason when the program has exited; cleanup collects its status.
+    fn watch(&mut self) -> io::Result<Option<End>> {
+        let child = self.child.as_mut().ok_or_else(|| io::Error::other("program was already reaped"))?;
+        let mut tick = Duration::from_millis(1);
+        let mut killed = false;
+        loop {
+            if self.group.has_exited(child)? {
+                return Ok(None);
+            }
+            if killed {
+                return Ok(Some(End::Killed));
+            }
+            if self.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
+                return Ok(Some(End::Canceled));
+            }
+            let elapsed = self.start.elapsed();
+            let Some(left) = self.wall.checked_sub(elapsed).filter(|d| !d.is_zero()) else {
+                return Ok(Some(End::TimedOut));
+            };
+            let mut wait = tick.min(left);
+            if let Some(idle) = self.idle {
+                let quiet = elapsed.saturating_sub(Duration::from_millis(self.activity.load(Ordering::Relaxed)));
+                let Some(idle_left) = idle.checked_sub(quiet).filter(|d| !d.is_zero()) else {
+                    return Ok(Some(End::Idle));
+                };
+                wait = wait.min(idle_left);
+            }
+            match self.events.recv_timeout(wait) {
+                // Every sender is gone only when the `RunningProcess` was dropped.
+                Ok(Event::Kill) | Err(RecvTimeoutError::Disconnected) => killed = true,
+                Ok(Event::Closed) => {
+                    self.open = self.open.saturating_sub(1);
+                    // A closed pipe usually means the program is exiting: look again soon.
+                    tick = Duration::from_millis(1);
+                }
+                Err(RecvTimeoutError::Timeout) => tick = (tick * 2).min(MAX_TICK),
+            }
+        }
+    }
+
+    /// Waits up to [`DRAIN_GRACE`] for the readers to reach the end of their pipes, and says
+    /// whether they all did.
+    fn drain(&mut self) -> bool {
+        let deadline = Instant::now() + DRAIN_GRACE;
+        while self.open > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.events.recv_timeout(left) {
+                Ok(Event::Closed) => self.open = self.open.saturating_sub(1),
+                Ok(Event::Kill) => {}
+                Err(_) => break,
+            }
+        }
+        // A reader still blocked on its pipe is left to end by itself. From here on it discards
+        // what it reads and calls no line callback, and it ends at its next read.
+        self.finished.store(true, Ordering::Release);
+        for reader in std::mem::take(&mut self.readers) {
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
+        self.open == 0
+    }
+}
+
+impl Drop for Supervisor {
+    /// Runs on the caller's thread when the supervisor thread could not start, so it does not
+    /// wait out the grace: a killed program not yet gone goes to [`reap_later`].
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            self.group.kill(&mut child);
+            release(child);
+        }
+    }
+}
+
+/// Waits up to [`REAP_GRACE`] for a killed program and returns its exit status if reaped. Otherwise,
+/// [`reap_later`] reaps it once it exits.
+fn reap(mut child: Child) -> Option<ExitStatus> {
+    let deadline = Instant::now() + REAP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = reap_later(child);
+                return None;
+            }
+        }
+    }
+}
+
+/// Reaps a killed program now if it is already gone, and otherwise with [`reap_later`], without the
+/// grace wait of [`reap`]. The spawn error paths use it, since they run on the caller's thread.
+fn release(mut child: Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = reap_later(child);
+    }
+}
+
+/// Reaps a program once it exits on a thread of its own. When that thread cannot be started, it
+/// waits for the program on the calling thread instead, so the program is never left unreaped; a
+/// killed program is normally gone by then.
+fn reap_later(child: Child) -> Option<JoinHandle<io::Result<ExitStatus>>> {
+    let slot = Arc::new(Mutex::new(Some(child)));
+    let theirs = slot.clone();
+    let reaper = thread::Builder::new().name("craft-process-reaper".to_owned()).spawn(move || match take_child(&theirs) {
+        Some(mut child) => child.wait(),
+        None => Err(io::Error::other("program was already reaped")),
+    });
+    match reaper {
+        Ok(handle) => Some(handle),
+        // The closure, and its handle on the slot, was dropped with the failed start.
+        Err(_) => {
+            if let Some(mut child) = take_child(&slot) {
+                let _ = child.wait();
+            }
+            None
+        }
+    }
+}
+
+fn take_child(slot: &Mutex<Option<Child>>) -> Option<Child> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+fn take(buf: &Mutex<Capped>) -> Stream {
+    buf.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+fn millis_since(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What one output stream's reader thread shares with the run.
+struct Reader {
+    buf: Arc<Mutex<Capped>>,
+    sink: Option<(LineSink, usize)>,
+    activity: Arc<AtomicU64>,
+    start: Instant,
+    finished: Arc<AtomicBool>,
+    events: Sender<Event>,
+}
+
+fn spawn_reader<R: Read + Send + 'static>(name: &str, pipe: R, reader: Reader) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name(name.to_owned()).spawn(move || read_stream(pipe, reader))
+}
+
+/// Reads `pipe` to its end into the stream's buffer and line callback. Once the result is made, it
+/// stops at its next read and drops the pipe without keeping or delivering anything more.
+fn read_stream<R: Read>(mut pipe: R, reader: Reader) {
+    let Reader { buf, sink, activity, start, finished, events } = reader;
+    let mut chunk = vec![0u8; READ_CHUNK];
+    let mut lines = sink.map(|(sink, max)| (sink, Lines::new(max)));
+    loop {
+        let n = match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if finished.load(Ordering::Acquire) {
+            lines = None;
+            break;
+        }
+        note_activity(&activity, millis_since(start));
+        let data = chunk.get(..n).unwrap_or_default();
+        buf.lock().unwrap_or_else(PoisonError::into_inner).push(data);
+        if let Some((sink, lines)) = &mut lines {
+            lines.feed(data, &mut |line| deliver_unless(&finished, sink, line));
+        }
+    }
+    if let Some((sink, lines)) = &mut lines {
+        lines.finish(&mut |line| deliver_unless(&finished, sink, line));
+    }
+    drop(pipe);
+    let _ = events.send(Event::Closed);
+}
+
+/// Records output at `millis` after the start. The two readers record at once, so the value only
+/// moves forward: a reader that took its time earlier and records later does not move it back.
+fn note_activity(activity: &AtomicU64, millis: u64) {
+    activity.fetch_max(millis, Ordering::Relaxed);
+}
+
+/// Delivers `line` unless the result has been made, which can happen while an earlier line of the
+/// same read is in the callback.
+fn deliver_unless(finished: &AtomicBool, sink: &LineSink, line: &[u8]) {
+    if !finished.load(Ordering::Acquire) {
+        deliver(sink, line);
+    }
+}
+
+fn deliver(sink: &LineSink, line: &[u8]) {
+    let text = String::from_utf8_lossy(line);
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| sink(&text)));
+}
+
+fn spawn_writer(mut pipe: ChildStdin, bytes: Vec<u8>) -> io::Result<JoinHandle<()>> {
+    // A program that exits without reading all of it closes the pipe; the write then fails, and
+    // dropping the pipe ends the thread.
+    thread::Builder::new().name("craft-process-stdin".to_owned()).spawn(move || {
+        let _ = pipe.write_all(&bytes);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_program_handed_to_the_reaper_is_reaped_once_it_exits() {
+        let mut child = std::process::Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let reaper = reap_later(child).unwrap();
+        assert!(!reaper.is_finished());
+        drop(stdin);
+        assert!(reaper.join().unwrap().unwrap().success());
+    }
+
+    #[test]
+    fn a_reader_left_running_after_the_result_keeps_and_delivers_nothing() {
+        let buf = Arc::new(Mutex::new(Capped::new(1024)));
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = calls.clone();
+        let sink: LineSink = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        let (events, closed) = mpsc::channel();
+        let reader = Reader {
+            buf: buf.clone(),
+            sink: Some((sink, DEFAULT_MAX_LINE)),
+            activity: Arc::new(AtomicU64::new(0)),
+            start: Instant::now(),
+            finished: Arc::new(AtomicBool::new(true)),
+            events,
+        };
+        read_stream(&b"late\nline"[..], reader);
+        assert_eq!(take(&buf).total, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(closed.try_recv(), Ok(Event::Closed)));
+    }
+
+    #[test]
+    fn a_result_made_during_a_callback_stops_the_rest_of_the_read() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicU64::new(0));
+        let (counted, during) = (calls.clone(), finished.clone());
+        // The result is made while the first line is in the callback.
+        let sink: LineSink = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            during.store(true, Ordering::Release);
+        });
+        let (events, _closed) = mpsc::channel();
+        let reader = Reader {
+            buf: Arc::new(Mutex::new(Capped::new(1024))),
+            sink: Some((sink, DEFAULT_MAX_LINE)),
+            activity: Arc::new(AtomicU64::new(0)),
+            start: Instant::now(),
+            finished,
+            events,
+        };
+        read_stream(&b"one\ntwo\nthree"[..], reader);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn repeated_kills_send_the_supervisor_one_event() {
+        let (tx, rx) = mpsc::channel();
+        let sent = AtomicBool::new(false);
+        for _ in 0..1000 {
+            request_kill(&sent, &tx);
+        }
+        drop(tx);
+        assert_eq!(rx.iter().count(), 1);
+    }
+
+    #[test]
+    fn a_late_record_of_older_output_does_not_move_activity_back() {
+        let activity = AtomicU64::new(0);
+        note_activity(&activity, 900);
+        note_activity(&activity, 400);
+        assert_eq!(activity.load(Ordering::Relaxed), 900);
+    }
+}
