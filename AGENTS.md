@@ -202,6 +202,37 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 | Module | Why |
 |--------|-----|
 
+Each row names a module of a `shellcraft` crate's library as `<crate>::<module path>`, such as
+`shellcraft-platform::macos::secure_input`. A `craft-<name>` crate holds no `unsafe` and has no
+row. The listed module is a file module, declared `#[allow(unsafe_code)] mod <name>;` in its parent
+module's file, and the declaration is not `pub`. The crate that holds it does not use the workspace
+lints: its `[lints.rust]` sets `unsafe_code = "deny"` and `unsafe_op_in_unsafe_fn = "deny"`, its
+`[lints.clippy]` sets `undocumented_unsafe_blocks = "deny"`, which requires the `// SAFETY:`
+comment on each block, and it repeats every other workspace lint at the workspace's level. Inside
+the module, no item is declared plain `pub` (it uses `pub(crate)` or narrower) and no macro is
+`#[macro_export]`. In that crate, no file outside the module writes a raw pointer type, and no
+module is declared with a `path` attribute.
+
+`cargo xtask unsafe` reads this table, the root `Cargo.toml`, the manifest of each workspace member
+and every `.rs` file that Git tracks or would add, along with each target's root file. It reads the
+files as Rust tokens: words in comments and in string and character literals are skipped, and code
+behind `cfg` is read like any other code. It fails when:
+
+- `[workspace.lints.rust]` does not set `unsafe_code = "forbid"`;
+- a crate that holds no listed module does not use the workspace lints (`[lints] workspace = true`),
+  or a crate that holds one does not set its lints as above;
+- a file uses `unsafe` code outside a listed module: the `unsafe` keyword, or the `no_mangle`,
+  `export_name` or `link_section` attribute;
+- a file relaxes `unsafe_code` with `allow`, `warn` or `expect`, `cfg_attr` included, other than
+  with the `#[allow(unsafe_code)]` on a listed module's declaration;
+- inside a listed module, an item is declared plain `pub` or a macro is `#[macro_export]`; in a
+  crate that holds one, a file outside it writes a raw pointer type, or any file has a `path`
+  attribute;
+- a row names a module that is not in a `shellcraft` crate's library or has no file, or whose
+  declaration is missing, is `pub` or uses another lint level;
+- a target's root file is not among the files Git tracks or would add, or a Rust file is larger
+  than 8 MiB or is not UTF-8.
+
 ### Performance
 
 - No thread blocks on the UI, the network, the disk or another thread. A thread waits only on its
@@ -247,6 +278,7 @@ failure:
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `unsafe` | `unsafe` code only in the modules listed in `unsafe`, and the lints that forbid it everywhere else (see `unsafe`) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`
