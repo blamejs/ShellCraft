@@ -23,10 +23,10 @@ entry added. A device-add entry's body is the new device's id, its 32-byte Ed255
 1,216-byte X-Wing wrap key (`craft-keywrap`). It must name a new device id, a new, usable signing
 key and a valid wrap key that no device and no recovery key in the vault has, and a vault holds at
 most 16 devices. A recovery-key entry sets the vault's recovery key: its body is one wrap key,
-which no device and no earlier recovery key may already have. Only the vault's first device may
-sign one, so a device outside an item's scope cannot set a recovery key whose private half it
-holds and receive the item keys wrapped to it. A later recovery-key entry from the first device
-replaces it. An entry the log already holds is reported as `AlreadyHeld`; a different entry
+which no device may already have. The log accepts it only as the vault's second entry, at sequence
+1, when the vault holds only the first device, so the first device sets the recovery key when it
+creates the vault, and no later entry from any device can set or replace it. A vault created
+without one has no recovery key. An entry the log already holds is reported as `AlreadyHeld`; a different entry
 at a held sequence is a fork. The log keeps 32 bytes per entry, the entry hashes, and not the
 bodies.
 
@@ -85,24 +85,24 @@ two ways:
   holds one set per item version and finds it by the item and that hash.
 
 `wrap_to_scope` takes every recipient key from the log: device wrap keys from verified device-add
-entries, and the recovery key from the latest recovery-key entry. It refuses a writer whose signing
+entries, and the recovery key from the recovery-key entry the vault was created with. It refuses a writer whose signing
 key is not the one the log holds for it, a device the log does not hold, and a scope that leaves
 the device when the vault has no recovery key.
 
-`open_item` calls `check_wraps` before it opens anything. `check_wraps` refuses records that do
-not hash to the entry's wrap-set hash, records for another vault, item, generation or writer, a bad
+`open_item` calls `check_wraps` before it opens anything. `check_wraps` refuses more than 17
+records before it hashes or reads any of them, records that do not hash to the entry's wrap-set hash, records for another vault, item, generation or writer, a bad
 signature, a repeated recipient, a wrap whose header names another vault, recipient, subject or key
 than the log holds for its recipient, a `ThisDevice` scope that names another device than the
 entry's, and recipients that do not match the scope. For `AllDevices` every device added before the
-entry needs a wrap. The recovery wrap must be made to the recovery key in force when the entry was
-written, and it is required exactly when the scope leaves the device, so a new recovery key does not
-make earlier items unreadable. Wraps made before the log's head moved past a device add or a
-recovery-key entry must be made again before the entry is signed after it.
+entry needs a wrap. The recovery wrap must be made to the vault's recovery key, and it is required
+exactly when the scope leaves the device. Wraps made before the log's head moved past a device add
+must be made again before the entry is signed after it.
 
 A narrowing gives the item a new generation with a new item key; `Scope::removed_by` lists the
 devices it leaves out, and `WrapStore::remove_recipient` deletes their records from every set of
 every generation. A set that loses a record no longer matches its entry, so the versions written
 before the narrowing are no longer readable from the store.
+
 The caller passes the vault's epoch to the writer and the oldest accepted epoch to the opener, and
 `craft-keywrap` refuses wraps from an earlier epoch. Vault keys, item keys and opened content are
 zeroed when dropped, and their `Debug` forms show none of them.

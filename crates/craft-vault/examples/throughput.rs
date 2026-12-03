@@ -30,10 +30,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (sequence, previous) = log.head().map_or((0, EntryHash::ZERO), |h| (h.sequence + 1, h.hash));
         Entry::sign(vault, sequence, previous, device, key, draft)
     };
+    // The recovery key is set in the entry after the first device's add, when the vault is created.
+    let recovery = WrapSecretKey::from_seed(&[0xEE; 32]);
     for (n, (device, key)) in (1..=16u8).zip(&devices) {
         let wrap_key = WrapSecretKey::from_seed(&[n; 32]);
         let add = sign_next(&log, *first, first_key, &EntryDraft::device_add(*device, &key.verifying_key(), wrap_key.public_key(), 0));
         log.accept(&add)?;
+        if n == 1 {
+            log.accept(&sign_next(&log, *first, first_key, &EntryDraft::recovery_key(recovery.public_key(), 0)))?;
+        }
     }
 
     for size in [256usize, 4096, MAX_BODY] {
@@ -97,8 +102,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("outbox: one batch of 32 entries of 4 KiB {} each", per_op(start.elapsed(), rounds));
 
     let mut rng = ExampleRng(blake3::Hasher::new_derive_key("craft-vault throughput").finalize_xof());
-    let recovery = WrapSecretKey::from_seed(&[0xEE; 32]);
-    log.accept(&sign_next(&log, *first, first_key, &EntryDraft::recovery_key(recovery.public_key(), 0)))?;
     let item = ItemId([5; 16]);
     let context = ItemContext { vault, item, counter: 1 };
     let content = vec![0x5A; 4096];

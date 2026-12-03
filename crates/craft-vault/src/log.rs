@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use craft_keywrap::{Fingerprint, PublicKey as WrapPublicKey};
+use craft_keywrap::PublicKey as WrapPublicKey;
 use ed25519_dalek::VerifyingKey;
 
 use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, ItemId, VaultId};
@@ -75,13 +75,14 @@ pub enum LogError {
     /// A recovery-key entry's body is not a valid wrap key, or it sets an item, a counter or a
     /// wrap-set hash.
     BadRecoveryKey,
-    /// A recovery-key entry is signed by a device other than the vault's first device, the only
-    /// device that may set or change the recovery key.
-    RecoveryKeyNotByFirstDevice(DeviceId),
+    /// A recovery-key entry is not the vault's second entry. The recovery key is set once, when
+    /// the vault is created: by the first device, in the entry after the one that adds it, before
+    /// any other device is in the vault.
+    RecoveryKeyNotAtCreation,
     /// A device-add entry adds a device id that is already in the vault.
     DeviceAlreadyAdded(DeviceId),
     /// A device-add or recovery-key entry adds a public key that another device in the vault, or
-    /// a recovery key the vault has held, already has.
+    /// the recovery key, already has.
     KeyAlreadyAdded,
     /// A device-add entry would make the vault hold more than [`MAX_DEVICES`] devices.
     TooManyDevices,
@@ -100,9 +101,9 @@ impl fmt::Display for LogError {
             Self::BadSignature => f.write_str("the entry's signature does not verify"),
             Self::BadDeviceAdd => f.write_str("the device-add entry is malformed"),
             Self::BadRecoveryKey => f.write_str("the recovery-key entry is malformed"),
-            Self::RecoveryKeyNotByFirstDevice(_) => f.write_str("only the vault's first device may set the recovery key"),
+            Self::RecoveryKeyNotAtCreation => f.write_str("the recovery key can only be set when the vault is created"),
             Self::DeviceAlreadyAdded(_) => f.write_str("the device is already in the vault"),
-            Self::KeyAlreadyAdded => f.write_str("another device in the vault, or a recovery key it has held, has the same key"),
+            Self::KeyAlreadyAdded => f.write_str("another device in the vault, or the recovery key, has the same key"),
             Self::TooManyDevices => write!(f, "the vault already holds {MAX_DEVICES} devices"),
             Self::Full => f.write_str("the log holds the most entries it can"),
         }
@@ -116,9 +117,9 @@ impl std::error::Error for LogError {}
 /// The log takes the public keys it checks signatures against only from device-add entries it
 /// has verified, in a chain that starts at the vault's first device, whose id and key the caller
 /// supplies when it opens the log. It never takes a key from anywhere else: the wrap keys that
-/// item keys are wrapped to come from the same device-add entries, and the recovery key from
-/// recovery-key entries signed by the vault's first device, the only device that may set it. It
-/// keeps the hash of every entry, 32 bytes each, so that it can tell a fork or a rollback at any
+/// item keys are wrapped to come from the same device-add entries, and the recovery key from the
+/// one recovery-key entry the log accepts: the vault's second entry, which only the first device
+/// can sign, since no other device is in the vault yet. It keeps the hash of every entry, 32 bytes each, so that it can tell a fork or a rollback at any
 /// sequence; it does not keep entry bodies, which the caller stores.
 #[derive(Clone, Debug)]
 pub struct Log {
@@ -127,9 +128,6 @@ pub struct Log {
     first_key: VerifyingKey,
     devices: BTreeMap<DeviceId, DeviceKeys>,
     recovery: Option<WrapPublicKey>,
-    /// Every recovery key the log has held, as the sequence of the entry that set it and the
-    /// key's fingerprint, oldest first.
-    recovery_history: Vec<(u64, Fingerprint)>,
     hashes: Vec<EntryHash>,
 }
 
@@ -145,7 +143,7 @@ impl Log {
     /// An empty log of `vault`, whose first entry must be `first_device` adding itself with
     /// `first_key`.
     pub fn new(vault: VaultId, first_device: DeviceId, first_key: VerifyingKey) -> Self {
-        Self { vault, first_device, first_key, devices: BTreeMap::new(), recovery: None, recovery_history: Vec::new(), hashes: Vec::new() }
+        Self { vault, first_device, first_key, devices: BTreeMap::new(), recovery: None, hashes: Vec::new() }
     }
 
     /// The vault.
@@ -190,15 +188,10 @@ impl Log {
         self.devices.get(&device).map(|k| k.added_at)
     }
 
-    /// The vault's recovery public key, set by the latest recovery-key entry, if any.
+    /// The vault's recovery public key, set by the recovery-key entry at sequence 1, if the vault
+    /// was created with one.
     pub fn recovery_key(&self) -> Option<&WrapPublicKey> {
         self.recovery.as_ref()
-    }
-
-    /// The fingerprint of the recovery key in force for the entry at `sequence`: the key set by
-    /// the latest recovery-key entry before it, if any.
-    pub fn recovery_fingerprint_at(&self, sequence: u64) -> Option<Fingerprint> {
-        self.recovery_history.iter().rev().find(|(at, _)| *at < sequence).map(|(_, fingerprint)| *fingerprint)
     }
 
     /// The devices in the vault, in id order.
@@ -264,9 +257,7 @@ impl Log {
                 self.devices.insert(device, keys);
             }
             EntryKind::RecoveryKey => {
-                let key = self.check_recovery_key(entry)?;
-                self.recovery_history.push((header.sequence, key.fingerprint()));
-                self.recovery = Some(key);
+                self.recovery = Some(self.check_recovery_key(entry)?);
             }
             EntryKind::Item => {}
         }
@@ -299,8 +290,10 @@ impl Log {
 
     fn check_recovery_key(&self, entry: &Entry) -> Result<WrapPublicKey, LogError> {
         let header = entry.header();
-        if header.device != self.first_device {
-            return Err(LogError::RecoveryKeyNotByFirstDevice(header.device));
+        // At sequence 1 the vault holds only the first device, so only the first device can sign
+        // this entry, and no later entry can change the recovery key.
+        if header.sequence != 1 {
+            return Err(LogError::RecoveryKeyNotAtCreation);
         }
         if header.item != ItemId::default() || header.counter != 0 || header.wrap_set != EntryHash::ZERO {
             return Err(LogError::BadRecoveryKey);
@@ -312,11 +305,9 @@ impl Log {
         Ok(key)
     }
 
-    /// Whether a device in the vault, or a recovery key the vault has held, already has the wrap
-    /// key `key`.
+    /// Whether a device in the vault, or the recovery key, already has the wrap key `key`.
     fn wrap_key_held(&self, key: &WrapPublicKey) -> bool {
-        let fingerprint = key.fingerprint();
-        self.devices.values().any(|k| &k.wrap == key) || self.recovery_history.iter().any(|(_, f)| *f == fingerprint)
+        self.devices.values().any(|k| &k.wrap == key) || self.recovery.as_ref() == Some(key)
     }
 
     /// How a log whose head is `other` relates to this one. `None` stands for an empty log.

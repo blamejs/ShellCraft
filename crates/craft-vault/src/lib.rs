@@ -9,10 +9,10 @@
 //!   hash.
 //! - [`Log`] verifies entries in order. It takes signing keys and wrap keys only from device-add
 //!   entries it has verified, in a chain that starts at the vault's first device, whose id and key
-//!   the caller supplies, and the recovery key only from recovery-key entries that the first device
-//!   signed. It refuses an entry from another vault, a gap, a fork, an unknown device, a bad
-//!   signature, a malformed device add or recovery key, a wrap key already in use, and a 17th
-//!   device.
+//!   the caller supplies, and the recovery key only from a recovery-key entry at sequence 1, which
+//!   only the first device can sign. It refuses an entry from another vault, a gap, a fork, an
+//!   unknown device, a bad signature, a malformed device add or recovery key, a recovery key set
+//!   after the vault's creation, a wrap key already in use, and a 17th device.
 //! - [`SignedHead`] is a device's signed statement of the last entry it holds. [`HeadBook`] keeps
 //!   the newest head of each device and reports forks, devices ahead of the log, back ends that
 //!   withhold entries, and whether a recent head from another device confirms this device's view.
@@ -39,13 +39,12 @@
 //! Every type is plain data owned by one thread at a time; nothing here spawns, blocks or locks.
 //! Accepting an entry costs one Ed25519 strict verification and one BLAKE3 hash of the body (done
 //! when the entry is decoded), and adds 32 bytes to the log; a device add or recovery key also
-//! parses a 1,216-byte wrap key, and a recovery key adds its 32-byte fingerprint and sequence to
-//! the log's history of recovery keys. A signed head costs one verification to record. A report walks
-//! the kept heads, at most one per device. Batching signs each draft once. Sealing an item costs
+//! parses a 1,216-byte wrap key and keeps it. A signed head costs one verification to record. A
+//! report walks the kept heads, at most one per device. Batching signs each draft once. Sealing an item costs
 //! one XChaCha20-Poly1305 pass over its content, and one more over its 32-byte key under the vault
 //! key. Wrapping to a scope costs one HPKE wrap and one Ed25519 signature per recipient, at most
-//! 17. Checking wraps costs one Ed25519 verification and one BLAKE3 hash of 1,409 bytes per
-//! record; opening adds one HPKE unwrap, or one XChaCha20-Poly1305 open under the vault key, and
+//! 17. Checking wraps refuses more than 17 records before reading them, and costs one Ed25519
+//! verification and one BLAKE3 hash of 1,409 bytes per record; opening adds one HPKE unwrap, or one XChaCha20-Poly1305 open under the vault key, and
 //! one pass over the content.
 
 mod codec;

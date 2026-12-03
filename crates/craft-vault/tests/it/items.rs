@@ -13,7 +13,8 @@ use crate::support::{Device, TestRng, VAULT, append, new_log, sign_next};
 
 const ITEM: ItemId = ItemId([0x11; 16]);
 
-/// A vault with devices `a` (the first), `b` and `c`, and a recovery key set by `a`.
+/// A vault with devices `a` (the first), `b` and `c`, and a recovery key that `a` set when it
+/// created the vault.
 struct Vault {
     a: Device,
     b: Device,
@@ -26,13 +27,13 @@ struct Vault {
 fn vault() -> Vault {
     let (a, b, c) = (Device::new(1), Device::new(2), Device::new(3));
     let (mut log, mut entries) = new_log(&a);
+    let recovery = WrapSecretKey::from_seed(&[0xEE; 32]);
+    let set = sign_next(&log, &a, &EntryDraft::recovery_key(recovery.public_key(), 0));
+    append(&mut log, &mut entries, set);
     for d in [&b, &c] {
         let add = sign_next(&log, &a, &d.add(0));
         append(&mut log, &mut entries, add);
     }
-    let recovery = WrapSecretKey::from_seed(&[0xEE; 32]);
-    let set = sign_next(&log, &a, &EntryDraft::recovery_key(recovery.public_key(), 0));
-    append(&mut log, &mut entries, set);
     Vault { a, b, c, recovery, log, entries }
 }
 
@@ -419,49 +420,60 @@ fn the_recovery_key_comes_only_from_a_verified_entry_and_is_required_to_leave_th
 }
 
 #[test]
-fn a_new_recovery_key_leaves_earlier_items_readable_and_takes_later_ones() {
+fn the_recovery_key_is_set_only_when_the_vault_is_created() {
     let mut v = vault();
-    let key = ItemKey::generate(&mut TestRng::new(1));
-    let scope = devices(&[&v.a]);
-    let (before, before_wraps) = write_scoped(&mut v, &scope, 0, &key, b"old");
-
-    let second = WrapSecretKey::from_seed(&[0xEF; 32]);
-    let rotate = sign_next(&v.log, &v.a, &EntryDraft::recovery_key(second.public_key(), 0));
-    append(&mut v.log, &mut v.entries, rotate);
-    assert_eq!(v.log.recovery_key(), Some(second.public_key()));
-    let by_first = open_item(&opener(&v.log, Holder::Recovery(&v.recovery)), &before, &before_wraps).unwrap();
-    assert_eq!(&by_first.plaintext[..], b"old");
-
-    let (after, after_wraps) = write_scoped(&mut v, &scope, 1, &key, b"new");
-    assert_eq!(open_item(&opener(&v.log, Holder::Recovery(&second)), &after, &after_wraps).unwrap().plaintext.to_vec(), b"new");
-    assert_eq!(
-        open_item(&opener(&v.log, Holder::Recovery(&v.recovery)), &after, &after_wraps).unwrap_err(),
-        ItemError::Unwrap(UnwrapError::WrongKey)
-    );
-    // Wraps made to the first key for an entry written after the change are refused.
-    let (stale, stale_wraps) = mismatched(&mut v, &scope, before_wraps);
-    assert_eq!(check_wraps(&v.log, &stale, &stale_wraps).unwrap_err(), ItemError::WrapKeyMismatch);
-    // A recovery key the vault held before cannot be set again.
+    // No device, the first included, can set or replace it after the vault's second entry.
+    for (by, seed) in [(&v.a, 0xA1), (&v.b, 0xB2), (&v.c, 0xC3)] {
+        let later = WrapSecretKey::from_seed(&[seed; 32]);
+        let take = sign_next(&v.log, by, &EntryDraft::recovery_key(later.public_key(), 0));
+        assert_eq!(v.log.accept(&take), Err(LogError::RecoveryKeyNotAtCreation));
+    }
     let again = sign_next(&v.log, &v.a, &EntryDraft::recovery_key(v.recovery.public_key(), 0));
-    assert_eq!(v.log.accept(&again), Err(LogError::KeyAlreadyAdded));
+    assert_eq!(v.log.accept(&again), Err(LogError::RecoveryKeyNotAtCreation));
+    assert_eq!(v.log.recovery_key(), Some(v.recovery.public_key()));
+
+    // A vault created without one cannot get one once another entry follows the first.
+    let (a, b) = (Device::new(1), Device::new(2));
+    let (mut log, mut entries) = new_log(&a);
+    let add = sign_next(&log, &a, &b.add(0));
+    append(&mut log, &mut entries, add);
+    let late = sign_next(&log, &a, &EntryDraft::recovery_key(v.recovery.public_key(), 0));
+    assert_eq!(log.accept(&late), Err(LogError::RecoveryKeyNotAtCreation));
+    assert!(log.recovery_key().is_none());
 }
 
 #[test]
 fn a_device_outside_a_scope_cannot_set_a_recovery_key_to_receive_its_item_keys() {
     let mut v = vault();
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let scope = devices(&[&v.a, &v.b]);
-    // `c` is outside the scope and makes a key pair it holds the private half of.
-    let held_by_c = WrapSecretKey::from_seed(&[0xC3; 32]);
-    for by in [&v.c, &v.b] {
-        let take = sign_next(&v.log, by, &EntryDraft::recovery_key(held_by_c.public_key(), 0));
-        assert_eq!(v.log.accept(&take), Err(LogError::RecoveryKeyNotByFirstDevice(by.id)));
-    }
-    assert_eq!(v.log.recovery_key(), Some(v.recovery.public_key()));
+    // `a`, the first device, is outside a scope of `b` and `c`, written by `b`; `c` is outside a
+    // scope of `a` and `b`, written by `a`. Each outsider makes a key pair it holds the private
+    // half of and tries to set it as the recovery key. `Device::new(n)` is the vault's device n.
+    for (generation, outside, by, seed) in [(0u32, 1u8, 2u8, 0xA1u8), (1, 3, 1, 0xC3)] {
+        let (outsider, writing) = (Device::new(outside), Device::new(by));
+        let scope = Scope::Devices([1u8, 2, 3].into_iter().filter(|&n| n != outside).map(|n| DeviceId([n; 16])).collect());
+        let held = WrapSecretKey::from_seed(&[seed; 32]);
+        let take = sign_next(&v.log, &outsider, &EntryDraft::recovery_key(held.public_key(), 0));
+        assert_eq!(v.log.accept(&take), Err(LogError::RecoveryKeyNotAtCreation));
+        assert_eq!(v.log.recovery_key(), Some(v.recovery.public_key()));
 
-    let (entry, wraps) = write_scoped(&mut v, &scope, 0, &key, b"token");
-    assert_eq!(open_item(&opener(&v.log, Holder::Recovery(&held_by_c)), &entry, &wraps).unwrap_err(), ItemError::Unwrap(UnwrapError::WrongKey));
-    assert_eq!(open_as(&v, &v.c, &entry, &wraps).unwrap_err(), ItemError::NotARecipient);
+        let mut rng = TestRng::new(seed);
+        let body = seal_wrapped(&mut rng, &context(1), Class::Secret, generation, &scope, &key, b"token").unwrap();
+        let wraps = wrap_to_scope(&mut rng, &writer(&v, &writing), ITEM, generation, &scope, &key).unwrap();
+        let entry = write(&mut v, by, 1, body, &wraps);
+        assert_eq!(open_item(&opener(&v.log, Holder::Recovery(&held)), &entry, &wraps).unwrap_err(), ItemError::Unwrap(UnwrapError::WrongKey));
+        assert_eq!(open_item(&opener(&v.log, Holder::Device(outsider.id, &outsider.wrap)), &entry, &wraps).unwrap_err(), ItemError::NotARecipient);
+        assert_eq!(open_item(&opener(&v.log, Holder::Recovery(&v.recovery)), &entry, &wraps).unwrap().plaintext.to_vec(), b"token");
+    }
+}
+
+#[test]
+fn more_wraps_than_an_item_can_have_are_refused_before_they_are_read() {
+    let mut v = vault();
+    let wraps = wraps_for(&v, &Scope::AllDevices, 0);
+    let padded: Vec<WrapRecord> = wraps.iter().cycle().take(MAX_DEVICES + 2).cloned().collect();
+    let (entry, padded) = mismatched(&mut v, &Scope::AllDevices, padded);
+    assert_eq!(check_wraps(&v.log, &entry, &padded).unwrap_err(), ItemError::TooManyWraps(MAX_DEVICES + 2));
 }
 
 #[test]

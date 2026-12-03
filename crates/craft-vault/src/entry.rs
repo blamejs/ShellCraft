@@ -73,7 +73,7 @@ pub enum EntryKind {
     /// A new version of an item, whose body is sealed by the caller.
     Item,
     /// Sets the vault's recovery public key, which every item that leaves its device is also
-    /// wrapped to.
+    /// wrapped to. The log accepts it only as the vault's second entry.
     RecoveryKey,
 }
 

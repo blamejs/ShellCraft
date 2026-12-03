@@ -571,7 +571,7 @@ pub struct Writer<'a> {
 
 /// Wraps `item_key`, of `generation`, to every device of `scope` and, when the scope leaves the
 /// device, to the recovery key. The recipients' keys come only from the log: the wrap keys of
-/// verified device-add entries and the latest recovery-key entry. A scope of
+/// verified device-add entries and the recovery-key entry the vault was created with. A scope of
 /// [`Scope::AllDevices`] wraps to every device the log holds.
 pub fn wrap_to_scope(
     rng: &mut impl CryptoRng,
@@ -642,7 +642,8 @@ pub fn wrap_set_hash(records: &[WrapRecord]) -> EntryHash {
 /// entry and its sealed body:
 ///
 /// - for a key under the vault key, there are no records and the entry's wrap-set hash is zero;
-/// - otherwise the records hash to the entry's wrap-set hash, each is for the entry's vault, item
+/// - otherwise there are at most [`MAX_DEVICES`] + 1 records, checked before they are hashed;
+/// - the records hash to the entry's wrap-set hash, each is for the entry's vault, item
 ///   and key generation, written and signed by the entry's device, and names one recipient once;
 /// - each record wraps to the key the log holds for its recipient, with the subject of its item,
 ///   generation and recipient;
@@ -661,6 +662,9 @@ pub fn check_wraps(log: &Log, entry: &Entry, wraps: &[WrapRecord]) -> Result<Ite
     let item = SealedItem::parse(entry.body()).map_err(ItemError::Decode)?.header;
     if item.protection == Protection::VaultKey {
         return if header.wrap_set == EntryHash::ZERO && wraps.is_empty() { Ok(item) } else { Err(ItemError::WrapSetMismatch) };
+    }
+    if wraps.len() > MAX_DEVICES + 1 {
+        return Err(ItemError::TooManyWraps(wraps.len()));
     }
     if wrap_set_hash(wraps) != header.wrap_set {
         return Err(ItemError::WrapSetMismatch);
@@ -682,9 +686,7 @@ pub fn check_wraps(log: &Log, entry: &Entry, wraps: &[WrapRecord]) -> Result<Ite
         }
         let fingerprint = match w.recipient {
             Recipient::Device(d) => log.device_wrap_key(d).ok_or(ItemError::RecipientOutsideScope)?.fingerprint(),
-            // The recovery key in force when the entry was written, so that a later recovery-key
-            // entry does not make earlier items unreadable.
-            Recipient::Recovery => log.recovery_fingerprint_at(header.sequence).ok_or(ItemError::RecipientOutsideScope)?,
+            Recipient::Recovery => log.recovery_key().ok_or(ItemError::RecipientOutsideScope)?.fingerprint(),
         };
         let h = w.wrap.header();
         if h.vault != log.vault().0
@@ -890,6 +892,9 @@ pub enum ItemError {
     /// The wrap records do not hash to the entry's wrap-set hash, or a key under the vault key
     /// came with wrap records or a wrap-set hash.
     WrapSetMismatch,
+    /// More wrap records were supplied than an item can have: one for each of [`MAX_DEVICES`]
+    /// devices and one for the recovery key. They are refused before any is read.
+    TooManyWraps(usize),
     /// A wrap record is for another vault, item or key generation, or was written by a device
     /// other than the entry's.
     WrapNotForEntry,
@@ -933,6 +938,7 @@ impl fmt::Display for ItemError {
             Self::NotInLog => f.write_str("the log does not hold the entry"),
             Self::Decode(e) => write!(f, "the sealed item could not be read: {e}"),
             Self::WrapSetMismatch => f.write_str("the wraps are not the ones the entry commits to"),
+            Self::TooManyWraps(n) => write!(f, "{n} wrap records were supplied, more than an item can have"),
             Self::WrapNotForEntry => f.write_str("a wrap record is for another item, generation or writer"),
             Self::BadWrapSignature => f.write_str("a wrap record's signature does not verify"),
             Self::DuplicateRecipient => f.write_str("two wrap records name the same recipient"),
