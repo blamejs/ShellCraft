@@ -210,9 +210,9 @@ module's file, and the declaration has no visibility (neither `pub` nor `pub(...
 holds it does not use the workspace lints: its `[lints.rust]` sets `unsafe_code = "deny"` and
 `unsafe_op_in_unsafe_fn` to `"deny"` or `"forbid"`, its `[lints.clippy]` sets
 `undocumented_unsafe_blocks` to `"deny"` or `"forbid"`, which requires the `// SAFETY:` comment on
-each block, and it repeats every other workspace lint at the workspace's level. No file relaxes
-`unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks` or the groups that hold them,
-`rust_2024_compatibility` and `clippy::restriction`. Inside the module, no item, field or method is
+each block, and it repeats every other workspace lint at the workspace's level. Neither its
+`[lints]` nor any file relaxes `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks` or
+the groups that hold them, `rust_2024_compatibility` and `clippy::restriction`. Inside the module, no item, field or method is
 declared plain `pub` (each uses `pub(crate)` or narrower), and no macro is defined with
 `macro_rules!`. In that crate, no file outside the module writes a raw pointer type, `&raw const`,
 `&raw mut`, `addr_of` or `addr_of_mut`, or calls `include!`, and no module is declared with a
@@ -231,7 +231,8 @@ cover the code in those files. It fails when:
 
 - `[workspace.lints.rust]` does not set `unsafe_code = "forbid"`;
 - a crate that holds no listed module does not use the workspace lints (`[lints] workspace = true`),
-  or a crate that holds one does not set its lints as above;
+  or a crate that holds one does not set its lints as above or sets one of those groups to a
+  relaxing level;
 - a file uses `unsafe` code outside a listed module: the `unsafe` keyword, `global_asm`, or the
   `no_mangle`, `export_name` or `link_section` attribute;
 - a doc comment line holds `unsafe` followed by `{`, `fn`, `impl`, `trait`, `extern`, `static`, `mod`

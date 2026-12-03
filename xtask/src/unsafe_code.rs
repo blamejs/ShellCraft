@@ -1026,6 +1026,15 @@ fn check_lints(m: &Member, holds: bool, workspace: &[Lint]) -> Vec<String> {
                     problems.push(format!("`{name}`: [lints.{tool}] does not set `{lint} = \"{}\"`", levels.first().copied().unwrap_or_default()));
                 }
             }
+            // A lint group set to a relaxing level can override the lints above, whatever its priority.
+            for (tool, lint, value) in &own {
+                let group = guard_lint((tool != "rust").then_some(tool.as_str()), lint).filter(|g| *g != "unsafe_code");
+                if let (Some(group), Some(level)) = (group, value.as_ref().map(|s| s.level.as_str()).filter(|l| RELAXING.contains(l)))
+                    && !EXCEPTION_LINTS.iter().any(|(t, l, _)| t == tool && l == lint)
+                {
+                    problems.push(format!("`{name}`: [lints.{tool}] sets `{lint}` to `{level}`, which relaxes `{group}` or a lint it holds"));
+                }
+            }
             for (tool, lint, value) in workspace {
                 if EXCEPTION_LINTS.iter().any(|(t, l, _)| t == tool && l == lint) {
                     continue;
@@ -1603,6 +1612,18 @@ unsafe {}
             ("Cargo.toml", "unsafe_op_in_unsafe_fn = \"deny\"\n", "", "does not set `unsafe_op_in_unsafe_fn = \"deny\"`"),
             ("Cargo.toml", "undocumented_unsafe_blocks = \"deny\"\n", "", "does not set `undocumented_unsafe_blocks = \"deny\"`"),
             ("Cargo.toml", "unwrap_used = \"deny\"\n", "", "does not copy the workspace's `unwrap_used = \"deny\"`"),
+            (
+                "Cargo.toml",
+                "undocumented_unsafe_blocks = \"deny\"\n",
+                "undocumented_unsafe_blocks = \"deny\"\nrestriction = { level = \"allow\", priority = 1 }\n",
+                "sets `restriction` to `allow`, which relaxes `clippy::restriction`",
+            ),
+            (
+                "Cargo.toml",
+                "unsafe_op_in_unsafe_fn = \"deny\"\n",
+                "unsafe_op_in_unsafe_fn = \"deny\"\nrust-2024-compatibility = \"warn\"\n",
+                "sets `rust_2024_compatibility` to `warn`",
+            ),
             ("Cargo.toml", "priority = -1", "priority = 0", "does not copy the workspace's `all = { level = \"warn\", priority = -1 }`"),
             (MACOS, "mod secure_input;", "pub mod secure_input;", "`shellcraft-platform::macos::secure_input` is declared with `pub`"),
             (MACOS, "mod secure_input;", "pub(crate) mod secure_input;", "`shellcraft-platform::macos::secure_input` is declared with `pub`"),
