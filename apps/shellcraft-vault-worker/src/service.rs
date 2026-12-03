@@ -9,6 +9,8 @@
 
 use std::cell::Cell;
 
+#[cfg(feature = "runtime-testing")]
+use craft_vault_relay::VaultId;
 use craft_vault_relay::auth::MAX_BODY_LEN;
 use craft_vault_relay::{Clock, Method, Relay, Reply, Route, StoreError, Verifier};
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -22,6 +24,8 @@ use crate::entry::VaultEntries;
 use crate::front::{self, route_status};
 use crate::gate::{self, Gate, RETRY_AFTER_SECS};
 use crate::store::SqlStore;
+#[cfg(feature = "runtime-testing")]
+use crate::testing::{self, Probe, ROLLBACK_TABLE};
 
 #[wasm_bindgen]
 extern "C" {
@@ -42,6 +46,11 @@ type JsResult<T> = std::result::Result<T, JsValue>;
 pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let url = req.url()?;
     let length = req.headers().get("content-length")?;
+    #[cfg(feature = "runtime-testing")]
+    if let Some((vault, _)) = testing::parse(req.method().as_ref(), url.path()) {
+        let stub = env.durable_object(VAULTS_BINDING)?.id_from_name(&vault.to_string())?.get_stub()?;
+        return stub.fetch_with_request(req).await;
+    }
     let route = match front::admit(req.method().as_ref(), url.path(), url.query().is_some(), length.as_deref()) {
         Ok(route) => route,
         Err(refusal) => return text(refusal.status, &refusal.message),
@@ -89,6 +98,10 @@ impl DurableObject for VaultObject {
             }
         };
         let url = req.url()?;
+        #[cfg(feature = "runtime-testing")]
+        if let Some((vault, probe)) = testing::parse(req.method().as_ref(), url.path()) {
+            return self.probe(store, verifier, vault, probe, &mut req).await;
+        }
         let Some(method) = Method::parse(req.method().as_ref()) else {
             return text(405, "the service takes GET, PUT and POST");
         };
@@ -115,6 +128,51 @@ impl DurableObject for VaultObject {
                 Ok(response)
             }
             Err(error) => text(error.status(), &error.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "runtime-testing")]
+impl VaultObject {
+    /// Carries out a test route's `probe` on `vault` ([`testing`]).
+    async fn probe(&self, store: SqlStore<&DoDatabase>, verifier: Verifier, vault: VaultId, probe: Probe, req: &mut Request) -> Result<Response> {
+        match probe {
+            Probe::Create => {
+                let body = match req.stream() {
+                    Ok(stream) => match body::read_capped(stream, MAX_BODY_LEN).await {
+                        Ok(body) => body,
+                        Err(BodyError::TooLarge) => return text(413, &format!("the body is longer than {MAX_BODY_LEN} bytes")),
+                        Err(BodyError::Read(_)) => return text(400, "the body could not be read"),
+                    },
+                    Err(_) => Vec::new(),
+                };
+                let relay = Relay::new(store, WorkerClock, VaultEntries, verifier);
+                match relay.create(vault, &body).await {
+                    Ok(head) => {
+                        let mut response = Response::from_bytes(Reply::Appended(head).body())?.with_status(201);
+                        response.headers_mut().set("content-type", "application/octet-stream")?;
+                        Ok(response)
+                    }
+                    Err(error) => text(error.status(), &error.to_string()),
+                }
+            }
+            Probe::Rollback => {
+                let reached_writes = std::cell::Cell::new(false);
+                let failed = self.database.transaction(|| {
+                    self.database.query(&format!("CREATE TABLE {ROLLBACK_TABLE} (id INTEGER)"), &[])?;
+                    self.database.query(&format!("INSERT INTO {ROLLBACK_TABLE} (id) VALUES (1)"), &[])?;
+                    reached_writes.set(true);
+                    Err::<(), _>(StoreError)
+                });
+                let kept = self.database.query(&format!("SELECT 1 FROM sqlite_master WHERE name = '{ROLLBACK_TABLE}'"), &[]);
+                match (failed, reached_writes.get(), kept) {
+                    (Err(StoreError), false, _) => text(500, "the transaction did not reach its writes"),
+                    (Err(StoreError), true, Ok(rows)) if rows.is_empty() => text(200, "the failed transaction kept none of its changes"),
+                    (Err(StoreError), true, Ok(_)) => text(500, "the failed transaction kept its table"),
+                    (Ok(()), _, _) => text(500, "the transaction did not fail"),
+                    (_, _, Err(_)) => text(503, "the database could not be read"),
+                }
+            }
         }
     }
 }

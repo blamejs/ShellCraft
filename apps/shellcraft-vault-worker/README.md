@@ -58,3 +58,22 @@ The tests run natively, with SQLite in memory in place of the Durable Object's s
 cargo test -p shellcraft-vault-worker
 cargo run --release -p shellcraft-vault-worker --example worker_bench
 ```
+
+`cargo xtask worker-runtime` runs the Worker in the local Workers runtime, `workerd`, and drives
+its routes over HTTP. It needs Node.js 22.12 or later with `npm`, and `worker-build` 0.9.0 on
+`PATH`. It runs these steps:
+
+1. `npm ci --ignore-scripts` installs `workerd` at the version and hashes that
+   `package-lock.json` pins.
+2. `worker-build` builds the Worker with the `runtime-testing` feature, which adds two routes
+   that a deployed Worker does not have: `POST /testing/<vault>/create` creates a vault with the
+   body as its first entry, and `POST /testing/<vault>/rollback` runs a transaction that creates a
+   table and then fails.
+3. The runtime's configuration is written from `wrangler.toml`'s entry module, compatibility
+   date, variables, Durable Object bindings and SQLite migrations.
+4. The `worker_runtime` example starts `workerd`, creates a vault, appends and reads entries,
+   publishes and reads heads, stores and reads key wraps, and checks the answers to a forged
+   request, the object routes, a replayed request, requests to a vault that was never created, the
+   failing transaction, bodies over 1 MiB, and more requests than the object holds at once. After
+   `workerd` stops, it reads every Durable Object's SQLite file and fails when an object other
+   than the created vault's holds a table.

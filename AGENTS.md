@@ -261,5 +261,10 @@ workspace version, and `cargo xtask version set <version>` changes it and `Cargo
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
 `cargo update --workspace`, then run `version set` again.
 
+`cargo xtask worker-runtime`, which `ci` does not run, builds `apps/shellcraft-vault-worker` with
+its `runtime-testing` feature, runs it in the local Workers runtime and drives its routes over
+HTTP. It needs Node.js 22.12 or later and `worker-build` 0.9.0; the Worker's README lists its steps.
+Run it after a change to the Worker.
+
 Clippy denies `unwrap_used`, `expect_used` and `panic` outside tests, and `todo`, `unimplemented`
 and `unreachable` everywhere.

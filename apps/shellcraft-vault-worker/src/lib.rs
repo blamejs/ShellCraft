@@ -11,6 +11,8 @@
 //! - [`gate`]: the bound on the requests one vault's object serves at once.
 //! - [`body`]: reading a request body up to its bound.
 //! - [`config`]: the environment and host requests are signed for.
+//! - `testing`, built only with the `runtime-testing` feature: the routes `cargo xtask
+//!   worker-runtime` creates vaults with when it runs the Worker in the local Workers runtime.
 //! - `service`, built only for `wasm32`: the Worker's `fetch` handler and the Durable Object.
 //!
 //! # Thread model and costs
@@ -31,6 +33,8 @@ pub mod front;
 pub mod gate;
 pub mod schema;
 pub mod store;
+#[cfg(feature = "runtime-testing")]
+pub mod testing;
 
 #[cfg(target_arch = "wasm32")]
 mod service;
