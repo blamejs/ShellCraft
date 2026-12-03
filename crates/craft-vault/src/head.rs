@@ -138,8 +138,8 @@ pub enum HeadError {
     UnknownDevice(DeviceId),
     /// The signature does not verify against the device's key.
     BadSignature,
-    /// The head is later than the device's kept head but names an earlier entry: the device's
-    /// own log went back.
+    /// One of the device's heads names an earlier entry than the other but has the later time:
+    /// the device's own log went back.
     WentBack(DeviceId),
     /// The head names another entry at the same sequence as the device's kept head: the device
     /// signed two different logs.
@@ -164,7 +164,9 @@ impl std::error::Error for HeadError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewCheck {
     /// Another device's head, made less than the allowed age ago, names an entry this log holds
-    /// with the same hash.
+    /// with the same hash. The entry may be any entry of this log, not only its head: the other
+    /// device holds the same entries up to it, and entries this device appended after it are not
+    /// confirmed by that head.
     Confirmed {
         /// The device whose head confirms the view.
         device: DeviceId,
@@ -180,7 +182,8 @@ pub enum ViewCheck {
         newest_age_ms: Option<u64>,
     },
     /// The vault holds only this device, so no other device's head can confirm the view; only
-    /// the back ends' heads are compared.
+    /// the back ends' heads are compared. An empty log, which has no device yet, is
+    /// [`ViewCheck::Unconfirmed`].
     SingleDevice,
 }
 
@@ -227,7 +230,11 @@ impl HeadBook {
     /// Checks `head` against the device's key in `log` and keeps it when it is the device's
     /// newest, at `now_ms` by this device's clock.
     ///
-    /// A head that names a later entry than the kept one replaces it, whatever its time. A head
+    /// Of two heads of one device that name different sequences, the one that names the earlier
+    /// entry must not have the later time, in whichever order they arrive: when it does, the
+    /// head is refused as [`HeadError::WentBack`]. The check is skipped when that later time is
+    /// more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, since a clock that ran ahead says nothing
+    /// about the order. A head that names a later entry than the kept one replaces it. A head
     /// that names the same entry replaces it when its time is later, or when the kept head's time
     /// is more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, so a device that corrects a clock that
     /// ran ahead can confirm views again.
@@ -240,13 +247,21 @@ impl HeadBook {
             return Err(HeadError::BadSignature);
         }
         if let Some(kept) = self.heads.get(&head.device) {
-            let kept_from_future = kept.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS);
-            match head.position.sequence.cmp(&kept.position.sequence) {
-                Ordering::Less if head.time_ms > kept.time_ms && !kept_from_future => return Err(HeadError::WentBack(head.device)),
-                Ordering::Less => return Ok(Recorded::Older),
+            let from_future = |h: &SignedHead| h.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS);
+            let order = head.position.sequence.cmp(&kept.position.sequence);
+            let (lower, higher) = match order {
+                Ordering::Less => (&head, kept),
+                Ordering::Equal | Ordering::Greater => (kept, &head),
+            };
+            match order {
                 Ordering::Equal if head.position.hash != kept.position.hash => return Err(HeadError::Conflict(head.device)),
-                Ordering::Equal if head.time_ms <= kept.time_ms && !kept_from_future => return Ok(Recorded::Older),
-                Ordering::Equal | Ordering::Greater => {}
+                Ordering::Equal if head.time_ms <= kept.time_ms && !from_future(kept) => return Ok(Recorded::Older),
+                Ordering::Equal => {}
+                Ordering::Less | Ordering::Greater if lower.time_ms > higher.time_ms && !from_future(lower) => {
+                    return Err(HeadError::WentBack(head.device));
+                }
+                Ordering::Less => return Ok(Recorded::Older),
+                Ordering::Greater => {}
             }
         }
         self.heads.insert(head.device, head);
@@ -292,7 +307,7 @@ impl HeadBook {
                 confirmed = Some((head.device, age));
             }
         }
-        report.view = if log.devices().all(|d| d == own) {
+        report.view = if !log.is_empty() && log.devices().all(|d| d == own) {
             ViewCheck::SingleDevice
         } else if let Some((device, age_ms)) = confirmed {
             ViewCheck::Confirmed { device, age_ms }

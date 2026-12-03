@@ -29,10 +29,11 @@ impl Default for OutboxLimits {
 /// The bounds of one batch sent to a back end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchLimits {
-    /// The most entries in a batch.
+    /// The most entries in a batch. A value of 0 is read as 1.
     pub max_entries: usize,
     /// The most bytes in a batch, counted as the length of its entries. A batch always holds at
-    /// least one entry when the outbox has one, since one entry is never longer than 1 MiB.
+    /// least one entry when the outbox has one, whatever the limits, since one entry is never
+    /// longer than 1 MiB.
     pub max_bytes: usize,
 }
 
@@ -148,7 +149,7 @@ impl Outbox {
         };
         let mut entries = Vec::new();
         let mut bytes = 0usize;
-        for draft in self.drafts.iter().take(limits.max_entries) {
+        for draft in self.drafts.iter().take(limits.max_entries.max(1)) {
             let len = draft.entry_len();
             if !entries.is_empty() && bytes + len > limits.max_bytes {
                 break;

@@ -1,4 +1,7 @@
-use craft_vault::{Accepted, Comparison, DeviceId, Entry, EntryDraft, EntryHash, Log, LogError, MAX_DEVICES, Position, SigningKey, VaultId};
+use craft_vault::{
+    Accepted, Comparison, DEVICE_ADD_BODY_LEN, DRAFT_HEADER_LEN, DeviceId, Entry, EntryDraft, EntryHash, Log, LogError, MAX_DEVICES, Position,
+    SigningKey, VaultId,
+};
 
 use crate::support::{Device, VAULT, append, item, new_log, sign_next};
 
@@ -127,6 +130,31 @@ fn a_device_add_must_name_a_new_device_and_a_new_usable_key() {
     let weak_add = sign_next(&log, &a, &device_add_with_raw_key(b.id, weak));
     assert_eq!(log.accept(&weak_add), Err(LogError::BadDeviceAdd));
     assert!(log.device_key(b.id).is_none());
+}
+
+#[test]
+fn a_device_add_with_an_item_a_counter_a_wrap_set_or_a_body_of_another_length_is_refused() {
+    let a = Device::new(1);
+    let b = Device::new(2);
+    let (mut log, _) = new_log(&a);
+    let good = EntryDraft::device_add(b.id, &b.key.verifying_key(), 0).to_bytes();
+    // The draft's byte form: version, kind, time, then item at 12..28, counter at 28..36, wrap
+    // set at 36..68, body length at 68..72 and the body.
+    for (name, at) in [("item", 12), ("counter", 35), ("wrap set", 36)] {
+        let mut bytes = good.clone();
+        bytes[at] = 1;
+        let entry = sign_next(&log, &a, &EntryDraft::from_bytes(&bytes).unwrap());
+        assert_eq!(log.accept(&entry), Err(LogError::BadDeviceAdd), "{name}");
+    }
+    for body_len in [DEVICE_ADD_BODY_LEN - 1, DEVICE_ADD_BODY_LEN + 1] {
+        let mut bytes = good[..DRAFT_HEADER_LEN - 4].to_vec();
+        bytes.extend_from_slice(&u32::try_from(body_len).unwrap().to_be_bytes());
+        bytes.extend((0..body_len).map(|i| good[DRAFT_HEADER_LEN + i % DEVICE_ADD_BODY_LEN]));
+        let entry = sign_next(&log, &a, &EntryDraft::from_bytes(&bytes).unwrap());
+        assert_eq!(log.accept(&entry), Err(LogError::BadDeviceAdd), "body of {body_len} bytes");
+    }
+    assert!(log.device_key(b.id).is_none());
+    assert_eq!(log.len(), 1);
 }
 
 fn device_add_with_raw_key(device: DeviceId, key: [u8; 32]) -> EntryDraft {

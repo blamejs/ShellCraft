@@ -71,6 +71,8 @@ fn a_batch_stops_at_its_entry_and_byte_bounds_but_always_holds_one_entry() {
     assert_eq!(outbox.batch(&log, a.id, &a.key, two).unwrap().len(), 2);
     let tiny = BatchLimits { max_entries: 32, max_bytes: 1 };
     assert_eq!(outbox.batch(&log, a.id, &a.key, tiny).unwrap().len(), 1);
+    let none = BatchLimits { max_entries: 0, max_bytes: usize::MAX };
+    assert_eq!(outbox.batch(&log, a.id, &a.key, none).unwrap().len(), 1);
 }
 
 #[test]

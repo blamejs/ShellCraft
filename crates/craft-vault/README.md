@@ -33,14 +33,18 @@ the heads of one vault, and refuses a head or a log of another. `HeadBook::recor
 checks a head against the device's key in the log and keeps the newest one from each device. A
 head that names a later entry replaces the kept one; a head that names the same entry replaces it
 when its time is later, or when the kept head's time is more than 5 minutes ahead of this device's
-clock, so a device whose clock ran ahead can confirm views again once it is corrected. A later head
-that names an earlier entry is refused as `WentBack`, and two heads of one device that name
-different entries at one sequence are refused as `Conflict`. `HeadBook::report` lists the
-devices whose head forks from the log, the devices ahead of it, and the devices whose head is past
-what a back end shows, compares the back end's head with the log, and says whether another device's
-head confirms this device's view: it must name an entry the log holds with the same hash, be less
-than the given age old (`FRESH_HEAD_MS`, 24 hours, is the usual value), and be at most 5 minutes
-ahead of this device's clock. A vault with one device reports `SingleDevice`.
+clock, so a device whose clock ran ahead can confirm views again once it is corrected. When two
+heads of one device name different entries, in whichever order they arrive, the one that names the
+earlier entry must not have the later time; otherwise the head that arrives second is refused as
+`WentBack`. The check is skipped when that later time is more than 5 minutes ahead of this
+device's clock. Two heads of one device that name different entries at one sequence are refused as
+`Conflict`. `HeadBook::report` lists the devices whose head forks from the log, the devices ahead
+of it, and the devices whose head is past what a back end shows, compares the back end's head with
+the log, and says whether another device's head confirms this device's view: it must name an entry
+the log holds with the same hash, be less than the given age old (`FRESH_HEAD_MS`, 24 hours, is the
+usual value), and be at most 5 minutes ahead of this device's clock. The entry may be any entry of
+the log, so a head confirms the entries up to the one it names. A vault with one device reports
+`SingleDevice`, and an empty log reports `Unconfirmed`.
 
 ## Outbox
 

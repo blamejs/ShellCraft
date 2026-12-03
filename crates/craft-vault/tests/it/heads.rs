@@ -96,6 +96,13 @@ fn a_vault_with_one_device_reports_that_no_other_device_can_confirm() {
 }
 
 #[test]
+fn an_empty_log_leaves_the_view_unconfirmed() {
+    let a = Device::new(1);
+    let log = Log::new(VAULT, a.id, a.key.verifying_key());
+    assert_eq!(report(&HeadBook::new(VAULT), &log, &a, None).view, ViewCheck::Unconfirmed { newest_age_ms: None });
+}
+
+#[test]
 fn a_head_that_names_another_entry_at_a_held_sequence_is_a_fork() {
     let (a, b, log, entries) = two_devices();
     let rival = Position { sequence: 3, hash: EntryHash([1; 32]) };
@@ -153,13 +160,37 @@ fn the_book_keeps_each_devices_newest_head_and_refuses_one_that_went_back() {
 }
 
 #[test]
-fn a_later_entry_replaces_the_kept_head_whatever_its_time() {
+fn a_later_entry_at_a_later_time_replaces_the_kept_head() {
     let (_, b, mut log, mut entries) = two_devices();
     let before = log.head().unwrap();
     let extra = sign_next(&log, &b, &item(9, b"later"));
     append(&mut log, &mut entries, extra);
-    let mut book = book_with(&log, SignedHead::sign(VAULT, b.id, before, NOW, &b.key));
+    let mut book = book_with(&log, SignedHead::sign(VAULT, b.id, before, NOW - HOUR, &b.key));
     assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW - HOUR)), Ok(Recorded::Kept));
+    assert_eq!(book.get(b.id).unwrap().position(), log.head().unwrap());
+}
+
+#[test]
+fn a_head_that_went_back_is_refused_when_the_heads_arrive_in_reverse_order() {
+    let (_, b, log, entries) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let earlier = SignedHead::sign(VAULT, b.id, Position { sequence: 1, hash: entries[1].hash() }, NOW + 1, &b.key);
+    assert_eq!(record(&mut book, &log, earlier), Ok(Recorded::Kept));
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW)), Err(HeadError::WentBack(b.id)));
+    assert_eq!(book.get(b.id).unwrap().position().sequence, 1);
+}
+
+#[test]
+fn a_later_entry_replaces_a_kept_head_stamped_far_in_the_future() {
+    let (_, b, log, entries) = two_devices();
+    let year = 365 * 24 * HOUR;
+    let earlier = SignedHead::sign(VAULT, b.id, Position { sequence: 1, hash: entries[1].hash() }, NOW + year, &b.key);
+    let mut book = book_with(&log, earlier);
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW)), Ok(Recorded::Kept));
+    assert_eq!(book.get(b.id).unwrap().position(), log.head().unwrap());
+    // The other way round: a head stamped far in the future that names an earlier entry is set aside.
+    let late_earlier = SignedHead::sign(VAULT, b.id, Position { sequence: 1, hash: entries[1].hash() }, NOW + year, &b.key);
+    assert_eq!(record(&mut book, &log, late_earlier), Ok(Recorded::Older));
     assert_eq!(book.get(b.id).unwrap().position(), log.head().unwrap());
 }
 
