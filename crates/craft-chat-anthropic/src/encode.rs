@@ -1,0 +1,254 @@
+//! The request body and headers of a streamed Messages API call.
+//!
+//! The body follows https://platform.claude.com/docs/en/api/messages:
+//!
+//! - `model`, `max_tokens` (the request's output limit, else the wire format's default) and
+//!   `stream: true`.
+//! - `system` as text blocks, when the request has any.
+//! - `messages`, each with its `role` and its parts as content blocks: `text`; `image` and
+//!   `document` with a `base64` source for inline bytes or a `file` source for an uploaded file
+//!   (https://platform.claude.com/docs/en/build-with-claude/files); `tool_use` with the
+//!   arguments as its `input` object; `tool_result`; and reasoning blocks.
+//! - `tools`, each with its JSON schema as `input_schema`, when the request has any.
+//! - `output_config.effort`, when the request sets an effort.
+//!
+//! A cache breakpoint becomes `cache_control: {"type": "ephemeral"}` on the block it follows
+//! (https://platform.claude.com/docs/en/build-with-claude/prompt-caching): on a system block, or
+//! on the last block of a message that is not a reasoning block.
+//!
+//! A reasoning block is sent back byte for byte, as the decoder stored it, when it came from the
+//! same provider id (https://platform.claude.com/docs/en/build-with-claude/thinking). Reasoning
+//! blocks from another provider are left out, since this API cannot read them, and so is a
+//! message left with no other block: the API rejects an empty message and combines consecutive
+//! messages with the same role.
+//!
+//! Tool arguments, tool schemas and reasoning blocks are JSON text. Each is checked to be one
+//! JSON object before it is written, so a damaged value fails the call here with
+//! [`CallError::Invalid`] instead of sending a body the API cannot parse.
+
+use std::io::Write as _;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use craft_chat::{CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Head, Message, Opaque, Part, Request, Role, ToolDef};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use crate::{AnthropicWire, MESSAGES_PATH};
+
+/// The block types this API accepts back as reasoning.
+const REASONING_TYPES: [&str; 2] = ["thinking", "redacted_thinking"];
+
+const CACHE_CONTROL: &[u8] = br#","cache_control":{"type":"ephemeral"}"#;
+
+pub(crate) fn encode(wire: &AnthropicWire, request: &Request, body: &mut Vec<u8>) -> Result<Head, CallError> {
+    body.extend_from_slice(br#"{"model":"#);
+    string(body, &request.model)?;
+    let max_output = request.options.max_output.unwrap_or(wire.default_max_output);
+    write!(body, r#","max_tokens":{max_output},"stream":true"#).map_err(|_| invalid("the request body could not be written"))?;
+
+    if !request.system.is_empty() {
+        body.extend_from_slice(br#","system":["#);
+        for (i, block) in request.system.iter().enumerate() {
+            if i > 0 {
+                body.push(b',');
+            }
+            body.extend_from_slice(br#"{"type":"text","text":"#);
+            string(body, &block.text)?;
+            if block.cache == CacheHint::Breakpoint {
+                body.extend_from_slice(CACHE_CONTROL);
+            }
+            body.push(b'}');
+        }
+        body.push(b']');
+    }
+
+    body.extend_from_slice(br#","messages":["#);
+    // A message left with no block to send is left out; the API combines the turns around it.
+    for (i, message) in request.messages.iter().filter(|m| m.parts.iter().any(|part| sent(wire, part))).enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        self::message(wire, message, body)?;
+    }
+    body.push(b']');
+
+    if !request.tools.is_empty() {
+        body.extend_from_slice(br#","tools":["#);
+        for (i, tool) in request.tools.iter().enumerate() {
+            if i > 0 {
+                body.push(b',');
+            }
+            self::tool(tool, body)?;
+        }
+        body.push(b']');
+    }
+
+    if let Some(effort) = request.options.effort {
+        let effort = match effort {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+        };
+        body.extend_from_slice(br#","output_config":{"effort":""#);
+        body.extend_from_slice(effort.as_bytes());
+        body.extend_from_slice(br#""}"#);
+    }
+    body.push(b'}');
+
+    Ok(Head {
+        path: MESSAGES_PATH.into(),
+        headers: vec![
+            ("content-type".into(), "application/json".into()),
+            ("accept".into(), "text/event-stream".into()),
+            ("anthropic-version".into(), wire.version.clone()),
+        ],
+    })
+}
+
+fn message(wire: &AnthropicWire, message: &Message, body: &mut Vec<u8>) -> Result<(), CallError> {
+    body.extend_from_slice(match message.role {
+        Role::User => br#"{"role":"user","content":["#,
+        Role::Assistant => br#"{"role":"assistant","content":["#,
+    });
+    // The breakpoint goes on the last block that is not a reasoning block.
+    let cached = match message.cache {
+        CacheHint::Breakpoint => message.parts.iter().rposition(|part| !matches!(part, Part::Opaque(_))),
+        CacheHint::None => None,
+    };
+    let mut first = true;
+    for (i, part) in message.parts.iter().enumerate() {
+        if !sent(wire, part) {
+            continue;
+        }
+        if !first {
+            body.push(b',');
+        }
+        first = false;
+        self::part(part, cached == Some(i), body)?;
+    }
+    body.extend_from_slice(b"]}");
+    Ok(())
+}
+
+/// Whether `part` is written: every part except reasoning from another provider.
+fn sent(wire: &AnthropicWire, part: &Part) -> bool {
+    !matches!(part, Part::Opaque(opaque) if opaque.provider() != wire.provider)
+}
+
+fn part(part: &Part, cache: bool, body: &mut Vec<u8>) -> Result<(), CallError> {
+    match part {
+        Part::Text(text) => {
+            body.extend_from_slice(br#"{"type":"text","text":"#);
+            string(body, text)?;
+        }
+        Part::File(file) => self::file(file, body)?,
+        Part::ToolCall { id, name, arguments } => {
+            let input = if arguments.trim().is_empty() {
+                "{}"
+            } else {
+                object(arguments).ok_or_else(|| invalid("a tool call's arguments are not a JSON object"))?
+            };
+            body.extend_from_slice(br#"{"type":"tool_use","id":"#);
+            string(body, id)?;
+            body.extend_from_slice(br#","name":"#);
+            string(body, name)?;
+            body.extend_from_slice(br#","input":"#);
+            body.extend_from_slice(input.as_bytes());
+        }
+        Part::ToolResult { call_id, content, is_error } => {
+            body.extend_from_slice(br#"{"type":"tool_result","tool_use_id":"#);
+            string(body, call_id)?;
+            body.extend_from_slice(br#","content":"#);
+            string(body, content)?;
+            if *is_error {
+                body.extend_from_slice(br#","is_error":true"#);
+            }
+        }
+        Part::Opaque(opaque) => {
+            // A reasoning block is written whole and takes no breakpoint.
+            body.extend_from_slice(reasoning(opaque)?.as_bytes());
+            return Ok(());
+        }
+    }
+    if cache {
+        body.extend_from_slice(CACHE_CONTROL);
+    }
+    body.push(b'}');
+    Ok(())
+}
+
+/// Writes an image or document block up to, not including, its closing brace.
+fn file(file: &FileRef, body: &mut Vec<u8>) -> Result<(), CallError> {
+    body.extend_from_slice(match file.kind {
+        FileKind::Image => br#"{"type":"image","source":"#,
+        FileKind::Document => br#"{"type":"document","source":"#,
+    });
+    match &file.source {
+        FileSource::Uploaded(id) => {
+            body.extend_from_slice(br#"{"type":"file","file_id":"#);
+            string(body, id)?;
+        }
+        FileSource::Inline(bytes) => {
+            body.extend_from_slice(br#"{"type":"base64","media_type":"#);
+            string(body, &file.media_type)?;
+            body.extend_from_slice(br#","data":""#);
+            let len = base64::encoded_len(bytes.len(), true).ok_or_else(|| invalid("an inline file is too large to encode"))?;
+            let start = body.len();
+            body.resize(start + len, 0);
+            let written = STANDARD
+                .encode_slice(bytes, body.get_mut(start..).unwrap_or_default())
+                .map_err(|_| invalid("an inline file could not be encoded"))?;
+            body.truncate(start + written);
+            body.push(b'"');
+        }
+    }
+    body.push(b'}');
+    Ok(())
+}
+
+fn tool(tool: &ToolDef, body: &mut Vec<u8>) -> Result<(), CallError> {
+    let schema = object(&tool.schema).ok_or_else(|| invalid(&format!("the schema of the tool {:?} is not a JSON object", tool.name)))?;
+    body.extend_from_slice(br#"{"name":"#);
+    string(body, &tool.name)?;
+    body.extend_from_slice(br#","description":"#);
+    string(body, &tool.description)?;
+    body.extend_from_slice(br#","input_schema":"#);
+    body.extend_from_slice(schema.as_bytes());
+    body.push(b'}');
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Kind<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: std::borrow::Cow<'a, str>,
+}
+
+/// The reasoning block's JSON text, checked to be one object of a reasoning type.
+fn reasoning(opaque: &Opaque) -> Result<&str, CallError> {
+    let fault = || invalid("a reasoning block is not one this API sent");
+    let text = std::str::from_utf8(opaque.data()).map_err(|_| fault())?;
+    let text = object(text).ok_or_else(fault)?;
+    let kind: Kind<'_> = serde_json::from_str(text).map_err(|_| fault())?;
+    if !REASONING_TYPES.contains(&kind.kind.as_ref()) {
+        return Err(fault());
+    }
+    Ok(text)
+}
+
+/// `text` without surrounding whitespace, when it is exactly one JSON object.
+fn object(text: &str) -> Option<&str> {
+    let raw: &RawValue = serde_json::from_str(text).ok()?;
+    let raw = raw.get().trim();
+    raw.starts_with('{').then_some(raw)
+}
+
+/// Writes `text` as a JSON string.
+fn string(body: &mut Vec<u8>, text: &str) -> Result<(), CallError> {
+    serde_json::to_writer(&mut *body, text).map_err(|_| invalid("the request body could not be written"))
+}
+
+fn invalid(message: &str) -> CallError {
+    CallError::Invalid { status: None, message: message.to_owned() }
+}

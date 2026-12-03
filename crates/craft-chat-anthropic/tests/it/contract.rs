@@ -1,0 +1,166 @@
+//! The contract fixtures decode into the events the streaming page describes, and the reasoning
+//! blocks they carry go back unchanged in the next request.
+
+use craft_chat::{CallError, Event, Fault, Message, Part, Role, SseEvent, StopReason, TokenUsage, WireFormat as _};
+use craft_chat_anthropic::decode::MAX_REASONING;
+
+use crate::support::{self, ERROR, PROVIDER, REDACTED, TEXT, TOOLS, UNKNOWN};
+
+fn text(events: &[Event]) -> String {
+    events.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect()
+}
+
+fn last_usage(events: &[Event]) -> TokenUsage {
+    events.iter().rev().find_map(|e| if let Event::Usage(u) = e { Some(*u) } else { None }).unwrap()
+}
+
+fn opaque(events: &[Event]) -> Vec<&craft_chat::Opaque> {
+    events.iter().filter_map(|e| if let Event::Opaque(o) = e { Some(o) } else { None }).collect()
+}
+
+#[test]
+fn a_text_reply_yields_its_text_usage_and_stop() {
+    let (events, error) = support::decode(TEXT);
+    assert_eq!(error, None);
+    assert_eq!(text(&events), "The build passed: caf\u{e9} \u{1f600}.");
+    let usage = last_usage(&events);
+    assert_eq!((usage.input, usage.cache_read, usage.cache_write), (40, 1200, 0), "the input counts of message_start are lost");
+    assert_eq!(usage.output, 9, "the cumulative output count of message_delta does not replace the first one");
+    assert_eq!(events.last(), Some(&Event::Stop(StopReason::EndTurn)));
+}
+
+#[test]
+fn a_tool_call_streams_its_arguments_and_ends() {
+    let (events, error) = support::decode(TOOLS);
+    assert_eq!(error, None);
+    let start = events.iter().position(|e| matches!(e, Event::ToolCallStart { index: 2, id, name } if id == "toolu_fixture_1" && name == "list"));
+    let end = events.iter().position(|e| *e == Event::ToolCallEnd { index: 2 });
+    let (Some(start), Some(end)) = (start, end) else { panic!("the tool call has no start or no end: {events:?}") };
+    let arguments: String = events
+        .get(start..end)
+        .unwrap()
+        .iter()
+        .filter_map(|e| if let Event::ToolArguments { index: 2, delta } = e { Some(delta.as_str()) } else { None })
+        .collect();
+    let arguments: serde_json::Value = serde_json::from_str(&arguments).unwrap();
+    assert_eq!(arguments["path"], "tests/it");
+    assert_eq!(text(&events), "Listing the folder.", "the text a block starts with is lost");
+    assert_eq!(events.last(), Some(&Event::Stop(StopReason::ToolUse)));
+}
+
+#[test]
+fn a_thinking_block_is_kept_whole_with_its_signature() {
+    let (events, _) = support::decode(TOOLS);
+    let blocks = opaque(&events);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].provider(), PROVIDER);
+    let block: serde_json::Value = serde_json::from_slice(blocks[0].data()).unwrap();
+    assert_eq!(block["type"], "thinking");
+    assert_eq!(block["thinking"], "The tests live in tests/it, so list that folder first.\n\"quoted\"");
+    assert_eq!(block["signature"], "c2lnbmF0dXJlLWZpeHR1cmU=");
+    let thinking_at = events.iter().position(|e| matches!(e, Event::Opaque(_))).unwrap();
+    let text_at = events.iter().position(|e| matches!(e, Event::Text(_))).unwrap();
+    assert!(thinking_at < text_at, "the reasoning block does not keep its place before the text");
+}
+
+#[test]
+fn reasoning_blocks_go_back_byte_for_byte() {
+    for stream in [TOOLS, REDACTED] {
+        let (events, _) = support::decode(stream);
+        let blocks = opaque(&events);
+        assert!(!blocks.is_empty());
+        let mut parts: Vec<Part> = blocks.iter().map(|&o| Part::Opaque(o.clone())).collect();
+        parts.push(Part::Text("Earlier reply.".into()));
+        let request = support::request(vec![Message { role: Role::Assistant, parts, cache: Default::default() }]);
+        let mut body = Vec::new();
+        support::wire().encode(&request, &mut body).unwrap();
+        for block in blocks {
+            assert!(body.windows(block.data().len()).any(|w| w == block.data()), "a reasoning block changed on its way back");
+        }
+    }
+}
+
+#[test]
+fn a_redacted_block_keeps_the_object_the_provider_sent() {
+    let (events, error) = support::decode(REDACTED);
+    assert_eq!(error, None);
+    let blocks = opaque(&events);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].data(), br#"{"type": "redacted_thinking", "data": "ZW5jcnlwdGVkLW5vdGVz"}"#);
+    assert_eq!(events.last(), Some(&Event::Stop(StopReason::MaxOutput)));
+}
+
+#[test]
+fn an_error_event_ends_the_reply_after_the_text_before_it() {
+    let (events, error) = support::decode(ERROR);
+    assert_eq!(text(&events), "Partial");
+    assert_eq!(error, Some(CallError::Transport(Fault::Provider)));
+}
+
+#[test]
+fn unknown_events_blocks_and_deltas_are_skipped() {
+    let (events, error) = support::decode(UNKNOWN);
+    assert_eq!(error, None);
+    assert_eq!(text(&events), "Found it.");
+    assert!(!events.iter().any(|e| matches!(e, Event::ToolCallStart { .. } | Event::ToolArguments { .. })), "a server tool block became a tool call");
+    assert_eq!(events.last(), Some(&Event::Stop(StopReason::Other("pause_turn".into()))));
+}
+
+fn sse(data: &str) -> SseEvent {
+    SseEvent { event: String::new(), data: data.into() }
+}
+
+fn feed(events: &[&str]) -> Result<Vec<Event>, CallError> {
+    let mut decoder = support::wire().decoder();
+    let mut out = Vec::new();
+    for data in events {
+        decoder.decode(&sse(data), &mut out)?;
+    }
+    Ok(out)
+}
+
+const TEXT_START: &str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
+
+#[test]
+fn a_delta_or_stop_for_a_block_that_is_not_open_fails() {
+    for data in [r#"{"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":"x"}}"#, r#"{"type":"content_block_stop","index":5}"#]
+    {
+        assert_eq!(feed(&[TEXT_START, data]), Err(CallError::Transport(Fault::Malformed)), "{data}");
+    }
+    assert_eq!(feed(&[TEXT_START, TEXT_START]), Err(CallError::Transport(Fault::Malformed)), "a block index opened twice");
+}
+
+#[test]
+fn a_delta_that_does_not_fit_its_block_fails() {
+    let thinking = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"x"}}"#;
+    assert_eq!(feed(&[TEXT_START, thinking]), Err(CallError::Transport(Fault::Malformed)));
+}
+
+#[test]
+fn a_reply_that_stops_with_a_block_open_or_no_reason_fails() {
+    let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#;
+    let stop = r#"{"type":"message_stop"}"#;
+    assert_eq!(feed(&[TEXT_START, delta, stop]), Err(CallError::Transport(Fault::Malformed)), "a block left open");
+    assert_eq!(feed(&[stop]), Err(CallError::Transport(Fault::Malformed)), "no stop reason");
+}
+
+#[test]
+fn a_tool_call_that_arrives_whole_keeps_its_input() {
+    let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{"path":"a.rs"}}}"#;
+    let events = feed(&[start, r#"{"type":"content_block_stop","index":0}"#]).unwrap();
+    let arguments: String =
+        events.iter().filter_map(|e| if let Event::ToolArguments { delta, .. } = e { Some(delta.as_str()) } else { None }).collect();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&arguments).unwrap()["path"], "a.rs");
+    assert_eq!(events.last(), Some(&Event::ToolCallEnd { index: 0 }));
+}
+
+#[test]
+fn a_reasoning_block_over_the_limit_fails() {
+    let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#;
+    let big = format!(
+        r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"{}"}}}}"#,
+        "x".repeat(MAX_REASONING / 2 + 1)
+    );
+    assert_eq!(feed(&[start, big.as_str()]).map(|_| ()), Ok(()), "half the limit is refused");
+    assert_eq!(feed(&[start, big.as_str(), big.as_str()]), Err(CallError::Transport(Fault::Malformed)));
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/craft-chat", "xtask"]
+members = ["crates/craft-chat", "crates/craft-chat-anthropic", "xtask"]
 
 # Inherited by the `shellcraft-*` crates and `xtask`. The standalone `craft-<name>` crates set their own
 # package fields (AGENTS.md › `craft-<name>` crates).

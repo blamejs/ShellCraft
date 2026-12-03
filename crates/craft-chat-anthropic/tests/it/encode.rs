@@ -1,0 +1,167 @@
+//! Requests encode as the Messages API reference describes.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use craft_chat::{
+    CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Head, Message, Opaque, Part, Role, SystemBlock, Token, ToolDef, WireFormat as _,
+};
+use craft_chat_anthropic::{API_VERSION, DEFAULT_MAX_OUTPUT, MESSAGES_PATH};
+
+use crate::support::{self, PROVIDER, request, user};
+
+fn header<'a>(head: &'a Head, name: &str) -> Option<&'a str> {
+    head.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+fn encode_err(request: &craft_chat::Request) -> CallError {
+    support::wire().encode(request, &mut Vec::new()).unwrap_err()
+}
+
+#[test]
+fn a_request_is_a_streamed_call_with_the_version_and_no_credential() {
+    let request = request(vec![user(vec![Part::Text("hello \"there\"\n".into())])]);
+    let mut body = Vec::new();
+    let mut head = support::wire().encode(&request, &mut body).unwrap();
+    assert_eq!(head.path, MESSAGES_PATH);
+    assert_eq!(header(&head, "anthropic-version"), Some(API_VERSION));
+    assert_eq!(header(&head, "authorization"), None, "the encoded request carries a credential");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["stream"], true);
+    assert_eq!(json["model"], "model-a");
+    assert_eq!(json["max_tokens"], DEFAULT_MAX_OUTPUT, "a request without an output limit has no max_tokens");
+    assert_eq!(json["messages"][0]["content"][0]["text"], "hello \"there\"\n");
+    support::wire().authorize(&Token::new("secret-1"), &mut head);
+    assert_eq!(header(&head, "authorization"), Some("Bearer secret-1"));
+}
+
+#[test]
+fn the_output_limit_and_effort_are_sent_when_set() {
+    let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
+    request.options.max_output = Some(512);
+    request.options.effort = Some(Effort::High);
+    let json = support::body(&request);
+    assert_eq!(json["max_tokens"], 512);
+    assert_eq!(json["output_config"]["effort"], "high");
+    request.options.effort = None;
+    assert!(support::body(&request).get("output_config").is_none());
+}
+
+#[test]
+fn a_breakpoint_goes_on_its_system_block_and_the_last_block_that_is_not_reasoning() {
+    let thinking = Opaque::new(PROVIDER, "", br#"{"type":"thinking","thinking":"t","signature":"s"}"#.to_vec());
+    let mut request = request(vec![Message {
+        role: Role::Assistant,
+        parts: vec![
+            Part::Text("first".into()),
+            Part::ToolCall { id: "c1".into(), name: "read".into(), arguments: "{}".into() },
+            Part::Opaque(thinking),
+        ],
+        cache: CacheHint::Breakpoint,
+    }]);
+    request.system =
+        vec![SystemBlock { text: "rules".into(), cache: CacheHint::None }, SystemBlock { text: "more rules".into(), cache: CacheHint::Breakpoint }];
+    let json = support::body(&request);
+    let marked = |blocks: &serde_json::Value| -> Vec<bool> { blocks.as_array().unwrap().iter().map(|b| b.get("cache_control").is_some()).collect() };
+    assert_eq!(marked(&json["system"]), [false, true]);
+    assert_eq!(marked(&json["messages"][0]["content"]), [false, true, false]);
+}
+
+#[test]
+fn reasoning_from_another_provider_is_left_out() {
+    let other = Opaque::new("other-provider", "", br#"{"type":"thinking","thinking":"t","signature":"s"}"#.to_vec());
+    let own = Opaque::new(PROVIDER, "", br#"{"type":"redacted_thinking","data":"ZGF0YQ=="}"#.to_vec());
+    let request = request(vec![Message {
+        role: Role::Assistant,
+        parts: vec![Part::Opaque(other), Part::Opaque(own), Part::Text("reply".into())],
+        cache: CacheHint::None,
+    }]);
+    let content = &support::body(&request)["messages"][0]["content"];
+    let types: Vec<&str> = content.as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["redacted_thinking", "text"]);
+}
+
+#[test]
+fn a_message_holding_only_another_providers_reasoning_is_left_out() {
+    let other = Opaque::new("other-provider", "", br#"{"type":"thinking","thinking":"t","signature":"s"}"#.to_vec());
+    let request = request(vec![
+        user(vec![Part::Text("first".into())]),
+        Message { role: Role::Assistant, parts: vec![Part::Opaque(other)], cache: CacheHint::None },
+        user(vec![Part::Text("second".into())]),
+    ]);
+    let json = support::body(&request);
+    let texts: Vec<&str> = json["messages"].as_array().unwrap().iter().map(|m| m["content"][0]["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["first", "second"], "a message with no content is sent");
+}
+
+#[test]
+fn damaged_reasoning_blocks_fail_before_sending() {
+    for data in [&b"not json"[..], br#"{"type":"text","text":"x"}"#, br#"["thinking"]"#, b"\xff{}"] {
+        let request = request(vec![Message {
+            role: Role::Assistant,
+            parts: vec![Part::Opaque(Opaque::new(PROVIDER, "", data.to_vec()))],
+            cache: CacheHint::None,
+        }]);
+        assert!(matches!(encode_err(&request), CallError::Invalid { status: None, .. }), "{}", String::from_utf8_lossy(data));
+    }
+}
+
+#[test]
+fn tool_calls_results_and_tools_carry_their_json() {
+    let mut request = request(vec![
+        Message {
+            role: Role::Assistant,
+            parts: vec![Part::ToolCall { id: "c1".into(), name: "read".into(), arguments: " {\"path\":\"a\"} ".into() }],
+            cache: CacheHint::None,
+        },
+        user(vec![Part::ToolResult { call_id: "c1".into(), content: "no such file".into(), is_error: true }]),
+        Message {
+            role: Role::Assistant,
+            parts: vec![Part::ToolCall { id: "c2".into(), name: "list".into(), arguments: String::new() }],
+            cache: CacheHint::None,
+        },
+    ]);
+    request.tools = vec![ToolDef { name: "read".into(), description: "Reads a file".into(), schema: r#"{"type":"object"}"#.into() }];
+    let json = support::body(&request);
+    let call = &json["messages"][0]["content"][0];
+    assert_eq!((call["type"].as_str(), call["id"].as_str(), call["input"]["path"].as_str()), (Some("tool_use"), Some("c1"), Some("a")));
+    let result = &json["messages"][1]["content"][0];
+    assert_eq!((result["tool_use_id"].as_str(), result["is_error"].as_bool()), (Some("c1"), Some(true)));
+    assert_eq!(json["messages"][2]["content"][0]["input"], serde_json::json!({}), "empty arguments are not an empty object");
+    assert_eq!(json["tools"][0]["input_schema"]["type"], "object");
+}
+
+#[test]
+fn arguments_or_schemas_that_are_not_objects_fail_before_sending() {
+    for arguments in ["[1]", "{\"a\":", "\"text\"", "{} {}"] {
+        let request = request(vec![Message {
+            role: Role::Assistant,
+            parts: vec![Part::ToolCall { id: "c".into(), name: "n".into(), arguments: arguments.into() }],
+            cache: CacheHint::None,
+        }]);
+        assert!(matches!(encode_err(&request), CallError::Invalid { .. }), "{arguments}");
+    }
+    let mut request = request(vec![]);
+    request.tools = vec![ToolDef { name: "t".into(), description: String::new(), schema: "true".into() }];
+    assert!(matches!(encode_err(&request), CallError::Invalid { .. }));
+}
+
+#[test]
+fn files_are_sent_inline_as_base64_or_by_their_uploaded_id() {
+    let bytes: Vec<u8> = (0..=255).collect();
+    let request = request(vec![user(vec![
+        Part::File(FileRef { kind: FileKind::Image, media_type: "image/png".into(), source: FileSource::Inline(bytes.clone()) }),
+        Part::File(FileRef { kind: FileKind::Document, media_type: "application/pdf".into(), source: FileSource::Uploaded("file_abc".into()) }),
+    ])]);
+    let json = support::body(&request);
+    let image = &json["messages"][0]["content"][0];
+    assert_eq!(
+        (image["type"].as_str(), image["source"]["type"].as_str(), image["source"]["media_type"].as_str()),
+        (Some("image"), Some("base64"), Some("image/png"))
+    );
+    assert_eq!(STANDARD.decode(image["source"]["data"].as_str().unwrap()).unwrap(), bytes);
+    let document = &json["messages"][0]["content"][1];
+    assert_eq!(
+        (document["type"].as_str(), document["source"]["type"].as_str(), document["source"]["file_id"].as_str()),
+        (Some("document"), Some("file"), Some("file_abc"))
+    );
+}
