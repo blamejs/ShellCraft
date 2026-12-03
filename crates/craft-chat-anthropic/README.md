@@ -6,7 +6,9 @@ sends the bytes and reads the reply.
 
 - `encode`: a `craft_chat::Request` as a streamed call to `/v1/messages`, with the
   `anthropic-version` header, system and message content blocks, tools, cache breakpoints,
-  inline and uploaded files, the output limit and the effort.
+  inline and uploaded files, the output limit and the effort. Claude Opus 4.8, Opus 4.7, Opus 4.6
+  and Sonnet 4.6 think only when asked, so requests for them carry
+  `thinking: {"type": "adaptive"}`; `with_adaptive_thinking_models` replaces that list.
 - `authorize`: the token as `Authorization: Bearer <token>`.
 - `decoder`: the streamed events as `craft_chat::Event`s. Text and tool call deltas are passed on
   as they arrive; `thinking` and `redacted_thinking` blocks are kept whole and sent back byte for

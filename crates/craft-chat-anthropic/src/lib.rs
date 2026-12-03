@@ -14,7 +14,7 @@
 //! | API version | https://platform.claude.com/docs/en/api/versioning |
 //! | Request body and content blocks | https://platform.claude.com/docs/en/api/messages |
 //! | Streamed events | https://platform.claude.com/docs/en/build-with-claude/streaming |
-//! | Thinking blocks and their signatures | https://platform.claude.com/docs/en/build-with-claude/thinking |
+//! | Thinking blocks, their signatures and the models that need thinking turned on | https://platform.claude.com/docs/en/build-with-claude/thinking |
 //! | Cache breakpoints and usage counts | https://platform.claude.com/docs/en/build-with-claude/prompt-caching |
 //! | Uploaded files | https://platform.claude.com/docs/en/build-with-claude/files |
 //! | Error statuses, types and codes | https://platform.claude.com/docs/en/api/errors |
@@ -52,19 +52,45 @@ pub const API_VERSION: &str = "2026-10-21";
 /// value is this crate's own default.
 pub const DEFAULT_MAX_OUTPUT: u32 = 16_384;
 
+/// The models that think only when a request sends `thinking: {"type": "adaptive"}`, which
+/// [`AnthropicWire::new`] sends them by default: Claude Opus 4.8, Opus 4.7, Opus 4.6 and
+/// Sonnet 4.6 (https://platform.claude.com/docs/en/build-with-claude/thinking). Later models
+/// think without the field, and earlier ones refuse `adaptive` with a 400 error.
+pub const ADAPTIVE_THINKING_MODELS: [&str; 4] = ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6"];
+
 /// The Anthropic Messages API, as one provider's [`WireFormat`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnthropicWire {
     provider: String,
     version: String,
     default_max_output: u32,
+    adaptive_thinking: Vec<String>,
 }
 
 impl AnthropicWire {
     /// The wire format for the provider `provider`, the id that tags the reasoning blocks it
     /// decodes. A reasoning block is sent back only to a provider with the same id.
     pub fn new(provider: impl Into<String>) -> Self {
-        Self { provider: provider.into(), version: API_VERSION.to_owned(), default_max_output: DEFAULT_MAX_OUTPUT }
+        Self {
+            provider: provider.into(),
+            version: API_VERSION.to_owned(),
+            default_max_output: DEFAULT_MAX_OUTPUT,
+            adaptive_thinking: ADAPTIVE_THINKING_MODELS.iter().map(|&model| model.to_owned()).collect(),
+        }
+    }
+
+    /// The same format, sending `thinking: {"type": "adaptive"}` to the models `models` instead
+    /// of [`ADAPTIVE_THINKING_MODELS`]. A model id matches only when it is equal, so a provider
+    /// that sends its own names for these models, such as deployment names, lists them here. An
+    /// empty list sends the field to no model.
+    #[must_use]
+    pub fn with_adaptive_thinking_models<I>(mut self, models: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<String>,
+    {
+        self.adaptive_thinking = models.into_iter().map(Into::into).collect();
+        self
     }
 
     /// The same format with another `anthropic-version` header.
@@ -94,6 +120,11 @@ impl AnthropicWire {
     /// The `max_tokens` for requests that set no output limit.
     pub fn default_max_output(&self) -> u32 {
         self.default_max_output
+    }
+
+    /// The models that are sent `thinking: {"type": "adaptive"}`.
+    pub fn adaptive_thinking_models(&self) -> &[String] {
+        &self.adaptive_thinking
     }
 }
 

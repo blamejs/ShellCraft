@@ -10,6 +10,12 @@
 //!   (https://platform.claude.com/docs/en/build-with-claude/files); `tool_use` with the
 //!   arguments as its `input` object; `tool_result`; and reasoning blocks.
 //! - `tools`, each with its JSON schema as `input_schema`, when the request has any.
+//! - `thinking: {"type": "adaptive"}`, when the model is one of the wire format's adaptive
+//!   thinking models ([`crate::ADAPTIVE_THINKING_MODELS`] by default). On those models thinking
+//!   is off until the field is sent, and an effort alone gives no reasoning blocks
+//!   (https://platform.claude.com/docs/en/build-with-claude/thinking). Other models get no
+//!   `thinking` field: later models think without it, and earlier ones refuse `adaptive`. No
+//!   `budget_tokens` is sent, since the models that take `adaptive` refuse or deprecate it.
 //! - `output_config.effort`, when the request sets an effort.
 //!
 //! A cache breakpoint becomes `cache_control: {"type": "ephemeral"}` on the block it follows
@@ -102,6 +108,10 @@ pub(crate) fn encode(wire: &AnthropicWire, request: &Request, body: &mut Vec<u8>
             self::tool(tool, body)?;
         }
         body.push(b']');
+    }
+
+    if wire.adaptive_thinking.contains(&request.model) {
+        body.extend_from_slice(br#","thinking":{"type":"adaptive"}"#);
     }
 
     if let Some(effort) = request.options.effort {

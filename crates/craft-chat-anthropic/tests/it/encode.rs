@@ -46,6 +46,41 @@ fn the_output_limit_and_effort_are_sent_when_set() {
     assert!(support::body(&request).get("output_config").is_none());
 }
 
+/// The thinking page's table: thinking is off on these models until `adaptive` is sent, later
+/// models think without the field, and earlier ones refuse `adaptive` with a 400 error.
+#[test]
+fn adaptive_thinking_is_sent_only_to_the_models_that_need_it_to_think() {
+    let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
+    request.options.effort = Some(Effort::Medium);
+    for model in ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6"] {
+        request.model = model.into();
+        let json = support::body(&request);
+        assert_eq!(json["thinking"], serde_json::json!({"type": "adaptive"}), "{model} is sent no adaptive thinking");
+        assert_eq!(json["output_config"]["effort"], "medium", "{model} loses its effort");
+    }
+    for model in ["claude-opus-5-5", "claude-sonnet-5", "claude-opus-4-5-20251101", "claude-haiku-4-5-20251001", "claude-sonnet-4-6-x", "model-a"] {
+        request.model = model.into();
+        assert!(support::body(&request).get("thinking").is_none(), "{model} is sent a thinking field");
+    }
+}
+
+#[test]
+fn the_callers_adaptive_thinking_models_replace_the_default() {
+    let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
+    let body = |wire: &craft_chat_anthropic::AnthropicWire, request: &craft_chat::Request| -> serde_json::Value {
+        let mut body = Vec::new();
+        wire.encode(request, &mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    let deployments = support::wire().with_adaptive_thinking_models(["my-opus-deployment"]);
+    request.model = "my-opus-deployment".into();
+    assert_eq!(body(&deployments, &request)["thinking"]["type"], "adaptive");
+    request.model = "claude-sonnet-4-6".into();
+    assert!(body(&deployments, &request).get("thinking").is_none(), "a model left off the caller's list is still sent thinking");
+    let none = support::wire().with_adaptive_thinking_models(Vec::<String>::new());
+    assert!(body(&none, &request).get("thinking").is_none(), "an empty list still sends thinking");
+}
+
 #[test]
 fn a_breakpoint_goes_on_its_system_block_and_the_last_block_that_is_not_reasoning() {
     let thinking = Opaque::new(PROVIDER, "", br#"{"type":"thinking","thinking":"t","signature":"s"}"#.to_vec());
