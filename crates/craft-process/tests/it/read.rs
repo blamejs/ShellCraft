@@ -12,6 +12,15 @@ fn a_file_is_read_up_to_its_limit_and_refused_past_it() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_reports_no_size_is_still_held_to_its_limit() {
+    let path = std::path::Path::new("/proc/self/status");
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+    assert!(read_capped(path, 1 << 20).unwrap().starts_with(b"Name:"));
+    assert!(matches!(read_capped(path, 16), Err(ReadError::TooLarge { limit: 16 })));
+}
+
 #[test]
 fn a_folder_is_not_read() {
     let dir = crate::scratch("read-folder").unwrap();

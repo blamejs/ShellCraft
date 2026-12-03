@@ -10,13 +10,14 @@ pub fn which(name: impl AsRef<OsStr>) -> Option<PathBuf> {
     which_in(name, std::env::var_os("PATH")).into_iter().next()
 }
 
-/// Every match for `name` in the folders of `path` (a `PATH`-style list), in their order, each
-/// path once.
+/// The match for `name` in each folder of `path` (a `PATH`-style list), in their order, each path
+/// once. A folder gives at most one match: on Windows, the first extension in `PATHEXT` order that
+/// names a file, which is the one the system would start.
 ///
 /// A `name` with more than one path component, or an absolute one, is not looked up: it is
 /// returned when it names an executable file, relative to the current folder. An empty `name`
-/// and empty entries of `path` match nothing. On Unix a match is a file with an execute bit set;
-/// on Windows it is a file, and a `name` without one of the extensions in `PATHEXT` (by default
+/// and empty entries of `path` match nothing. On Unix a match is a regular file this process may
+/// execute (`access` with `X_OK`); on Windows it is a file, and a `name` without one of the extensions in `PATHEXT` (by default
 /// `.COM`, `.EXE`, `.BAT` and `.CMD`) is tried with each of them in turn.
 pub fn which_in(name: impl AsRef<OsStr>, path: Option<impl AsRef<OsStr>>) -> Vec<PathBuf> {
     let name = Path::new(name.as_ref());
@@ -64,10 +65,11 @@ fn candidates(base: &Path) -> Vec<PathBuf> {
     vec![base.to_path_buf()]
 }
 
+/// A regular file that this process may execute, as `access(X_OK)` tells: the execute bit that
+/// applies to this user, and not on a mount that forbids execution.
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(path).is_ok_and(|m| m.is_file()) && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
 #[cfg(not(unix))]

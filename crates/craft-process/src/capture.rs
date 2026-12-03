@@ -10,7 +10,7 @@ pub(crate) const TAIL_KEEP: usize = 16 * 1024;
 pub(crate) const MIN_LINE: usize = 4;
 
 /// What a run captured of one output stream.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Stream {
     /// The first bytes, up to the stream's cap.
     pub head: Vec<u8>,
@@ -37,6 +37,17 @@ impl Stream {
     pub fn end_text(&self) -> String {
         let end = if self.truncated() { &self.tail } else { &self.head };
         String::from_utf8_lossy(end).into_owned()
+    }
+}
+
+impl std::fmt::Debug for Stream {
+    /// Shows the lengths only: a program's output can hold secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stream")
+            .field("head", &format_args!("{} bytes", self.head.len()))
+            .field("tail", &format_args!("{} bytes", self.tail.len()))
+            .field("total", &self.total)
+            .finish()
     }
 }
 
@@ -164,6 +175,12 @@ fn complete_utf8_len(buf: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_debug_shows_lengths_and_not_the_output() {
+        let stream = Stream { head: b"token".to_vec(), tail: Vec::new(), total: 5 };
+        assert_eq!(format!("{stream:?}"), "Stream { head: 5 bytes, tail: 0 bytes, total: 5 }");
+    }
 
     fn lines(max: usize, chunks: &[&[u8]]) -> Vec<Vec<u8>> {
         let mut out = Vec::new();

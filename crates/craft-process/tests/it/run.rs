@@ -8,6 +8,80 @@ fn a_missing_program_is_not_found() {
     assert_eq!(err.kind(), ErrorKind::NotFound, "{err}");
 }
 
+#[cfg(windows)]
+mod windows {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use craft_process::{Command, End};
+
+    /// A program in the system folder, so that a program of the same name earlier on `PATH` is
+    /// not run instead.
+    fn system(program: &str) -> PathBuf {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join(program)
+    }
+
+    fn cmd(script: &str) -> Command {
+        Command::new(system("cmd.exe")).args(["/d", "/c", script])
+    }
+
+    /// A long-running program that writes a line now and then.
+    const PING: &str = "ping -n 600 127.0.0.1";
+
+    /// Waits until the program prints a line that reads `ready`, and says whether one came before
+    /// stdout closed.
+    fn wait_ready(lines: &mpsc::Receiver<String>) -> bool {
+        lines.iter().any(|line| line.trim() == "ready")
+    }
+
+    fn with_lines(cmd: Command) -> (Command, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            cmd.on_stdout_line(move |line| {
+                let _ = tx.send(line.to_owned());
+            }),
+            rx,
+        )
+    }
+
+    #[test]
+    fn stdin_bytes_reach_the_program_and_its_exit_code_comes_back() {
+        let out = Command::new(system("sort.exe")).stdin_bytes(b"b\r\na\r\n".to_vec()).run().unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout.text(), "a\r\nb\r\n");
+        assert_eq!(cmd("exit 3").run().unwrap().code(), Some(3));
+    }
+
+    #[test]
+    fn the_wall_deadline_stops_a_program_that_never_ends() {
+        let out = Command::new(system("PING.EXE")).args(["-n", "600", "127.0.0.1"]).timeout(Duration::from_millis(200)).run().unwrap();
+        assert_eq!(out.end, End::TimedOut);
+        assert!(out.streams_closed);
+    }
+
+    #[test]
+    fn a_kill_stops_the_program_and_what_it_started() {
+        // The background ping shares the stdout pipe; only closing the job ends it and closes it.
+        let (cmd, lines) = with_lines(cmd(&format!("start /b {PING} & echo ready& {PING} >nul")).timeout(Duration::from_secs(3600)));
+        let running = cmd.spawn().unwrap();
+        assert!(wait_ready(&lines));
+        running.kill();
+        let out = running.wait().unwrap();
+        assert_eq!(out.end, End::Killed);
+        assert!(out.streams_closed);
+    }
+
+    #[test]
+    fn a_program_that_exits_takes_its_background_processes_with_it() {
+        let (cmd, lines) = with_lines(cmd(&format!("start /b {PING} & echo ready")).timeout(Duration::from_secs(3600)));
+        let out = cmd.run().unwrap();
+        assert!(wait_ready(&lines));
+        assert!(out.success());
+        assert!(out.streams_closed);
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use std::sync::mpsc;
@@ -63,16 +137,12 @@ mod unix {
 
     #[test]
     fn the_idle_deadline_stops_a_program_that_goes_quiet() {
-        let mut running = sh("echo ready; exec cat")
-            .stdin(Stdin::Piped)
-            .timeout(Duration::from_secs(3600))
-            .idle_timeout(Duration::from_millis(200))
-            .spawn()
-            .unwrap();
+        // cat writes nothing and waits on a stdin that stays open until the end of the test, so
+        // only the idle deadline can end the run before the wall deadline of an hour.
+        let mut running =
+            Command::new("cat").stdin(Stdin::Piped).timeout(Duration::from_secs(3600)).idle_timeout(Duration::from_millis(200)).spawn().unwrap();
         let _stdin = running.take_stdin();
-        let out = running.wait().unwrap();
-        assert_eq!(out.end, End::Idle);
-        assert_eq!(out.stdout.text(), "ready\n");
+        assert_eq!(running.wait().unwrap().end, End::Idle);
     }
 
     #[test]
@@ -104,6 +174,27 @@ mod unix {
         assert!(out.success());
         assert_eq!(out.stdout.text(), "ready\n");
         assert!(out.streams_closed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pipe_held_outside_the_group_is_given_up_after_the_grace() {
+        let dir = crate::scratch("run-stray").unwrap();
+        let (go, left) = (dir.join("go"), dir.join("left"));
+        assert!(Command::new("mkfifo").arg(&go).arg(&left).run().unwrap().success());
+        // The stray leaves the group with setsid and holds stdout and stderr. The program exits
+        // only once the stray has told it, through `left`, that it is outside the group. The
+        // stray writes a line only after the test opens `go`, which is after the result.
+        let script = r#"setsid sh -c 'echo > "$2"; read x < "$1"; echo late' stray "$1" "$2" & read y < "$2"; echo ready"#;
+        let (cmd, lines) = with_lines(Command::new("/bin/sh").args(["-c", script, "sh"]).arg(&go).arg(&left).timeout(Duration::from_secs(3600)));
+        let out = cmd.run().unwrap();
+        assert!(out.success());
+        assert!(!out.streams_closed);
+        assert_eq!(out.stdout.text(), "ready\n");
+        std::fs::write(&go, b"go\n").unwrap();
+        // The line callback goes away when the stdout reader ends, once the stray has exited.
+        assert_eq!(lines.iter().collect::<Vec<_>>(), ["ready"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

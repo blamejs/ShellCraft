@@ -86,3 +86,20 @@ fn open(path: &Path) -> io::Result<File> {
 fn open(path: &Path) -> io::Result<File> {
     File::open(path)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn the_open_does_not_wait_for_a_fifo_writer() {
+        let dir = std::env::temp_dir().join(format!("craft-process-read-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        // The type check before the open is skipped here, as when the path is swapped for a FIFO
+        // after it; a blocking open would wait here for a writer that never comes.
+        let file = super::open(&fifo).unwrap();
+        assert!(!file.metadata().unwrap().is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

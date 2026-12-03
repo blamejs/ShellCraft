@@ -46,6 +46,12 @@ pub enum Stdin {
     #[default]
     Null,
     /// These bytes are written from a thread of their own, then the pipe is closed.
+    ///
+    /// When the program exits before it reads them all, the write fails with a broken pipe and
+    /// the thread ends. On Unix that needs `SIGPIPE` ignored in this process, which the Rust
+    /// runtime sets at start; a process that restores the default `SIGPIPE` action is killed by
+    /// the signal instead. The thread also stays blocked for as long as a process outside the
+    /// group or job holds the pipe's read end without reading it.
     Bytes(Vec<u8>),
     /// A pipe the caller writes to, from [`RunningProcess::take_stdin`]. It closes when the caller
     /// drops it, or when [`RunningProcess::wait`] is called while the process still holds it.
@@ -185,13 +191,15 @@ impl Command {
         self
     }
 
-    /// Calls `sink` with each line of stdout. The output is still captured up to the cap.
+    /// Calls `sink` with each line of stdout. The output is still captured up to the cap. No call
+    /// starts after the result is made, but `sink` is dropped only when the stdout reader ends,
+    /// which can be after the result when a process outside the group holds the pipe.
     pub fn on_stdout_line(mut self, sink: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.on_stdout = Some(Arc::new(sink));
         self
     }
 
-    /// Calls `sink` with each line of stderr. The output is still captured up to the cap.
+    /// Calls `sink` with each line of stderr, as [`Command::on_stdout_line`] does for stdout.
     pub fn on_stderr_line(mut self, sink: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.on_stderr = Some(Arc::new(sink));
         self
@@ -231,7 +239,7 @@ impl Command {
             Ok(group) => group,
             Err(e) => {
                 let _ = child.kill();
-                let _ = reap(child);
+                release(child);
                 return Err(Error::new(ErrorKind::Start, &self.program, Some(e)));
             }
         };
@@ -239,6 +247,7 @@ impl Command {
         let start = Instant::now();
         let pid = child.id();
         let activity = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel();
         let out = Arc::new(Mutex::new(Capped::new(self.stdout_cap)));
         let err = Arc::new(Mutex::new(Capped::new(self.stderr_cap)));
@@ -247,11 +256,15 @@ impl Command {
             let mut readers = Vec::new();
             if let Some(pipe) = child.stdout.take() {
                 let sink = self.on_stdout.take().map(|s| (s, self.max_line));
-                readers.push(spawn_reader("craft-process-stdout", pipe, out.clone(), sink, activity.clone(), start, events_tx.clone())?);
+                let reader =
+                    Reader { buf: out.clone(), sink, activity: activity.clone(), start, finished: finished.clone(), events: events_tx.clone() };
+                readers.push(spawn_reader("craft-process-stdout", pipe, reader)?);
             }
             if let Some(pipe) = child.stderr.take() {
                 let sink = self.on_stderr.take().map(|s| (s, self.max_line));
-                readers.push(spawn_reader("craft-process-stderr", pipe, err.clone(), sink, activity.clone(), start, events_tx.clone())?);
+                let reader =
+                    Reader { buf: err.clone(), sink, activity: activity.clone(), start, finished: finished.clone(), events: events_tx.clone() };
+                readers.push(spawn_reader("craft-process-stderr", pipe, reader)?);
             }
             let mut user_stdin = None;
             match stdin {
@@ -269,7 +282,7 @@ impl Command {
             Ok(started) => started,
             Err(e) => {
                 group.kill(&mut child);
-                let _ = reap(child);
+                release(child);
                 return Err(Error::new(ErrorKind::Thread, &self.program, Some(e)));
             }
         };
@@ -286,6 +299,7 @@ impl Command {
             events: events_rx,
             open: readers.len(),
             activity,
+            finished,
             readers,
             out,
             err,
@@ -546,6 +560,8 @@ struct Supervisor {
     /// Readers that have not reported the end of their pipe.
     open: usize,
     activity: Arc<AtomicU64>,
+    /// Set once the result is made; a reader still running then discards what it reads.
+    finished: Arc<AtomicBool>,
     readers: Vec<JoinHandle<()>>,
     out: Arc<Mutex<Capped>>,
     err: Arc<Mutex<Capped>>,
@@ -618,12 +634,14 @@ impl Supervisor {
                 break;
             }
             match self.events.recv_timeout(left) {
-                Ok(Event::Closed) => self.open -= 1,
+                Ok(Event::Closed) => self.open = self.open.saturating_sub(1),
                 Ok(Event::Kill) => {}
                 Err(_) => break,
             }
         }
-        // A reader still blocked on its pipe is left to end by itself.
+        // A reader still blocked on its pipe is left to end by itself. From here on it discards
+        // what it reads and calls no line callback, and it ends at its next read.
+        self.finished.store(true, Ordering::Release);
         for reader in std::mem::take(&mut self.readers) {
             if reader.is_finished() {
                 let _ = reader.join();
@@ -634,16 +652,18 @@ impl Supervisor {
 }
 
 impl Drop for Supervisor {
+    /// Runs on the caller's thread when the supervisor thread could not start, so it does not
+    /// wait out the grace: a killed program not yet gone goes to [`reap_later`].
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             self.group.kill(&mut child);
-            let _ = reap(child);
+            release(child);
         }
     }
 }
 
 /// Waits up to [`REAP_GRACE`] for a killed program and returns its exit status if reaped. Otherwise,
-/// a thread of its own reaps it once it exits, if that thread can be started.
+/// [`reap_later`] reaps it once it exits.
 fn reap(mut child: Child) -> Option<ExitStatus> {
     let deadline = Instant::now() + REAP_GRACE;
     loop {
@@ -658,9 +678,38 @@ fn reap(mut child: Child) -> Option<ExitStatus> {
     }
 }
 
-/// Reaps a program once it exits on a thread of its own, if that thread can be started.
-fn reap_later(mut child: Child) -> Option<JoinHandle<io::Result<ExitStatus>>> {
-    thread::Builder::new().name("craft-process-reaper".to_owned()).spawn(move || child.wait()).ok()
+/// Reaps a killed program now if it is already gone, and otherwise with [`reap_later`], without the
+/// grace wait of [`reap`]. The spawn error paths use it, since they run on the caller's thread.
+fn release(mut child: Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = reap_later(child);
+    }
+}
+
+/// Reaps a program once it exits on a thread of its own. When that thread cannot be started, it
+/// waits for the program on the calling thread instead, so the program is never left unreaped; a
+/// killed program is normally gone by then.
+fn reap_later(child: Child) -> Option<JoinHandle<io::Result<ExitStatus>>> {
+    let slot = Arc::new(Mutex::new(Some(child)));
+    let theirs = slot.clone();
+    let reaper = thread::Builder::new().name("craft-process-reaper".to_owned()).spawn(move || match take_child(&theirs) {
+        Some(mut child) => child.wait(),
+        None => Err(io::Error::other("program was already reaped")),
+    });
+    match reaper {
+        Ok(handle) => Some(handle),
+        // The closure, and its handle on the slot, was dropped with the failed start.
+        Err(_) => {
+            if let Some(mut child) = take_child(&slot) {
+                let _ = child.wait();
+            }
+            None
+        }
+    }
+}
+
+fn take_child(slot: &Mutex<Option<Child>>) -> Option<Child> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 fn take(buf: &Mutex<Capped>) -> Stream {
@@ -671,44 +720,63 @@ fn millis_since(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
-    name: &str,
-    mut pipe: R,
+/// What one output stream's reader thread shares with the run.
+struct Reader {
     buf: Arc<Mutex<Capped>>,
     sink: Option<(LineSink, usize)>,
     activity: Arc<AtomicU64>,
     start: Instant,
+    finished: Arc<AtomicBool>,
     events: Sender<Event>,
-) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new().name(name.to_owned()).spawn(move || {
-        let mut chunk = vec![0u8; READ_CHUNK];
-        let mut lines = sink.map(|(sink, max)| (sink, Lines::new(max)));
-        loop {
-            let n = match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            };
-            note_activity(&activity, millis_since(start));
-            let data = chunk.get(..n).unwrap_or_default();
-            buf.lock().unwrap_or_else(PoisonError::into_inner).push(data);
-            if let Some((sink, lines)) = &mut lines {
-                lines.feed(data, &mut |line| deliver(sink, line));
-            }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(name: &str, pipe: R, reader: Reader) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name(name.to_owned()).spawn(move || read_stream(pipe, reader))
+}
+
+/// Reads `pipe` to its end into the stream's buffer and line callback. Once the result is made, it
+/// stops at its next read and drops the pipe without keeping or delivering anything more.
+fn read_stream<R: Read>(mut pipe: R, reader: Reader) {
+    let Reader { buf, sink, activity, start, finished, events } = reader;
+    let mut chunk = vec![0u8; READ_CHUNK];
+    let mut lines = sink.map(|(sink, max)| (sink, Lines::new(max)));
+    loop {
+        let n = match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if finished.load(Ordering::Acquire) {
+            lines = None;
+            break;
         }
+        note_activity(&activity, millis_since(start));
+        let data = chunk.get(..n).unwrap_or_default();
+        buf.lock().unwrap_or_else(PoisonError::into_inner).push(data);
         if let Some((sink, lines)) = &mut lines {
-            lines.finish(&mut |line| deliver(sink, line));
+            lines.feed(data, &mut |line| deliver_unless(&finished, sink, line));
         }
-        drop(pipe);
-        let _ = events.send(Event::Closed);
-    })
+    }
+    if let Some((sink, lines)) = &mut lines {
+        lines.finish(&mut |line| deliver_unless(&finished, sink, line));
+    }
+    drop(pipe);
+    let _ = events.send(Event::Closed);
 }
 
 /// Records output at `millis` after the start. The two readers record at once, so the value only
 /// moves forward: a reader that took its time earlier and records later does not move it back.
 fn note_activity(activity: &AtomicU64, millis: u64) {
     activity.fetch_max(millis, Ordering::Relaxed);
+}
+
+/// Delivers `line` unless the result has been made, which can happen while an earlier line of the
+/// same read is in the callback.
+fn deliver_unless(finished: &AtomicBool, sink: &LineSink, line: &[u8]) {
+    if !finished.load(Ordering::Acquire) {
+        deliver(sink, line);
+    }
 }
 
 fn deliver(sink: &LineSink, line: &[u8]) {
@@ -737,6 +805,52 @@ mod tests {
         assert!(!reaper.is_finished());
         drop(stdin);
         assert!(reaper.join().unwrap().unwrap().success());
+    }
+
+    #[test]
+    fn a_reader_left_running_after_the_result_keeps_and_delivers_nothing() {
+        let buf = Arc::new(Mutex::new(Capped::new(1024)));
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = calls.clone();
+        let sink: LineSink = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        let (events, closed) = mpsc::channel();
+        let reader = Reader {
+            buf: buf.clone(),
+            sink: Some((sink, DEFAULT_MAX_LINE)),
+            activity: Arc::new(AtomicU64::new(0)),
+            start: Instant::now(),
+            finished: Arc::new(AtomicBool::new(true)),
+            events,
+        };
+        read_stream(&b"late\nline"[..], reader);
+        assert_eq!(take(&buf).total, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(closed.try_recv(), Ok(Event::Closed)));
+    }
+
+    #[test]
+    fn a_result_made_during_a_callback_stops_the_rest_of_the_read() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicU64::new(0));
+        let (counted, during) = (calls.clone(), finished.clone());
+        // The result is made while the first line is in the callback.
+        let sink: LineSink = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            during.store(true, Ordering::Release);
+        });
+        let (events, _closed) = mpsc::channel();
+        let reader = Reader {
+            buf: Arc::new(Mutex::new(Capped::new(1024))),
+            sink: Some((sink, DEFAULT_MAX_LINE)),
+            activity: Arc::new(AtomicU64::new(0)),
+            start: Instant::now(),
+            finished,
+            events,
+        };
+        read_stream(&b"one\ntwo\nthree"[..], reader);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
