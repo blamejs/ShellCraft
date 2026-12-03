@@ -219,6 +219,39 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 - Every design states its thread model and its cost per operation, and every pull request carries
   benchmark results.
 
+### Benchmarks
+
+A crate with a hot path keeps its benchmarks in `benches/`, as bench targets with
+`harness = false` on a Criterion-style harness that reads `--quick` as a short run. Run one with
+`cargo bench --package <crate> --bench <target>`.
+
+`cargo xtask bench` runs the end-to-end set, which is for throughput into the grid, keystroke
+latency under a flood, idle CPU with many sessions, damage-frame encoding and journal sealing.
+`cargo xtask bench --platform` runs instead the benchmarks that measure what only this operating
+system can, such as a full disk sync on macOS or ConPTY throughput on Windows. `--quick` passes
+`--quick` to every benchmark. Each benchmark is built first and then run on its own, and the run
+goes on after a benchmark fails and exits with an error at the end. The standard output and
+standard error of each one go to `bench/<crate>.<target>.txt` in Cargo's target folder (`target/`
+unless `CARGO_TARGET_DIR` or `build.target-dir` in the Cargo configuration names another), and
+`bench/report.json` there records the set, the host's operating system, architecture and CPU count,
+the commit, and each benchmark's status and run time. The report names the host by the value of
+`BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative to the
+workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull request
+that adds such a benchmark adds its row there. `cargo xtask bench` fails when a row names a bench
+target the workspace does not have or a set lists a row twice. No benchmark exists in either set
+yet, so both write a report with no benchmarks and say so.
+
+CI runs `cargo xtask bench --platform` on macOS and Windows for every push to `main` and every
+manual run, and not for pull requests. For a pull request that adds or changes a platform
+benchmark, run the CI workflow by hand on its branch (Actions › CI › Run workflow) and list the
+results in its body. When every benchmark passes, CI uploads the results as `bench-<runner>`, kept for one
+day; when one fails, its output is in the job's log.
+
+Every pull request has a "Benchmarks" section in its body. A pull request that touches a hot path
+or adds a component lists the affected benchmarks before and after the change. Every other pull
+request lists `cargo xtask bench --quick` on its base and its head. Each result names the host and
+the commit. Results are compared between runs and are never asserted in a unit test.
+
 ### Hot-path modules
 
 The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check,
@@ -255,6 +288,7 @@ that adds such a crate adds it to `xtask/src/wasm.rs`.
 
 Each step also runs on its own, for example `cargo xtask clippy`. `cargo xtask version` prints the
 workspace version, and `cargo xtask version set <version>` changes it and `Cargo.lock`.
+`cargo xtask bench` runs the benchmarks (see Benchmarks); it is not a step of `ci`.
 `cargo xtask` builds with `--locked`, so it stops when `Cargo.lock` does not match `Cargo.toml`.
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
 `cargo update --workspace`, then run `version set` again.

@@ -33,6 +33,12 @@ of each step to `<file>` as JSON.
 `cargo xtask version` prints the workspace version, and `cargo xtask version set <version>` changes
 it in `Cargo.toml` and `Cargo.lock`.
 
+`cargo xtask bench` runs the end-to-end benchmarks and `cargo xtask bench --platform` the
+benchmarks for the operating system it runs on; `--quick` makes a short run. The output of each
+benchmark and a `report.json` with the host and the commit go to `bench/` in Cargo's target folder,
+or to the folder `--out <dir>` names. Neither set has a benchmark yet, so both write a report with
+no benchmarks. `AGENTS.md` describes the benchmarks.
+
 `cargo xtask` builds with `--locked`, so it stops when `Cargo.lock` does not match `Cargo.toml`.
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
 `cargo update --workspace`, then run `version set` again.
