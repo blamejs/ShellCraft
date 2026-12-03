@@ -3,9 +3,9 @@
 
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vault::{
-    Basis, Checkpoint, CheckpointSignature, Class, DeviceId, Enrollment, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemId, ItemKey,
-    ItemVersions, Log, MAX_BASIS, Opener, Scope, SignedHead, Tombstone, VersionId, WrapRecord, Writer, open_item, read_item_header, seal_wrapped,
-    wrap_set_hash, wrap_to_scope,
+    Access, Basis, Checkpoint, CheckpointSignature, Class, DeviceId, Enrollment, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemId, ItemKey,
+    ItemVersions, Log, MAX_BASIS, MAX_GRACE_MS, Opener, Scope, SignedHead, Tombstone, VersionId, WrapRecord, Writer, open_item, read_item_header,
+    seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -17,7 +17,7 @@ fn sealed_items_and_wrap_records_survive_hostile_input() {
     let scope = Scope::ThisDevice(a.id);
     let key = ItemKey::generate(&mut TestRng::new(1));
     let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 1, basis: Basis::default() };
-    let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &key, b"sealed content").unwrap();
+    let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Unattended), 0, &scope, &key, b"sealed content").unwrap();
     let writer = Writer { log: &log, device: a.id, signing_key: &a.key, epoch: 0 };
     let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, context.item, 0, &scope, &key).unwrap();
     let entry = sign_next(&log, &a, &EntryDraft::item(context.item, 1, wrap_set_hash(&wraps), body.clone(), 0).unwrap());
@@ -92,10 +92,25 @@ fn item_headers_with_a_basis_survive_hostile_input() {
     let versions = (1..=3u8).map(|n| VersionId { device: DeviceId([n; 16]), counter: u64::from(n) });
     let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 4, basis: Basis::new(versions).unwrap() };
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let seed = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &Scope::AllDevices, &key, b"content").unwrap();
+    let seed = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Presence), 0, &Scope::AllDevices, &key, b"content").unwrap();
     hammer(&HammerConfig::new("craft-vault item header basis", 2_000), &seed, |bytes| {
         if let Ok(header) = read_item_header(bytes) {
             assert!(header.basis.versions().count() <= MAX_BASIS);
+        }
+    });
+}
+
+#[test]
+fn secret_access_rules_survive_hostile_input() {
+    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 1, basis: Basis::default() };
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    let seed = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Grace(60_000)), 0, &Scope::AllDevices, &key, b"content").unwrap();
+    hammer(&HammerConfig::new("craft-vault secret access", 2_000), &seed, |bytes| {
+        if let Ok(header) = read_item_header(bytes) {
+            // Only grace periods a writer can seal are read.
+            if let Class::Secret(Access::Grace(ms)) = header.class {
+                assert!((1..=MAX_GRACE_MS).contains(&ms));
+            }
         }
     });
 }

@@ -2,7 +2,8 @@
 
 The log of an end-to-end encrypted vault that several devices share: signed entries in one hash
 chain, signed heads that show rollback, forks and withheld entries, an outbox of writes that no
-back end has accepted yet, and the per-item keys and sync scopes that items are sealed with. The
+back end has accepted yet, the per-item keys and sync scopes that items are sealed with, and the
+grants that open a secret item after the user's presence or within its grace period. The
 crate does no I/O, reads no clock and takes its randomness from the caller, and it compiles for
 `wasm32-unknown-unknown`.
 
@@ -67,7 +68,8 @@ a back end accepts entries, the caller accepts them into the log and calls `Outb
 Every version of an item is sealed with XChaCha20-Poly1305 under the item's own 32-byte `ItemKey`,
 with a random 24-byte nonce from the caller's `CryptoRng`. The associated data covers the vault id,
 the item id, the writer's Lamport counter and the body's unencrypted header: the format version, the
-class (`Settings` or `Secret`), how the key is protected, the key generation, the `Scope` and the
+class (`Settings`, or `Secret` with its `Access` rule, see Secrets and the user's presence), how
+the key is protected, the key generation, the `Scope` and the
 versions the item version replaces (see Merging versions). A body moved to another item or version,
 or with a changed header, does not open.
 
@@ -107,6 +109,63 @@ before the narrowing are no longer readable from the store.
 The caller passes the vault's epoch to the writer and the oldest accepted epoch to the opener, and
 `craft-keywrap` refuses wraps from an earlier epoch. Vault keys, item keys and opened content are
 zeroed when dropped, and their `Debug` forms show none of them.
+
+## Secrets and the user's presence
+
+A `Secret` item carries an `Access` rule in its header:
+
+- `Presence`, the rule new secret items take: every use needs the user's presence.
+- `Grace(ms)`: a use needs the user's presence, or a confirmation of it for the same item less than
+  `ms` milliseconds earlier. The period is 1 ms to 15 minutes (`MAX_GRACE_MS`).
+- `Unattended`: the item opens without the user's presence. It is meant for items used on every
+  call, such as login sessions and the keys of a project's memory and conversations.
+
+A settings item's class takes 1 byte of the header. A secret's takes 6: the class, the rule and a
+4-byte grace period, which is zero unless the rule is `Grace`. The sealing functions refuse a grace
+period of 0 or over 15 minutes as `BadGrace`, and `read_item_header` refuses an unknown rule, a
+period on a rule that has none, and a period outside those bounds. The content's authentication
+tag and the entry's signature cover the rule, so a body whose rule was changed does not open, and
+every device that holds the log, and a back end, can read each version's rule.
+
+`open_item` refuses a secret whose rule is `Presence` or `Grace` with `PresenceNeeded`.
+`open_secret` opens it with a `Grant` for that entry; it refuses a grant given for another entry,
+as `GrantNotForEntry`, before it checks or opens anything. A grant names the entry's hash, which
+covers the vault, the item and the version. It cannot be copied or built outside the crate, and
+`open_secret` takes it, so each grant opens one version once.
+
+A `PresenceGate` gives grants and keeps the grace periods, one per item of each vault, so a
+confirmation for one vault's item does not open another vault's item with the same id. It does no
+I/O and reads
+no clock: the caller asks for the user's presence (Touch ID, Windows Hello or a passphrase) and
+passes the time in milliseconds by its own clock.
+
+- `PresenceGate::admit` gives a grant without asking for presence: for a settings item, an
+  `Unattended` secret, or a secret within its grace period. Otherwise it returns `PresenceNeeded`.
+- `PresenceGate::confirm` gives a grant after the caller has confirmed the user's presence for the
+  item. For a `Grace` secret it starts the item's grace period, replacing an earlier one; for a
+  `Presence` secret it ends any period the item had.
+- `PresenceGate::end` ends the period of one vault's item, and `PresenceGate::end_all` ends every period, as
+  the caller does when the vault locks, the device sleeps or the user changes.
+
+Using an item does not extend its period. A period ends after the shorter of the grace period the
+item had when presence was confirmed and the grace period of the version being opened, so a later
+version that shortens the period or needs presence on every use ends it sooner, and one that
+lengthens it does not extend it. A time before the confirmation ends the period, so moving the
+clock back and forward again does not reopen it. Both functions refuse an entry that is not an
+item entry or whose body is not a sealed item.
+
+The gate keeps at most `GRACE_CAPACITY` (256) periods by default, or the capacity given to
+`PresenceGate::with_capacity`. Confirming presence for one more item drops the period that ends
+first; that item needs the user's presence again. With a capacity of 0 the gate keeps no period.
+
+`Class::loosened_by` tells whether a new version can be used with less of the user's presence than
+the current one: a secret that becomes settings, a secret that becomes `Unattended`, a `Presence`
+secret that gets a grace period, or a longer grace period. The caller asks for the user's presence before it writes such a
+version.
+
+A grant reads at most 752 bytes of the body (the header, the sealed item key and the nonce) and
+does one map lookup among the gate's periods. Confirming presence for a new item when the gate is
+full walks its periods once.
 
 ## Merging versions
 
@@ -150,7 +209,7 @@ The caller maps each item kind to a `MergeRule`, and `ItemVersions::resolve` app
   passes them in that order to `merge_fields`. Each field takes the value with the latest stamp; with
   equal stamps, the value from the version listed first wins.
 
-Replaced versions stay in the log. Applying a version reads at most 747 bytes of the body (the header,
+Replaced versions stay in the log. Applying a version reads at most 752 bytes of the body (the header,
 the sealed item key and the nonce) and costs at most 16 removals from a map of at most 16 versions. `merge_fields` costs one map
 lookup and at most one insertion per field of each version.
 
@@ -247,7 +306,8 @@ another kind or vault, items out of id order, more than 16 counters or current v
 a zero counter, a current version that is not its writer's latest or lies past the checkpoint or
 below the delete bound, and an item with neither a counter nor a delete. `read_item_header` reads
 a sealed body's header after checking the whole body's
-form; it refuses an unknown format version, class or key protection, a scope or basis that is not
+form; it refuses an unknown format version, class, access rule or key protection, a grace period
+that is not in its one written form or bounds, a scope or basis that is not
 in its one written form, and a body under the vault key whose scope is not `AllDevices`. Integers are big
 endian. Each decoder reads one record, refuses trailing bytes, an unknown format version or entry
 kind, and a body over 64 KiB before reading it, and `Entry::from_bytes` refuses a body that does
@@ -257,7 +317,7 @@ keys they have verified.
 ## Tests
 
 `cargo test -p craft-vault` runs the unit tests, the multi-device tests, the item key and scope
-tests, the merge tests, the checkpoint and tombstone tests and the hostile-input sweep of every
+tests, the secret and presence tests, the merge tests, the checkpoint and tombstone tests and the hostile-input sweep of every
 decoder. The fuzz target in `fuzz/` decodes entries, drafts, heads, item headers, wrap records,
 tombstones, checkpoints and checkpoint signatures, feeds entries to a log and checks checkpoints:
 

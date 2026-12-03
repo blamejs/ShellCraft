@@ -27,6 +27,11 @@
 //!   signed [`WrapRecord`]s kept in a [`WrapStore`] apart from the log; the entry carries their
 //!   [`wrap_set_hash`]. [`open_item`] checks the wraps with [`check_wraps`] before it opens
 //!   anything.
+//! - A [`Class::Secret`] item carries an [`Access`] rule in its header: the user's presence on
+//!   every use, presence or a grace period after it, or no presence for items used on every call.
+//!   [`open_item`] refuses a secret that needs presence; [`open_secret`] opens it with a
+//!   [`Grant`] for that one entry, which a [`PresenceGate`] gives after the caller confirms the
+//!   user's presence or within the item's grace period, by the caller's clock.
 //! - [`ItemVersions`] applies an item's versions in log order and keeps the current ones: a
 //!   version replaces the versions its [`Basis`] names and its own device's earlier versions. The
 //!   basis is in the sealed body's unencrypted header, so every device keeps the same current
@@ -63,8 +68,10 @@
 //! 17. Checking wraps refuses more than 17 records before reading them, and costs one Ed25519
 //! verification and one BLAKE3 hash of 1,409 bytes per record; opening adds one HPKE unwrap, or one XChaCha20-Poly1305 open under the vault key, and
 //! one pass over the content. Applying a version removes at most [`MAX_BASIS`] versions from the
-//! current set, which holds at most one version per device, after reading at most 747 bytes of
-//! the sealed body. Merging fields costs one map lookup and at most one insertion per field of
+//! current set, which holds at most one version per device, after reading at most 752 bytes of
+//! the sealed body. A presence gate's grant reads the same bytes and does one map lookup among
+//! at most [`GRACE_CAPACITY`] grace periods by default; confirming presence for an item when
+//! the gate is full walks its periods once. Merging fields costs one map lookup and at most one insertion per field of
 //! each version. Applying a delete walks the current set once. Building a checkpoint copies each
 //! tracker's state and the key entries; its digest is one BLAKE3 hash of its byte form, and
 //! verifying it replays at most 17 key entries and checks at most 16 signatures; more signatures
@@ -79,6 +86,7 @@ mod item;
 mod log;
 mod merge;
 mod outbox;
+mod secret;
 
 pub use checkpoint::{
     CHECKPOINT_FORMAT_VERSION, CHECKPOINT_INTERVAL, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Enrollment,
@@ -91,13 +99,14 @@ pub use entry::{
 };
 pub use head::{FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, HeadReport, Recorded, SignedHead, ViewCheck};
 pub use item::{
-    Class, Holder, ITEM_FORMAT_VERSION, ItemContext, ItemError, ItemHeader, ItemKey, KEY_LEN, NONCE_LEN, OpenedItem, Opener, Protection, Recipient,
-    Scope, TAG_LEN, VaultKey, WRAP_RECORD_LEN, WrapRecord, WrapStore, Writer, check_wraps, open_item, read_item_header, seal_under_vault_key,
-    seal_wrapped, wrap_set_hash, wrap_to_scope,
+    Access, Class, Grant, Holder, ITEM_FORMAT_VERSION, ItemContext, ItemError, ItemHeader, ItemKey, KEY_LEN, MAX_GRACE_MS, NONCE_LEN, OpenedItem,
+    Opener, Protection, Recipient, Scope, TAG_LEN, VaultKey, WRAP_RECORD_LEN, WrapRecord, WrapStore, Writer, check_wraps, open_item, open_secret,
+    read_item_header, seal_under_vault_key, seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 pub use log::{Accepted, Comparison, Log, LogError, MAX_DEVICES, Position};
 pub use merge::{Basis, Current, ItemVersions, MAX_BASIS, MergeError, MergeRule, Resolved, Stamped, VersionId, merge_fields};
 pub use outbox::{BatchLimits, Outbox, OutboxError, OutboxLimits};
+pub use secret::{GRACE_CAPACITY, PresenceGate};
 
 /// The wrapping key types and the random number generator trait the crate's API takes,
 /// re-exported so that callers use the same versions.

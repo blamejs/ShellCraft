@@ -1,6 +1,6 @@
 //! Integration tests: several devices sharing one log, signed heads, the outbox, per-item keys and
-//! sync scopes, merging an item's versions, checkpoints, deletes and tombstones, and the
-//! hostile-input sweep of every decoder.
+//! sync scopes, secrets and the user's presence, merging an item's versions, checkpoints, deletes
+//! and tombstones, and the hostile-input sweep of every decoder.
 
 #[cfg(test)]
 mod checkpoints;
@@ -16,5 +16,7 @@ mod log;
 mod merge;
 #[cfg(test)]
 mod outbox;
+#[cfg(test)]
+mod secrets;
 #[cfg(test)]
 mod support;

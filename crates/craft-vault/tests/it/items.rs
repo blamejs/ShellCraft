@@ -4,14 +4,18 @@
 use std::collections::BTreeSet;
 
 use craft_vault::{
-    Basis, Class, DecodeError, DeviceId, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError, MAX_BODY,
-    MAX_DEVICES, Opener, Protection, Recipient, Scope, UnwrapError, VaultKey, WrapRecord, WrapSecretKey, WrapStore, Writer, check_wraps, open_item,
-    read_item_header, seal_under_vault_key, seal_wrapped, wrap_set_hash, wrap_to_scope,
+    Access, Basis, Class, DecodeError, DeviceId, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError,
+    MAX_BODY, MAX_DEVICES, Opener, Protection, Recipient, Scope, UnwrapError, VaultKey, WrapRecord, WrapSecretKey, WrapStore, Writer, check_wraps,
+    open_item, read_item_header, seal_under_vault_key, seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, new_log, sign_next};
 
 const ITEM: ItemId = ItemId([0x11; 16]);
+
+/// The class of the secret items these tests seal: one that opens without the user's presence,
+/// so that the tests reach the key checks.
+const SECRET: Class = Class::Secret(Access::Unattended);
 
 /// A vault with devices `a` (the first), `b` and `c`, and a recovery key that `a` set when it
 /// created the vault.
@@ -65,7 +69,7 @@ fn write(v: &mut Vault, by: u8, counter: u64, body: Vec<u8>, wraps: &[WrapRecord
 /// Seals `text` for `scope` by `a`, wraps it, and appends the entry.
 fn write_scoped(v: &mut Vault, scope: &Scope, generation: u32, key: &ItemKey, text: &[u8]) -> (Entry, Vec<WrapRecord>) {
     let mut rng = TestRng::new(generation as u8);
-    let body = seal_wrapped(&mut rng, &context(1), Class::Secret, generation, scope, key, text).unwrap();
+    let body = seal_wrapped(&mut rng, &context(1), SECRET, generation, scope, key, text).unwrap();
     let wraps = wrap_to_scope(&mut rng, &writer(v, &v.a), ITEM, generation, scope, key).unwrap();
     let entry = write(v, 1, 1, body, &wraps);
     (entry, wraps)
@@ -217,7 +221,7 @@ fn an_item_under_the_vault_key_with_wraps_is_refused() {
 /// gets its scope wrong would.
 fn mismatched(v: &mut Vault, body_scope: &Scope, wraps: Vec<WrapRecord>) -> (Entry, Vec<WrapRecord>) {
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let body = seal_wrapped(&mut TestRng::new(2), &context(1), Class::Secret, 0, body_scope, &key, b"x").unwrap();
+    let body = seal_wrapped(&mut TestRng::new(2), &context(1), SECRET, 0, body_scope, &key, b"x").unwrap();
     let entry = write(v, 1, 1, body, &wraps);
     (entry, wraps)
 }
@@ -289,7 +293,7 @@ fn wraps_written_by_another_device_than_the_entrys_are_refused() {
 fn an_entry_the_log_does_not_hold_is_not_opened() {
     let v = vault();
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let body = seal_wrapped(&mut TestRng::new(2), &context(1), Class::Secret, 0, &Scope::ThisDevice(v.a.id), &key, b"x").unwrap();
+    let body = seal_wrapped(&mut TestRng::new(2), &context(1), SECRET, 0, &Scope::ThisDevice(v.a.id), &key, b"x").unwrap();
     let wraps = wrap_to_scope(&mut TestRng::new(3), &writer(&v, &v.a), ITEM, 0, &Scope::ThisDevice(v.a.id), &key).unwrap();
     let entry = sign_next(&v.log, &v.a, &EntryDraft::item(ITEM, 1, wrap_set_hash(&wraps), body, 0).unwrap());
     assert_eq!(open_as(&v, &v.a, &entry, &wraps).unwrap_err(), ItemError::NotInLog);
@@ -302,14 +306,15 @@ fn content_sealed_for_one_version_or_class_does_not_open_as_another() {
     let mut v = vault();
     let key = ItemKey::generate(&mut TestRng::new(1));
     let scope = Scope::ThisDevice(v.a.id);
-    let body = seal_wrapped(&mut TestRng::new(2), &context(1), Class::Secret, 0, &scope, &key, b"secret").unwrap();
+    let body = seal_wrapped(&mut TestRng::new(2), &context(1), SECRET, 0, &scope, &key, b"secret").unwrap();
     let wraps = wrap_to_scope(&mut TestRng::new(3), &writer(&v, &v.a), ITEM, 0, &scope, &key).unwrap();
     // The same body under a later Lamport counter.
     let moved = write(&mut v, 1, 2, body.clone(), &wraps);
     assert_eq!(open_as(&v, &v.a, &moved, &wraps).unwrap_err(), ItemError::Open);
-    // The class byte changed from secret to settings.
+    // The class changed from secret to settings: the class byte, without the access rule.
     let mut settings = body;
     settings[2] = 1;
+    settings.drain(3..8);
     assert_eq!(read_item_header(&settings).unwrap().class, Class::Settings);
     let relabeled = write(&mut v, 1, 1, settings, &wraps);
     assert_eq!(open_as(&v, &v.a, &relabeled, &wraps).unwrap_err(), ItemError::Open);
@@ -319,9 +324,9 @@ fn content_sealed_for_one_version_or_class_does_not_open_as_another() {
 fn two_seals_of_the_same_content_share_no_nonce() {
     let key = ItemKey::generate(&mut TestRng::new(1));
     let mut rng = TestRng::new(2);
-    let one = seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, b"same").unwrap();
-    let two = seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, b"same").unwrap();
-    let header = 2 + 1 + 1 + 4 + 2 + 1;
+    let one = seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::AllDevices, &key, b"same").unwrap();
+    let two = seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::AllDevices, &key, b"same").unwrap();
+    let header = 2 + 6 + 1 + 4 + 2 + 1;
     assert_eq!(one[..header], two[..header]);
     assert_ne!(one[header..header + 24], two[header..header + 24]);
     assert_ne!(one[header + 24..], two[header + 24..]);
@@ -340,7 +345,7 @@ fn narrowing_starts_a_generation_the_removed_device_cannot_open() {
 
     // A later version of the same generation, wrapped again, keeps its own set beside the first.
     let mut rng = TestRng::new(7);
-    let body = seal_wrapped(&mut rng, &context(2), Class::Secret, 0, &wide, &first_key, b"v1.1").unwrap();
+    let body = seal_wrapped(&mut rng, &context(2), SECRET, 0, &wide, &first_key, b"v1.1").unwrap();
     let wraps = wrap_to_scope(&mut rng, &writer(&v, &v.a), ITEM, 0, &wide, &first_key).unwrap();
     let update = write(&mut v, 1, 2, body, &wraps);
     let update_set = store.insert(ITEM, wraps);
@@ -378,7 +383,7 @@ fn a_wrap_from_an_epoch_before_the_accepted_one_is_refused() {
     let mut v = vault();
     let key = ItemKey::generate(&mut TestRng::new(1));
     let scope = Scope::ThisDevice(v.a.id);
-    let body = seal_wrapped(&mut TestRng::new(2), &context(1), Class::Secret, 0, &scope, &key, b"x").unwrap();
+    let body = seal_wrapped(&mut TestRng::new(2), &context(1), SECRET, 0, &scope, &key, b"x").unwrap();
     let old = Writer { epoch: 1, ..writer(&v, &v.a) };
     let wraps = wrap_to_scope(&mut TestRng::new(3), &old, ITEM, 0, &scope, &key).unwrap();
     let entry = write(&mut v, 1, 1, body, &wraps);
@@ -465,7 +470,7 @@ fn a_device_outside_a_scope_cannot_set_a_recovery_key_to_receive_its_item_keys()
         assert_eq!(v.log.recovery_key(), Some(v.recovery.public_key()));
 
         let mut rng = TestRng::new(seed);
-        let body = seal_wrapped(&mut rng, &context(1), Class::Secret, generation, &scope, &key, b"token").unwrap();
+        let body = seal_wrapped(&mut rng, &context(1), SECRET, generation, &scope, &key, b"token").unwrap();
         let wraps = wrap_to_scope(&mut rng, &writer(&v, &writing), ITEM, generation, &scope, &key).unwrap();
         let entry = write(&mut v, by, 1, body, &wraps);
         assert_eq!(open_item(&opener(&v.log, Holder::Recovery(&held)), &entry, &wraps).unwrap_err(), ItemError::Unwrap(UnwrapError::WrongKey));
@@ -487,20 +492,18 @@ fn more_wraps_than_an_item_can_have_are_refused_before_they_are_read() {
 fn scopes_and_bodies_are_bounded() {
     let key = ItemKey::generate(&mut TestRng::new(1));
     let mut rng = TestRng::new(2);
-    assert_eq!(
-        seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::Devices(BTreeSet::new()), &key, b"x").unwrap_err(),
-        ItemError::EmptyScope
-    );
+    assert_eq!(seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::Devices(BTreeSet::new()), &key, b"x").unwrap_err(), ItemError::EmptyScope);
     let seventeen: BTreeSet<DeviceId> = (0..=u8::try_from(MAX_DEVICES).unwrap()).map(|n| DeviceId([n; 16])).collect();
-    assert_eq!(seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::Devices(seventeen), &key, b"x").unwrap_err(), ItemError::ScopeTooLarge);
-    let overhead = 2 + 1 + 1 + 4 + 2 + 1 + 24 + 16;
-    assert!(seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead]).is_ok());
+    assert_eq!(seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::Devices(seventeen), &key, b"x").unwrap_err(), ItemError::ScopeTooLarge);
+    // A secret's class takes 6 bytes: the class, its access rule and the grace period.
+    let overhead = 2 + 6 + 1 + 4 + 2 + 1 + 24 + 16;
+    assert!(seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead]).is_ok());
     assert_eq!(
-        seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead + 1]).unwrap_err(),
+        seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead + 1]).unwrap_err(),
         ItemError::BodyTooLarge(MAX_BODY + 1)
     );
     let vault_key = VaultKey::from_bytes(&[1; 32]);
-    let room = MAX_BODY - overhead - (24 + 32 + 16);
+    let room = MAX_BODY - (overhead - 5) - (24 + 32 + 16);
     assert!(seal_under_vault_key(&mut rng, &vault_key, &context(1), Class::Settings, 0, &key, &vec![0; room]).is_ok());
     assert!(seal_under_vault_key(&mut rng, &vault_key, &context(1), Class::Settings, 0, &key, &vec![0; room + 1]).is_err());
 }
@@ -510,7 +513,7 @@ fn malformed_item_headers_and_wrap_records_are_refused() {
     let key = ItemKey::generate(&mut TestRng::new(1));
     let mut rng = TestRng::new(2);
     let v = vault();
-    let body = seal_wrapped(&mut rng, &context(1), Class::Secret, 7, &devices(&[&v.b, &v.a]), &key, b"x").unwrap();
+    let body = seal_wrapped(&mut rng, &context(1), SECRET, 7, &devices(&[&v.b, &v.a]), &key, b"x").unwrap();
     let header = read_item_header(&body).unwrap();
     assert_eq!((header.generation, header.protection), (7, Protection::Wrapped));
     let set = |at: usize, value: u8| {
@@ -520,12 +523,15 @@ fn malformed_item_headers_and_wrap_records_are_refused() {
     };
     assert_eq!(set(1, 2), Err(DecodeError::UnsupportedVersion(2)));
     assert_eq!(set(2, 3), Err(DecodeError::Malformed("item class")));
-    assert_eq!(set(3, 3), Err(DecodeError::Malformed("key protection")));
+    // An unknown access rule, and a grace period on a rule that has none.
+    assert_eq!(set(3, 4), Err(DecodeError::Malformed("secret access")));
+    assert_eq!(set(7, 1), Err(DecodeError::Malformed("secret access")));
+    assert_eq!(set(8, 3), Err(DecodeError::Malformed("key protection")));
     // Under the vault key with a device-list scope.
-    assert_eq!(set(3, 1), Err(DecodeError::Malformed("key protection")));
-    assert_eq!(set(8, 9), Err(DecodeError::Malformed("scope")));
+    assert_eq!(set(8, 1), Err(DecodeError::Malformed("key protection")));
+    assert_eq!(set(13, 9), Err(DecodeError::Malformed("scope")));
     // The two ids out of order: the first id's bytes set past the second's.
-    assert_eq!(set(10, 0xFF), Err(DecodeError::Malformed("scope")));
+    assert_eq!(set(15, 0xFF), Err(DecodeError::Malformed("scope")));
     assert_eq!(read_item_header(&body[..body.len() - 1 - 24 - 16]), Err(DecodeError::Truncated));
 
     let record = wraps_for(&v, &Scope::AllDevices, 0).into_iter().find(|w| w.recipient() == Recipient::Recovery).unwrap();

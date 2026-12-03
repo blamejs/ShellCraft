@@ -94,29 +94,116 @@ impl fmt::Debug for ItemKey {
     }
 }
 
+/// The longest grace period a secret item can have: 15 minutes, in milliseconds.
+pub const MAX_GRACE_MS: u32 = 15 * 60 * 1000;
+
 /// An item's class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
     /// Readable on any device whose scope covers it once the vault is unlocked.
     Settings,
-    /// Each use needs the user's presence or a grace period, which the caller enforces.
-    Secret,
+    /// Opened only as its [`Access`] rule allows: [`open_item`] refuses a secret whose rule needs
+    /// the user's presence, and [`open_secret`] opens it with a [`Grant`] from a
+    /// [`crate::PresenceGate`].
+    Secret(Access),
 }
 
 impl Class {
-    fn code(self) -> u8 {
+    /// Whether a version of class `next` can be used with less of the user's presence than a
+    /// version of this class: a secret that becomes settings, a secret that becomes
+    /// [`Access::Unattended`], an [`Access::Presence`] secret that gets a grace period, or a longer
+    /// grace period. The caller asks for the user's presence before it writes such a version.
+    pub fn loosened_by(self, next: Class) -> bool {
+        let rank = |class: Class| match class {
+            Class::Settings => (0, 0),
+            Class::Secret(Access::Unattended) => (1, 0),
+            Class::Secret(Access::Grace(ms)) => (2, u32::MAX - ms),
+            Class::Secret(Access::Presence) => (3, 0),
+        };
+        rank(next) < rank(self)
+    }
+
+    fn write(self, out: &mut Vec<u8>) {
         match self {
-            Self::Settings => 1,
-            Self::Secret => 2,
+            Self::Settings => out.push(1),
+            Self::Secret(access) => {
+                let (code, ms) = match access {
+                    Access::Presence => (1, 0),
+                    Access::Grace(ms) => (2, ms),
+                    Access::Unattended => (3, 0),
+                };
+                out.extend_from_slice(&[2, code]);
+                out.extend_from_slice(&ms.to_be_bytes());
+            }
         }
     }
 
-    fn from_code(code: u8) -> Result<Self, DecodeError> {
-        match code {
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        match r.u8()? {
             1 => Ok(Self::Settings),
-            2 => Ok(Self::Secret),
+            2 => {
+                let code = r.u8()?;
+                let ms = r.u32()?;
+                // One canonical form: a grace period within its bounds, and no period otherwise.
+                match (code, ms) {
+                    (1, 0) => Ok(Self::Secret(Access::Presence)),
+                    (2, 1..=MAX_GRACE_MS) => Ok(Self::Secret(Access::Grace(ms))),
+                    (3, 0) => Ok(Self::Secret(Access::Unattended)),
+                    _ => Err(DecodeError::Malformed("secret access")),
+                }
+            }
             _ => Err(DecodeError::Malformed("item class")),
         }
+    }
+
+    fn check(self) -> Result<(), ItemError> {
+        match self {
+            Self::Secret(Access::Grace(ms)) if ms == 0 || ms > MAX_GRACE_MS => Err(ItemError::BadGrace(ms)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether opening an item of this class needs a [`Grant`].
+    fn needs_grant(self) -> bool {
+        matches!(self, Self::Secret(access) if access.needs_presence())
+    }
+}
+
+/// When a secret item can be opened. The rule is in the sealed body's unencrypted header, which
+/// the content's authentication tag and the entry's signature cover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Access {
+    /// Every use needs the user's presence. New secret items take this rule.
+    #[default]
+    Presence,
+    /// A use needs the user's presence, or a confirmation of it for the same item less than this
+    /// many milliseconds earlier: from 1 to [`MAX_GRACE_MS`].
+    Grace(u32),
+    /// Opened without the user's presence, for items that are used on every call, such as login
+    /// sessions and the keys of a project's memory and conversations.
+    Unattended,
+}
+
+impl Access {
+    /// Whether opening an item with this rule needs the user's presence or a grace period.
+    pub fn needs_presence(self) -> bool {
+        !matches!(self, Self::Unattended)
+    }
+}
+
+/// Leave to open one version of a secret item once, from [`crate::PresenceGate`]: after the
+/// user's presence was confirmed, within the item's grace period, or for an item that needs no
+/// presence. It is bound to the entry it was given for, whose hash covers the vault, the item and
+/// the version, cannot be copied, and [`open_secret`] takes it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub(crate) entry: EntryHash,
+}
+
+impl Grant {
+    /// The entry this grant opens.
+    pub fn entry(&self) -> EntryHash {
+        self.entry
     }
 }
 
@@ -244,9 +331,9 @@ pub struct ItemHeader {
 
 impl ItemHeader {
     fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(2 + 1 + 1 + 4 + 2 + 16 * MAX_DEVICES + self.basis.encoded_len());
+        let mut out = Vec::with_capacity(2 + 6 + 1 + 4 + 2 + 16 * MAX_DEVICES + self.basis.encoded_len());
         out.extend_from_slice(&ITEM_FORMAT_VERSION.to_be_bytes());
-        out.push(self.class.code());
+        self.class.write(&mut out);
         out.push(self.protection.code());
         out.extend_from_slice(&self.generation.to_be_bytes());
         self.scope.write(&mut out);
@@ -259,7 +346,7 @@ impl ItemHeader {
         if version != ITEM_FORMAT_VERSION {
             return Err(DecodeError::UnsupportedVersion(version));
         }
-        let class = Class::from_code(r.u8()?)?;
+        let class = Class::read(r)?;
         let protection = Protection::from_code(r.u8()?)?;
         let generation = r.u32()?;
         let scope = Scope::read(r)?;
@@ -375,6 +462,7 @@ fn seal(
     item_key: &ItemKey,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ItemError> {
+    header.class.check()?;
     let header_bytes = header.to_bytes();
     let key_section = if vault_key.is_some() { NONCE_LEN + KEY_LEN + TAG_LEN } else { 0 };
     let len = header_bytes.len() + key_section + NONCE_LEN + plaintext.len() + TAG_LEN;
@@ -768,10 +856,29 @@ impl fmt::Debug for OpenedItem {
 
 /// Opens an item entry that `opener.log` holds, with the wrap records fetched for it. The wraps
 /// are checked with [`check_wraps`] first, so a record the writer did not commit to, or one made
-/// to a key the log does not hold, is refused before anything is opened.
+/// to a key the log does not hold, is refused before anything is opened. A secret item whose
+/// [`Access`] rule needs the user's presence is then refused with
+/// [`ItemError::PresenceNeeded`]; [`open_secret`] opens it.
 pub fn open_item(opener: &Opener<'_>, entry: &Entry, wraps: &[WrapRecord]) -> Result<OpenedItem, ItemError> {
+    open_checked(opener, entry, wraps, false)
+}
+
+/// Opens an item entry as [`open_item`] does, with a [`Grant`] for that entry, which lets it open
+/// a secret item whose rule needs the user's presence. A grant given for another entry is refused
+/// before anything is checked or opened, and a grant opens one version once.
+pub fn open_secret(opener: &Opener<'_>, entry: &Entry, wraps: &[WrapRecord], grant: Grant) -> Result<OpenedItem, ItemError> {
+    if grant.entry != entry.hash() {
+        return Err(ItemError::GrantNotForEntry);
+    }
+    open_checked(opener, entry, wraps, true)
+}
+
+fn open_checked(opener: &Opener<'_>, entry: &Entry, wraps: &[WrapRecord], granted: bool) -> Result<OpenedItem, ItemError> {
     let log = opener.log;
-    check_wraps(log, entry, wraps)?;
+    let checked = check_wraps(log, entry, wraps)?;
+    if checked.class.needs_grant() && !granted {
+        return Err(ItemError::PresenceNeeded);
+    }
     let sealed = SealedItem::parse(entry.body()).map_err(ItemError::Decode)?;
     let header = entry.header();
     let context = ItemContext { vault: log.vault(), item: header.item, counter: header.counter, basis: sealed.header.basis.clone() };
@@ -940,6 +1047,13 @@ pub enum ItemError {
     /// The item key or the content did not open: it was changed, or sealed for another item,
     /// version or vault key.
     Open,
+    /// A secret item's grace period is 0 or longer than [`MAX_GRACE_MS`] milliseconds.
+    BadGrace(u32),
+    /// The secret item needs the user's presence: there is no confirmation of it within the
+    /// item's grace period, or the item has none.
+    PresenceNeeded,
+    /// The grant was given for another entry.
+    GrantNotForEntry,
 }
 
 impl fmt::Display for ItemError {
@@ -968,6 +1082,9 @@ impl fmt::Display for ItemError {
             Self::Wrap(e) => write!(f, "{e}"),
             Self::Seal => f.write_str("the item could not be sealed"),
             Self::Open => f.write_str("the item did not open"),
+            Self::BadGrace(ms) => write!(f, "a grace period of {ms} ms is not between 1 and {MAX_GRACE_MS} ms"),
+            Self::PresenceNeeded => f.write_str("the secret needs the user's presence"),
+            Self::GrantNotForEntry => f.write_str("the grant is for another entry"),
         }
     }
 }
@@ -1052,13 +1169,13 @@ mod tests {
         ];
         for (name, to, wrap_context) in cases {
             let wraps = [crafted(b, &b_key, to, &wrap_context)];
-            let body = seal_wrapped(&mut rng(), &context, Class::Secret, 0, &scope, &item_key, b"x").unwrap();
+            let body = seal_wrapped(&mut rng(), &context, Class::Secret(Access::Presence), 0, &scope, &item_key, b"x").unwrap();
             let entry = sign_next(&log, b, &b_key, &EntryDraft::item(ITEM, 1, wrap_set_hash(&wraps), body, 0).unwrap());
             log.accept(&entry).unwrap();
             assert_eq!(check_wraps(&log, &entry, &wraps), Err(ItemError::WrapKeyMismatch), "{name}");
         }
         let wraps = [crafted(b, &b_key, b_wrap.public_key(), &good)];
-        let body = seal_wrapped(&mut rng(), &context, Class::Secret, 0, &scope, &item_key, b"x").unwrap();
+        let body = seal_wrapped(&mut rng(), &context, Class::Secret(Access::Presence), 0, &scope, &item_key, b"x").unwrap();
         let entry = sign_next(&log, b, &b_key, &EntryDraft::item(ITEM, 1, wrap_set_hash(&wraps), body, 0).unwrap());
         log.accept(&entry).unwrap();
         assert!(check_wraps(&log, &entry, &wraps).is_ok());
