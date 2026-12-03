@@ -240,3 +240,21 @@ fn files_are_sent_inline_as_base64_or_by_their_uploaded_id() {
         (Some("document"), Some("file"), Some("file_abc"))
     );
 }
+
+#[test]
+fn an_inline_plain_text_document_is_sent_as_text() {
+    let text = "line \"one\"\nline two";
+    let request = request(vec![user(vec![Part::File(FileRef {
+        kind: FileKind::Document,
+        media_type: "Text/Plain; charset=utf-8".into(),
+        source: FileSource::Inline(text.as_bytes().to_vec()),
+    })])]);
+    let source = &support::body(&request)["messages"][0]["content"][0]["source"];
+    assert_eq!((source["type"].as_str(), source["media_type"].as_str(), source["data"].as_str()), (Some("text"), Some("text/plain"), Some(text)));
+    let binary = request_with_document(vec![0xff, 0xfe]);
+    assert!(matches!(encode_err(&binary), CallError::Invalid { .. }), "a plain-text document that is not UTF-8 is sent");
+}
+
+fn request_with_document(bytes: Vec<u8>) -> craft_chat::Request {
+    request(vec![user(vec![Part::File(FileRef { kind: FileKind::Document, media_type: "text/plain".into(), source: FileSource::Inline(bytes) })])])
+}

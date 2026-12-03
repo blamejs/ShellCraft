@@ -234,6 +234,13 @@ fn file(file: &FileRef, body: &mut Vec<u8>) -> Result<(), CallError> {
             body.extend_from_slice(br#"{"type":"file","file_id":"#);
             string(body, id)?;
         }
+        FileSource::Inline(bytes) if file.kind == FileKind::Document && is_plain_text(&file.media_type) => {
+            // A plain-text document is sent as its text; the base64 source takes PDFs only
+            // (https://platform.claude.com/docs/en/build-with-claude/citations).
+            let text = std::str::from_utf8(bytes).map_err(|_| invalid("an inline plain-text document is not UTF-8"))?;
+            body.extend_from_slice(br#"{"type":"text","media_type":"text/plain","data":"#);
+            string(body, text)?;
+        }
         FileSource::Inline(bytes) => {
             body.extend_from_slice(br#"{"type":"base64","media_type":"#);
             string(body, &file.media_type)?;
@@ -250,6 +257,11 @@ fn file(file: &FileRef, body: &mut Vec<u8>) -> Result<(), CallError> {
     }
     body.push(b'}');
     Ok(())
+}
+
+/// Whether `media_type` is `text/plain`, in any case and with any parameters.
+fn is_plain_text(media_type: &str) -> bool {
+    media_type.split(';').next().is_some_and(|essence| essence.trim().eq_ignore_ascii_case("text/plain"))
 }
 
 fn tool(tool: &ToolDef, body: &mut Vec<u8>) -> Result<(), CallError> {
