@@ -208,7 +208,7 @@ impl Conflict {
                 Ok(Resolution::Write(self.theirs.clone()))
             }
             Choice::Merge(text) => {
-                let mark = text.split_inclusive('\n').position(|l| matches!(strip_break(l), MINE_MARK | THEIRS_MARK));
+                let mark = text.split_inclusive('\n').position(|l| matches!(strip_break(l).trim_end(), MINE_MARK | THEIRS_MARK));
                 if let Some(i) = mark {
                     return Err(ResolveError::UnresolvedConflict { line: i + 1 });
                 }

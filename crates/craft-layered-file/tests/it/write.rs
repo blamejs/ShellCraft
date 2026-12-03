@@ -36,10 +36,49 @@ impl ManagedFileFs for MemFs {
         })
     }
 
-    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fn create_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.files.borrow().contains_key(path) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         *self.writes.borrow_mut() += 1;
         self.files.borrow_mut().insert(path.into(), bytes.to_vec());
         Ok(())
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8], expected: ContentHash) -> io::Result<Option<Found>> {
+        let found = self.read(path, u64::MAX)?;
+        if !matches!(&found, Found::Bytes(b) if ContentHash::of(b) == expected) {
+            return Ok(Some(found));
+        }
+        *self.writes.borrow_mut() += 1;
+        self.files.borrow_mut().insert(path.into(), bytes.to_vec());
+        Ok(None)
+    }
+}
+
+/// A file system whose first read returns what `inner` holds and then has another program
+/// write `edit` to the path, as an editor saving right after the check would.
+struct EditAfterRead<'a, F> {
+    inner: &'a F,
+    edit: RefCell<Option<Vec<u8>>>,
+    write: &'a dyn Fn(&Path, &[u8]),
+}
+
+impl<F: ManagedFileFs> ManagedFileFs for EditAfterRead<'_, F> {
+    fn read(&self, path: &Path, limit: u64) -> io::Result<Found> {
+        let found = self.inner.read(path, limit)?;
+        if let Some(edit) = self.edit.borrow_mut().take() {
+            (self.write)(path, &edit);
+        }
+        Ok(found)
+    }
+
+    fn create_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.inner.create_new(path, bytes)
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8], expected: ContentHash) -> io::Result<Option<Found>> {
+        self.inner.replace(path, bytes, expected)
     }
 }
 
@@ -135,4 +174,86 @@ fn the_real_file_system_checks_before_it_replaces() {
     let h = ContentHash::of(b"edited\n");
     assert!(matches!(write_checked(&RealFs, &path, Expect::Hash(h), b"two\n").unwrap(), WriteOutcome::Written(_)));
     assert_eq!(std::fs::read(&path).unwrap(), b"two\n");
+}
+
+#[test]
+fn a_file_created_after_the_check_is_kept() {
+    let mem = MemFs::default();
+    let set = |path: &Path, bytes: &[u8]| {
+        mem.files.borrow_mut().insert(path.into(), bytes.to_vec());
+    };
+    let fs = EditAfterRead { inner: &mem, edit: RefCell::new(Some(b"created by editor\n".to_vec())), write: &set };
+    let outcome = write_checked(&fs, Path::new(P), Expect::Absent, b"ours\n").unwrap();
+    assert_eq!(outcome, WriteOutcome::Changed(Found::Bytes(b"created by editor\n".to_vec())));
+    assert_eq!(mem.get(P).as_deref(), Some(&b"created by editor\n"[..]));
+
+    let dir = TempDir::new("create-race");
+    let path = dir.0.join("rules.md");
+    let write = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes).unwrap();
+    let fs = EditAfterRead { inner: &RealFs, edit: RefCell::new(Some(b"created by editor\n".to_vec())), write: &write };
+    let outcome = write_checked(&fs, &path, Expect::Absent, b"ours\n").unwrap();
+    assert_eq!(outcome, WriteOutcome::Changed(Found::Bytes(b"created by editor\n".to_vec())));
+    assert_eq!(std::fs::read(&path).unwrap(), b"created by editor\n");
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "a temporary file was left behind");
+}
+
+/// `craft_atomic::RealFs` on a volume that has no hard links.
+struct NoHardLinks;
+
+impl craft_atomic::AtomicFs for NoHardLinks {
+    fn create_new(&self, path: &Path, permissions: craft_atomic::NewFilePermissions) -> io::Result<std::fs::File> {
+        craft_atomic::RealFs.create_new(path, permissions)
+    }
+
+    fn sync(&self, file: &std::fs::File) -> io::Result<()> {
+        craft_atomic::RealFs.sync(file)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        craft_atomic::RealFs.rename(from, to)
+    }
+
+    fn hard_link(&self, _: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        craft_atomic::RealFs.remove(path)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        craft_atomic::RealFs.sync_dir(dir)
+    }
+
+    fn set_permissions(&self, file: &std::fs::File, perms: std::fs::Permissions) -> io::Result<()> {
+        craft_atomic::RealFs.set_permissions(file, perms)
+    }
+
+    #[cfg(unix)]
+    fn set_group(&self, file: &std::fs::File, gid: u32) -> io::Result<()> {
+        craft_atomic::RealFs.set_group(file, gid)
+    }
+}
+
+#[test]
+fn a_volume_without_hard_links_creates_nothing() {
+    let dir = TempDir::new("no-links");
+    let path = dir.0.join("rules.md");
+    let err = RealFs::create_new_on(&NoHardLinks, &path, b"ours\n").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0, "a file was left behind");
+}
+
+#[test]
+fn the_real_file_system_checks_again_just_before_it_replaces() {
+    let dir = TempDir::new("replace-race");
+    let path = dir.0.join("rules.md");
+    std::fs::write(&path, b"one\n").unwrap();
+    let h = ContentHash::of(b"one\n");
+    let write = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes).unwrap();
+    let fs = EditAfterRead { inner: &RealFs, edit: RefCell::new(Some(b"saved by editor\n".to_vec())), write: &write };
+    let outcome = write_checked(&fs, &path, Expect::Hash(h), b"two\n").unwrap();
+    assert_eq!(outcome, WriteOutcome::Changed(Found::Bytes(b"saved by editor\n".to_vec())));
+    assert_eq!(std::fs::read(&path).unwrap(), b"saved by editor\n");
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "a temporary file was left behind");
 }

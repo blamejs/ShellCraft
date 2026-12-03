@@ -1,5 +1,6 @@
 use craft_layered_file::{
-    Assessment, Choice, Conflict, ConflictKind, ContentHash, DamageKind, Expect, MINE_MARK, Resolution, ResolveError, Scope, assess, compose,
+    Assessment, Choice, Conflict, ConflictKind, ContentHash, DamageKind, Expect, MINE_MARK, Resolution, ResolveError, Scope, THEIRS_MARK, assess,
+    compose,
 };
 
 use crate::{device, md};
@@ -96,6 +97,11 @@ fn a_merge_with_conflict_marks_or_marker_lines_left_in_it_is_refused() {
     assert!(matches!(resolve(Choice::Merge(marker)), Err(ResolveError::Damaged(ref d)) if d.line == 2));
     // A setext heading underline is not a conflict mark.
     assert!(resolve(Choice::Merge("Title\n=======\n".into())).is_ok());
+    // Marks that an editor left trailing white space on are still marks.
+    let spaced = format!("ok\n{MINE_MARK} \r\nm\n=======\nt\n{THEIRS_MARK}\t\n");
+    assert_eq!(resolve(Choice::Merge(spaced)), Err(ResolveError::UnresolvedConflict { line: 2 }));
+    let theirs_only = format!("ok\n{THEIRS_MARK}  \n");
+    assert_eq!(resolve(Choice::Merge(theirs_only)), Err(ResolveError::UnresolvedConflict { line: 2 }));
 }
 
 #[test]

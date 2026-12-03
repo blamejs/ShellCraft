@@ -25,9 +25,17 @@ pub trait ManagedFileFs {
     /// without its bytes being read into memory.
     fn read(&self, path: &Path, limit: u64) -> io::Result<Found>;
 
+    /// Creates the file at `path` with `bytes`, which a reader sees whole or not at all. When a
+    /// file exists at `path`, including one created while this call runs, it is left as it is
+    /// and the call fails with [`io::ErrorKind::AlreadyExists`].
+    fn create_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+
     /// Replaces the file at `path` with `bytes` atomically: a reader sees the old file or the
-    /// new one, never part of either.
-    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// new one, never part of either. The file is read again as late as the implementation can
+    /// before the replacement (at most [`MAX_FILE_BYTES`]); when its hash is no longer
+    /// `expected`, the file is left as it is and the call returns what it holds. `None` means
+    /// the file was replaced.
+    fn replace(&self, path: &Path, bytes: &[u8], expected: ContentHash) -> io::Result<Option<Found>>;
 }
 
 /// What the file must hold for [`write_checked`] to write it.
@@ -54,11 +62,14 @@ pub enum WriteOutcome {
 ///
 /// The file is read again first (at most [`MAX_FILE_BYTES`]). When it is missing, larger than
 /// the limit, or its hash differs from the expected one, someone changed it outside the program:
-/// nothing is written and [`WriteOutcome::Changed`] returns what the file holds. Otherwise the
-/// file is replaced atomically. The check cannot see a write by another program that lands
-/// between that read and the replacement, which takes one atomic write's time; the replacement
-/// overwrites such a write. A change made after the replacement is found by the next write's
-/// check.
+/// nothing is written and [`WriteOutcome::Changed`] returns what the file holds.
+///
+/// With [`Expect::Absent`], the file is created with [`ManagedFileFs::create_new`], so a file
+/// another program creates in the meantime is kept and returned as [`WriteOutcome::Changed`].
+/// With [`Expect::Hash`], the file is replaced with [`ManagedFileFs::replace`], which checks the
+/// hash once more just before the replacement. A write by another program that lands between
+/// that last check and the replacement is overwritten. A change made after the replacement is
+/// found by the next write's check.
 ///
 /// `bytes` larger than [`MAX_FILE_BYTES`] return an [`io::ErrorKind::InvalidInput`] error.
 pub fn write_checked(fs: &dyn ManagedFileFs, path: &Path, expect: Expect, bytes: &[u8]) -> io::Result<WriteOutcome> {
@@ -66,24 +77,89 @@ pub fn write_checked(fs: &dyn ManagedFileFs, path: &Path, expect: Expect, bytes:
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the content is larger than {MAX_FILE_BYTES} bytes")));
     }
     let found = fs.read(path, MAX_FILE_BYTES as u64)?;
-    let unchanged = match (&found, expect) {
-        (Found::Missing, Expect::Absent) => true,
-        (Found::Bytes(b), Expect::Hash(h)) => ContentHash::of(b) == h,
-        _ => false,
-    };
-    if !unchanged {
-        return Ok(WriteOutcome::Changed(found));
+    match (&found, expect) {
+        (Found::Missing, Expect::Absent) => match fs.create_new(path, bytes) {
+            Ok(()) => Ok(WriteOutcome::Written(ContentHash::of(bytes))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(WriteOutcome::Changed(fs.read(path, MAX_FILE_BYTES as u64)?)),
+            Err(e) => Err(e),
+        },
+        (Found::Bytes(b), Expect::Hash(h)) if ContentHash::of(b) == h => match fs.replace(path, bytes, h)? {
+            None => Ok(WriteOutcome::Written(ContentHash::of(bytes))),
+            Some(now) => Ok(WriteOutcome::Changed(now)),
+        },
+        _ => Ok(WriteOutcome::Changed(found)),
     }
-    fs.replace(path, bytes)?;
-    Ok(WriteOutcome::Written(ContentHash::of(bytes)))
 }
 
-/// The real file system: reads with a size check first, and replaces files through
-/// `craft-atomic`, which writes a temporary file beside the target and renames it over the
-/// target. Not built for `wasm32`.
+/// The real file system: reads with a size check first, and writes files through
+/// `craft-atomic`, which writes a temporary file beside the target. A new file is linked into
+/// place, which fails when a file already exists there. A replacement checks the target's hash
+/// after the temporary file is written and renames it over the target. Not built for `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealFs;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RealFs {
+    /// Creates `path` with `bytes` through `atomic`, as [`ManagedFileFs::create_new`] does with
+    /// `craft_atomic::RealFs`. The temporary file is linked into place. On a volume without hard
+    /// links (FAT and exFAT, for example) nothing is created and the call fails with
+    /// [`io::ErrorKind::Unsupported`].
+    pub fn create_new_on(atomic: &dyn craft_atomic::AtomicFs, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        craft_atomic::write_new_custom(&LinkOnly(atomic), path, bytes)
+    }
+}
+
+/// An `AtomicFs` that refuses to create a file directly, so `craft-atomic` cannot fall back to
+/// copying the temporary file into a new target when linking it fails. Temporary files are still
+/// created through `create_new_keeping`.
+#[cfg(not(target_arch = "wasm32"))]
+struct LinkOnly<'a>(&'a dyn craft_atomic::AtomicFs);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft_atomic::AtomicFs for LinkOnly<'_> {
+    fn create_new(&self, _: &Path, _: craft_atomic::NewFilePermissions) -> io::Result<std::fs::File> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "the volume cannot link a new file into place"))
+    }
+
+    fn create_new_keeping(
+        &self,
+        path: &Path,
+        permissions: craft_atomic::NewFilePermissions,
+        keep: Option<&std::fs::Metadata>,
+    ) -> io::Result<std::fs::File> {
+        self.0.create_new_keeping(path, permissions, keep)
+    }
+
+    fn sync(&self, file: &std::fs::File) -> io::Result<()> {
+        self.0.sync(file)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.hard_link(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.0.remove(path)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.0.sync_dir(dir)
+    }
+
+    fn set_permissions(&self, file: &std::fs::File, perms: std::fs::Permissions) -> io::Result<()> {
+        self.0.set_permissions(file, perms)
+    }
+
+    #[cfg(unix)]
+    fn set_group(&self, file: &std::fs::File, gid: u32) -> io::Result<()> {
+        self.0.set_group(file, gid)
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ManagedFileFs for RealFs {
@@ -106,7 +182,25 @@ impl ManagedFileFs for RealFs {
         Ok(Found::Bytes(bytes))
     }
 
-    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        craft_atomic::atomic_write(path, bytes)
+    fn create_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        Self::create_new_on(&craft_atomic::RealFs, path, bytes)
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8], expected: ContentHash) -> io::Result<Option<Found>> {
+        use std::io::Write as _;
+        let changed = std::cell::RefCell::new(None);
+        let written = craft_atomic::atomic_write_with(path, |file| {
+            file.write_all(bytes)?;
+            let found = self.read(path, MAX_FILE_BYTES as u64)?;
+            if matches!(&found, Found::Bytes(b) if ContentHash::of(b) == expected) {
+                return Ok(());
+            }
+            *changed.borrow_mut() = Some(found);
+            Err(io::Error::other("the file changed before it was replaced"))
+        });
+        match changed.into_inner() {
+            Some(found) => Ok(Some(found)),
+            None => written.map(|()| None),
+        }
     }
 }

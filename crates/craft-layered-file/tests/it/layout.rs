@@ -15,6 +15,25 @@ fn a_shared_base_file_reads_back_as_the_base_and_the_devices_section() {
 }
 
 #[test]
+fn a_byte_order_mark_in_front_of_the_markers_is_kept() {
+    let (d, bom) = (device("d1"), "\u{feff}");
+    for m in [md(), hash()] {
+        let plain = compose(Scope::SharedBase, "", "sec\n", &d, &m).unwrap();
+        let file = format!("{bom}{plain}");
+        let parts = read_file(Scope::SharedBase, &file, &d, &m).unwrap();
+        assert_eq!((parts.before.as_str(), parts.section.as_deref(), parts.after.as_str()), (bom, Some("sec\n"), ""));
+        assert_eq!(compose(Scope::SharedBase, bom, "sec\n", &d, &m).unwrap(), file);
+        assert_eq!(local_edit(Scope::SharedBase, bom, "sec\n", &file, &d, &m).unwrap(), LocalEdit::None);
+        let LocalEdit::Outside(parts) = local_edit(Scope::SharedBase, "", "sec\n", &file, &d, &m).unwrap() else {
+            panic!("an added mark is an edit")
+        };
+        assert_eq!(parts.into_base(), (bom.to_owned(), "sec\n".to_owned()));
+        // A marker behind a byte order mark is still refused in a text.
+        assert!(matches!(compose(Scope::Synced, &file, "", &d, &m), Err(ComposeError::MarkerInBase(ref e)) if e.line == 1));
+    }
+}
+
+#[test]
 fn markers_follow_the_line_breaks_of_the_text() {
     let file = compose(Scope::SharedBase, "a\r\n", "b", &device("d1"), &hash()).unwrap();
     assert!(!file.replace("\r\n", "").contains('\n'), "{file:?}");

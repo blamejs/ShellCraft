@@ -10,6 +10,9 @@ pub const MARKER_VERSION: u32 = 1;
 /// The most bytes a marker tag holds.
 pub const MAX_TAG_BYTES: usize = 32;
 
+/// The byte order mark an editor may put at the start of a file.
+pub(crate) const BOM: char = '\u{feff}';
+
 /// The comment syntax of a file, which its markers use so that the programs reading the file skip
 /// them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -119,9 +122,9 @@ impl Markers {
     }
 
     /// What `line` is when it is marker-shaped, or `None` for an ordinary line. A trailing line
-    /// break is ignored.
+    /// break and leading byte order marks (U+FEFF) are ignored.
     pub fn classify(&self, line: &str) -> Option<MarkerLine> {
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches(BOM).trim();
         let after_colon = self.after_tag(trimmed)?;
         let rest = after_colon.trim_start();
         let Some(version) = rest.strip_prefix('v').or_else(|| rest.strip_prefix('V')) else {

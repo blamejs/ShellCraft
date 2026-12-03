@@ -30,7 +30,8 @@ in `CommentSyntax::Html` (Markdown), and `# app:v1 machine dev-1 begin` in `Comm
 (ignore files). A marker names its device by a `DeviceId` only: 1 to 64 ASCII letters, digits,
 `-` and `_`. Pass the device's random id; every device that receives the file can read it.
 
-A line is marker-shaped when, after its leading and trailing white space, it opens a comment
+A line is marker-shaped when, after its leading byte order marks (U+FEFF) and its leading and
+trailing white space, it opens a comment
 (`<!--`, or one or more `#`), then has optional white space, the tag in any letter case, optional
 white space and a `:`. Every marker-shaped line counts as a marker. `Markers::classify` reads one
 as `Begin`, `End`, `UnknownVersion` or `Unreadable`, and `Markers::check_text` refuses a text that
@@ -39,15 +40,17 @@ holds one, naming the line.
 ## Composing and reading back
 
 `compose(scope, base, section, device, markers)` returns the file the device writes. A base or
-section that does not end with a line break gets one, and the markers use `\r\n` when the base or
-the section does. It refuses a base or section with a marker-shaped line, a section for a scope
+section that does not end with a line break gets one, except a base that is only a byte order
+mark, which stays in front of the begin marker. The markers use `\r\n` when the base or the section
+does. It refuses a base or section with a marker-shaped line, a section for a scope
 without sections, and a file larger than `MAX_FILE_BYTES` (1 MiB).
 
 `read_file` reads a file back into the text before the section, the section and the text after it.
 A shared-base file holds at most one section, the device's own. These stop the read with a
 `Damaged` value that names the line: a marker in a file of another scope, a marker of another
 device or of another version, an unreadable marker, a second section, and a begin or end marker
-without its pair. A program writes nothing to a damaged file.
+without its pair. A program writes nothing to a damaged file. A byte order mark at the start of
+the file stays in the text before the section.
 
 `local_edit` compares the file with the base and section of the last write. An edit inside the
 section is `LocalEdit::Section` with the new section text. An edit elsewhere is
@@ -61,13 +64,22 @@ into the section, when the base itself did not change.
 the file is missing and `expect` is `Expect::Absent`, or when the file's `ContentHash` (SHA-256)
 is the expected one, the hash of the last write. Otherwise it writes nothing and returns
 `WriteOutcome::Changed` with what the file holds: its bytes, `Found::Missing`, or
-`Found::TooLarge` for a file over 1 MiB, which is not read into memory. A write by another program
-that lands between that read and the replacement is overwritten, and a change made after the
-replacement is found by the next write's check.
+`Found::TooLarge` for a file over 1 MiB, which is not read into memory.
+
+A first write (`Expect::Absent`) creates the file with `ManagedFileFs::create_new`, which keeps a
+file another program created in the meantime; `write_checked` then returns `WriteOutcome::Changed`
+with that file. A later write (`Expect::Hash`) goes through `ManagedFileFs::replace`, which reads
+the file once more just before the replacement and leaves it as it is when its hash changed. A
+write by another program that lands between that last read and the replacement is overwritten,
+and a change made after the replacement is found by the next write's check.
 
 `ManagedFileFs` is the file system it uses. `RealFs`, built for every target but `wasm32`, reads
-with a size check first and replaces a file through `craft-atomic`, which writes a temporary file
-beside it and renames it over the target.
+with a size check first and writes through `craft-atomic`, which writes a temporary file beside
+the target. A new file is linked into place, which fails when a file already exists there. On a
+volume without hard links, such as FAT or exFAT, a first write creates nothing and fails with
+`io::ErrorKind::Unsupported`. A
+replacement reads the target again after the temporary file is written, then renames the
+temporary file over the target, so each replacement reads the file twice.
 
 ## Conflicts
 
@@ -89,7 +101,7 @@ and `>>>>>>> theirs` lines, and `Conflict::resolve` turns a choice into a `Resol
 |----------|--------------|
 | `KeepMine` | `Adopt` the file's text into the item, or `Unmanage` a deleted file |
 | `TakeTheirs` | `Write` the item's text |
-| `Merge(text)` | `Write` the merged text; refused while it holds a `<<<<<<< mine` or `>>>>>>> theirs` line |
+| `Merge(text)` | `Write` the merged text; refused while it holds a `<<<<<<< mine` or `>>>>>>> theirs` line, trailing white space included |
 | `KeepBoth` | `Sections`: an empty shared base with each device's text, without its markers, as its section; needs the file on disk and a change from another device |
 
 The texts are whole files, markers included. `Conflict::resolve` takes the file's scope and this

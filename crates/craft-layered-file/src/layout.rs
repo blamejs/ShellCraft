@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::device::DeviceId;
-use crate::marker::{MarkerInText, MarkerLine, Markers, strip_break};
+use crate::marker::{BOM, MarkerInText, MarkerLine, Markers, strip_break};
 
 /// The most bytes a managed file holds. A larger file is shown, not managed.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
@@ -39,7 +39,8 @@ pub enum ComposeError {
 /// For [`Scope::MachineSpecific`] and [`Scope::Synced`] the file is `base`, and `section` must be
 /// empty. For [`Scope::SharedBase`] it is `base`, then `device`'s begin marker, `section` and the
 /// end marker, each on its own lines. A base or section that does not end with a line break gets
-/// one, and the markers use `\r\n` when the base or the section does. An empty section still
+/// one, except a base that is only a byte order mark, which stays in front of the begin marker.
+/// The markers use `\r\n` when the base or the section does. An empty section still
 /// writes both markers, so the device's place in the file stays marked.
 pub fn compose(scope: Scope, base: &str, section: &str, device: &DeviceId, markers: &Markers) -> Result<String, ComposeError> {
     markers.check_text(base).map_err(ComposeError::MarkerInBase)?;
@@ -55,7 +56,7 @@ pub fn compose(scope: Scope, base: &str, section: &str, device: &DeviceId, marke
             let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
             let (begin, end) = (markers.begin(device), markers.end(device));
             let mut out = String::with_capacity(base.len() + section.len() + begin.len() + end.len() + 4 * nl.len());
-            push_lines(&mut out, base, nl);
+            out.push_str(&base_before_marker(base, nl));
             out.push_str(&begin);
             out.push_str(nl);
             push_lines(&mut out, section, nl);
@@ -75,6 +76,12 @@ pub(crate) fn with_final_break(text: &str, nl: &str) -> String {
     let mut out = String::with_capacity(text.len() + nl.len());
     push_lines(&mut out, text, nl);
     out
+}
+
+/// The base as [`compose`] writes it in front of the begin marker: with a final line break, except
+/// when it is only byte order marks, which stay at the start of the marker's line.
+fn base_before_marker(base: &str, nl: &str) -> String {
+    if base.trim_start_matches(BOM).is_empty() { base.to_owned() } else { with_final_break(base, nl) }
 }
 
 fn push_lines(out: &mut String, text: &str, nl: &str) {
@@ -132,7 +139,8 @@ pub struct Damaged {
 /// [`Parts::before`], and any marker-shaped line is damage. A [`Scope::SharedBase`] file holds at
 /// most one section, `device`'s own; a marker of another device or version, an unreadable
 /// marker, a second begin or end marker, or an unpaired one is damage. A file with no markers at
-/// all reads with no section.
+/// all reads with no section. A byte order mark (U+FEFF) in front of a marker does not stop the
+/// line from being read as one; at the start of the file it stays in [`Parts::before`].
 pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers) -> Result<Parts, Damaged> {
     enum At<'a> {
         Before,
@@ -158,7 +166,9 @@ pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers)
                 (MarkerLine::Unreadable, _) => return Err(damaged(DamageKind::Unreadable)),
                 (MarkerLine::Begin(id) | MarkerLine::End(id), _) if &id != device => return Err(damaged(DamageKind::OtherDevice(id))),
                 (MarkerLine::Begin(_), At::Before) => {
-                    before_end = offset;
+                    // A byte order mark at the start of the file stays with the text before the
+                    // section, so the file reads back as it was written.
+                    before_end = if offset == 0 { line.len() - line.trim_start_matches(BOM).len() } else { offset };
                     at = At::Inside(next, n, line);
                 }
                 (MarkerLine::End(_), At::Inside(start, _, _)) => {
@@ -206,7 +216,7 @@ pub fn local_edit(scope: Scope, base: &str, section: &str, file: &str, device: &
         return Ok(if file == base { LocalEdit::None } else { LocalEdit::Whole(parts.before) });
     }
     let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
-    if parts.before != with_final_break(base, nl) || !parts.after.is_empty() {
+    if parts.before != base_before_marker(base, nl) || !parts.after.is_empty() {
         return Ok(LocalEdit::Outside(parts));
     }
     match parts.section {
@@ -230,7 +240,7 @@ impl Parts {
     /// the text after the section become the section. Returns `(base, section)`, or `None` when
     /// the edit changed the base itself, which only [`Parts::into_base`] can take.
     pub fn into_section(self, base: &str) -> Option<(String, String)> {
-        let added = ["\n", "\r\n"].iter().find_map(|nl| self.before.strip_prefix(with_final_break(base, nl).as_str()))?;
+        let added = ["\n", "\r\n"].iter().find_map(|nl| self.before.strip_prefix(base_before_marker(base, nl).as_str()))?;
         let mut section = added.to_owned();
         section.push_str(self.section.as_deref().unwrap_or_default());
         section.push_str(&self.after);
