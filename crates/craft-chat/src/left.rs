@@ -1,9 +1,10 @@
 //! [`Left`]: what is left of a meter, in basis points, and [`Shown`], the figure a person sees.
 //!
 //! Every conversion rounds toward less left, so a meter is never shown with more left than the
-//! provider reported: 37.4% used is 62.6% left, which is shown as 62%. The one exception is a
-//! meter with less than one basis point left, which counts as one basis point, so that only a
-//! meter with nothing left is empty.
+//! provider reported: 37.4% used is 62.6% left, which is shown as 62%. There are two exceptions.
+//! A meter with less than one basis point left counts as one basis point, so that only a meter
+//! with nothing left is empty. A percentage used within a millionth of a basis point of a whole
+//! basis point counts as that basis point.
 
 use serde::{Deserialize, Serialize};
 

@@ -60,7 +60,8 @@ pub enum Refill {
     },
     /// A [`Shape::Bucket`] that refills continuously.
     Continuous {
-        /// How long until it is full again, when the provider reported it.
+        /// How long until it is full again, when the provider reported it. The stored form
+        /// rounds it up to a whole millisecond and caps it at `u64::MAX` milliseconds.
         full_in: Option<Duration>,
     },
 }
@@ -195,7 +196,8 @@ impl Reading {
     /// the reading was taken. Until then, calls that draw on this meter are refused.
     ///
     /// Returns `None` when something is left, the reset time is unknown or not after
-    /// [`Reading::read_at`], or the meter is a bucket.
+    /// [`Reading::read_at`], or the meter is a bucket. The provider's [`MeterStatus`] does not
+    /// change the result: a [`MeterStatus::Rejected`] reading with something left returns `None`.
     pub fn spent_until(&self) -> Option<ServerTime> {
         match self.refill {
             Refill::Reset { at: Some(at), .. } if self.left.is_empty() && at > self.read_at => Some(at),
