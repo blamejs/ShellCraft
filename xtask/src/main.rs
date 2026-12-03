@@ -3,6 +3,7 @@
 //! The steps run through `craft-xtask`'s runner, which runs them in order, stops at the first
 //! failure and prints a summary. Each step also runs on its own, for example `cargo xtask clippy`.
 
+mod bench;
 mod layers;
 mod version;
 mod wasm;
@@ -33,6 +34,9 @@ commands:
              out while no crate builds for the web); `ci --report <file>` also writes the result
              of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
+  bench      the end-to-end benchmarks, or with `--platform` this operating system's own
+             benchmarks; `--quick` makes a short run, and the report goes to bench/ in the target folder
+             (`bench --help` lists the options)
 ";
 
 fn main() -> ExitCode {
@@ -43,6 +47,11 @@ fn main() -> ExitCode {
         Some(Some("ci")) => root().and_then(|root| ci(&root, rest)),
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
         Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
+        Some(Some("bench")) if rest.iter().any(|a| a == "--help" || a == "-h") => {
+            print!("{}", bench::USAGE);
+            Ok(())
+        }
+        Some(Some("bench")) => root().and_then(|root| bench::run(&root, rest)),
         Some(Some("-h" | "--help" | "help")) | None => {
             print!("{USAGE}");
             Ok(())
