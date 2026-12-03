@@ -110,6 +110,8 @@ check, and CI runs it on Linux, macOS and Windows.
 
 | Crate | Layer |
 |-------|-------|
+| `craft-vault-relay` | L0 |
+| `shellcraft-vault-worker` | L3 |
 | `xtask` | tooling, outside the layers |
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
@@ -129,7 +131,7 @@ The other apps must not link:
 | `apps/shellcraft-agent` | `craft-keystore`, `craft-vault`, tokio-postgres and a UI crate, also checked for the static Linux builds `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` |
 | `apps/shellcraft-web` | tokio, rusqlite, `craft-ipc`, `craft-keystore`, `craft-vault`, `craft-keywrap`, `craft-scrub`, `craft-oauth`, `craft-chat`'s `http` feature, `craft-chat-store`, `craft-web-api`, `craft-web-host`, and the facade's `update`, `dialogs`, `font-subset`, `mcp-server`, `control-agents` and `automation-agents` features |
 | `apps/shellcraft-webgate` | `craft-vault`, `craft-keystore`, `craft-keywrap`, `craft-scrub`, `craft-oauth`, `craft-chat`, and every `shellcraft` crate but `shellcraft-proto` |
-| `apps/shellcraft-vault-worker` | every `shellcraft` crate, `craft-vault`, `craft-keywrap`, `craft-keystore` and tokio |
+| `apps/shellcraft-vault-worker` | every `shellcraft` crate, `craft-vault`, `craft-keywrap`, `craft-keystore`, and tokio with its `rt` feature, which every tokio runtime turns on (`workers-rs` links tokio without a runtime, for its I/O traits) |
 
 `cargo xtask layers` resolves each app on its own (`cargo tree -p` without dev-dependencies), as
 its release build does, with every feature of the app on except the test-only ones, whose names end
@@ -258,6 +260,11 @@ workspace version, and `cargo xtask version set <version>` changes it and `Cargo
 `cargo xtask` builds with `--locked`, so it stops when `Cargo.lock` does not match `Cargo.toml`.
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
 `cargo update --workspace`, then run `version set` again.
+
+`cargo xtask worker-runtime`, which `ci` does not run, builds `apps/shellcraft-vault-worker` with
+its `runtime-testing` feature, runs it in the local Workers runtime and drives its routes over
+HTTP. It needs Node.js 22.12 or later and `worker-build` 0.9.0; the Worker's README lists its steps.
+Run it after a change to the Worker.
 
 Clippy denies `unwrap_used`, `expect_used` and `panic` outside tests, and `todo`, `unimplemented`
 and `unreachable` everywhere.

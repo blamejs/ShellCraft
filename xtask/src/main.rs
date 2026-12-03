@@ -6,6 +6,7 @@
 mod layers;
 mod version;
 mod wasm;
+mod worker_runtime;
 mod workspace;
 
 use std::ffi::OsString;
@@ -33,6 +34,10 @@ commands:
              out while no crate builds for the web); `ci --report <file>` also writes the result
              of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
+  worker-runtime
+             build the vault Worker with its test routes, run it in the local Workers runtime
+             (workerd, installed by npm ci) and drive its routes; needs Node.js 22.12 or later and
+             worker-build 0.9.0
 ";
 
 fn main() -> ExitCode {
@@ -43,6 +48,7 @@ fn main() -> ExitCode {
         Some(Some("ci")) => root().and_then(|root| ci(&root, rest)),
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
         Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
+        Some(Some("worker-runtime")) => root().and_then(|root| worker_runtime(&root, rest)),
         Some(Some("-h" | "--help" | "help")) | None => {
             print!("{USAGE}");
             Ok(())
@@ -97,6 +103,15 @@ fn single(root: &Path, name: &str, args: &[OsString]) -> Result<(), String> {
     }
     let mut steps: Vec<Step<'_>> = step(root, name).into_iter().collect();
     runner::run_steps(&mut steps, &RunOptions::default().with_title(name)).map(|_| ()).map_err(String::from)
+}
+
+/// `cargo xtask worker-runtime` ([`worker_runtime`]).
+fn worker_runtime(root: &Path, args: &[OsString]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err(format!("`cargo xtask worker-runtime` takes no arguments\n\n{USAGE}"));
+    }
+    let mut steps = [Step::new("worker-runtime", move |log| worker_runtime::run(root, log))];
+    runner::run_steps(&mut steps, &RunOptions::default().with_title("worker-runtime")).map(|_| ()).map_err(String::from)
 }
 
 /// The step called `name`, or `None` for a name that is not a step.
