@@ -110,6 +110,7 @@ check, and CI runs it on Linux, macOS and Windows.
 
 | Crate | Layer |
 |-------|-------|
+| `craft-vt` | L0 |
 | `xtask` | tooling, outside the layers |
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
@@ -227,6 +228,7 @@ and fails on `Mutex` and `RwLock` in them.
 
 | Module | Part of the hot path |
 |--------|----------------------|
+| `craft-vt` (the crate) | parsing PTY output |
 
 ### Translations
 
