@@ -12,7 +12,7 @@
 //! | Response | Error |
 //! |----------|-------|
 //! | 401 | [`CallError::Unauthorized`] |
-//! | 429 whose type is `insufficient_quota` or whose code is a quota, usage or spend limit (see [`is_quota_code`]) | a lasting [`Limit`] on the whole account that ends after `Retry-After` or [`NO_RETRY_AFTER`], whichever is longer |
+//! | 429 whose type is `insufficient_quota` or whose code is a quota, usage, billing or spend limit (see [`is_quota_code`]) | a lasting [`Limit`] on the whole account that ends after `Retry-After` or [`NO_RETRY_AFTER`], whichever is longer |
 //! | Any other 429 with a `Retry-After` of 60 seconds or less | a brief [`Limit`] that ends after `Retry-After` |
 //! | Any other 429 with a longer `Retry-After` | a lasting [`Limit`] on the whole account that ends after `Retry-After` |
 //! | 429 without `Retry-After` of type `rate_limit_error` or code `slow_down` | a brief [`Limit`] that ends after [`BRIEF_WITHOUT_RETRY_AFTER`] |
@@ -26,7 +26,10 @@
 //! and says not to infer a reset time from it. The rate-limit page
 //! (https://developers.openai.com/api/docs/guides/rate-limits) says `Retry-After` is the least
 //! number of seconds to wait, that it comes with temporary limits, and that a `slow_down` 429 may
-//! come without it. `Retry-After` is read as a number of seconds, fractions included. The
+//! come without it. The page's retry examples read `Retry-After` as a number of seconds or as an
+//! HTTP date, and stop on `billing_hard_limit_reached` as on `insufficient_quota`. This crate reads
+//! a number of seconds, fractions included, and an HTTP date, measured from the response's `date`
+//! header. The
 //! 60-second line between a brief and a lasting limit, the 10 minutes of [`NO_RETRY_AFTER`], the 2
 //! seconds of [`BRIEF_WITHOUT_RETRY_AFTER`], [`MISSING_WORDS`], and the rule that a file id holds a
 //! digit or a capital letter after `file-` are this crate's own. No limit names a meter, since the
@@ -65,6 +68,7 @@ use std::time::Duration;
 use chrono::DateTime;
 use craft_chat::{CallError, Fault, Limit, MeterId, Reading, ReadingSource, Refill, Reported, Response, ServerTime};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 /// How long an account is left alone after a quota refusal, or a 429 that gives no `Retry-After`
 /// and no sign that it is brief.
@@ -123,12 +127,12 @@ pub const RESPONSE_INVALID_CODES: [&str; 18] = [
 /// The code of a streamed failure that means the sign-in was not accepted.
 pub const UNAUTHORIZED_CODE: &str = "subscription_sharing_invalid_user";
 
-/// Whether `code` names a quota, usage or spend limit that retrying does not lift:
-/// `insufficient_quota`, `credit_balance_exhausted`, and every code ending in
+/// Whether `code` names a quota, usage, billing or spend limit that retrying does not lift:
+/// `insufficient_quota`, `credit_balance_exhausted`, `billing_hard_limit_reached`, and every code ending in
 /// `_usage_limit_exceeded` or `_spend_limit_exceeded`, such as
 /// `subscription_sharing_usage_limit_exceeded` and `project_spend_limit_exceeded`.
 pub fn is_quota_code(code: &str) -> bool {
-    matches!(code, "insufficient_quota" | "credit_balance_exhausted")
+    matches!(code, "insufficient_quota" | "credit_balance_exhausted" | "billing_hard_limit_reached")
         || code.ends_with("_usage_limit_exceeded")
         || code.ends_with("_spend_limit_exceeded")
 }
@@ -136,8 +140,10 @@ pub fn is_quota_code(code: &str) -> bool {
 /// The error for a response whose status is not a success.
 pub fn classify(response: &Response<'_>) -> CallError {
     let body: Option<Body<'_>> = serde_json::from_slice(response.body).ok();
-    let error = body.as_ref().and_then(|b| b.error.as_ref());
-    let detail = body.as_ref().and_then(|b| b.detail.as_deref());
+    let error = body.as_ref().and_then(|b| b.error).and_then(Error::read);
+    let error = error.as_ref();
+    let detail = body.as_ref().and_then(|b| text(b.detail));
+    let detail = detail.as_deref();
     let message = error.and_then(|e| e.message.as_deref()).or(detail).unwrap_or_default();
     let code = error.and_then(|e| e.code.as_deref());
     let kind = error.and_then(|e| e.kind.as_deref());
@@ -195,13 +201,20 @@ pub(crate) fn stream_error(code: Option<&str>, message: &str, named_param: bool)
     }
 }
 
-/// The `Retry-After` header as a wait: a whole or fractional number of seconds.
+/// The `Retry-After` header as a wait: a whole or fractional number of seconds, or an HTTP date
+/// measured from the response's `date` header. A date at or before `date` is no wait; a date
+/// without a readable `date` header is not read.
 fn retry_after(response: &Response<'_>) -> Option<Duration> {
-    let seconds: f64 = response.header("retry-after")?.trim().parse().ok()?;
-    if seconds.is_sign_negative() {
-        return None;
+    let hint = response.header("retry-after")?.trim();
+    if let Ok(seconds) = hint.parse::<f64>() {
+        if seconds.is_sign_negative() {
+            return None;
+        }
+        return Duration::try_from_secs_f64(seconds).ok();
     }
-    Duration::try_from_secs_f64(seconds).ok()
+    let at = DateTime::parse_from_rfc2822(hint).ok()?;
+    let sent = DateTime::parse_from_rfc2822(response.header("date")?.trim()).ok()?;
+    Some(at.signed_duration_since(sent).to_std().unwrap_or(Duration::ZERO))
 }
 
 /// The limit readings carried by a response's headers.
@@ -304,22 +317,45 @@ fn file_id(message: &str) -> Option<String> {
     })
 }
 
+/// A refusal body. Each field is read on its own, so a field of an unexpected JSON type, such as a
+/// numeric `code`, is left out without losing the others.
 #[derive(Deserialize)]
 struct Body<'a> {
     #[serde(borrow)]
-    error: Option<Error<'a>>,
+    error: Option<&'a RawValue>,
     #[serde(borrow)]
-    detail: Option<Cow<'a, str>>,
+    detail: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
-struct Error<'a> {
+struct WireError<'a> {
     #[serde(rename = "type", borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    message: Option<&'a RawValue>,
+    #[serde(borrow)]
+    param: Option<&'a RawValue>,
+    #[serde(borrow)]
+    code: Option<&'a RawValue>,
+}
+
+/// The string fields of a refusal's `error` object.
+struct Error<'a> {
     kind: Option<Cow<'a, str>>,
-    #[serde(borrow)]
     message: Option<Cow<'a, str>>,
-    #[serde(borrow)]
     param: Option<Cow<'a, str>>,
-    #[serde(borrow)]
     code: Option<Cow<'a, str>>,
+}
+
+impl<'a> Error<'a> {
+    /// The `error` object of a refusal body, or `None` when it is not an object.
+    fn read(raw: &'a RawValue) -> Option<Self> {
+        let wire: WireError<'a> = serde_json::from_str(raw.get()).ok()?;
+        Some(Self { kind: text(wire.kind), message: text(wire.message), param: text(wire.param), code: text(wire.code) })
+    }
+}
+
+/// The string a JSON value holds, or `None` when it is not a string.
+fn text(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
+    serde_json::from_str::<Cow<'_, str>>(raw?.get()).ok()
 }

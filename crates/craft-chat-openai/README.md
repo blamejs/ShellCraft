@@ -15,7 +15,7 @@ sends the bytes and reads the reply.
   `phase`, are kept whole, as the `response.output_item.done` event carries them, and sent back
   byte for byte in the next request. Unknown events and items are skipped.
 - `classify`: a refused call as a `craft_chat::CallError`, from its status, its `Retry-After`
-  header and its error body.
+  header (seconds, or an HTTP date measured from the `date` header) and its error body.
 - `readings`: the `x-ratelimit-*` headers as bucket readings, taken at the response's `date`.
 
 The format follows the provider's public documentation: the Responses API reference and its
@@ -26,7 +26,7 @@ pages; `tests/fixtures/README.md` lists the page behind each one.
 
 Values that are this crate's own: 60 seconds as the longest `Retry-After` of a brief limit, 2
 seconds for a `slow_down` 429 without `Retry-After`, 10 minutes before an account is tried again
-after a quota, usage or spend limit or a 429 with no other sign, the namespace name `tools`, and a
+after a quota, usage, billing or spend limit or a 429 with no other sign, the namespace name `tools`, and a
 file id holding a digit or a capital letter after `file-`. A decoded reply holds at most 64 open
 output items and 16 MiB per kept item.
 

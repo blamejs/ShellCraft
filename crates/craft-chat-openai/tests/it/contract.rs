@@ -100,6 +100,14 @@ fn an_incomplete_reply_stops_at_the_output_limit() {
 }
 
 #[test]
+fn an_incomplete_reply_stopped_by_the_content_filter_is_refused() {
+    let filtered = INCOMPLETE.replace(r#""reason":"max_output_tokens""#, r#""reason":"content_filter""#);
+    let (events, error) = support::decode(&filtered);
+    assert_eq!(error, None);
+    assert_eq!(events.last(), Some(&Event::Stop(StopReason::Refused)));
+}
+
+#[test]
 fn a_plan_usage_limit_in_the_stream_is_a_lasting_limit() {
     let (events, error) = support::decode(FAILED);
     assert!(events.is_empty());
@@ -134,6 +142,8 @@ fn streamed_failures_map_to_what_the_caller_does_next() {
     assert_eq!(support::decode(&gone).1, Some(CallError::FileGone { file: "file-Img9".into() }));
     let named = support::decode(&frame(r#"{"type":"error","code":"unknown_parameter","message":"m","param":"top_p"}"#)).1;
     assert!(matches!(named, Some(CallError::Invalid { .. })), "an error that names a parameter is retried: {named:?}");
+    let uncoded = support::decode(&frame(r#"{"type":"error","code":null,"message":"m","param":"top_p"}"#)).1;
+    assert_eq!(uncoded, Some(CallError::Invalid { status: None, message: "error: m".into() }), "an uncoded error that names a parameter");
 }
 
 #[test]

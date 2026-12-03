@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use craft_chat::{CallError, Fault, Limit, LimitKind, Refill, Reported, Response, ServerTime, WireFormat as _};
+use craft_chat::{CallError, Fault, Limit, LimitKind, ReadingSource, Refill, Reported, Response, ServerTime, WireFormat as _};
 use craft_chat_openai::refusal::{BRIEF_WITHOUT_RETRY_AFTER, MAX_MESSAGE, NO_RETRY_AFTER};
 
 use crate::support::{self, ADMISSION, FILE_GONE, OVERLOADED, RATE_LIMIT, SPEND_LIMIT, UNSUPPORTED, USAGE_LIMIT};
@@ -37,6 +37,25 @@ fn a_slow_down_waits_its_retry_after_or_a_short_backoff() {
 }
 
 #[test]
+fn a_retry_after_date_is_measured_from_the_response_date() {
+    let date = ("date", "Wed, 02 Dec 2026 10:00:00 GMT");
+    let at = |when: &str| summary(&limit(classify(429, &[date, ("retry-after", when)], RATE_LIMIT)));
+    assert_eq!(at("Wed, 02 Dec 2026 10:00:30 GMT"), (LimitKind::Brief, Some(Duration::from_secs(30))));
+    assert_eq!(at("Wed, 02 Dec 2026 10:05:00 GMT"), (LimitKind::Lasting, Some(Duration::from_secs(300))));
+    assert_eq!(at("Wed, 02 Dec 2026 09:59:00 GMT"), (LimitKind::Brief, Some(Duration::ZERO)));
+    let undated = classify(429, &[("retry-after", "Wed, 02 Dec 2026 10:00:30 GMT")], RATE_LIMIT);
+    assert_eq!(summary(&limit(undated)), (LimitKind::Brief, Some(BRIEF_WITHOUT_RETRY_AFTER)), "a date with nothing to measure it from");
+}
+
+#[test]
+fn a_field_of_an_unexpected_type_leaves_the_others() {
+    let body = r#"{"error":{"type":"invalid_request_error","code":400,"message":"bad value","param":["x"]}}"#;
+    assert_eq!(classify(400, &[], body), CallError::Invalid { status: Some(400), message: "invalid_request_error: bad value".into() });
+    let body = r#"{"error":"not an object","detail":"Direct routing is not enabled."}"#;
+    assert_eq!(classify(403, &[], body), CallError::Invalid { status: Some(403), message: "detail: Direct routing is not enabled.".into() });
+}
+
+#[test]
 fn a_long_retry_after_is_a_lasting_limit() {
     assert_eq!(summary(&limit(classify(429, &[("retry-after", "61")], RATE_LIMIT))), (LimitKind::Lasting, Some(Duration::from_secs(61))));
     assert_eq!(summary(&limit(classify(429, &[("retry-after", "60")], RATE_LIMIT))).0, LimitKind::Brief);
@@ -44,7 +63,13 @@ fn a_long_retry_after_is_a_lasting_limit() {
 
 #[test]
 fn quota_usage_and_spend_limits_are_lasting_whatever_the_retry_after() {
-    for body in [USAGE_LIMIT, SPEND_LIMIT, r#"{"error":{"type":"insufficient_quota","code":null,"message":"m"}}"#] {
+    for body in [
+        USAGE_LIMIT,
+        SPEND_LIMIT,
+        r#"{"error":{"type":"insufficient_quota","code":null,"message":"m"}}"#,
+        r#"{"error":{"type":"invalid_request_error","code":"billing_hard_limit_reached","message":"m"}}"#,
+        r#"{"error":{"type":"insufficient_quota","code":429,"message":"m"}}"#,
+    ] {
         for headers in [&[][..], &[("retry-after", "5")], &[("retry-after", "3600")]] {
             let limit = limit(classify(429, headers, body));
             assert_eq!(limit.kind(), LimitKind::Lasting, "{body} {headers:?}");
@@ -129,7 +154,11 @@ fn rate_limit_headers_become_bucket_readings_at_the_response_date() {
         ]
     );
     assert!(readings.iter().all(|r| r.read_at() == ServerTime::from_unix_millis(1_796_205_600_000)));
+    assert!(readings.iter().all(|r| r.source() == ReadingSource::CallResponse));
     assert!(readings[2].left().is_empty());
+    let refused = support::wire().readings(&Response { status: 429, headers: &headers, body: b"" });
+    assert_eq!(refused.len(), 3);
+    assert!(refused.iter().all(|r| r.source() == ReadingSource::LimitError), "a refusal's readings come from a limit error");
 }
 
 #[test]
