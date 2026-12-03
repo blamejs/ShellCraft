@@ -109,3 +109,20 @@ fn an_edit_inside_the_section_is_a_new_section_and_one_outside_is_the_users_choi
 
     assert_eq!(local_edit(Scope::Synced, "a\n", "", "b\n", &d, &m).unwrap(), LocalEdit::Whole("b\n".into()));
 }
+
+#[test]
+fn an_edit_given_to_the_section_leaves_a_byte_order_mark_in_the_base() {
+    let (m, d) = (md(), device("d1"));
+    let file = format!("\u{feff}{}", compose(Scope::SharedBase, "", "sec\n", &d, &m).unwrap());
+    let LocalEdit::Outside(parts) = local_edit(Scope::SharedBase, "", "sec\n", &file, &d, &m).unwrap() else { panic!("an added mark is an edit") };
+    let (base, section) = parts.into_section("").unwrap();
+    assert_eq!((base.as_str(), section.as_str()), ("\u{feff}", "sec\n"));
+    assert_eq!(compose(Scope::SharedBase, &base, &section, &d, &m).unwrap(), file);
+
+    // A mark the file no longer has leaves the base without one.
+    let file = compose(Scope::SharedBase, "base\n", "sec\n", &d, &m).unwrap();
+    let LocalEdit::Outside(parts) = local_edit(Scope::SharedBase, "\u{feff}base\n", "sec\n", &file, &d, &m).unwrap() else {
+        panic!("a removed mark is an edit")
+    };
+    assert_eq!(parts.into_section("\u{feff}base\n"), Some(("base\n".into(), "sec\n".into())));
+}

@@ -91,7 +91,9 @@ pub fn write_checked(fs: &dyn ManagedFileFs, path: &Path, expect: Expect, bytes:
     }
 }
 
-/// The real file system: reads with a size check first, and writes files through
+/// The real file system: reads with a size check first, and fails with
+/// [`io::ErrorKind::InvalidInput`] on a path that is not a regular file (a folder, a FIFO or a
+/// device), which it opens without waiting for a writer. It writes files through
 /// `craft-atomic`, which writes a temporary file beside the target. A new file is linked into
 /// place, which fails when a file already exists there. A replacement checks the target's hash
 /// after the temporary file is written and renames it over the target. Not built for `wasm32`.
@@ -165,12 +167,21 @@ impl craft_atomic::AtomicFs for LinkOnly<'_> {
 impl ManagedFileFs for RealFs {
     fn read(&self, path: &Path, limit: u64) -> io::Result<Found> {
         use std::io::Read as _;
-        let file = match std::fs::File::open(path) {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // A FIFO at the path must not hold the open until another program opens it for writing.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let file = match options.open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
             Err(e) => return Err(e),
         };
-        let len = file.metadata()?.len();
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
+        }
+        let len = metadata.len();
         if len > limit {
             return Ok(Found::TooLarge(len));
         }

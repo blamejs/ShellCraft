@@ -56,7 +56,8 @@ the file stays in the text before the section.
 section is `LocalEdit::Section` with the new section text. An edit elsewhere is
 `LocalEdit::Outside`, and the user picks where it belongs: `Parts::into_base` makes the text
 outside the section the new base, and `Parts::into_section` moves the text added after the base
-into the section, when the base itself did not change.
+into the section, when the base itself did not change. A byte order mark at the start of the file
+stays at the start of the base.
 
 ## Checked writes
 
@@ -74,12 +75,14 @@ write by another program that lands between that last read and the replacement i
 and a change made after the replacement is found by the next write's check.
 
 `ManagedFileFs` is the file system it uses. `RealFs`, built for every target but `wasm32`, reads
-with a size check first and writes through `craft-atomic`, which writes a temporary file beside
-the target. A new file is linked into place, which fails when a file already exists there. On a
-volume without hard links, such as FAT or exFAT, a first write creates nothing and fails with
-`io::ErrorKind::Unsupported`. A
-replacement reads the target again after the temporary file is written, then renames the
-temporary file over the target, so each replacement reads the file twice.
+with a size check first and writes through `craft-atomic`. A read of a path that is not a regular
+file, such as a folder or a FIFO, fails with `io::ErrorKind::InvalidInput`; on Unix the file is
+opened with `O_NONBLOCK`, so a FIFO does not block the read. `craft-atomic` writes a temporary
+file beside the target. A new file is linked into place, which fails when a file already exists
+there. On a volume without hard links, such as FAT or exFAT, a first write creates nothing and
+fails with `io::ErrorKind::Unsupported`. A replacement reads the target again after the temporary
+file is written, then renames the temporary file over the target, so each replacement reads the
+file twice.
 
 ## Conflicts
 
@@ -101,8 +104,8 @@ and `>>>>>>> theirs` lines, and `Conflict::resolve` turns a choice into a `Resol
 |----------|--------------|
 | `KeepMine` | `Adopt` the file's text into the item, or `Unmanage` a deleted file |
 | `TakeTheirs` | `Write` the item's text |
-| `Merge(text)` | `Write` the merged text; refused while it holds a `<<<<<<< mine` or `>>>>>>> theirs` line, trailing white space included |
-| `KeepBoth` | `Sections`: an empty shared base with each device's text, without its markers, as its section; needs the file on disk and a change from another device |
+| `Merge(text)` | `Write` the merged text; refused while it holds a `<<<<<<< mine` or `>>>>>>> theirs` line, also one with a leading byte order mark or trailing white space |
+| `KeepBoth` | `Sections`: an empty shared base (a byte order mark when either text starts with one) with each device's text, without its markers and that mark, as its section; needs the file on disk and a change from another device |
 
 The texts are whole files, markers included. `Conflict::resolve` takes the file's scope and this
 device, and every text a resolution keeps must read back with `read_file` for them. A resolution

@@ -105,6 +105,26 @@ fn a_merge_with_conflict_marks_or_marker_lines_left_in_it_is_refused() {
 }
 
 #[test]
+fn a_byte_order_mark_does_not_hide_a_conflict_mark() {
+    let (m, me) = (md(), device("me"));
+    let c = review(assess("a\n", Some("m\n"), "t\n", Some(device("other"))));
+    let merged = format!("\u{feff}{MINE_MARK}\nm\n");
+    assert_eq!(c.resolve(Choice::Merge(merged), Scope::Synced, &me, &m), Err(ResolveError::UnresolvedConflict { line: 1 }));
+}
+
+#[test]
+fn keeping_both_puts_a_byte_order_mark_in_the_base() {
+    let (m, me) = (md(), device("me"));
+    let c = review(assess("a\n", Some("\u{feff}mine\n"), "theirs\n", Some(device("other"))));
+    let Ok(Resolution::Sections { base, mine: (_, mine), theirs: (_, theirs) }) = c.resolve(Choice::KeepBoth, Scope::Synced, &me, &m) else {
+        panic!("not sections")
+    };
+    assert_eq!((base.as_str(), mine.as_str(), theirs.as_str()), ("\u{feff}", "mine\n", "theirs\n"));
+    let file = compose(Scope::SharedBase, &base, &mine, &me, &m).unwrap();
+    assert!(file.starts_with(&format!("\u{feff}{}\nmine\n", m.begin(&me))), "{file:?}");
+}
+
+#[test]
 fn the_conflict_diff_compares_both_sides_with_the_last_write() {
     let c = review(assess("a\nb\nc\n", Some("A\nb\nc\n"), "a\nb\nC\n", Some(device("other"))));
     let hunks = c.diff().unwrap();

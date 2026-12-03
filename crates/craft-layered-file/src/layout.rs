@@ -237,14 +237,22 @@ impl Parts {
 
     /// The edit assigned to the device's section, when the text before the section still starts
     /// with the last written `base`: the base stays, and the text added after it, the section and
-    /// the text after the section become the section. Returns `(base, section)`, or `None` when
-    /// the edit changed the base itself, which only [`Parts::into_base`] can take.
+    /// the text after the section become the section. A byte order mark at the start of the file
+    /// is not compared and does not move into the section: the returned base starts with one
+    /// exactly when the file does. Returns `(base, section)`, or `None` when the edit changed the
+    /// base itself, which only [`Parts::into_base`] can take.
     pub fn into_section(self, base: &str) -> Option<(String, String)> {
-        let added = ["\n", "\r\n"].iter().find_map(|nl| self.before.strip_prefix(base_before_marker(base, nl).as_str()))?;
+        let (bom, before) = match self.before.strip_prefix(BOM) {
+            Some(rest) => (true, rest),
+            None => (false, self.before.as_str()),
+        };
+        let base = base.strip_prefix(BOM).unwrap_or(base);
+        let added = ["\n", "\r\n"].iter().find_map(|nl| before.strip_prefix(base_before_marker(base, nl).as_str()))?;
         let mut section = added.to_owned();
         section.push_str(self.section.as_deref().unwrap_or_default());
         section.push_str(&self.after);
-        Some((base.to_owned(), section))
+        let base = if bom { format!("{BOM}{base}") } else { base.to_owned() };
+        Some((base, section))
     }
 }
 

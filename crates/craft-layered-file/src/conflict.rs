@@ -7,7 +7,7 @@ use crate::diff3::{DiffError, Hunk, MINE_MARK, Merged, THEIRS_MARK, diff3, merge
 use crate::fs::Expect;
 use crate::hash::ContentHash;
 use crate::layout::{ComposeError, Damaged, MAX_FILE_BYTES, Parts, Scope, compose, read_file};
-use crate::marker::{Markers, strip_break};
+use crate::marker::{BOM, Markers, strip_break};
 
 /// The state of a managed file, from [`assess`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,8 +92,9 @@ pub enum Resolution {
     /// Write this text to the file, checked against [`Conflict::expect`], and the item takes it.
     Write(String),
     /// The item becomes a shared base with machine sections: `base`, and each device's text,
-    /// without its markers, as its section. The caller composes this device's file and writes
-    /// it, checked against [`Conflict::expect`].
+    /// without its markers, as its section. `base` is empty, or a byte order mark when either
+    /// text started with one; the sections do not start with one. The caller composes this
+    /// device's file and writes it, checked against [`Conflict::expect`].
     Sections {
         /// The shared base.
         base: String,
@@ -208,7 +209,8 @@ impl Conflict {
                 Ok(Resolution::Write(self.theirs.clone()))
             }
             Choice::Merge(text) => {
-                let mark = text.split_inclusive('\n').position(|l| matches!(strip_break(l).trim_end(), MINE_MARK | THEIRS_MARK));
+                let mark =
+                    text.split_inclusive('\n').position(|l| matches!(strip_break(l).trim_start_matches(BOM).trim_end(), MINE_MARK | THEIRS_MARK));
                 if let Some(i) = mark {
                     return Err(ResolveError::UnresolvedConflict { line: i + 1 });
                 }
@@ -218,27 +220,33 @@ impl Conflict {
             Choice::KeepBoth => {
                 let mine = self.mine.as_deref().ok_or(ResolveError::FileMissing)?;
                 let theirs_device = self.theirs_device.clone().filter(|d| d != device).ok_or(ResolveError::NeedsTwoDevices)?;
-                let mine = (device.clone(), body(read(mine)?));
-                let theirs = (theirs_device, body(read(&self.theirs)?));
+                let (mine_bom, mine_body) = body(read(mine)?);
+                let (theirs_bom, theirs_body) = body(read(&self.theirs)?);
+                let base = if mine_bom || theirs_bom { BOM.to_string() } else { String::new() };
+                let (mine, theirs) = ((device.clone(), mine_body), (theirs_device, theirs_body));
                 // Each device's file must still be composable once its markers are added.
                 for (d, section) in [&mine, &theirs] {
-                    compose(Scope::SharedBase, "", section, d, markers).map_err(|e| match e {
+                    compose(Scope::SharedBase, &base, section, d, markers).map_err(|e| match e {
                         ComposeError::TooLarge => ResolveError::TooLarge,
                         other => ResolveError::Compose(other),
                     })?;
                 }
-                Ok(Resolution::Sections { base: String::new(), mine, theirs })
+                Ok(Resolution::Sections { base, mine, theirs })
             }
         }
     }
 }
 
-/// A file's text without its markers.
-fn body(parts: Parts) -> String {
+/// A file's text without its markers and without a byte order mark at its start, and whether it
+/// had one.
+fn body(parts: Parts) -> (bool, String) {
     let mut text = parts.before;
     text.push_str(parts.section.as_deref().unwrap_or_default());
     text.push_str(&parts.after);
-    text
+    match text.strip_prefix(BOM) {
+        Some(rest) => (true, rest.to_owned()),
+        None => (false, text),
+    }
 }
 
 impl fmt::Display for ResolveError {

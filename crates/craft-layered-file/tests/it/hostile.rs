@@ -49,7 +49,8 @@ fn ids_and_hashes() {
             assert_eq!(DeviceId::parse(id.as_str()).ok(), Some(id));
         }
     });
-    let seed = ContentHash::of(b"x").to_string();
+    // The seed is a literal, which does not depend on how a hash is written.
+    let seed = "0123456789abcdef".repeat(4);
     hammer(&HammerConfig::new("content hash", 1_000), seed.as_bytes(), |data| {
         if let Ok(h) = ContentHash::parse_hex(&String::from_utf8_lossy(data)) {
             assert_eq!(ContentHash::parse_hex(&h.to_string()).ok(), Some(h));

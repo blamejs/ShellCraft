@@ -244,6 +244,29 @@ fn a_volume_without_hard_links_creates_nothing() {
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0, "a file was left behind");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_fifo_at_the_path_is_refused_without_waiting_for_a_writer() {
+    let dir = TempDir::new("fifo");
+    let path = dir.0.join("rules.md");
+    assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+    let err = RealFs.read(&path, 10).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    let err = write_checked(&RealFs, &path, Expect::Absent, b"ours\n").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    let err = RealFs.read(&dir.0, 10).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+}
+
+/// Files under `/proc` report a size of 0 and hold more.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_holding_more_than_its_reported_size_is_read_only_to_the_limit() {
+    let path = Path::new("/proc/self/status");
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+    assert_eq!(RealFs.read(path, 10).unwrap(), Found::TooLarge(11));
+}
+
 #[test]
 fn the_real_file_system_checks_again_just_before_it_replaces() {
     let dir = TempDir::new("replace-race");

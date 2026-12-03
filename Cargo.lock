@@ -46,6 +46,7 @@ version = "0.1.0"
 dependencies = [
  "craft-atomic",
  "craft-testkit",
+ "libc",
  "sha2",
  "similar",
 ]
