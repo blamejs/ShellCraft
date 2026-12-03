@@ -118,7 +118,9 @@ A `Secret` item carries an `Access` rule in its header:
 - `Grace(ms)`: a use needs the user's presence, or a confirmation of it for the same item less than
   `ms` milliseconds earlier. The period is 1 ms to 15 minutes (`MAX_GRACE_MS`).
 - `Unattended`: the item opens without the user's presence. It is meant for items used on every
-  call, such as login sessions and the keys of a project's memory and conversations.
+  call, such as login sessions and the keys of a project's memory and conversations. The crate
+  accepts the rule on any secret; the caller that writes a secret checks that its item is one of
+  these.
 
 A settings item's class takes 1 byte of the header. A secret's takes 6: the class, the rule and a
 4-byte grace period, which is zero unless the rule is `Grace`. The sealing functions refuse a grace
@@ -173,11 +175,15 @@ the clock back and forward again does not reopen the period. Both functions refu
 is not an item entry or whose body is not a sealed item.
 
 The gate keeps records for at most `GRACE_CAPACITY` (256) items by default, or the capacity given
-to `PresenceGate::with_capacity`. Admission for an item without a record drops only a record
-without a period to make room. If every record has a period, it adds nothing and still returns
-`PresenceNeeded`. Confirmation for a new item drops the record whose period ends first, a record
-without a period before any other. Losing a record also loses its version history and grace period.
-With a capacity of 0 the gate keeps no record.
+to `PresenceGate::with_capacity`. A full gate drops records in this order, by the time of the
+admission or confirmation: records whose period has ended, the earliest end first, then records
+without a period, then the running period that ends first. Admission never drops a running
+period. If every record has one, it adds nothing and still returns `PresenceNeeded`. Losing a
+record also loses its version history and grace period. With a capacity of 0 the gate keeps no
+record.
+
+A grant is not bound to a time. The caller opens the entry as soon as it has the grant, and asks
+the gate again for a later use.
 
 `Class::loosened_by` tells whether a new version can be used with less of the user's presence than
 the current one: a secret that becomes settings, a secret that becomes `Unattended`, a `Presence`

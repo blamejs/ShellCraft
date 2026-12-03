@@ -31,10 +31,23 @@ struct Period {
     ends_at: u64,
 }
 
+impl Period {
+    /// Whether the period runs at `now_ms`: not before the confirmation and before its end.
+    fn runs(&self, now_ms: u64) -> bool {
+        self.confirmed_at <= now_ms && now_ms < self.ends_at
+    }
+}
+
 impl Seen {
-    /// The time the gate's eviction orders records by: a record without a period comes first.
-    fn ends_at(&self) -> u64 {
-        self.period.map_or(0, |p| p.ends_at)
+    /// The order in which a full gate drops records at `now_ms`: records whose period has ended,
+    /// the earliest end first, then records without a period, then the running period that ends
+    /// first.
+    fn rank(&self, now_ms: u64) -> (u8, u64) {
+        match self.period {
+            Some(p) if p.runs(now_ms) => (2, p.ends_at),
+            Some(p) => (0, p.ends_at),
+            None => (1, 0),
+        }
     }
 }
 
@@ -59,11 +72,15 @@ impl Seen {
 /// before the version is checked, so even an older version ends it when the clock moves back.
 ///
 /// The gate keeps records for at most its capacity of items. Admission records a secret that
-/// needs presence even before its first confirmation, with no period. When full, admission drops
-/// only a record without a period; if every record has a period, it keeps no record for the new
-/// item. Confirmation for a new item drops the record whose period ends first, a record without
-/// a period before any other. Losing a record also loses its version history and grace period.
-/// With a capacity of 0, the gate keeps nothing.
+/// needs presence even before its first confirmation, with no period. A full gate drops records in
+/// this order, by the time of the admission or confirmation: records whose period has ended, the
+/// earliest end first, then records without a period, then the running period that ends first.
+/// Admission never drops a running period; if every record has one, it keeps no record for the
+/// new item. Losing a record also loses its version history and grace period. With a capacity of
+/// 0, the gate keeps nothing.
+///
+/// A [`Grant`] is not bound to a time. The caller opens the entry as soon as it has the grant, and
+/// asks again for a later use.
 #[derive(Clone, Debug)]
 pub struct PresenceGate {
     capacity: usize,
@@ -95,9 +112,9 @@ impl PresenceGate {
     /// [`Self::confirm`]. A newer version's rule applies to the item's period from then on. A time
     /// before the confirmation or at or after the period's end ends the period before an older
     /// version is refused. For an item without a record, a secret that needs presence gets a record
-    /// with no period when the gate has room: only a record without a period is dropped to make
-    /// room. If every record has a period, or the capacity is 0, nothing is added. Settings and
-    /// unattended secrets get no new record.
+    /// with no period: in a full gate, a record whose period has ended at `now_ms` or a record
+    /// without a period is dropped to make room. If every record has a running period, or the
+    /// capacity is 0, nothing is added. Settings and unattended secrets get no new record.
     pub fn admit(&mut self, entry: &Entry, now_ms: u64) -> Result<Grant, ItemError> {
         let class = class_of(entry)?;
         let version = VersionId::of(entry);
@@ -106,7 +123,8 @@ impl PresenceGate {
         let Some(seen) = self.items.get_mut(&item) else {
             if !unattended && self.capacity != 0 {
                 if self.items.len() >= self.capacity {
-                    let Some(first) = self.items.iter().find(|(_, s)| s.period.is_none()).map(|(&i, _)| i) else {
+                    let first = self.items.iter().map(|(i, s)| (s.rank(now_ms), i)).min_by_key(|&(rank, _)| rank);
+                    let Some((_, &first)) = first.filter(|&((tier, _), _)| tier < 2) else {
                         return Err(ItemError::PresenceNeeded);
                     };
                     self.items.remove(&first);
@@ -115,7 +133,7 @@ impl PresenceGate {
             }
             return if unattended { Ok(grant(entry)) } else { Err(ItemError::PresenceNeeded) };
         };
-        seen.period = seen.period.filter(|p| p.confirmed_at <= now_ms && now_ms < p.ends_at);
+        seen.period = seen.period.filter(|p| p.runs(now_ms));
         if newer(seen.newest, version) {
             return if unattended { Ok(grant(entry)) } else { Err(ItemError::PresenceNeeded) };
         }
@@ -142,8 +160,8 @@ impl PresenceGate {
     /// the item's grace period, replacing an earlier one, and for an item that needs presence on
     /// every use it ends any grace period the item had. A confirmation for an older version starts
     /// no period and leaves the item's record as it was. Settings and unattended secrets update
-    /// only an existing record, keeping its period. A new record in a full gate drops the record
-    /// whose period ends first, a record without a period before any other. With a capacity of 0,
+    /// only an existing record, keeping its period. A new record in a full gate drops a record in
+    /// the order the gate describes, at `now_ms`. With a capacity of 0,
     /// nothing is kept; the grant still opens this entry once.
     pub fn confirm(&mut self, entry: &Entry, now_ms: u64) -> Result<Grant, ItemError> {
         let class = class_of(entry)?;
@@ -156,12 +174,12 @@ impl PresenceGate {
         match class {
             Class::Secret(Access::Grace(ms)) => {
                 let period = Period { confirmed_at: now_ms, ends_at: now_ms.saturating_add(u64::from(ms)) };
-                self.keep(item, Seen { newest: version, period: Some(period) });
+                self.keep(item, Seen { newest: version, period: Some(period) }, now_ms);
             }
-            Class::Secret(Access::Presence) => self.keep(item, Seen { newest: version, period: None }),
+            Class::Secret(Access::Presence) => self.keep(item, Seen { newest: version, period: None }, now_ms),
             Class::Settings | Class::Secret(Access::Unattended) => {
                 if let Some(seen) = known {
-                    self.keep(item, Seen { newest: version, ..seen });
+                    self.keep(item, Seen { newest: version, ..seen }, now_ms);
                 }
             }
         }
@@ -190,13 +208,13 @@ impl PresenceGate {
         self.items.is_empty()
     }
 
-    fn keep(&mut self, item: (VaultId, ItemId), seen: Seen) {
+    fn keep(&mut self, item: (VaultId, ItemId), seen: Seen, now_ms: u64) {
         if self.capacity == 0 {
             return;
         }
         if !self.items.contains_key(&item) {
             while self.items.len() >= self.capacity {
-                let Some(first) = self.items.iter().min_by_key(|(_, s)| s.ends_at()).map(|(&i, _)| i) else {
+                let Some(first) = self.items.iter().min_by_key(|(_, s)| s.rank(now_ms)).map(|(&i, _)| i) else {
                     break;
                 };
                 self.items.remove(&first);

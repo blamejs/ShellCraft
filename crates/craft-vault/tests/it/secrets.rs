@@ -372,6 +372,43 @@ fn admission_to_a_full_gate_keeps_every_running_period() {
 }
 
 #[test]
+fn admission_to_a_full_gate_drops_a_period_that_has_ended() {
+    let mut v = vault();
+    let (soon, _) = v.write(ItemId([1; 16]), 1, Class::Secret(Access::Grace(1_000)), b"x");
+    let (late, _) = v.write(ItemId([2; 16]), 1, Class::Secret(Access::Grace(1_000)), b"x");
+    let (first, _) = v.write(ITEM, 1, Class::Secret(Access::Grace(1_000)), b"v1");
+    let (second, _) = v.write(ITEM, 2, Class::Secret(Access::Presence), b"v2");
+    let mut gate = PresenceGate::with_capacity(2);
+    gate.confirm(&soon, 0).unwrap();
+    gate.confirm(&late, 0).unwrap();
+
+    // Both periods have ended, though neither item was given to the gate since.
+    assert_eq!(gate.admit(&second, 5_000).unwrap_err(), ItemError::PresenceNeeded);
+    assert_eq!(gate.len(), 2);
+    gate.confirm(&first, 5_001).unwrap();
+    assert_eq!(gate.admit(&first, 5_002).unwrap_err(), ItemError::PresenceNeeded);
+}
+
+#[test]
+fn confirmation_in_a_full_gate_drops_a_period_that_has_ended_before_a_record_without_one() {
+    let mut v = vault();
+    let (ended, _) = v.write(ItemId([1; 16]), 1, Class::Secret(Access::Grace(1_000)), b"x");
+    let (new, _) = v.write(ItemId([2; 16]), 1, Class::Secret(Access::Grace(1_000)), b"x");
+    let (first, _) = v.write(ITEM, 1, Class::Secret(Access::Grace(1_000)), b"v1");
+    let (second, _) = v.write(ITEM, 2, Class::Secret(Access::Presence), b"v2");
+    let mut gate = PresenceGate::with_capacity(2);
+    gate.confirm(&ended, 0).unwrap();
+    assert_eq!(gate.admit(&second, 10).unwrap_err(), ItemError::PresenceNeeded);
+
+    // The record of the newer version stays; the period that ended at 1,000 goes.
+    gate.confirm(&new, 5_000).unwrap();
+    assert_eq!(gate.len(), 2);
+    gate.confirm(&first, 5_001).unwrap();
+    assert_eq!(gate.admit(&first, 5_002).unwrap_err(), ItemError::PresenceNeeded);
+    assert!(gate.admit(&new, 5_002).is_ok());
+}
+
+#[test]
 fn a_rule_that_needs_less_presence_loosens_a_class() {
     let presence = Class::Secret(Access::Presence);
     let short = Class::Secret(Access::Grace(1_000));
