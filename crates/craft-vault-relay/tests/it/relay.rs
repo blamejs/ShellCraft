@@ -5,7 +5,7 @@ use std::task::Poll;
 use craft_vault_relay::frame;
 use craft_vault_relay::relay::{MAX_BATCH, MAX_HEAD_LEN, MAX_READ_BYTES};
 use craft_vault_relay::store::MAX_DEVICES;
-use craft_vault_relay::{AuthError, Endpoint, EntryFault, ItemId, LogHead, ObjectHash, Relay, RelayError, Reply, Route, VaultId};
+use craft_vault_relay::{AuthError, Endpoint, EntryFault, ItemId, LogHead, ObjectHash, Relay, RelayError, RelayStore, Reply, Route, VaultId};
 use ed25519_dalek::VerifyingKey;
 
 use crate::support::{Device, EMPTY, START, TestClock, TestFormat, TestStore, after, block_on, interleave, poll, verifier};
@@ -232,6 +232,47 @@ fn a_request_that_lands_after_one_with_an_equal_or_higher_counter_is_refused() {
     let (replay, original) = interleave(relay.handle(&route, &header, b""), relay.handle(&route, &header, b""), 0b10110);
     assert!(original.is_ok());
     assert_eq!(replay, Err(RelayError::Auth(AuthError::Replayed { counter: 3, last: 3 })));
+    // An append that lands after a higher counter is refused and appends nothing.
+    let head = store.head(VAULT).unwrap();
+    let append_route = Route::new(VAULT, Endpoint::Append);
+    let body = frame::join([first.entry(VAULT, head, None, b"late").as_slice()]);
+    let lower = first.sign(&append_route, &body, START);
+    let higher = first.sign(&route, b"", START);
+    let (got_lower, got_higher) = interleave(relay.handle(&append_route, &lower, &body), relay.handle(&route, &higher, b""), 0b10110);
+    assert!(got_higher.is_ok());
+    assert_eq!(got_lower, Err(RelayError::Auth(AuthError::Replayed { counter: 4, last: 5 })));
+    assert_eq!(store.head(VAULT), Some(head));
+    assert_eq!(store.all_entries(VAULT).len(), 1);
+}
+
+#[test]
+fn a_head_or_wraps_in_flight_twice_is_stored_once_and_a_lower_counter_never_overwrites() {
+    let (store, clock) = (TestStore::default(), TestClock::at(START));
+    let relay = relay(&store, &clock);
+    let first = Device::new(1);
+    create(&relay, &first);
+    let item = ItemId::from_bytes([5; 16]);
+    let stored = |endpoint| match endpoint {
+        Endpoint::PublishHead => block_on(store.inner.heads(VAULT)).unwrap().into_iter().map(|(_, head)| head).next(),
+        _ => block_on(store.inner.wraps(VAULT, item)).unwrap(),
+    };
+    for (round, endpoint) in [Endpoint::PublishHead, Endpoint::PutWrap(item)].into_iter().enumerate() {
+        let base = 3 * round as u64;
+        let route = Route::new(VAULT, endpoint);
+        // A request replayed while the original is in flight is carried out once.
+        let header = first.sign(&route, b"once", START);
+        let (replay, original) = interleave(relay.handle(&route, &header, b"once"), relay.handle(&route, &header, b"once"), 0b10110);
+        assert_eq!(original, Ok(Reply::Stored), "{endpoint:?}");
+        assert_eq!(replay, Err(RelayError::Auth(AuthError::Replayed { counter: base + 1, last: base + 1 })), "{endpoint:?}");
+        // Both read the stored counter before either stores its own; the higher one stores first,
+        // and the lower one does not replace what it stored.
+        let lower = first.sign(&route, b"older", START);
+        let higher = first.sign(&route, b"newer", START);
+        let (got_lower, got_higher) = interleave(relay.handle(&route, &lower, b"older"), relay.handle(&route, &higher, b"newer"), 0b10110);
+        assert_eq!(got_higher, Ok(Reply::Stored), "{endpoint:?}");
+        assert_eq!(got_lower, Err(RelayError::Auth(AuthError::Replayed { counter: base + 2, last: base + 3 })), "{endpoint:?}");
+        assert_eq!(stored(endpoint), Some(b"newer".to_vec()), "{endpoint:?}");
+    }
 }
 
 #[test]
@@ -280,7 +321,7 @@ fn every_entry_of_a_refused_batch_leaves_the_log_as_it_was() {
     // About half of all 32-byte strings are not points on the curve.
     let not_a_point = (0..=u8::MAX).map(|b| [b; 32]).find(|bytes| VerifyingKey::from_bytes(bytes).is_err()).unwrap();
     let bad_key = (third.id, not_a_point);
-    let cases: [(&str, Vec<u8>, RelayError); 7] = [
+    let cases: [(&str, Vec<u8>, RelayError); 8] = [
         ("unreadable", vec![0; 10], RelayError::BadEntry { index: 1, fault: EntryFault::Unreadable }),
         (
             "other vault",
@@ -288,6 +329,11 @@ fn every_entry_of_a_refused_batch_leaves_the_log_as_it_was() {
             RelayError::BadEntry { index: 1, fault: EntryFault::OtherVault },
         ),
         ("skips a place", first.entry(VAULT, after(next, b"gap"), None, b""), RelayError::BadEntry { index: 1, fault: EntryFault::NotNext }),
+        (
+            "names another device, signed by the sender",
+            crate::support::entry(VAULT, next, second.id, &first.key, None, b""),
+            RelayError::BadEntry { index: 1, fault: EntryFault::WrongDevice },
+        ),
         ("other device", second.entry(VAULT, next, None, b""), RelayError::BadEntry { index: 1, fault: EntryFault::WrongDevice }),
         ("bad signature", bad_signature, RelayError::BadEntry { index: 1, fault: EntryFault::BadSignature }),
         (

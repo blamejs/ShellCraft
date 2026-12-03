@@ -16,7 +16,7 @@ with the protocol version and the vault id:
 | Method | Path | Operation |
 |--------|------|-----------|
 | `POST` | `/v1/vaults/<vault>/entries` | append an entry to the log |
-| `GET` | `/v1/vaults/<vault>/entries/<after>` | read the entries after a sequence number |
+| `GET` | `/v1/vaults/<vault>/entries/<after>` | read the entries after the first `<after>` |
 | `GET` | `/v1/vaults/<vault>/heads` | read the published heads |
 | `POST` | `/v1/vaults/<vault>/heads` | publish this device's signed head |
 | `GET` | `/v1/vaults/<vault>/devices` | read the device list |
@@ -26,8 +26,9 @@ with the protocol version and the vault id:
 | `GET` | `/v1/vaults/<vault>/wraps/<item>` | read an item's key wraps |
 
 `<vault>` and `<item>` are 16 random bytes written as 32 lowercase hexadecimal digits. `<hash>` is
-the BLAKE3 hash of the sealed object, as 64 digits. `<after>` is a decimal number without leading
-zeros. `Route::parse` accepts only this form, and a path longer than 256 bytes, a protocol version
+the BLAKE3 hash of the sealed object, as 64 digits. `<after>` is the number of entries the
+client already holds, which is the position, counted from 0, of the first entry returned, as a
+decimal number without leading zeros. `Route::parse` accepts only this form, and a path longer than 256 bytes, a protocol version
 other than 1, or a method the endpoint does not take is refused with its own `RouteError`. A
 version is a decimal `u16` without leading zeros; any other text in its place, such as `v01` or
 `v65536`, is refused as `NotFound`.

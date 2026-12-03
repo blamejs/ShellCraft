@@ -13,9 +13,10 @@
 //! | `PUT` | `/v1/vaults/<vault>/wraps/<item>` | [`Endpoint::PutWrap`] |
 //! | `GET` | `/v1/vaults/<vault>/wraps/<item>` | [`Endpoint::GetWrap`] |
 //!
-//! `<vault>` and `<item>` are 32 lowercase hexadecimal digits, `<hash>` is 64, and `<after>` is a
-//! sequence number in decimal without leading zeros. A path has no query and no trailing slash.
-//! [`Route::parse`] accepts only this form, so a parsed route prints back as the path it came from.
+//! `<vault>` and `<item>` are 32 lowercase hexadecimal digits, `<hash>` is 64, and `<after>` is the
+//! number of entries the client holds, in decimal without leading zeros. A path has no query and
+//! no trailing slash. [`Route::parse`] accepts only this form, so a parsed route prints back as the
+//! path it came from.
 
 use std::fmt;
 
@@ -77,9 +78,10 @@ impl fmt::Display for Method {
 pub enum Endpoint {
     /// Append an entry to the vault's log.
     Append,
-    /// Read the entries after a sequence number.
+    /// Read the entries after the ones the client holds.
     Read {
-        /// The sequence number the read starts after; 0 reads from the start.
+        /// The number of entries the client holds, which is the position, counted from 0, of the
+        /// first entry the read returns; 0 reads from the start.
         after: u64,
     },
     /// Read the vault's published heads.
@@ -131,7 +133,7 @@ pub enum RouteError {
     UnsupportedVersion(u16),
     /// The vault id is not 32 lowercase hexadecimal digits.
     BadVaultId,
-    /// The sequence number, object hash or item id in the path is not in its one text form.
+    /// The entry count, object hash or item id in the path is not in its one text form.
     BadArgument,
     /// The endpoint exists, but not for this method.
     MethodNotAllowed,
@@ -144,7 +146,7 @@ impl fmt::Display for RouteError {
             RouteError::NotFound => f.write_str("the path names no endpoint"),
             RouteError::UnsupportedVersion(v) => write!(f, "protocol version {v} is not supported"),
             RouteError::BadVaultId => f.write_str("the vault id is not 32 lowercase hexadecimal digits"),
-            RouteError::BadArgument => f.write_str("the path's sequence number, object hash or item id is malformed"),
+            RouteError::BadArgument => f.write_str("the path's entry count, object hash or item id is malformed"),
             RouteError::MethodNotAllowed => f.write_str("the endpoint does not take this method"),
         }
     }
