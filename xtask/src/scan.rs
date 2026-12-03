@@ -3,17 +3,20 @@
 //!
 //! - `assets`: every asset file has a row in `ASSETS.md`. A file is an asset when its extension is in
 //!   [`assets::ASSET_EXT`], or when it holds a NUL byte in its first [`BINARY_PROBE_BYTES`] bytes.
-//!   The first cell of a row names the file's path in backticks. A path in backticks in the License
-//!   cell names a license file, which must be a regular file in the repository.
+//!   The first cell of a row names the file's path in backticks. A path in backticks that holds a `/`
+//!   in the License cell names a license file, which must be a listed file and a regular file below
+//!   the repository root. A binary file at the root without an extension is reported even when it has
+//!   a row, because no policy can select it.
 //! - `brands`: user-visible text names no other terminal app ([`NAMES`]). The check reads the string
-//!   literals of Rust sources outside comments and test code, the `description` and `keywords` of
-//!   each `Cargo.toml`, and every line of the other text files. Test code is the items under
+//!   literals and doc comments of Rust sources outside test code, the `description` and `keywords`
+//!   of each `Cargo.toml`, and every line of the other text files. Test code is the items under
 //!   `#[cfg(test)]`, a file under `#![cfg(test)]`, and the files in a `tests` or `benches` folder or
-//!   named `tests.rs`, `tests_*.rs` or `*_tests.rs`.
+//!   named `tests.rs`, `tests_*.rs` or `*_tests.rs`. A binary file, UTF-16 text included, is not
+//!   read, and a text file larger than [`MAX_TEXT_BYTES`] is an error.
 //!
-//! A line that has to keep such a name, such as a format identifier that the code matches, carries
-//! [`MARKER`]: in a comment on that line in a Rust source, and anywhere on the line in a manifest or
-//! another text file. A Markdown line never takes it.
+//! A format identifier that the code matches may keep such a name in a Rust source: a string literal
+//! on one line, the only literal on that line, with a comment on the line that holds [`MARKER`]. In a
+//! text file other than a manifest or Markdown, a line that holds [`MARKER`] is not checked.
 //!
 //! Both checks run on one thread. Each runs `git ls-files` once and reads each listed file at most
 //! once: `assets` reads the first [`BINARY_PROBE_BYTES`] bytes of each file that its extension does
@@ -41,16 +44,29 @@ pub const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 pub const MARKER: &str = "brand-ok";
 
 /// Other terminal apps' names, lower case. Each one matches as a whole word in any letter case: a
-/// letter, a digit or `_` next to it makes it part of another word. Names that are also everyday
-/// words or crate names are not listed.
+/// letter, a digit or `_` next to it makes it part of another word. The words of a name with a
+/// space match with any run of white space between them, a line break included.
+///
+/// The list leaves out names that ShellCraft's own text uses in another sense: `kitty` (a keyboard
+/// protocol), `xterm` (a `TERM` value), `tmux` (a program ShellCraft drives), and crate names and
+/// common words such as `hyper`, `warp` and `terminator`. The entry for Microsoft's terminal app also
+/// matches the plain phrase, so text says "a terminal on Windows" instead.
 pub const NAMES: &[&str] = &[
     "alacritty",        // brand-ok
     "cmux",             // brand-ok
     "ghostty",          // brand-ok
+    "gnome terminal",   // brand-ok
+    "guake",            // brand-ok
     "iterm",            // brand-ok
     "iterm2",           // brand-ok
+    "konsole",          // brand-ok
+    "mobaxterm",        // brand-ok
+    "putty",            // brand-ok
+    "securecrt",        // brand-ok
     "tabby",            // brand-ok
+    "terminal.app",     // brand-ok
     "termius",          // brand-ok
+    "tilix",            // brand-ok
     "wezterm",          // brand-ok
     "windows terminal", // brand-ok
     "zellij",           // brand-ok
@@ -97,6 +113,12 @@ fn regular_file(root: &Path, path: &str) -> bool {
     true
 }
 
+/// `true` when the license file `path` that a row names is in `listed`, the repository's files, and
+/// is a [`regular_file`] below `root`.
+fn license_file(listed: &BTreeSet<&str>, root: &Path, path: &str) -> bool {
+    listed.contains(path) && regular_file(root, path)
+}
+
 /// `cargo xtask assets`.
 pub fn assets(root: &Path, log: &mut StepLog) -> Result<(), String> {
     log.command("cargo xtask assets");
@@ -108,7 +130,8 @@ pub fn assets(root: &Path, log: &mut StepLog) -> Result<(), String> {
             binary.push(path.clone());
         }
     }
-    let (count, problems) = check_assets(&listing.files, &binary, &md, |p| regular_file(root, p))?;
+    let listed: BTreeSet<&str> = listing.files.iter().map(String::as_str).collect();
+    let (count, problems) = check_assets(&listing.files, &binary, &md, |p| license_file(&listed, root, p))?;
     if !problems.is_empty() {
         return Err(format!("assets: {} problems:\n  {}", problems.len(), problems.join("\n  ")));
     }
@@ -159,9 +182,9 @@ pub fn check_assets(files: &[String], binary: &[String], md: &str, license_exist
 /// How `brands` reads a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A Rust source: its string literals outside comments and test code.
+    /// A Rust source: its string literals and doc comments outside test code.
     Rust,
-    /// A `Cargo.toml`: its `description` and `keywords`.
+    /// A `Cargo.toml`: its `description` and `keywords`, and no line takes the marker.
     Manifest,
     /// A Markdown file: every line, and no line takes the marker.
     Markdown,
@@ -269,7 +292,7 @@ pub fn scan(path: &str, kind: Kind, text: &str) -> Vec<Hit> {
         Kind::Rust => rust_hits(text),
         Kind::Manifest => {
             let fields = manifest_lines(text);
-            line_hits(text, true, |n| fields.contains(&n))
+            line_hits(text, false, |n| fields.contains(&n))
         }
         Kind::Markdown => line_hits(text, false, |_| true),
         Kind::Text => line_hits(text, true, |_| true),
@@ -277,9 +300,16 @@ pub fn scan(path: &str, kind: Kind, text: &str) -> Vec<Hit> {
     found.into_iter().map(|(line, name, context)| Hit { path: path.to_owned(), line, name, context }).collect()
 }
 
-/// The [`NAMES`] that `text` holds as whole words, in any letter case.
+/// The [`NAMES`] that `text` holds as whole words, in any letter case and with any run of white
+/// space between the words of a name.
 pub fn names_in(text: &str) -> Vec<&'static str> {
-    let lower = text.to_ascii_lowercase();
+    let mut lower = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !lower.is_empty() {
+            lower.push(' ');
+        }
+        lower.push_str(&word.to_ascii_lowercase());
+    }
     let part_of_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     NAMES
         .iter()
@@ -295,14 +325,27 @@ pub fn names_in(text: &str) -> Vec<&'static str> {
 }
 
 /// `(line, name, line text)` for each name on the lines, numbered from 1, that `keep` selects. With
-/// `marker`, a line that holds [`MARKER`] is passed over.
+/// `marker`, a line that holds [`MARKER`] is passed over. A name whose words a line break splits
+/// between two such lines is reported on the first of them.
 fn line_hits(text: &str, marker: bool, keep: impl Fn(usize) -> bool) -> Vec<(usize, &'static str, String)> {
     let mut out = Vec::new();
+    // The previous line, when it is checked.
+    let mut previous: Option<&str> = None;
     for (i, line) in text.lines().enumerate() {
         if !keep(i + 1) || (marker && line.contains(MARKER)) {
+            previous = None;
             continue;
         }
-        out.extend(names_in(line).into_iter().map(|name| (i + 1, name, line.trim().to_owned())));
+        let found = names_in(line);
+        if let Some(before) = previous {
+            let (last, first) = (before.split_whitespace().next_back(), line.split_whitespace().next());
+            if let (Some(last), Some(first)) = (last, first) {
+                let split = names_in(&format!("{last} {first}")).into_iter().filter(|name| name.contains(' ') && !found.contains(name));
+                out.extend(split.map(|name| (i, name, format!("{} {}", before.trim(), line.trim()))));
+            }
+        }
+        out.extend(found.into_iter().map(|name| (i + 1, name, line.trim().to_owned())));
+        previous = Some(line);
     }
     out
 }
@@ -334,13 +377,21 @@ fn manifest_lines(text: &str) -> BTreeSet<usize> {
     lines
 }
 
-/// `(first line, name, literal)` for each name in a string literal of the Rust source `src`
-/// outside comments and test code, except on a line with a comment that holds [`MARKER`].
+/// `(first line, name, text)` for each name in a string literal or a doc comment of the Rust source
+/// `src` outside test code. A string literal on one line, the only literal on that line, is passed
+/// over when a comment on the line holds [`MARKER`].
 fn rust_hits(src: &str) -> Vec<(usize, &'static str, String)> {
     let text = rust_text(src);
+    let mut per_line: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for literal in &text.literals {
+        for line in literal.first..=literal.last {
+            *per_line.entry(line).or_default() += 1;
+        }
+    }
     let mut out = Vec::new();
     for literal in &text.literals {
-        if text.marked.contains(&literal.first) || text.marked.contains(&literal.last) {
+        let alone = literal.first == literal.last && per_line.get(&literal.first) == Some(&1);
+        if literal.string && alone && text.marked.contains(&literal.first) {
             continue;
         }
         out.extend(names_in(&literal.text).into_iter().map(|name| (literal.first, name, literal.text.clone())));
@@ -351,32 +402,61 @@ fn rust_hits(src: &str) -> Vec<(usize, &'static str, String)> {
 /// What `brands` reads in a Rust source.
 #[derive(Debug, Default)]
 struct RustText {
-    /// The string literals outside comments and test code.
+    /// The string literals and doc comments outside test code.
     literals: Vec<Literal>,
     /// The lines, from 1, of the comments that hold [`MARKER`].
     marked: BTreeSet<usize>,
 }
 
-/// A string literal: its first and last lines, from 1, and its text, with each escape but `\"`,
-/// `\\` and `\'` read as a space.
+/// A string literal or a doc comment: its first and last lines, from 1, and its text. A string
+/// literal's text reads each escape but `\"`, `\\` and `\'` as a space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Literal {
     first: usize,
     last: usize,
     text: String,
+    /// `true` for a string literal, `false` for a doc comment.
+    string: bool,
 }
 
-/// The string literals of the Rust source `src` outside comments and items under `#[cfg(test)]`,
-/// and the lines of its comments that hold [`MARKER`]. A source with `#![cfg(test)]` outside any
-/// item has none.
+/// A `#[cfg(test)]` whose item has not opened or ended yet: the brace depth and the `(` and `[`
+/// nesting where it was seen, the `<` it has opened since, and whether its `where` clause has
+/// started.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    depth: usize,
+    nest: usize,
+    angle: usize,
+    in_where: bool,
+}
+
+/// The string literals and doc comments of the Rust source `src` outside items under
+/// `#[cfg(test)]`, and the lines of its comments that hold [`MARKER`]. A source with
+/// `#![cfg(test)]` outside any item has none.
+///
+/// The item under a `#[cfg(test)]` ends at its first `{ … }` block, at a `;` outside brackets, at a
+/// `,` at the attribute's own level (a field, a variant, a match arm or an element), or at the `}`,
+/// `)` or `]` that closes the list holding it. An outer doc comment (`///`, `/** … */`) belongs to
+/// the item after it and its attributes, so it is read only when that item is not under
+/// `#[cfg(test)]`. Consecutive `///` lines read as one text, and so do consecutive `//!` lines.
 fn rust_text(src: &str) -> RustText {
     let b = src.as_bytes();
     let mut out = RustText::default();
     let (mut i, mut line, mut depth) = (0usize, 1usize, 0usize);
-    // A `#[cfg(test)]` whose item has not opened or ended yet, and the depth at which the test item
-    // opened. `nest` counts the open `(` and `[`, so that the `;` in `[&str; 2]` does not end an item.
-    let (mut test_attr, mut test_depth, mut nest) = (false, None::<usize>, 0usize);
+    // The depth at which the test item opened, and the open `(` and `[`.
+    let (mut pending, mut test_depth, mut nest) = (None::<Pending>, None::<usize>, 0usize);
+    // The outer doc comments whose item has not started yet, and the `nest` outside the attribute
+    // now open.
+    let (mut docs, mut in_attr) = (Vec::<Literal>::new(), None::<usize>);
+    // The line of the last `///` comment in `docs`, while it is the last one there, and of the last
+    // `//!` comment.
+    let (mut line_doc, mut inner_doc) = (None::<usize>, None::<usize>);
     while let Some(&c) = b.get(i) {
+        let skip = test_depth.is_some() || pending.is_some();
+        let starts_comment = c == b'/' && matches!(b.get(i + 1), Some(b'/' | b'*'));
+        if !docs.is_empty() && in_attr.is_none() && !c.is_ascii_whitespace() && !starts_comment && c != b'#' {
+            out.literals.append(&mut docs);
+        }
         match c {
             b'\n' => {
                 line += 1;
@@ -384,13 +464,40 @@ fn rust_text(src: &str) -> RustText {
             }
             b'/' if b.get(i + 1) == Some(&b'/') => {
                 let end = b.iter().skip(i).position(|&x| x == b'\n').map_or(b.len(), |n| i + n);
-                if src.get(i..end).is_some_and(|comment| comment.contains(MARKER)) {
+                let comment = src.get(i..end).unwrap_or_default();
+                if comment.contains(MARKER) {
                     out.marked.insert(line);
+                }
+                let text = comment.get(3..).unwrap_or_default();
+                if comment.starts_with("//!") && !skip {
+                    match out.literals.last_mut() {
+                        Some(last) if inner_doc == Some(line - 1) && !last.string && last.last + 1 == line => {
+                            last.last = line;
+                            last.text.push('\n');
+                            last.text.push_str(text);
+                        }
+                        _ => out.literals.push(Literal { first: line, last: line, text: text.to_owned(), string: false }),
+                    }
+                    inner_doc = Some(line);
+                } else if comment.starts_with("///") && !comment.starts_with("////") && !skip {
+                    match docs.last_mut() {
+                        Some(last) if line_doc == Some(line - 1) => {
+                            last.last = line;
+                            last.text.push('\n');
+                            last.text.push_str(text);
+                        }
+                        _ => docs.push(Literal { first: line, last: line, text: text.to_owned(), string: false }),
+                    }
+                    line_doc = Some(line);
                 }
                 i = end;
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                // Block comments nest.
+                // Block comments nest. `/** … */` and `/*! … */` are doc comments.
+                let rest = b.get(i..).unwrap_or_default();
+                let inner = rest.starts_with(b"/*!");
+                let doc = (rest.starts_with(b"/**") && !rest.starts_with(b"/***") && !rest.starts_with(b"/**/")) || inner;
+                let (start, first) = (i, line);
                 let mut nest = 0usize;
                 while i < b.len() {
                     let rest = b.get(i..).unwrap_or_default();
@@ -411,26 +518,47 @@ fn rust_text(src: &str) -> RustText {
                         i += 1;
                     }
                 }
+                if doc && !skip {
+                    let text = src.get(start + 3..i.saturating_sub(2).max(start + 3)).unwrap_or_default().to_owned();
+                    let literal = Literal { first, last: line, text, string: false };
+                    if inner {
+                        out.literals.push(literal);
+                    } else {
+                        docs.push(literal);
+                        line_doc = None;
+                    }
+                }
             }
             b'"' => {
                 let first = line;
                 let (text, end) = quoted(b, i + 1, &mut line);
                 i = end;
-                if test_depth.is_none() && !test_attr {
-                    out.literals.push(Literal { first, last: line, text });
+                if !skip {
+                    out.literals.push(Literal { first, last: line, text, string: true });
                 }
             }
             b'\'' => i = after_quote(src, i),
             b'#' if depth == 0 && b.get(i..).is_some_and(|rest| rest.starts_with(b"#![cfg(test)]")) => return RustText::default(),
             b'#' if b.get(i..).is_some_and(|rest| rest.starts_with(b"#[cfg(test)]")) => {
-                test_attr = true;
+                if pending.is_none() {
+                    pending = Some(Pending { depth, nest, angle: 0, in_where: false });
+                }
+                // The doc comments above belong to the test item.
+                docs.clear();
                 i += b"#[cfg(test)]".len();
             }
+            b'#' if b.get(i + 1) == Some(&b'[') || b.get(i + 1..i + 3) == Some(b"![") => {
+                // Another attribute: the doc comments above wait for the item after it.
+                if in_attr.is_none() {
+                    in_attr = Some(nest);
+                }
+                i += 1;
+            }
             b'{' => {
-                if test_attr && test_depth.is_none() {
+                if pending.is_some() && test_depth.is_none() {
                     test_depth = Some(depth);
                 }
-                test_attr = false;
+                pending = None;
                 depth += 1;
                 i += 1;
             }
@@ -439,13 +567,39 @@ fn rust_text(src: &str) -> RustText {
                 if test_depth == Some(depth) {
                     test_depth = None;
                 }
+                if pending.is_some_and(|p| depth < p.depth) {
+                    pending = None;
+                }
                 i += 1;
             }
             b';' => {
                 // A `;` outside brackets ends an item such as `#[cfg(test)] const A: &str = "…";` or
-                // `#[cfg(test)] mod name;`, which names a file of its own.
-                if nest == 0 {
-                    test_attr = false;
+                // `#[cfg(test)] mod name;`, which names a file of its own. The `;` in `[&str; 2]` does
+                // not.
+                if pending.is_some_and(|p| nest <= p.nest) {
+                    pending = None;
+                }
+                i += 1;
+            }
+            b',' => {
+                // A `,` at the attribute's own level ends a field, a variant, a match arm, a parameter
+                // or an element. The `,` in `HashMap<u8, u8>` and in a `where` clause does not.
+                if pending.is_some_and(|p| depth == p.depth && nest == p.nest && p.angle == 0 && !p.in_where) {
+                    pending = None;
+                }
+                i += 1;
+            }
+            b'<' => {
+                if let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest) {
+                    p.angle += 1;
+                }
+                i += 1;
+            }
+            b'>' => {
+                // `->` and `=>` close no `<`.
+                let arrow = i > 0 && matches!(b.get(i - 1), Some(b'-' | b'='));
+                if let Some(p) = pending.as_mut().filter(|p| !arrow && depth == p.depth && nest == p.nest) {
+                    p.angle = p.angle.saturating_sub(1);
                 }
                 i += 1;
             }
@@ -455,12 +609,23 @@ fn rust_text(src: &str) -> RustText {
             }
             b')' | b']' => {
                 nest = nest.saturating_sub(1);
+                if pending.is_some_and(|p| nest < p.nest) {
+                    pending = None;
+                }
+                if in_attr == Some(nest) {
+                    in_attr = None;
+                }
                 i += 1;
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
                 while b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') {
                     i += 1;
+                }
+                if b.get(start..i) == Some(b"where")
+                    && let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest)
+                {
+                    p.in_where = true;
                 }
                 // Raw strings: `r"…"`, `r#"…"#`, `br"…"` and `cr"…"`. `b"…"` and `c"…"` read as plain
                 // strings on the next pass.
@@ -473,14 +638,17 @@ fn rust_text(src: &str) -> RustText {
                     let text = src.get(body..end).unwrap_or_default().to_owned();
                     line += text.matches('\n').count();
                     i = (end + close.len()).min(b.len());
-                    if test_depth.is_none() && !test_attr {
-                        out.literals.push(Literal { first, last: line, text });
+                    if !skip {
+                        out.literals.push(Literal { first, last: line, text, string: true });
                     }
                 }
             }
             _ => i += 1,
         }
     }
+    out.literals.append(&mut docs);
+    // A doc comment is added after the string literals in the attributes below it.
+    out.literals.sort_by_key(|literal| literal.first);
     out
 }
 
@@ -496,8 +664,13 @@ fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
                 match b.get(i + 1) {
                     Some(&e @ (b'"' | b'\\' | b'\'')) => text.push(e),
                     Some(b'\n') => {
+                        // A line continuation also skips the white space that starts the next line.
                         *line += 1;
                         text.push(b' ');
+                        while let Some(&w @ (b' ' | b'\t' | b'\n' | b'\r')) = b.get(i + 2) {
+                            *line += usize::from(w == b'\n');
+                            i += 1;
+                        }
                     }
                     _ => text.push(b' '),
                 }
@@ -572,10 +745,20 @@ mod tests {
         assert!(present.is_empty(), "{present:#?}");
     }
 
+    /// A folder in the system temporary folder, removed when the value is dropped.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn reads_files_on_disk() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let root = std::env::temp_dir().join(format!("xtask-scan-{}-{nanos}", std::process::id()));
+        let dir = TempDir(std::env::temp_dir().join(format!("xtask-scan-{}-reads-files-on-disk", std::process::id())));
+        let root = dir.0.clone();
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("a")).unwrap();
         let mut early = vec![b'x'; 100];
         early.push(0);
@@ -591,13 +774,18 @@ mod tests {
         let large_binary = read_text(&root, "a/early.dat", 50);
         let too_large = read_text(&root, "a/text.txt", 4);
         let files = (regular_file(&root, "a/text.txt"), regular_file(&root, "a"), regular_file(&root, "a/missing.txt"));
+        let listed: BTreeSet<&str> = ["a/text.txt", "a/missing.txt"].into_iter().collect();
+        let licenses =
+            (license_file(&listed, &root, "a/text.txt"), license_file(&listed, &root, "a/early.dat"), license_file(&listed, &root, "a/missing.txt"));
         #[cfg(unix)]
         let link = {
             std::os::unix::fs::symlink(root.join("a"), root.join("b")).unwrap();
             (regular_file(&root, "b/text.txt"), regular_file(&root, "b"))
         };
-        std::fs::remove_dir_all(&root).unwrap();
+        drop(dir);
+        assert!(!root.exists(), "the test folder is removed");
         assert_eq!(found, (false, true, false), "only a NUL byte within the probe makes a file binary");
+        assert_eq!(licenses, (true, false, false), "a license file is a listed file that exists on disk");
         assert_eq!(text.unwrap().as_deref(), Some("plain text\n"));
         assert_eq!(skipped.unwrap(), None, "a binary file is not read as text");
         assert_eq!(large_binary.unwrap(), None, "a binary file larger than the limit is passed over, not an error");
@@ -614,6 +802,8 @@ mod tests {
         assert_eq!(names_in("Windows Terminal profiles"), ["windows terminal"]);
         assert!(names_in("weztermish alacritty_terminal ghostty2 éwezterm tabbycat").is_empty());
         assert!(names_in("a Windows terminal-like window, in a windowsterminal").contains(&"windows terminal"));
+        assert_eq!(names_in("GNOME \t Terminal\nand Windows\n  Terminal"), ["gnome terminal", "windows terminal"]);
+        assert_eq!(names_in("Konsole, MobaXterm, PuTTY, SecureCRT, Tilix, Guake or the Terminal.app bundle").len(), 7);
     }
 
     fn rust(src: &str) -> Vec<(usize, &'static str)> {
@@ -643,8 +833,40 @@ const PROFILE: &str = "Ghostty";
 const PROFILES: [&str; 2] = ["WezTerm", "Tabby"];
 const AFTER: &str = "cmux";
 "##;
-        assert_eq!(rust(src), [(4, "alacritty"), (4, "iterm"), (5, "tabby"), (6, "termius"), (7, "wezterm"), (14, "zellij"), (20, "cmux")]);
+        assert_eq!(
+            rust(src),
+            [(2, "wezterm"), (4, "alacritty"), (4, "iterm"), (5, "tabby"), (6, "termius"), (7, "wezterm"), (14, "zellij"), (20, "cmux")]
+        );
         assert!(rust("#![cfg(test)]\nconst A: &str = \"Ghostty\";\n").is_empty(), "a file under #![cfg(test)] is test code");
+        let docs = "//! Crate docs: Konsole\n//// Not a doc comment: Ghostty\n/** Block docs: Tilix */\n/*! Inner: Guake */\n/**/ const A: u8 = 0;\n";
+        assert_eq!(rust(docs), [(1, "konsole"), (3, "tilix"), (4, "guake")]);
+        let wrapped = "/// Imports Windows\n/// Terminal profiles.\n#[derive(Debug)]\n#[error(\"Ghostty\")]\nstruct A;\n";
+        assert_eq!(rust(wrapped), [(1, "windows terminal"), (4, "ghostty")], "consecutive doc lines read as one text");
+        assert_eq!(rust("//! Imports Windows\n//! Terminal profiles.\n"), [(1, "windows terminal")], "and so do inner doc lines");
+        let test_docs =
+            "/// Reads Ghostty fixtures.\n#[derive(Debug)]\n#[cfg(test)]\nstruct F;\n/** Konsole */\n#[cfg(test)]\nfn g() {}\n/// Tilix\nfn h() {}\n";
+        assert_eq!(rust(test_docs), [(8, "tilix")], "the doc comments of a test item are test code");
+        let continued = "const A: &str = \"a Windows \\\n        Terminal tab\";\n";
+        assert_eq!(rust(continued), [(1, "windows terminal")], "a line continuation skips the next line's indent");
+    }
+
+    #[test]
+    fn a_test_attribute_on_a_field_variant_arm_or_element_ends_with_it() {
+        for src in [
+            "struct S { #[cfg(test)] a: u8 }\nconst X: &str = \"Ghostty\";\n",
+            "struct S { #[cfg(test)] a: u8, b: u8 }\nfn f() -> &'static str { \"Ghostty\" }\n",
+            "enum E { #[cfg(test)] A, B }\nfn f() -> &'static str { \"Ghostty\" }\n",
+            "fn f(k: u8) -> &'static str { match k { #[cfg(test)] 1 => \"a\", _ => \"Ghostty\" } }\n",
+            "const V: [&str; 2] = [#[cfg(test)] \"a\", \"Ghostty\"];\n",
+            "fn f(#[cfg(test)] a: u8) -> &'static str { \"Ghostty\" }\n",
+            "fn f() -> S { S { #[cfg(test)] a: 1, b: \"Ghostty\" } }\n",
+        ] {
+            assert_eq!(rust(src), [(src.lines().count(), "ghostty")], "{src}");
+        }
+        let generic = "#[cfg(test)]\nfn f<A, B>() -> Vec<(A, B)> { \"Ghostty\".into() }\n#[cfg(test)]\nstruct M { m: HashMap<u8, u8> }\n";
+        assert!(rust(generic).is_empty(), "a `,` between `<` and `>` does not end the item");
+        let bounds = "#[cfg(test)]\nfn h<T, U>() where T: Clone, U: Copy, { let _ = \"Ghostty\"; }\nconst A: &str = \"Konsole\";\n";
+        assert_eq!(rust(bounds), [(3, "konsole")], "a `,` in a `where` clause does not end the item");
     }
 
     #[test]
@@ -656,8 +878,10 @@ const AFTER: &str = "cmux";
                    const D: &str = \"Ghostty /* brand-ok */\";\n\
                    const E: &str = \"Ghostty\"; /* brand-ok */\n\
                    const F: &str = \"first line\n\
-                   then WezTerm\"; // brand-ok\n";
-        assert_eq!(rust(src), [(2, "iterm2"), (4, "iterm2"), (5, "ghostty")]);
+                   then WezTerm\"; // brand-ok\n\
+                   const G: [&str; 2] = [\"iTerm2\", \"Ghostty\"]; // brand-ok\n\
+                   /// Docs: iTerm2 brand-ok\n";
+        assert_eq!(rust(src), [(2, "iterm2"), (4, "iterm2"), (5, "ghostty"), (7, "wezterm"), (9, "iterm2"), (9, "ghostty"), (10, "iterm2")]);
     }
 
     fn lines(kind: Kind, text: &str) -> Vec<(usize, &'static str)> {
@@ -669,7 +893,12 @@ const AFTER: &str = "cmux";
         let manifest = "[package]\nname = \"tabby-x\"\ndescription = \"Like Tabby\"\nkeywords = [\n    \"zellij\",\n]\ndescription.workspace = true\n\n[dependencies]\nalacritty = \"1\"\n";
         assert_eq!(lines(Kind::Manifest, manifest), [(3, "tabby"), (5, "zellij")]);
         assert_eq!(lines(Kind::Manifest, "description = \"\"\"\nWorks like Ghostty\n\"\"\"\nname = \"ghostty\"\n"), [(2, "ghostty")]);
+        assert_eq!(lines(Kind::Manifest, "description = \"brand-ok Ghostty\" # brand-ok\n"), [(1, "ghostty")], "a manifest takes no marker");
         assert_eq!(lines(Kind::Markdown, "# Title\n\nWorks like Ghostty <!-- brand-ok -->\n"), [(3, "ghostty")]);
+        assert_eq!(
+            lines(Kind::Markdown, "Settings from Windows\nTerminal or GNOME Terminal\n\nWindows\n"),
+            [(1, "windows terminal"), (2, "gnome terminal")]
+        );
         assert_eq!(lines(Kind::Text, "Keywords=terminal;wezterm;\nMimeType=x-wezterm; # brand-ok\n"), [(1, "wezterm")]);
     }
 
