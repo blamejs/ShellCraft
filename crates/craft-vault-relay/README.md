@@ -64,9 +64,12 @@ let verifier = Verifier::new(Environment::Staging, "vault.example").unwrap();
 assert!(verifier.check(&route, body, &auth, &key.verifying_key(), 1_700_000_030, 0).is_ok());
 ```
 
-`Verifier::check` refuses a body longer than 1 MiB, a time more than 300 seconds from the relay's
-clock, a signature that does not match, and a counter that is not higher than the last one the
-relay stored for the device. A request signed for one environment or host fails at another. The
+`Verifier::check` refuses, in this order, a body longer than 1 MiB, a signature that does not
+match, a time more than 300 seconds from the relay's clock, and a counter that is not higher than
+the last one the relay stored for the device. A request with a bad signature gets the same error
+whatever its time and counter. `check_body_len` checks only the body's length, so a relay can refuse
+a large body before it looks the device up, and the answer is the same for every device id. A
+request signed for one environment or host fails at another. The
 relay stores the counter of each accepted request in the same transaction as its effect, so a
 replayed request is refused after a restart too.
 

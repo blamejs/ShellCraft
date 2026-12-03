@@ -15,6 +15,11 @@
 //! with a counter higher than the last one the relay stored for the device. The relay stores the
 //! counter of every accepted request, so a replay is refused for as long as it keeps that record.
 //!
+//! A relay checks the body's length with [`check_body_len`] before it looks the device up, so the
+//! answer to a body that is too large does not depend on whether the device is enrolled.
+//! [`Verifier::check`] checks the signature before the time and the counter, so a request that is
+//! not signed by the device's key learns nothing from them.
+//!
 //! Signing and checking are pure functions of their arguments: they read no clock and keep no state.
 
 use std::fmt;
@@ -151,6 +156,12 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
+/// Refuses a body longer than [`MAX_BODY_LEN`] as [`AuthError::BodyTooLarge`]. It reads only the
+/// length, so a relay can call it before it looks up the device that signed the request.
+pub const fn check_body_len(len: usize) -> Result<(), AuthError> {
+    if len > MAX_BODY_LEN { Err(AuthError::BodyTooLarge { len }) } else { Ok(()) }
+}
+
 /// Whether `host` is a host name the protocol signs: 1 to [`MAX_HOST_LEN`] bytes of lowercase
 /// letters, digits, `-`, `.` and `:`.
 fn valid_host(host: &str) -> bool {
@@ -274,20 +285,21 @@ impl Verifier {
     /// key of `auth.device` from the vault's device list, the relay's time `now` in seconds since
     /// the Unix epoch, and the last counter stored for the device (0 when none is stored).
     ///
-    /// The checks run in this order: the body's length, the time, the signature and the counter. A
-    /// request with a bad signature is refused as [`AuthError::BadSignature`] whatever its counter,
-    /// so an unsigned request learns nothing about the stored counter. On success the relay stores
-    /// `auth.counter` as the device's last counter in the same transaction as the request's effect.
+    /// The checks run in this order: the body's length ([`check_body_len`]), the signature, the
+    /// time and the counter. A request with a bad signature is refused as
+    /// [`AuthError::BadSignature`] whatever its time and counter, so a request the device did not
+    /// sign learns nothing about the relay's clock or the stored counter. The body's length does not depend on the device; a relay that answers a device it
+    /// does not know with an error of its own calls [`check_body_len`] before it looks the device
+    /// up. On success the relay stores `auth.counter` as the device's last counter in the same
+    /// transaction as the request's effect.
     pub fn check(&self, route: &Route, body: &[u8], auth: &Authorization, key: &VerifyingKey, now: u64, last_counter: u64) -> Result<(), AuthError> {
-        if body.len() > MAX_BODY_LEN {
-            return Err(AuthError::BodyTooLarge { len: body.len() });
-        }
-        if now.abs_diff(auth.time) > self.max_skew {
-            return Err(AuthError::Stale { time: auth.time, now });
-        }
+        check_body_len(body.len())?;
         let request = Request { environment: self.environment, host: &self.host, route, body_hash: body_hash(body) };
         let message = signed_message(&request, auth.device, auth.time, auth.counter)?;
         key.verify_strict(&message, &Signature::from_bytes(&auth.signature)).map_err(|_| AuthError::BadSignature)?;
+        if now.abs_diff(auth.time) > self.max_skew {
+            return Err(AuthError::Stale { time: auth.time, now });
+        }
         if auth.counter <= last_counter {
             return Err(AuthError::Replayed { counter: auth.counter, last: last_counter });
         }
