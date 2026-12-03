@@ -153,10 +153,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A secret with a grace period: one confirmation of the user's presence, then grants within
     // the period, each opening the version once.
     let secret = ItemId([8; 16]);
+    let secret_key = ItemKey::generate(&mut rng);
     let secret_context = ItemContext { vault, item: secret, counter: 1, basis: Basis::default() };
     let secret_wraps =
-        wrap_to_scope(&mut rng, &Writer { log: &log, device: *first, signing_key: first_key, epoch: 0 }, secret, 0, &Scope::AllDevices, &key)?;
-    let body = seal_wrapped(&mut rng, &secret_context, Class::Secret(Access::Grace(60_000)), 0, &Scope::AllDevices, &key, &content)?;
+        wrap_to_scope(&mut rng, &Writer { log: &log, device: *first, signing_key: first_key, epoch: 0 }, secret, 0, &Scope::AllDevices, &secret_key)?;
+    let body = seal_wrapped(&mut rng, &secret_context, Class::Secret(Access::Grace(60_000)), 0, &Scope::AllDevices, &secret_key, &content)?;
     let secret_entry = sign_next(&log, *first, first_key, &EntryDraft::item(secret, 1, wrap_set_hash(&secret_wraps), body, 0)?);
     log.accept(&secret_entry)?;
     let opener = Opener { log: &log, holder: Holder::Device(devices[15].0, &holder), vault_key: None, min_epoch: 0 };

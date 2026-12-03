@@ -100,7 +100,9 @@ fn a_grace_period_lets_uses_through_until_it_ends() {
     }
     // Using the item does not extend the period.
     assert_eq!(gate.admit(&entry, 1_100).unwrap_err(), ItemError::PresenceNeeded);
-    assert!(gate.is_empty());
+    // The item's record stays, without a period.
+    assert_eq!(gate.len(), 1);
+    assert!(!gate.end(VAULT, ITEM));
 
     // A clock moved back before the confirmation ends the period, so moving it forward again
     // does not reopen it.
@@ -143,20 +145,119 @@ fn a_later_version_shortens_or_ends_a_grace_period_and_never_extends_it() {
     let (shorter, _) = v.write(ITEM, 2, Class::Secret(Access::Grace(500)), b"v2");
     let (longer, _) = v.write(ITEM, 3, Class::Secret(Access::Grace(MAX_GRACE_MS)), b"v3");
     let (every_use, _) = v.write(ITEM, 4, Class::Secret(Access::Presence), b"v4");
+
+    // A version with a shorter period shortens the item's period for the versions after it.
+    let mut gate = PresenceGate::new();
+    gate.confirm(&first, 0).unwrap();
+    assert!(gate.admit(&shorter, 400).is_ok());
+    assert!(gate.admit(&longer, 499).is_ok());
+    assert_eq!(gate.admit(&longer, 500).unwrap_err(), ItemError::PresenceNeeded);
+
+    // A version with a longer period does not extend it.
+    let mut gate = PresenceGate::new();
+    gate.confirm(&first, 0).unwrap();
+    assert!(gate.admit(&longer, 999).is_ok());
+    assert_eq!(gate.admit(&longer, 1_000).unwrap_err(), ItemError::PresenceNeeded);
+
+    // A version opened after its own shorter period has passed ends the item's period.
+    let mut gate = PresenceGate::new();
+    gate.confirm(&first, 0).unwrap();
+    assert_eq!(gate.admit(&shorter, 600).unwrap_err(), ItemError::PresenceNeeded);
+    assert_eq!(gate.admit(&longer, 700).unwrap_err(), ItemError::PresenceNeeded);
+
+    // Confirming presence for a version that needs it on every use ends the item's period.
+    let mut gate = PresenceGate::new();
+    gate.confirm(&longer, 2_000).unwrap();
+    gate.confirm(&every_use, 2_002).unwrap();
+    assert_eq!(gate.admit(&longer, 2_003).unwrap_err(), ItemError::PresenceNeeded);
+}
+
+#[test]
+fn a_version_that_needs_presence_on_every_use_ends_the_period_of_every_version() {
+    let mut v = vault();
+    let (first, _) = v.write(ITEM, 1, Class::Secret(Access::Grace(60_000)), b"v1");
+    let (every_use, _) = v.write(ITEM, 2, Class::Secret(Access::Presence), b"v2");
+    let (loosened, _) = v.write(ITEM, 3, Class::Secret(Access::Grace(60_000)), b"v3");
     let mut gate = PresenceGate::new();
 
     gate.confirm(&first, 0).unwrap();
-    assert!(gate.admit(&shorter, 400).is_ok());
-    assert_eq!(gate.admit(&shorter, 600).unwrap_err(), ItemError::PresenceNeeded);
-    assert!(gate.admit(&first, 600).is_ok());
-    assert!(gate.admit(&longer, 999).is_ok());
-    assert_eq!(gate.admit(&longer, 1_500).unwrap_err(), ItemError::PresenceNeeded);
+    assert_eq!(gate.admit(&every_use, 10).unwrap_err(), ItemError::PresenceNeeded);
+    // Neither a later version that loosens the rule again nor the earlier one opens without the
+    // user's presence.
+    assert_eq!(gate.admit(&loosened, 20).unwrap_err(), ItemError::PresenceNeeded);
+    assert_eq!(gate.admit(&first, 20).unwrap_err(), ItemError::PresenceNeeded);
+}
 
-    // Confirming presence for a version that needs it on every use ends the item's period.
-    gate.confirm(&first, 2_000).unwrap();
-    assert_eq!(gate.admit(&every_use, 2_001).unwrap_err(), ItemError::PresenceNeeded);
-    gate.confirm(&every_use, 2_002).unwrap();
-    assert_eq!(gate.admit(&first, 2_003).unwrap_err(), ItemError::PresenceNeeded);
+#[test]
+fn a_superseded_version_opens_only_with_the_users_presence() {
+    let mut v = vault();
+    let (first, wraps) = v.write(ITEM, 1, Class::Secret(Access::Grace(60_000)), b"v1");
+    let (second, _) = v.write(ITEM, 2, Class::Secret(Access::Grace(60_000)), b"v2");
+    let (third, _) = v.write(ITEM, 3, Class::Secret(Access::Presence), b"v3");
+    let mut gate = PresenceGate::new();
+
+    gate.confirm(&first, 0).unwrap();
+    assert!(gate.admit(&second, 1).is_ok());
+    assert_eq!(gate.admit(&first, 2).unwrap_err(), ItemError::PresenceNeeded);
+    // Refusing the superseded version leaves the period of the newer one in place.
+    assert!(gate.admit(&second, 3).is_ok());
+
+    // Confirming presence for a superseded version opens it once and starts no period, even
+    // after the period of the newer version has ended.
+    let grant = gate.confirm(&first, 4).unwrap();
+    assert_eq!(&open_secret(&v.opener(), &first, &wraps, grant).unwrap().plaintext[..], b"v1");
+    gate.confirm(&third, 5).unwrap();
+    gate.confirm(&first, 6).unwrap();
+    assert_eq!(gate.admit(&first, 7).unwrap_err(), ItemError::PresenceNeeded);
+}
+
+#[test]
+fn a_version_that_loses_an_equal_counter_tie_opens_only_with_the_users_presence() {
+    let mut v = vault();
+    let b = Device::new(2);
+    let add = sign_next(&v.log, &v.a, &b.add(0));
+    v.log.accept(&add).unwrap();
+    // The lower device id wins the tie, even when the other device writes later in the log.
+    let (winner, _) = v.write(ITEM, 1, Class::Secret(Access::Presence), b"winner");
+    let scope = Scope::ThisDevice(b.id);
+    let key = ItemKey::generate(&mut v.rng);
+    let context = ItemContext { vault: VAULT, item: ITEM, counter: 1, basis: Basis::default() };
+    let body = seal_wrapped(&mut v.rng, &context, Class::Secret(Access::Grace(60_000)), 0, &scope, &key, b"loser").unwrap();
+    let writer = Writer { log: &v.log, device: b.id, signing_key: &b.key, epoch: 0 };
+    let wraps = wrap_to_scope(&mut v.rng, &writer, ITEM, 0, &scope, &key).unwrap();
+    let loser = sign_next(&v.log, &b, &EntryDraft::item(ITEM, 1, wrap_set_hash(&wraps), body, 0).unwrap());
+    v.log.accept(&loser).unwrap();
+    let mut gate = PresenceGate::new();
+
+    assert_eq!(gate.admit(&winner, 100).unwrap_err(), ItemError::PresenceNeeded);
+    gate.confirm(&loser, 101).unwrap();
+    assert_eq!(gate.admit(&loser, 102).unwrap_err(), ItemError::PresenceNeeded);
+}
+
+#[test]
+fn admission_before_confirmation_remembers_the_newer_version() {
+    let mut v = vault();
+    let (first, _) = v.write(ITEM, 1, Class::Secret(Access::Grace(1_000)), b"v1");
+    let (second, _) = v.write(ITEM, 2, Class::Secret(Access::Presence), b"v2");
+    let mut gate = PresenceGate::new();
+
+    assert_eq!(gate.admit(&second, 100).unwrap_err(), ItemError::PresenceNeeded);
+    gate.confirm(&first, 100).unwrap();
+    assert_eq!(gate.admit(&first, 101).unwrap_err(), ItemError::PresenceNeeded);
+}
+
+#[test]
+fn an_older_version_ends_the_period_when_the_clock_moves_back_or_the_period_ends() {
+    let mut v = vault();
+    let (first, _) = v.write(ITEM, 1, Class::Secret(Access::Grace(1_000)), b"v1");
+    let (second, _) = v.write(ITEM, 2, Class::Secret(Access::Grace(1_000)), b"v2");
+
+    for now in [99, 1_100, 1_101] {
+        let mut gate = PresenceGate::new();
+        gate.confirm(&second, 100).unwrap();
+        assert_eq!(gate.admit(&first, now).unwrap_err(), ItemError::PresenceNeeded);
+        assert_eq!(gate.admit(&second, 101).unwrap_err(), ItemError::PresenceNeeded);
+    }
 }
 
 #[test]
@@ -239,6 +340,35 @@ fn a_full_gate_drops_the_period_that_ends_first() {
     let mut none = PresenceGate::with_capacity(0);
     none.confirm(&soon, 0).unwrap();
     assert_eq!(none.admit(&soon, 1).unwrap_err(), ItemError::PresenceNeeded);
+}
+
+#[test]
+fn admission_to_a_full_gate_keeps_every_running_period() {
+    let mut v = vault();
+    let (soon, _) = v.write(ItemId([1; 16]), 1, Class::Secret(Access::Grace(1_000)), b"x");
+    let (late, _) = v.write(ItemId([2; 16]), 1, Class::Secret(Access::Grace(5_000)), b"x");
+    let (first, _) = v.write(ITEM, 1, Class::Secret(Access::Grace(1_000)), b"v1");
+    let (second, _) = v.write(ITEM, 2, Class::Secret(Access::Presence), b"v2");
+    let mut gate = PresenceGate::with_capacity(2);
+    gate.confirm(&soon, 0).unwrap();
+    gate.confirm(&late, 0).unwrap();
+
+    assert_eq!(gate.admit(&second, 10).unwrap_err(), ItemError::PresenceNeeded);
+    assert_eq!(gate.len(), 2);
+    assert!(gate.admit(&soon, 20).is_ok());
+    assert!(gate.admit(&late, 20).is_ok());
+
+    // Admission replaces a record without a period and remembers the new item's version.
+    assert_eq!(gate.admit(&soon, 1_000).unwrap_err(), ItemError::PresenceNeeded);
+    assert_eq!(gate.admit(&second, 1_001).unwrap_err(), ItemError::PresenceNeeded);
+    gate.confirm(&first, 1_002).unwrap();
+    assert_eq!(gate.admit(&first, 1_003).unwrap_err(), ItemError::PresenceNeeded);
+    assert!(gate.admit(&late, 1_003).is_ok());
+    assert_eq!(gate.len(), 2);
+
+    let mut none = PresenceGate::with_capacity(0);
+    assert_eq!(none.admit(&second, 0).unwrap_err(), ItemError::PresenceNeeded);
+    assert!(none.is_empty());
 }
 
 #[test]

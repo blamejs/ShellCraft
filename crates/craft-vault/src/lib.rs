@@ -70,8 +70,8 @@
 //! one pass over the content. Applying a version removes at most [`MAX_BASIS`] versions from the
 //! current set, which holds at most one version per device, after reading at most 752 bytes of
 //! the sealed body. A presence gate's grant reads the same bytes and does one map lookup among
-//! at most [`GRACE_CAPACITY`] grace periods by default; confirming presence for an item when
-//! the gate is full walks its periods once. Merging fields costs one map lookup and at most one insertion per field of
+//! at most [`GRACE_CAPACITY`] item records by default; confirming presence for an item when
+//! the gate is full walks its records once. Merging fields costs one map lookup and at most one insertion per field of
 //! each version. Applying a delete walks the current set once. Building a checkpoint copies each
 //! tracker's state and the key entries; its digest is one BLAKE3 hash of its byte form, and
 //! verifying it replays at most 17 key entries and checks at most 16 signatures; more signatures

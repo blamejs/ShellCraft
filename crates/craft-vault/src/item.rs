@@ -1050,7 +1050,8 @@ pub enum ItemError {
     /// A secret item's grace period is 0 or longer than [`MAX_GRACE_MS`] milliseconds.
     BadGrace(u32),
     /// The secret item needs the user's presence: there is no confirmation of it within the
-    /// item's grace period, or the item has none.
+    /// item's grace period, the item has none, or the version is older than the newest one the
+    /// presence gate has been given.
     PresenceNeeded,
     /// The grant was given for another entry.
     GrantNotForEntry,

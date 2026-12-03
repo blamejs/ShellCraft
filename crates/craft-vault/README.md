@@ -133,30 +133,51 @@ as `GrantNotForEntry`, before it checks or opens anything. A grant names the ent
 covers the vault, the item and the version. It cannot be copied or built outside the crate, and
 `open_secret` takes it, so each grant opens one version once.
 
-A `PresenceGate` gives grants and keeps the grace periods, one per item of each vault, so a
-confirmation for one vault's item does not open another vault's item with the same id. It does no
-I/O and reads
-no clock: the caller asks for the user's presence (Touch ID, Windows Hello or a passphrase) and
-passes the time in milliseconds by its own clock.
+A `PresenceGate` gives grants. For each item of each vault it keeps a record of the newest version
+it has recorded and the item's grace period, so a confirmation for one vault's item does not
+open another vault's item with the same id. It does no I/O and reads no clock: the caller asks for
+the user's presence (Touch ID, Windows Hello or a passphrase) and passes the time in milliseconds
+by its own clock.
+
+The newest version has the higher Lamport counter. With equal counters, the lower device id is
+newer, as in `ItemVersions::current` and `MergeRule::LastWriter`. The same device id and counter
+name the same version, so it is not older than itself.
 
 - `PresenceGate::admit` gives a grant without asking for presence: for a settings item, an
-  `Unattended` secret, or a secret within its grace period. Otherwise it returns `PresenceNeeded`.
+  `Unattended` secret, or a secret within its grace period that is not older than the newest
+  recorded version of the item. Otherwise it returns `PresenceNeeded`. A secret that needs
+  presence gets a record with no period even before its first confirmation, if capacity allows.
+  Settings and unattended secrets get no new record.
 - `PresenceGate::confirm` gives a grant after the caller has confirmed the user's presence for the
-  item. For a `Grace` secret it starts the item's grace period, replacing an earlier one; for a
-  `Presence` secret it ends any period the item had.
-- `PresenceGate::end` ends the period of one vault's item, and `PresenceGate::end_all` ends every period, as
-  the caller does when the vault locks, the device sleeps or the user changes.
+  item. For a version not older than the recorded one, a `Grace` secret starts the item's grace
+  period, replacing an earlier one, and a `Presence` secret ends any period the item had. Both
+  record the version. Settings and unattended secrets update only an existing record, keeping
+  its period. A confirmation for an older version starts no period and leaves the record as it was.
+- `PresenceGate::end` ends the period of one vault's item and drops its record, and
+  `PresenceGate::end_all` drops every record, as the caller does when the vault locks, the device
+  sleeps or the user changes.
 
-Using an item does not extend its period. A period ends after the shorter of the grace period the
-item had when presence was confirmed and the grace period of the version being opened, so a later
-version that shortens the period or needs presence on every use ends it sooner, and one that
-lengthens it does not extend it. A time before the confirmation ends the period, so moving the
-clock back and forward again does not reopen it. Both functions refuse an entry that is not an
-item entry or whose body is not a sealed item.
+Using an item does not extend its period. The rule of each newer version the gate is given
+applies to the item's period from then on:
 
-The gate keeps at most `GRACE_CAPACITY` (256) periods by default, or the capacity given to
-`PresenceGate::with_capacity`. Confirming presence for one more item drops the period that ends
-first; that item needs the user's presence again. With a capacity of 0 the gate keeps no period.
+- a version with a shorter grace period shortens the period, for that version and every later one;
+- a version given after its own shorter grace period has passed ends the period;
+- a version that needs presence on every use ends the period, so neither an earlier version nor a
+  later one that loosens the rule again opens without the user's presence;
+- a version with a longer grace period does not extend the period.
+
+A secret that needs presence and is older than the recorded version opens only after a confirmation
+of the user's presence. On admission, a time before the confirmation or at or after the period's
+end ends the period before the version is checked, even when an older version is refused. Moving
+the clock back and forward again does not reopen the period. Both functions refuse an entry that
+is not an item entry or whose body is not a sealed item.
+
+The gate keeps records for at most `GRACE_CAPACITY` (256) items by default, or the capacity given
+to `PresenceGate::with_capacity`. Admission for an item without a record drops only a record
+without a period to make room. If every record has a period, it adds nothing and still returns
+`PresenceNeeded`. Confirmation for a new item drops the record whose period ends first, a record
+without a period before any other. Losing a record also loses its version history and grace period.
+With a capacity of 0 the gate keeps no record.
 
 `Class::loosened_by` tells whether a new version can be used with less of the user's presence than
 the current one: a secret that becomes settings, a secret that becomes `Unattended`, a `Presence`
@@ -164,8 +185,8 @@ secret that gets a grace period, or a longer grace period. The caller asks for t
 version.
 
 A grant reads at most 752 bytes of the body (the header, the sealed item key and the nonce) and
-does one map lookup among the gate's periods. Confirming presence for a new item when the gate is
-full walks its periods once.
+looks up the item in the gate's records. Adding a new record when the gate is full walks its
+records at most once.
 
 ## Merging versions
 
