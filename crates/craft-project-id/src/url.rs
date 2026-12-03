@@ -164,10 +164,15 @@ fn with_scheme(scheme: &str, rest: &str) -> Result<RemoteUrl, UrlError> {
     };
     let (user, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
     let is_http = matches!(scheme, "http" | "https");
-    let (host, port) = if is_http {
+    if !is_http {
+        check_user_escapes(user)?;
+    }
+    // Most hosts hold no escape, and those are read without a decoded copy.
+    let (host, port) = if !host_port.contains('%') {
+        host_and_port(host_port)?
+    } else if is_http {
         host_and_port(&decode_http_host(host_port)?)?
     } else {
-        check_user_escapes(user)?;
         host_and_port(&decode_authority(host_port)?)?
     };
     let path = repository_path(&percent_decode(path, is_http)?)?;
