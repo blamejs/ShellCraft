@@ -1,5 +1,6 @@
 //! Measures the cost of the log's operations: signing and accepting entries, decoding them,
-//! recording heads and building a report, and signing outbox batches.
+//! recording heads and building a report, signing outbox batches, and sealing, wrapping, checking
+//! and opening items.
 //!
 //! ```sh
 //! cargo run --release -p craft-vault --example throughput
@@ -8,8 +9,9 @@
 use std::time::{Duration, Instant};
 
 use craft_vault::{
-    BatchLimits, DeviceId, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, HeadBook, ItemId, Log, MAX_BODY, Outbox, SignedHead, SigningKey, VaultId,
-    WrapSecretKey,
+    BatchLimits, Class, DeviceId, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, Log, MAX_BODY, Opener,
+    Outbox, Scope, SignedHead, SigningKey, VaultId, VaultKey, WrapSecretKey, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped,
+    wrap_set_hash, wrap_to_scope,
 };
 
 const ENTRIES: usize = 10_000;
@@ -93,5 +95,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::hint::black_box(outbox.batch(&log, *first, first_key, BatchLimits::default())?);
     }
     println!("outbox: one batch of 32 entries of 4 KiB {} each", per_op(start.elapsed(), rounds));
+
+    let mut rng = ExampleRng(blake3::Hasher::new_derive_key("craft-vault throughput").finalize_xof());
+    let recovery = WrapSecretKey::from_seed(&[0xEE; 32]);
+    log.accept(&sign_next(&log, *first, first_key, &EntryDraft::recovery_key(recovery.public_key(), 0)))?;
+    let item = ItemId([5; 16]);
+    let context = ItemContext { vault, item, counter: 1 };
+    let content = vec![0x5A; 4096];
+    let key = ItemKey::generate(&mut rng);
+    let vault_key = VaultKey::from_bytes(&[0x77; 32]);
+    let rounds = 1_000;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(seal_under_vault_key(&mut rng, &vault_key, &context, Class::Settings, 0, &key, &content)?);
+    }
+    let seal_vault = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(seal_wrapped(&mut rng, &context, Class::Secret, 0, &Scope::AllDevices, &key, &content)?);
+    }
+    println!("items: seal 4 KiB under the vault key {}, seal 4 KiB for wrapping {}", per_op(seal_vault, rounds), per_op(start.elapsed(), rounds));
+
+    let writer = Writer { log: &log, device: *first, signing_key: first_key, epoch: 0 };
+    let rounds = 20;
+    let start = Instant::now();
+    let mut wraps = Vec::new();
+    for _ in 0..rounds {
+        wraps = wrap_to_scope(&mut rng, &writer, item, 0, &Scope::AllDevices, &key)?;
+    }
+    let wrap = start.elapsed();
+    let body = seal_wrapped(&mut rng, &context, Class::Secret, 0, &Scope::AllDevices, &key, &content)?;
+    let entry = sign_next(&log, *first, first_key, &EntryDraft::item(item, 1, wrap_set_hash(&wraps), body, 0)?);
+    log.accept(&entry)?;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        check_wraps(&log, &entry, &wraps)?;
+    }
+    let check = start.elapsed();
+    let holder = WrapSecretKey::from_seed(&[16; 32]);
+    let opener = Opener { log: &log, holder: Holder::Device(devices[15].0, &holder), vault_key: None, min_epoch: 0 };
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(open_item(&opener, &entry, &wraps)?);
+    }
+    println!(
+        "items: wrap to 16 devices and the recovery key {} per set, check the 17 wraps {} per set, open 4 KiB {} each",
+        per_op(wrap, rounds),
+        per_op(check, rounds),
+        per_op(start.elapsed(), rounds)
+    );
     Ok(())
 }
+
+/// A deterministic generator for the measurements: BLAKE3's output stream.
+struct ExampleRng(blake3::OutputReader);
+
+impl rand_core::TryRng for ExampleRng {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.0.fill(&mut b);
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.0.fill(&mut b);
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill(dst);
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for ExampleRng {}
