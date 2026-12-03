@@ -1,0 +1,74 @@
+# craft-vault
+
+The log of an end-to-end encrypted vault that several devices share: signed entries in one hash
+chain, signed heads that show rollback, forks and withheld entries, and an outbox of writes that no
+back end has accepted yet. The crate does no I/O and reads no clock, and it compiles for
+`wasm32-unknown-unknown`.
+
+## Entries and the log
+
+An `Entry` has a fixed 176-byte header, a 64-byte Ed25519 signature over the header, and a body of
+at most 64 KiB that the caller has already sealed. The header holds the vault id, the sequence, the
+previous entry's hash, the signing device, the time by the device's clock, the item id, the
+writer's Lamport counter for the item, the hash of the item's key-wrap set, and the body's BLAKE3
+hash and length. An entry's hash covers its header and signature, and the next entry names it as
+its previous hash.
+
+`Log::new` opens an empty log with the vault's first device and its public key, which a device
+learns when it joins the vault. The first entry must be that device adding itself. After that,
+`Log::accept` adds an entry only when its sequence is the log's length, its previous hash is the
+head's hash, and its signature verifies against the key of a device that a verified device-add
+entry added. A device-add entry must name a new device id and a new, usable key, and a vault holds
+at most 16 devices. An entry the log already holds is reported as `AlreadyHeld`; a different entry
+at a held sequence is a fork. The log keeps 32 bytes per entry, the entry hashes, and not the
+bodies.
+
+`Log::compare` tells how another log's head relates to this one: the same, ahead, behind (a back
+end that shows it has rolled back or is withholding entries), or forked.
+
+## Heads
+
+A `SignedHead` is a device's signed statement of its last entry and the time. A `HeadBook` holds
+the heads of one vault, and refuses a head or a log of another. `HeadBook::record`
+checks a head against the device's key in the log and keeps the newest one from each device. A
+head that names a later entry replaces the kept one; a head that names the same entry replaces it
+when its time is later, or when the kept head's time is more than 5 minutes ahead of this device's
+clock, so a device whose clock ran ahead can confirm views again once it is corrected. A later head
+that names an earlier entry is refused as `WentBack`, and two heads of one device that name
+different entries at one sequence are refused as `Conflict`. `HeadBook::report` lists the
+devices whose head forks from the log, the devices ahead of it, and the devices whose head is past
+what a back end shows, compares the back end's head with the log, and says whether another device's
+head confirms this device's view: it must name an entry the log holds with the same hash, be less
+than the given age old (`FRESH_HEAD_MS`, 24 hours, is the usual value), and be at most 5 minutes
+ahead of this device's clock. A vault with one device reports `SingleDevice`.
+
+## Outbox
+
+`Outbox` holds this device's writes as `EntryDraft`s, oldest first. It refuses a write past its
+bounds (4,096 drafts and 16 MiB by default) and never drops one it holds. `Outbox::batch` signs the
+oldest drafts, at most 32 entries and 1 MiB by default, as the entries that follow the log's head.
+When a back end refuses a batch because another device appended first, the caller accepts the new
+entries into the log and calls `batch` again, which signs the same drafts after the new head. When
+a back end accepts entries, the caller accepts them into the log and calls `Outbox::acknowledge`.
+
+## Byte forms
+
+`Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`. Integers are big
+endian. Each decoder reads one record, refuses trailing bytes, an unknown format version or entry
+kind, and a body over 64 KiB before reading it, and `Entry::from_bytes` refuses a body that does
+not match the header's body hash. Signatures are checked by the log and the head book, against
+keys they have verified.
+
+## Tests
+
+`cargo test -p craft-vault` runs the unit tests, the multi-device tests and the hostile-input sweep
+of every decoder. The fuzz target in `fuzz/` decodes entries, drafts and heads and feeds entries to
+a log:
+
+```sh
+cd fuzz && cargo +nightly fuzz run decode
+```
+
+## License
+
+MIT OR Apache-2.0.

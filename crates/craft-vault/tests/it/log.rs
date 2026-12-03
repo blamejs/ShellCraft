@@ -1,0 +1,168 @@
+use craft_vault::{Accepted, Comparison, DeviceId, Entry, EntryDraft, EntryHash, Log, LogError, MAX_DEVICES, Position, SigningKey, VaultId};
+
+use crate::support::{Device, VAULT, append, item, new_log, sign_next};
+
+#[test]
+fn a_second_device_reads_the_whole_log_and_ends_at_the_same_head() {
+    let a = Device::new(1);
+    let b = Device::new(2);
+    let (mut log, mut entries) = new_log(&a);
+    let add = sign_next(&log, &a, &EntryDraft::device_add(b.id, &b.key.verifying_key(), 1));
+    append(&mut log, &mut entries, add);
+    let by_b = sign_next(&log, &b, &item(3, b"from b"));
+    append(&mut log, &mut entries, by_b);
+
+    let mut other = Log::new(VAULT, a.id, a.key.verifying_key());
+    for entry in &entries {
+        let bytes = entry.to_bytes();
+        assert_eq!(other.accept(&Entry::from_bytes(&bytes).unwrap()), Ok(Accepted::Appended));
+    }
+    assert_eq!(other.head(), log.head());
+    assert_eq!(other.compare(log.head()), Comparison::Same);
+}
+
+#[test]
+fn an_entry_sent_twice_is_held_once() {
+    let a = Device::new(1);
+    let (mut log, entries) = new_log(&a);
+    let len = log.len();
+    assert_eq!(log.accept(&entries[0]), Ok(Accepted::AlreadyHeld));
+    assert_eq!(log.len(), len);
+}
+
+#[test]
+fn a_different_entry_at_a_held_sequence_is_a_fork() {
+    let a = Device::new(1);
+    let (mut log, _) = new_log(&a);
+    let before = log.head();
+    let first = sign_next(&log, &a, &item(1, b"one"));
+    log.accept(&first).unwrap();
+    // Another history from the same head: same sequence, different content.
+    let rival = Entry::sign(VAULT, 1, before.unwrap().hash, a.id, &a.key, &item(1, b"two"));
+    assert_eq!(log.accept(&rival), Err(LogError::Fork { sequence: 1 }));
+}
+
+#[test]
+fn an_entry_that_names_another_previous_hash_is_a_fork() {
+    let a = Device::new(1);
+    let (mut log, _) = new_log(&a);
+    let entry = Entry::sign(VAULT, 1, EntryHash([1; 32]), a.id, &a.key, &item(1, b"x"));
+    assert_eq!(log.accept(&entry), Err(LogError::Fork { sequence: 1 }));
+    assert_eq!(log.len(), 1);
+}
+
+#[test]
+fn an_entry_past_the_next_sequence_is_a_gap() {
+    let a = Device::new(1);
+    let (mut log, _) = new_log(&a);
+    let entry = Entry::sign(VAULT, 5, log.head().unwrap().hash, a.id, &a.key, &item(1, b"x"));
+    assert_eq!(log.accept(&entry), Err(LogError::Gap { expected: 1, found: 5 }));
+}
+
+#[test]
+fn an_entry_of_another_vault_is_refused() {
+    let a = Device::new(1);
+    let (mut log, _) = new_log(&a);
+    let head = log.head().unwrap();
+    let entry = Entry::sign(VaultId([1; 16]), 1, head.hash, a.id, &a.key, &item(1, b"x"));
+    assert_eq!(log.accept(&entry), Err(LogError::WrongVault));
+}
+
+#[test]
+fn the_first_entry_must_add_the_first_device_with_its_key() {
+    let a = Device::new(1);
+    let intruder = Device::new(9);
+    let mut log = Log::new(VAULT, a.id, a.key.verifying_key());
+    // Signed by another device.
+    let by_intruder =
+        Entry::sign(VAULT, 0, EntryHash::ZERO, intruder.id, &intruder.key, &EntryDraft::device_add(intruder.id, &intruder.key.verifying_key(), 0));
+    assert_eq!(log.accept(&by_intruder), Err(LogError::BadFirstEntry));
+    // The first device, adding another key for itself.
+    let other_key = Entry::sign(VAULT, 0, EntryHash::ZERO, a.id, &a.key, &EntryDraft::device_add(a.id, &intruder.key.verifying_key(), 0));
+    assert_eq!(log.accept(&other_key), Err(LogError::BadFirstEntry));
+    // An item first.
+    let item_first = Entry::sign(VAULT, 0, EntryHash::ZERO, a.id, &a.key, &item(1, b"x"));
+    assert_eq!(log.accept(&item_first), Err(LogError::BadFirstEntry));
+    // Claimed by the first device but signed with another key.
+    let forged = Entry::sign(VAULT, 0, EntryHash::ZERO, a.id, &intruder.key, &EntryDraft::device_add(a.id, &a.key.verifying_key(), 0));
+    assert_eq!(log.accept(&forged), Err(LogError::BadSignature));
+    assert!(log.is_empty());
+}
+
+#[test]
+fn a_device_that_no_verified_entry_added_cannot_sign() {
+    let a = Device::new(1);
+    let stranger = Device::new(7);
+    let (mut log, _) = new_log(&a);
+    let entry = sign_next(&log, &stranger, &item(1, b"x"));
+    assert_eq!(log.accept(&entry), Err(LogError::UnknownDevice(stranger.id)));
+    // A device can not add itself either: the add must be signed by a device already in the vault.
+    let self_add = sign_next(&log, &stranger, &EntryDraft::device_add(stranger.id, &stranger.key.verifying_key(), 0));
+    assert_eq!(log.accept(&self_add), Err(LogError::UnknownDevice(stranger.id)));
+    assert!(log.device_key(stranger.id).is_none());
+}
+
+#[test]
+fn an_entry_claiming_a_known_device_but_signed_with_another_key_is_refused() {
+    let a = Device::new(1);
+    let (mut log, _) = new_log(&a);
+    let forged = Device { id: a.id, key: SigningKey::from_bytes(&[8; 32]) };
+    let entry = sign_next(&log, &forged, &item(1, b"x"));
+    assert_eq!(log.accept(&entry), Err(LogError::BadSignature));
+}
+
+#[test]
+fn a_device_add_must_name_a_new_device_and_a_new_usable_key() {
+    let a = Device::new(1);
+    let b = Device::new(2);
+    let (mut log, _) = new_log(&a);
+    let again = sign_next(&log, &a, &EntryDraft::device_add(a.id, &b.key.verifying_key(), 0));
+    assert_eq!(log.accept(&again), Err(LogError::DeviceAlreadyAdded(a.id)));
+    let same_key = sign_next(&log, &a, &EntryDraft::device_add(b.id, &a.key.verifying_key(), 0));
+    assert_eq!(log.accept(&same_key), Err(LogError::KeyAlreadyAdded));
+
+    // The identity point, a key of small order, is refused.
+    let mut weak = [0u8; 32];
+    weak[0] = 1;
+    let weak_add = sign_next(&log, &a, &device_add_with_raw_key(b.id, weak));
+    assert_eq!(log.accept(&weak_add), Err(LogError::BadDeviceAdd));
+    assert!(log.device_key(b.id).is_none());
+}
+
+fn device_add_with_raw_key(device: DeviceId, key: [u8; 32]) -> EntryDraft {
+    let mut bytes = EntryDraft::device_add(device, &Device::new(99).key.verifying_key(), 0).to_bytes();
+    let len = bytes.len();
+    bytes[len - 32..].copy_from_slice(&key);
+    EntryDraft::from_bytes(&bytes).unwrap()
+}
+
+#[test]
+fn a_vault_holds_at_most_sixteen_devices() {
+    let a = Device::new(1);
+    let (mut log, mut entries) = new_log(&a);
+    for n in 2..=u8::try_from(MAX_DEVICES).unwrap() {
+        let d = Device::new(n);
+        let add = sign_next(&log, &a, &EntryDraft::device_add(d.id, &d.key.verifying_key(), 0));
+        append(&mut log, &mut entries, add);
+    }
+    assert_eq!(log.devices().count(), MAX_DEVICES);
+    let extra = Device::new(200);
+    let add = sign_next(&log, &a, &EntryDraft::device_add(extra.id, &extra.key.verifying_key(), 0));
+    assert_eq!(log.accept(&add), Err(LogError::TooManyDevices));
+}
+
+#[test]
+fn compare_tells_a_rollback_from_a_fork_and_from_a_log_that_is_ahead() {
+    let a = Device::new(1);
+    let (mut log, mut entries) = new_log(&a);
+    for n in 1..=3 {
+        let e = sign_next(&log, &a, &item(n, b"x"));
+        append(&mut log, &mut entries, e);
+    }
+    let head = log.head().unwrap();
+    assert_eq!(log.compare(Some(head)), Comparison::Same);
+    assert_eq!(log.compare(Some(Position { sequence: 1, hash: entries[1].hash() })), Comparison::Behind);
+    assert_eq!(log.compare(None), Comparison::Behind);
+    assert_eq!(log.compare(Some(Position { sequence: 1, hash: EntryHash([3; 32]) })), Comparison::Forked);
+    assert_eq!(log.compare(Some(Position { sequence: head.sequence + 1, hash: EntryHash([3; 32]) })), Comparison::Ahead);
+}
