@@ -1,5 +1,7 @@
 use craft_vault_relay::auth::{MAX_AUTHORIZATION_LEN, MAX_BODY_LEN, MAX_SKEW_SECS};
-use craft_vault_relay::{AuthError, Authorization, DeviceId, Endpoint, Environment, Request, Route, VaultId, Verifier, body_hash, sign};
+use craft_vault_relay::{
+    AuthError, Authorization, DeviceId, Endpoint, Environment, Request, Route, VaultId, Verifier, body_hash, sign, signed_message,
+};
 use ed25519_dalek::SigningKey;
 
 use crate::every_route;
@@ -171,11 +173,53 @@ fn only_the_one_written_form_of_a_header_is_read() -> Result<(), AuthError> {
         header.replacen(",counter=42", "", 1),
         // The fields in another order.
         header.replacen(",time=", ",swap=", 1).replacen(",counter=", ",time=", 1).replacen(",swap=", ",counter=", 1),
-        format!("{header}{}", " ".repeat(MAX_AUTHORIZATION_LEN)),
     ];
     for value in &other_spellings {
         assert_eq!(Authorization::parse(value), Err(AuthError::Malformed), "{value}");
     }
     assert!(Authorization::parse(&header).is_ok(), "the written form is read");
+    Ok(())
+}
+
+#[test]
+fn the_longest_header_fits_the_limit() -> Result<(), AuthError> {
+    let header = signed(&route(), b"", u64::MAX, u64::MAX)?.header_value();
+    assert_eq!(header.len(), 244, "{header}");
+    assert!(header.len() <= MAX_AUTHORIZATION_LEN);
+    assert!(Authorization::parse(&header).is_ok());
+    Ok(())
+}
+
+/// Hexadecimal digits as bytes.
+fn hex(digits: &str) -> Vec<u8> {
+    digits.as_bytes().chunks(2).filter_map(|pair| std::str::from_utf8(pair).ok().and_then(|p| u8::from_str_radix(p, 16).ok())).collect()
+}
+
+#[test]
+fn the_signed_bytes_and_the_header_keep_their_layout() -> Result<(), AuthError> {
+    let route = route();
+    let request = Request { environment: Environment::Staging, host: HOST, route: &route, body_hash: body_hash(b"") };
+    let path = "/v1/vaults/a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7/entries";
+    let mut expected = b"craft-vault-relay request\0".to_vec();
+    expected.extend_from_slice(&[0, 1]);
+    expected.extend_from_slice(b"\0\x07staging");
+    expected.extend_from_slice(b"\0\x12vault.example:8443");
+    expected.extend_from_slice(b"\0\x04POST");
+    expected.extend_from_slice(&[0, path.len() as u8]);
+    expected.extend_from_slice(path.as_bytes());
+    // The BLAKE3 hash of no bytes.
+    expected.extend_from_slice(&hex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"));
+    expected.extend_from_slice(&NOW.to_be_bytes());
+    expected.extend_from_slice(&42u64.to_be_bytes());
+    expected.extend_from_slice(&[0x11; 16]);
+    assert_eq!(signed_message(&request, device(), NOW, 42)?, expected);
+    // Ed25519 signatures are deterministic, so the header for a fixed key and request is fixed too.
+    let header = sign(&key(), device(), &request, NOW, 42)?.header_value();
+    assert_eq!(
+        header,
+        "CraftVault device=11111111111111111111111111111111,time=1800000000,counter=42,signature=\
+         8a248093fa13cca6de84b922230fb85e8fe425eeff1935335d5fe2569120bf53\
+         aca4278633ce40d178a72ceb8948d71453af9559cf45085ff00c411e7910f50d"
+    );
     Ok(())
 }

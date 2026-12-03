@@ -22,7 +22,7 @@ use std::fmt;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::id::DeviceId;
-use crate::route::Route;
+use crate::route::{MAX_PATH_LEN, Route};
 use crate::text::{decode_hex, parse_decimal, write_hex};
 
 /// The largest request body, in bytes. A larger object is stored as several objects.
@@ -164,6 +164,16 @@ fn push_field(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// Writes text to the end of a byte buffer.
+struct Bytes<'a>(&'a mut Vec<u8>);
+
+impl fmt::Write for Bytes<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
 /// The bytes a request's signature covers.
 ///
 /// Each variable-length field is preceded by its length, so two different requests never give the
@@ -174,14 +184,20 @@ pub fn signed_message(request: &Request<'_>, device: DeviceId, time: u64, counte
     if !valid_host(request.host) {
         return Err(AuthError::BadHost);
     }
-    let path = request.route.path();
-    let mut out = Vec::with_capacity(DOMAIN.len() + 2 + 9 + 2 + request.host.len() + 6 + 2 + path.len() + 32 + 16 + 16);
+    // A route's path is at most `MAX_PATH_LEN` bytes, so the message fits in one allocation.
+    let mut out = Vec::with_capacity(DOMAIN.len() + 2 + 9 + 2 + request.host.len() + 6 + 2 + MAX_PATH_LEN + 32 + 16 + 16);
     out.extend_from_slice(DOMAIN);
     out.extend_from_slice(&request.route.version.to_be_bytes());
     push_field(&mut out, request.environment.id().as_bytes());
     push_field(&mut out, request.host.as_bytes());
     push_field(&mut out, request.route.method().as_str().as_bytes());
-    push_field(&mut out, path.as_bytes());
+    // The path is written in place after a length that is filled in once the path is written.
+    let start = out.len();
+    out.extend_from_slice(&[0; 2]);
+    // Writing to a `Vec` does not fail.
+    let _ = request.route.write_path(&mut Bytes(&mut out));
+    let path_len = (out.len() - start - 2) as u16;
+    out[start..start + 2].copy_from_slice(&path_len.to_be_bytes());
     out.extend_from_slice(&request.body_hash);
     out.extend_from_slice(&time.to_be_bytes());
     out.extend_from_slice(&counter.to_be_bytes());

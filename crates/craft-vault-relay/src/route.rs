@@ -165,21 +165,42 @@ impl Route {
 
     /// The request path for this route.
     pub fn path(&self) -> String {
+        let mut out = String::new();
+        // Writing to a `String` does not fail.
+        let _ = self.write_path(&mut out);
+        out
+    }
+
+    /// Writes the request path for this route to `out`.
+    pub(crate) fn write_path(&self, out: &mut impl fmt::Write) -> fmt::Result {
         let Route { version, vault, endpoint } = self;
+        write!(out, "/v{version}/vaults/{vault}/")?;
         match endpoint {
-            Endpoint::Append => format!("/v{version}/vaults/{vault}/entries"),
-            Endpoint::Read { after } => format!("/v{version}/vaults/{vault}/entries/{after}"),
-            Endpoint::Heads | Endpoint::PublishHead => format!("/v{version}/vaults/{vault}/heads"),
-            Endpoint::Devices => format!("/v{version}/vaults/{vault}/devices"),
-            Endpoint::PutObject(hash) | Endpoint::GetObject(hash) => format!("/v{version}/vaults/{vault}/objects/{hash}"),
-            Endpoint::PutWrap(item) | Endpoint::GetWrap(item) => format!("/v{version}/vaults/{vault}/wraps/{item}"),
+            Endpoint::Append => out.write_str("entries"),
+            Endpoint::Read { after } => write!(out, "entries/{after}"),
+            Endpoint::Heads | Endpoint::PublishHead => out.write_str("heads"),
+            Endpoint::Devices => out.write_str("devices"),
+            Endpoint::PutObject(hash) | Endpoint::GetObject(hash) => write!(out, "objects/{hash}"),
+            Endpoint::PutWrap(item) | Endpoint::GetWrap(item) => write!(out, "wraps/{item}"),
         }
     }
 
     /// The route of a request with this method and path.
     ///
-    /// The checks run in the order of the variants of [`RouteError`]: a relay can refuse an
-    /// unsupported version or a malformed vault id before it looks at the rest.
+    /// The path is read from the start, and the first part that fails gives the error:
+    ///
+    /// 1. A path longer than [`MAX_PATH_LEN`] is [`RouteError::TooLong`].
+    /// 2. A path that does not start with `/v`, a version and `/` is [`RouteError::NotFound`], and a
+    ///    version outside [`SUPPORTED_VERSIONS`] is [`RouteError::UnsupportedVersion`].
+    /// 3. A path without `vaults/` and a vault id followed by `/` is [`RouteError::NotFound`], and a
+    ///    malformed vault id is [`RouteError::BadVaultId`].
+    /// 4. A rest of the path that no route in the [module](self)'s table has is [`RouteError::NotFound`]. A
+    ///    path a route has, sent with a method no route takes for it, is
+    ///    [`RouteError::MethodNotAllowed`], and its argument is not read.
+    /// 5. A malformed argument is [`RouteError::BadArgument`].
+    ///
+    /// So `GET /v2/foo/bar` is refused as an unsupported version and `GET /v1/vaults/XX/nonsense/a/b`
+    /// as a bad vault id: a relay can refuse either before it reads the rest of the path.
     pub fn parse(method: Method, path: &str) -> Result<Self, RouteError> {
         if path.len() > MAX_PATH_LEN {
             return Err(RouteError::TooLong);

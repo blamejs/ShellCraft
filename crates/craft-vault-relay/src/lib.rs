@@ -7,14 +7,20 @@
 //!   relay's checks of the signature, the time and the device's request counter.
 //! - [`id`]: vault, device and item ids, and the names of stored objects.
 //!
-//! The crate does no I/O, reads no clock and builds for `wasm32-unknown-unknown`. It allocates only
-//! what it returns or keeps: a request's path, signed message and header value, and the host a
-//! [`Verifier`] holds.
+//! The crate does no I/O, reads no clock and builds for `wasm32-unknown-unknown`. It allocates one
+//! buffer for each [`Route::path`], [`signed_message`] and [`Authorization::header_value`] it
+//! returns, and one for the host a [`Verifier`] holds. [`sign`] and [`Verifier::check`] each build
+//! a signed message in one buffer and drop it. The parsers do not allocate.
 
 pub mod auth;
 pub mod id;
 pub mod route;
 mod text;
+
+/// The README's example, compiled and run by `cargo test --doc`.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
 
 pub use auth::{AuthError, Authorization, Environment, Request, Verifier, body_hash, sign, signed_message};
 pub use id::{DeviceId, IdError, ItemId, ObjectHash, VaultId};
