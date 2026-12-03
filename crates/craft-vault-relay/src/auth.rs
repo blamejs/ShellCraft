@@ -288,10 +288,11 @@ impl Verifier {
     /// The checks run in this order: the body's length ([`check_body_len`]), the signature, the
     /// time and the counter. A request with a bad signature is refused as
     /// [`AuthError::BadSignature`] whatever its time and counter, so a request the device did not
-    /// sign learns nothing about the relay's clock or the stored counter. The body's length does not depend on the device; a relay that answers a device it
-    /// does not know with an error of its own calls [`check_body_len`] before it looks the device
-    /// up. On success the relay stores `auth.counter` as the device's last counter in the same
-    /// transaction as the request's effect.
+    /// sign learns nothing about the relay's clock or the stored counter. The body's length does
+    /// not depend on the device; a relay that answers a device it does not know with an error of
+    /// its own calls [`check_body_len`] before it looks the device up. On success the relay stores
+    /// `auth.counter` as the device's last counter in the same transaction as the request's
+    /// effect.
     pub fn check(&self, route: &Route, body: &[u8], auth: &Authorization, key: &VerifyingKey, now: u64, last_counter: u64) -> Result<(), AuthError> {
         check_body_len(body.len())?;
         let request = Request { environment: self.environment, host: &self.host, route, body_hash: body_hash(body) };

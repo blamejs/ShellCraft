@@ -69,9 +69,9 @@ match, a time more than 300 seconds from the relay's clock, and a counter that i
 the last one the relay stored for the device. A request with a bad signature gets the same error
 whatever its time and counter. `check_body_len` checks only the body's length, so a relay can refuse
 a large body before it looks the device up, and the answer is the same for every device id. A
-request signed for one environment or host fails at another. The
-relay stores the counter of each accepted request in the same transaction as its effect, so a
-replayed request is refused after a restart too.
+request signed for one environment or host fails at another. The relay stores the counter of each
+accepted request in the same transaction as its effect, so a replayed request is refused after a
+restart too.
 
 ## The relay's state machine
 
