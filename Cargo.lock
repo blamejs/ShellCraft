@@ -155,6 +155,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellcraft-formats"
+version = "0.1.0"
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -239,6 +243,7 @@ dependencies = [
  "craft-atomic",
  "craft-xtask",
  "serde_json",
+ "shellcraft-formats",
  "toml_edit",
 ]
 

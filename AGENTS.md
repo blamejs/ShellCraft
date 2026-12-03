@@ -110,6 +110,7 @@ check, and CI runs it on Linux, macOS and Windows.
 
 | Crate | Layer |
 |-------|-------|
+| `shellcraft-formats` | L0 |
 | `xtask` | tooling, outside the layers |
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
@@ -236,6 +237,45 @@ ShellCraft catalogs carry, and the i18n test fails on a string without a row in 
 locale. A pull request that changes an English string marks that string's rows in the other locales
 as needing a new translation.
 
+### Save formats
+
+Every format ShellCraft writes has a row in `FORMATS` in `crates/shellcraft-formats/src/lib.rs`,
+added by the pull request that first writes the format. The row holds the format's name, the crate
+that writes it, how a file records its version (a JSON `format` tag, a TOML key, magic bytes or
+SQLite's `user_version`) and the version this build writes. Code that writes a format takes its tag,
+key or magic bytes and its version from the row. A format's tag is `shellcraft-<name>-` followed by
+the version.
+
+Each version from 1 to the current one has fixtures in `tests/fixtures/<name>/v<N>/` in the crate
+that writes the format, and a test in that crate opens each fixture with the current build. A pull
+request that raises a version adds the new version's fixtures and the code that handles files of the
+earlier versions.
+
+`cargo xtask formats` fails when:
+
+- a row's name is not lowercase ASCII letters and digits in groups joined by single dashes or ends
+  with a group of digits only, two rows have the same name, the version is 0, the owner is not a
+  `shellcraft-<name>` workspace member, a tag prefix is not `shellcraft-<name>-`, a key is not a bare
+  TOML key, or magic bytes are empty or start with another row's magic bytes;
+- the crate that writes a format has no `tests/fixtures/<name>/v<N>/` folder with a file in it for a
+  version from 1 to the current one, or holds anything else in `tests/fixtures/<name>/`;
+- another crate holds a `tests/fixtures/<name>/v<N>/` folder for a format without a row or for a
+  format that a different crate writes;
+- a string literal in a `.rs` file holds a format tag (`shellcraft-`, a format name and a dash, then
+  a version or nothing), except the tags of the registry's own rows in `shellcraft-formats` with a
+  version from 1 to the row's current one or none.
+
+A name that has the shape of a format tag but is not one, such as a thread name or a file name
+prefix, goes on a line with a `// format-tag-ok` line comment; the tag scan does not read string
+literals that start on such a line.
+
+The fixture and tag scans leave out `xtask` and the `craft-<name>` crates, the folders of other
+packages, Cargo's output folders, symbolic links, and names that start with a dot. The step finds a
+format written without a row only through its tag, so a format whose version is in a TOML key,
+magic bytes or SQLite's `user_version` and that has no row is not found. It does not check that the
+fixture tests exist or that a raised version has code for the earlier ones, and it finds a tag only
+when a single string literal holds the whole tag.
+
 ### Checks
 
 Run `cargo xtask ci` before every commit. It runs these steps in order and stops at the first
@@ -247,6 +287,7 @@ failure:
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`

@@ -3,6 +3,7 @@
 //! The steps run through `craft-xtask`'s runner, which runs them in order, stops at the first
 //! failure and prints a summary. Each step also runs on its own, for example `cargo xtask clippy`.
 
+mod formats;
 mod layers;
 mod version;
 mod wasm;
@@ -18,7 +19,7 @@ use craft_xtask::runner::{self, RunOptions, Step, StepLog, TestMode};
 const XTASK_PACKAGE: &str = "xtask";
 
 /// The steps of `cargo xtask ci`, in the order they run.
-const CI_STEPS: &[&str] = &["fmt", "clippy", "test", "layers", "wasm"];
+const CI_STEPS: &[&str] = &["fmt", "clippy", "test", "layers", "formats", "wasm"];
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -28,10 +29,12 @@ commands:
   clippy     cargo clippy --workspace --all-targets -- -D warnings
   test       the workspace tests, then the tests of this xtask package
   layers     the crate layers, the apps' banned dependencies and the manifest rules (AGENTS.md)
+  formats    the format registry, the fixtures of each format version and the format tags in the
+             sources (AGENTS.md)
   wasm       cargo check --target wasm32-unknown-unknown for the crates that build for the web
-  ci         fmt, clippy, test, layers and wasm in that order, stopping at the first failure (wasm is left
-             out while no crate builds for the web); `ci --report <file>` also writes the result
-             of each step to <file> as JSON
+  ci         fmt, clippy, test, layers, formats and wasm in that order, stopping at the first
+             failure (wasm is left out while no crate builds for the web); `ci --report <file>`
+             also writes the result of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
 ";
 
@@ -78,7 +81,7 @@ fn ci(root: &Path, args: &[OsString]) -> Result<(), String> {
         [flag, path] if flag == "--report" => RunOptions::default().with_report(path),
         _ => return Err(format!("usage: cargo xtask ci [--report <file>]\n\n{USAGE}")),
     };
-    let names: Vec<&str> = CI_STEPS.iter().copied().filter(|name| *name != "wasm" || !wasm::crates().is_empty()).collect();
+    let names = ci_steps(wasm::crates());
     if names.len() < CI_STEPS.len() {
         eprintln!("note: the wasm step is left out because no crate in the workspace builds for {} yet", wasm::TARGET);
     }
@@ -92,11 +95,25 @@ fn single(root: &Path, name: &str, args: &[OsString]) -> Result<(), String> {
     if !args.is_empty() {
         return Err(format!("`cargo xtask {name}` takes no arguments\n\n{USAGE}"));
     }
-    if name == "wasm" && wasm::crates().is_empty() {
-        return Err(format!("wasm: not run, because no crate in the workspace builds for {} yet", wasm::TARGET));
+    if name == "wasm" {
+        wasm_has_crates(wasm::crates())?;
     }
     let mut steps: Vec<Step<'_>> = step(root, name).into_iter().collect();
     runner::run_steps(&mut steps, &RunOptions::default().with_title(name)).map(|_| ()).map_err(String::from)
+}
+
+/// The steps of `ci` when the `wasm` step checks `wasm_crates`: every step in [`CI_STEPS`], without
+/// `wasm` when `wasm_crates` is empty.
+fn ci_steps(wasm_crates: &[&str]) -> Vec<&'static str> {
+    CI_STEPS.iter().copied().filter(|name| *name != "wasm" || !wasm_crates.is_empty()).collect()
+}
+
+/// An error when the `wasm` step has no crate to check in `wasm_crates`.
+fn wasm_has_crates(wasm_crates: &[&str]) -> Result<(), String> {
+    if wasm_crates.is_empty() {
+        return Err(format!("wasm: not run, because no crate in the workspace builds for {} yet", wasm::TARGET));
+    }
+    Ok(())
 }
 
 /// The step called `name`, or `None` for a name that is not a step.
@@ -106,6 +123,7 @@ fn step<'a>(root: &'a Path, name: &str) -> Option<Step<'a>> {
         "clippy" => Step::new("clippy", move |log| clippy(root, log)),
         "test" => Step::new("test", move |log| test(root, log)),
         "layers" => Step::new("layers", move |log| layers::run(root, log)),
+        "formats" => Step::new("formats", move |log| formats::run(root, log)),
         "wasm" => Step::new("wasm", move |log| wasm::run(root, log, wasm::crates())),
         _ => return None,
     };
@@ -152,9 +170,14 @@ mod tests {
 
     #[test]
     fn a_wasm_step_with_no_crate_to_check_is_an_error() {
-        if wasm::crates().is_empty() {
-            let err = single(Path::new("."), "wasm", &[]).unwrap_err();
-            assert!(err.contains("not run"), "{err}");
-        }
+        let err = wasm_has_crates(&[]).unwrap_err();
+        assert!(err.contains("not run"), "{err}");
+        assert_eq!(wasm_has_crates(&["shellcraft-formats"]), Ok(()));
+    }
+
+    #[test]
+    fn ci_leaves_the_wasm_step_out_only_with_no_crate_to_check() {
+        assert_eq!(ci_steps(&[]), ["fmt", "clippy", "test", "layers", "formats"]);
+        assert_eq!(ci_steps(&["shellcraft-formats"]), CI_STEPS);
     }
 }
