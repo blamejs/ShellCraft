@@ -97,6 +97,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-chat-openai"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "craft-chat",
+ "craft-testkit",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "craft-testkit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=6a423aee8b0f7f9b57673bef12da29b81269b113#6a423aee8b0f7f9b57673bef12da29b81269b113"
