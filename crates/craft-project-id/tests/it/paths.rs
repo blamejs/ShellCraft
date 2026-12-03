@@ -31,6 +31,28 @@ fn windows_spellings_of_one_folder_are_one_path() {
 }
 
 #[test]
+fn windows_names_fold_letter_case_by_the_windows_uppercase_table() {
+    // Pairs that name one file on Windows.
+    let same = [("é", "É"), ("μ", "Μ"), ("σ", "Σ"), ("ǆ", "Ǆ"), ("ÿ", "Ÿ"), ("ⱥ", "Ⱥ"), ("ᾀ", "ᾈ"), ("ж", "Ж"), ("ă", "Ă"), ("ａ", "Ａ")];
+    for (a, b) in same {
+        let (low, up) = (windows(&format!(r"C:\f{a}")), windows(&format!(r"C:\f{b}")));
+        assert_eq!(low, up, "{a} {b}");
+        assert_eq!(HashSet::from([low, up]).len(), 1, "{a} {b}");
+    }
+    // Pairs that name two files: characters next to a run of letters, a letter whose uppercase
+    // does not lead back to it, a pair Windows does not map, and letters outside the Basic
+    // Multilingual Plane.
+    let different = [("÷", "×"), ("ı", "I"), ("ſ", "S"), ("ς", "Σ"), ("ǅ", "ǆ"), ("ǅ", "Ǆ"), ("µ", "Μ"), ("ß", "ẞ"), ("ɪ", "Ɪ"), ("𐐨", "𐐀")];
+    for (a, b) in different {
+        let (one, other) = (windows(&format!(r"C:\f{a}")), windows(&format!(r"C:\f{b}")));
+        assert_ne!(one, other, "{a} {b}");
+        let file = windows(&format!(r"C:\f{b}\x"));
+        assert!(!file.starts_with(&one), "{a} {b}");
+        assert!(matches!(StoredPath::record(&one, &file), StoredPath::MachineSpecific(_)), "{a} {b}");
+    }
+}
+
+#[test]
 fn windows_trailing_dots_and_spaces_follow_full_path_rules() {
     let root = windows(r"C:\work\app");
     let file = windows(r"C:\work\app\src\main.rs");

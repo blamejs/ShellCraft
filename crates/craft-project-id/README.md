@@ -87,17 +87,20 @@ before it is not a dot, so `C:\work.\app` is `C:\work\app`, while `C:\work..\app
 `C:\work \app` are other folders. When the path does not end with a separator, its last name loses
 all its trailing dots and spaces, and is dropped if nothing is left: `C:\work\app. .` and
 `C:\work\app\...` are `C:\work\app`. With no name left, the share name is trimmed the same way. The
-server name and all other names keep their dots and spaces. Windows paths compare without regard to
-letter case and POSIX paths compare byte for byte, and `Hash` agrees with equality.
+server name and all other names keep their dots and spaces. Windows paths compare by the uppercase
+table Windows uses for file names (`RtlUpcaseUnicodeChar`), so `é` and `É` are one name. A letter
+whose uppercase does not lead back to it (`ı`, `ſ`, `ς`, `ǅ`, `µ`), a case pair the table does not
+hold (`ɪ` and `Ɪ`), and any character outside the Basic Multilingual Plane is compared as it is.
+POSIX paths compare byte for byte, and `Hash` agrees with equality.
 
 A `RelPath` is a path relative to a folder, written with `/` and never leading above the folder.
 `StoredPath::record` stores a path inside a project root as a `RelPath` and any other path as
 written, marked machine specific. A Windows path inside the root with a name that `join` refuses,
-such as `dir ` or `CON`, is also stored as written. `join` and `resolve` refuse a result longer
-than 32 KiB when written out, the limit the parsers read. `StoredPath::resolve` resolves it under the root the project has
-on the reading machine, in either style; in the Windows style it refuses names Windows paths
-cannot hold (`<>:"|?*`, control characters, a trailing dot or space, and device names such as
-`CON`, `COM1` and `LPT²`).
+such as `dir ` or `CON`, is also stored as written. `StoredPath::resolve` resolves a stored
+`RelPath` under the root the project has on the reading machine, in either style. `join` and
+`resolve` refuse a result longer than 32 KiB when written out, the limit the parsers read. In the
+Windows style they refuse names Windows paths cannot hold (`<>:"|?*`, control characters, a
+trailing dot or space, and device names such as `CON`, `COM1` and `LPT²`).
 
 ## Tests and fuzzing
 
