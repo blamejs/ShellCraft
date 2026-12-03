@@ -16,8 +16,8 @@ and a user interface share:
   before any output; `BrokeAfterOutput` and `Invalid` are not sent again.
 - `Request`: one call: the model, system blocks, messages (text, images and documents, tool calls,
   tool results and opaque reasoning blocks), tool definitions, options (the output limit, the
-  effort, and `Thinking::Off` to turn reasoning off for one call), cache hints, a session key and
-  the handle of the credential it is sent with. A request never holds a token.
+  effort, and `Thinking::Off` to turn off reasoning before the reply for one call), cache hints,
+  a session key and the handle of the credential it is sent with. A request never holds a token.
 - `Event` and `StopReason`: one piece of a streamed reply: text, the start, arguments and end of a
   tool call, an opaque reasoning block kept byte for byte with the provider and account that
   produced it, usage, a limit reading, and the stop.

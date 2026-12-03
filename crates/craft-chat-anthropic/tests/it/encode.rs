@@ -82,7 +82,8 @@ fn the_callers_adaptive_thinking_models_replace_the_default() {
     assert!(body(&none, &request).get("thinking").is_none(), "an empty list still sends thinking");
 }
 
-/// The thinking page's table: the models that are off without a `thinking` field get none,
+/// The thinking page's table: the models that are off without a `thinking` field get none, by
+/// their dated ids and by the aliases that resolve to them,
 /// Sonnet 5.5 refuses `disabled` and takes `between_tools` with no other field, and the others
 /// that think by default take `disabled`.
 #[test]
@@ -90,12 +91,19 @@ fn thinking_off_sends_what_each_model_accepts() {
     let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
     request.options.thinking = Thinking::Off;
     request.options.effort = Some(Effort::High);
-    for model in ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-5-20251101"] {
+    for model in ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-5-20251101", "claude-opus-4-5"] {
         request.model = model.into();
         let json = support::body(&request);
         assert!(json.get("thinking").is_none(), "{model} is sent a thinking field with thinking off");
         assert_eq!(json["output_config"]["effort"], "high", "{model} loses its effort");
     }
+    // Haiku 4.5 takes no effort.
+    request.options.effort = None;
+    for model in ["claude-haiku-4-5-20251001", "claude-haiku-4-5"] {
+        request.model = model.into();
+        assert!(support::body(&request).get("thinking").is_none(), "{model} is sent a thinking field with thinking off");
+    }
+    request.options.effort = Some(Effort::High);
     for model in ["claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5"] {
         request.model = model.into();
         assert_eq!(support::body(&request)["thinking"], serde_json::json!({"type": "disabled"}), "{model} is not sent disabled");

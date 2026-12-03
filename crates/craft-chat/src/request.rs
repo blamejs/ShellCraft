@@ -174,9 +174,11 @@ pub enum Thinking {
     /// The adapter's usual setting for the model.
     #[default]
     Default,
-    /// No reasoning for this call. The adapter sends the setting that turns reasoning off on the
-    /// request's model, and fails the call with [`CallError::Invalid`](crate::CallError::Invalid)
-    /// before it is sent when it knows of no such setting for that model.
+    /// No reasoning before the reply for this call. The adapter sends the setting that turns
+    /// reasoning off on the request's model. On a model whose lowest setting turns off only the
+    /// reasoning before the reply, the model may still reason between tool calls. The adapter
+    /// fails the call with [`CallError::Invalid`](crate::CallError::Invalid) before it is sent
+    /// when it knows of no such setting for that model.
     Off,
 }
 

@@ -74,19 +74,25 @@ pub enum ThinkingOff {
 /// The models whose thinking a request can turn off, with the value that does it, by the
 /// thinking page's table (https://platform.claude.com/docs/en/build-with-claude/thinking):
 /// Claude Sonnet 5.5 refuses `disabled` and takes `between_tools`; Haiku 5.5, Opus 5 and Sonnet 5
-/// take `disabled`; Opus 4.5 does not think without the field. Haiku 5.5 and Opus 5 refuse
-/// `disabled`, and Sonnet 5.5 `between_tools`, only at `xhigh` or `max` effort, which
-/// [`craft_chat::Effort`] has no value for and which none of them uses when no effort is sent
+/// take `disabled`; Opus 4.5 and Haiku 4.5 do not think without the field, and each is listed by
+/// its dated id and by its alias, which resolves to that id
+/// (https://platform.claude.com/docs/en/about-claude/models/overview). Haiku 5.5 and Opus 5
+/// refuse `disabled` only at `xhigh` or `max` effort, and Sonnet 5.5 refuses `between_tools` only
+/// at those levels. [`craft_chat::Effort`] has no value for either level, and none of the three
+/// models uses one when no effort is sent
 /// (https://platform.claude.com/docs/en/build-with-claude/effort). The models of
 /// [`AnthropicWire::adaptive_thinking_models`] do not think without the field either, so they are
 /// sent none. Claude Opus 5.5 and the Fable and Mythos models refuse every value that turns
 /// thinking off, and are not listed.
-pub const THINKING_OFF_MODELS: [(&str, ThinkingOff); 5] = [
+pub const THINKING_OFF_MODELS: [(&str, ThinkingOff); 8] = [
     ("claude-sonnet-5-5", ThinkingOff::BetweenTools),
     ("claude-haiku-5-5", ThinkingOff::Disabled),
     ("claude-opus-5", ThinkingOff::Disabled),
     ("claude-sonnet-5", ThinkingOff::Disabled),
     ("claude-opus-4-5-20251101", ThinkingOff::Omit),
+    ("claude-opus-4-5", ThinkingOff::Omit),
+    ("claude-haiku-4-5-20251001", ThinkingOff::Omit),
+    ("claude-haiku-4-5", ThinkingOff::Omit),
 ];
 
 /// The Anthropic Messages API, as one provider's [`WireFormat`].

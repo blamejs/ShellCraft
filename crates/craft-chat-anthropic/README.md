@@ -10,10 +10,11 @@ sends the bytes and reads the reply.
   and Sonnet 4.6 think only when asked, so requests for them carry
   `thinking: {"type": "adaptive"}`; `with_adaptive_thinking_models` replaces that list. A request
   with `Thinking::Off` carries what turns thinking off on its model: no field on those four and
-  on Opus 4.5, `{"type": "disabled"}` on Haiku 5.5, Opus 5 and Sonnet 5, and
-  `{"type": "between_tools"}` on Sonnet 5.5. For any other model, Opus 5.5 and the Fable and
-  Mythos models included, it fails before it is sent. `with_thinking_off_models` replaces that
-  list.
+  on Opus 4.5 and Haiku 4.5 (by dated id or alias), `{"type": "disabled"}` on Haiku 5.5, Opus 5
+  and Sonnet 5, and `{"type": "between_tools"}` on Sonnet 5.5, which turns off thinking before
+  the reply while the model still writes progress notes between tool calls. For any other model,
+  Opus 5.5 and the Fable and Mythos models included, it fails before it is sent.
+  `with_thinking_off_models` replaces that list.
 - `authorize`: the token as `Authorization: Bearer <token>`.
 - `decoder`: the streamed events as `craft_chat::Event`s. Text and tool call deltas are passed on
   as they arrive; `thinking` and `redacted_thinking` blocks are kept whole and sent back byte for
