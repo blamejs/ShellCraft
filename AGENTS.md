@@ -93,7 +93,7 @@ Each crate belongs to one layer and depends only on crates in its own layer or a
 | L3 | Services: the session host, stores, remote hosts |
 | L4 | The engine: the command registry and the session manager |
 | L5 | Hosts of the engine: the daemon and the MCP server |
-| L6 | The UI. Only L6 crates may depend on `egui`, `eframe`, `winit` or `rfd` |
+| L6 | The UI. Only L6 crates may depend on a UI crate (the list follows this table): `egui`, `eframe`, `winit`, `rfd`, `craft-ui` and the others |
 
 Every crate has a row in the table below, added by the pull request that adds the crate.
 `cargo xtask layers` reads this table and fails on a crate without a row, a dependency on a crate in
@@ -193,6 +193,15 @@ check `unsafe`, the hostile-input sweep or the fuzz targets.
 craft-libs crates are git dependencies, all pinned to one `rev` in the root `Cargo.toml`. No
 craft-libs source is copied into this repository.
 
+`xtask` depends on the `craft` facade with `default-features = false` and turns on the facade feature
+of each craft-libs crate it uses (the crate `craft-<x>` is the feature `<x>`, such as `atomic` for
+`craft-atomic`). A craft-libs crate that has no facade feature, such as `craft-xtask`, gets its own
+entry at the same rev. `cargo xtask layers` does not check which form a crate uses. At the pinned
+rev the facade always builds `craft-behavior`, `craft-host`, `craft-i18n` and `craft-theme`, and
+these depend on `craft-ui-macros`, `emath` and `ecolor`, so a crate below L6 that depends on the
+facade fails `layers` even with no feature on. The root `Cargo.toml` copies craft-libs'
+`[patch.crates-io]` at that rev, and the pull request that moves the rev updates the copy.
+
 ### `unsafe`
 
 Every crate forbids `unsafe_code` through the workspace lints. The allowlist of modules that may
@@ -244,6 +253,7 @@ failure:
 | Step | What it checks |
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
+| `egui-fork` | every egui package in `Cargo.lock` comes from the egui fork at `craft::egui_fork::REV` of the pinned craft-libs rev (`craft::egui_fork::check_lockfile`), every other package from the fork's repository is at that rev too, every craft-libs package is at the rev `craft` pins, `winit` comes from the repository and rev of its `[patch.crates-io]` entry, and `Cargo.lock` holds one version of `windows` at most |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
