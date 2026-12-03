@@ -100,7 +100,7 @@ impl fmt::Display for EntryFault {
             EntryFault::WrongDevice => "it is signed by another device",
             EntryFault::BadSignature => "its signature does not match",
             EntryFault::DeviceExists => "it enrolls a device that is already enrolled, or none",
-            EntryFault::BadKey => "it enrolls a key that is not a valid Ed25519 public key",
+            EntryFault::BadKey => "it enrolls a key that is not a prime-order Ed25519 public key",
             EntryFault::KeyInUse => "it enrolls a key another device holds",
         })
     }

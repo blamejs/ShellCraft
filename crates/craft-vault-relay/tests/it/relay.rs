@@ -478,7 +478,8 @@ fn a_read_holds_at_most_the_entry_limit() {
     }
     let all = store.all_entries(VAULT);
     let Reply::Entries(page) = block_on(send(&relay, &first, Endpoint::Read { after: 0 }, b"")).unwrap() else { panic!() };
-    // The page stops at the entry limit, far below the byte limit.
+    // The page stops at the entry limit of 1,000, far below the byte limit.
+    assert_eq!(page.len(), 1_000);
     assert_eq!(page.len(), MAX_READ_ENTRIES);
     assert!(page.iter().map(Vec::len).sum::<usize>() < MAX_READ_BYTES);
     let Reply::Entries(rest) = block_on(send(&relay, &first, Endpoint::Read { after: page.len() as u64 }, b"")).unwrap() else { panic!() };
