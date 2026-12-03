@@ -93,9 +93,9 @@ The relay does not define the log's entries. An `EntryFormat` reads an entry's v
 previous hash, hash, signing device and the device it enrolls, if any, and checks its signature;
 the rest of the entry stays opaque. An append holds 1 to 32 entries signed by the device that sends
 it. An entry that enrolls a device adds it to the device list in the same transaction, up to 16
-devices. Its key must be a valid Ed25519 public key in its canonical encoding, not of small order,
-and not held by another device. Clients do not trust the device list the relay serves; they take keys only from the
-device-add entries they verify themselves.
+devices. Its key must be a valid Ed25519 public key in its canonical encoding, in the prime-order
+subgroup and not the identity, and not held by another device. Clients do not trust the device list
+the relay serves; they take keys only from the device-add entries they verify themselves.
 
 | Endpoint | Body | Reply |
 |----------|------|-------|

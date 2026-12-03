@@ -390,9 +390,9 @@ fn every_entry_of_a_refused_batch_leaves_the_log_as_it_was() {
     }
 }
 
-/// Keys that decode to a point but that no device can enroll: two of small order, and another
-/// encoding of a key of large order.
-fn unusable_keys() -> [(&'static str, [u8; 32]); 3] {
+/// Keys that decode to a point but that no device can enroll: two of small order, another
+/// encoding of a key of large order, and `held` with the point of order 2 added.
+fn unusable_keys(held: [u8; 32]) -> [(&'static str, [u8; 32]); 4] {
     let mut identity = [0; 32];
     identity[0] = 1;
     // A point whose y coordinate is below 19 has a second encoding, y + 2^255 - 19.
@@ -407,7 +407,25 @@ fn unusable_keys() -> [(&'static str, [u8; 32]); 3] {
     other_encoding[0] = 0xed + y;
     other_encoding[31] = 0x7f;
     assert_eq!(VerifyingKey::from_bytes(&other_encoding).ok().map(|key| key.to_edwards()), Some(point.to_edwards()));
-    [("the identity", identity), ("of order 4", [0; 32]), ("a second encoding", other_encoding)]
+    // (x, y) + (0, -1) is (-x, -y): y becomes 2^255 - 19 - y and the sign of x flips.
+    let mut mixed = [0; 32];
+    let mut borrow = 0u16;
+    for (i, byte) in mixed.iter_mut().enumerate() {
+        let p: u16 = match i {
+            0 => 0xed,
+            31 => 0x7f,
+            _ => 0xff,
+        };
+        let y = u16::from(if i == 31 { held[i] & 0x7f } else { held[i] });
+        let diff = p + 0x100 - y - borrow;
+        *byte = (diff & 0xff) as u8;
+        borrow = u16::from(diff < 0x100);
+    }
+    mixed[31] |= !held[31] & 0x80;
+    let (held_point, mixed_point) = (VerifyingKey::from_bytes(&held).unwrap().to_edwards(), VerifyingKey::from_bytes(&mixed).unwrap().to_edwards());
+    assert!(mixed_point != held_point && mixed_point.mul_by_cofactor() == held_point.mul_by_cofactor());
+    assert!(!VerifyingKey::from_bytes(&mixed).unwrap().is_weak());
+    [("the identity", identity), ("of order 4", [0; 32]), ("a second encoding", other_encoding), ("a held key plus a point of order 2", mixed)]
 }
 
 #[test]
@@ -417,7 +435,7 @@ fn a_device_add_needs_a_valid_key_that_no_device_holds() {
     let (first, second, third) = (Device::new(1), Device::new(2), Device::new(3));
     let head = enroll(&relay, &first, create(&relay, &first), &second);
     let fault = |fault| Err(RelayError::BadEntry { index: 0, fault });
-    for (name, key) in unusable_keys() {
+    for (name, key) in unusable_keys(second.enrollment().1) {
         let add = first.entry(VAULT, head, Some((third.id, key)), b"");
         assert_eq!(append(&relay, &first, &[add]), fault(EntryFault::BadKey), "{name}");
     }
@@ -434,7 +452,7 @@ fn a_device_add_needs_a_valid_key_that_no_device_holds() {
     // A vault's first device is held to the same rule.
     let (store, clock) = (TestStore::default(), TestClock::at(START));
     let relay = crate::relay::relay(&store, &clock);
-    for (name, key) in unusable_keys() {
+    for (name, key) in unusable_keys(second.enrollment().1) {
         let genesis = first.entry(VAULT, EMPTY, Some((first.id, key)), b"");
         assert_eq!(block_on(relay.create(VAULT, &genesis)), Err(RelayError::BadEntry { index: 0, fault: EntryFault::BadKey }), "{name}");
     }

@@ -83,7 +83,8 @@ pub enum EntryFault {
     /// The entry enrolls a device that is already enrolled, or a first entry enrolls none.
     DeviceExists,
     /// The entry enrolls a key that is not an Ed25519 public key in its canonical encoding, or a
-    /// key of small order, which no signature check accepts.
+    /// key that is not in the prime-order subgroup (a key of small order, or a key with a part of
+    /// small order added).
     BadKey,
     /// The entry enrolls a key that an enrolled device holds, or that an earlier entry of the
     /// batch enrolls.
@@ -415,11 +416,13 @@ const STAND_IN_KEY: [u8; 32] = {
     key
 };
 
-/// The key an entry enrolls: a point in its canonical encoding that is not of small order. Two
-/// keys enroll the same point only when their bytes are equal.
+/// The key an entry enrolls: a point of the prime-order subgroup other than the identity, in its
+/// canonical encoding. Two keys enroll the same point only when their bytes are equal, and no key
+/// differs from an enrolled one by a point of small order.
 fn enrollable(key: &[u8; 32]) -> Option<VerifyingKey> {
     let public = VerifyingKey::from_bytes(key).ok()?;
-    (!public.is_weak() && public.to_edwards().compress().to_bytes() == *key).then_some(public)
+    let point = public.to_edwards();
+    (!public.is_weak() && point.is_torsion_free() && point.compress().to_bytes() == *key).then_some(public)
 }
 
 /// A body of 1 to `max` bytes.
