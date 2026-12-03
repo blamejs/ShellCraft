@@ -308,8 +308,9 @@ fn parse_windows(text: &str) -> Result<AbsPath, PathError> {
             }
             (share_prefix(server, share)?, parts.next().unwrap_or(""))
         } else {
+            // `\\?\C:` with nothing after it names the volume, not its root folder.
             let (prefix, tail) = drive_prefix(rest).ok_or(PathError::Unsupported)?;
-            if !(tail.is_empty() || tail.starts_with('\\')) {
+            if !tail.starts_with('\\') {
                 return Err(PathError::Unsupported);
             }
             (prefix, tail)

@@ -132,6 +132,8 @@ fn paths_that_are_not_absolute_are_refused() {
         r"\\?\Volume{0}\x",
         r"\\?\GLOBALROOT\Device",
         "//./pipe/x",
+        r"\\?\C:",
+        r"\\?\C:repo",
         r"\\?\C:\repo\notes.",
         r"\\?\C:\repo\..\x",
         r"\\?\C:\repo\con",
