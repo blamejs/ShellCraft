@@ -3,8 +3,9 @@
 
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vault::{
-    Basis, Class, DeviceId, Entry, EntryDraft, Holder, ItemContext, ItemId, ItemKey, Log, MAX_BASIS, Opener, Scope, SignedHead, VersionId,
-    WrapRecord, Writer, open_item, read_item_header, seal_wrapped, wrap_set_hash, wrap_to_scope,
+    Basis, Checkpoint, CheckpointSignature, Class, DeviceId, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log,
+    MAX_BASIS, Opener, Scope, SignedHead, Tombstone, VersionId, WrapRecord, Writer, open_item, read_item_header, seal_wrapped, wrap_set_hash,
+    wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -95,6 +96,62 @@ fn item_headers_with_a_basis_survive_hostile_input() {
     hammer(&HammerConfig::new("craft-vault item header basis", 2_000), &seed, |bytes| {
         if let Ok(header) = read_item_header(bytes) {
             assert!(header.basis.versions().count() <= MAX_BASIS);
+        }
+    });
+}
+
+#[test]
+fn checkpoints_signatures_and_tombstones_survive_hostile_input() {
+    let a = Device::new(1);
+    let b = Device::new(2);
+    let (mut log, mut entries) = new_log(&a);
+    let add = sign_next(&log, &a, &b.add(0));
+    append(&mut log, &mut entries, add);
+    let item_id = ItemId([4; 16]);
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    let context = ItemContext { vault: VAULT, item: item_id, counter: 1, basis: Basis::default() };
+    let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Settings, 0, &Scope::AllDevices, &key, b"x").unwrap();
+    let version = sign_next(&log, &b, &EntryDraft::item(item_id, 1, EntryHash([3; 32]), body, 0).unwrap());
+    append(&mut log, &mut entries, version.clone());
+    let delete = sign_next(&log, &a, &EntryDraft::delete(item_id, 3, 0));
+    append(&mut log, &mut entries, delete.clone());
+    let mut tracker = ItemVersions::new(item_id);
+    tracker.apply(&log, &version).unwrap();
+    tracker.apply(&log, &delete).unwrap();
+    let checkpoint = Checkpoint::build(&log, [&tracker]).unwrap();
+    let signatures = [checkpoint.sign(a.id, &a.key), checkpoint.sign(b.id, &b.key)];
+    let first_key = a.key.verifying_key();
+
+    let (signed, first_device) = (checkpoint.clone(), a.id);
+    hammer(&HammerConfig::new("craft-vault checkpoint", 2_000), &checkpoint.to_bytes(), move |bytes| {
+        if let Ok(read) = Checkpoint::from_bytes(bytes) {
+            assert_eq!(Checkpoint::from_bytes(&read.to_bytes()).as_ref(), Ok(&read));
+            // Only the checkpoint the two devices signed verifies with their signatures.
+            if read.verify(first_device, &first_key, &signatures).is_ok() {
+                assert_eq!(read, signed);
+            }
+        }
+    });
+    hammer(&HammerConfig::new("craft-vault checkpoint signature", 500), &signatures[0].to_bytes(), |bytes| {
+        if let Ok(read) = CheckpointSignature::from_bytes(bytes) {
+            assert_eq!(CheckpointSignature::from_bytes(&read.to_bytes()), Ok(read));
+        }
+    });
+    let verified = checkpoint.verify(a.id, &first_key, &signatures).unwrap();
+    let mut behind = Log::new(VAULT, a.id, first_key);
+    for e in &entries[..2] {
+        behind.accept(e).unwrap();
+    }
+    hammer(&HammerConfig::new("craft-vault tombstone", 2_000), &version.tombstone().to_bytes(), move |bytes| {
+        if let Ok(read) = Tombstone::from_bytes(bytes) {
+            assert_eq!(Tombstone::from_bytes(&read.to_bytes()), Ok(read));
+            let mut fed = behind.clone();
+            // Only the removed version's own header and signature are taken in its place.
+            if fed.accept_tombstone(&read, &verified).is_ok() {
+                assert_eq!(read.hash(), version.hash());
+            } else {
+                assert_eq!(fed.len(), behind.len());
+            }
         }
     });
 }

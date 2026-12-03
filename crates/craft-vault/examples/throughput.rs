@@ -1,6 +1,7 @@
 //! Measures the cost of the log's operations: signing and accepting entries, decoding them,
 //! recording heads and building a report, signing outbox batches, sealing, wrapping, checking
-//! and opening items, and merging an item's versions.
+//! and opening items, merging an item's versions, and building, decoding, verifying and starting
+//! from a checkpoint.
 //!
 //! ```sh
 //! cargo run --release -p craft-vault --example throughput
@@ -198,6 +199,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         versions.len(),
         per_op(apply, versions.len()),
         per_op(resolve, rounds),
+        per_op(start.elapsed(), rounds)
+    );
+
+    // A checkpoint of 1,000 items, each with one version from each of two devices in conflict,
+    // after the 16 devices and the recovery key.
+    let items = 1_000u32;
+    let mut scratch = log.clone();
+    let mut trackers = Vec::with_capacity(items as usize);
+    for i in 0..items {
+        let mut id = [0u8; 16];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        let item = ItemId(id);
+        let mut tracker = ItemVersions::new(item);
+        for (device, key) in &devices[..2] {
+            let context = ItemContext { vault, item, counter: 1, basis: Basis::default() };
+            let body = seal_under_vault_key(&mut rng, &vault_key, &context, Class::Settings, 0, &item_key, &[0; 64])?;
+            let entry = sign_next(&scratch, *device, key, &EntryDraft::item(item, 1, EntryHash::ZERO, body, 0)?);
+            scratch.accept(&entry)?;
+            tracker.apply(&scratch, &entry)?;
+        }
+        trackers.push(tracker);
+    }
+    let rounds = 20;
+    let start = Instant::now();
+    let mut checkpoint = None;
+    for _ in 0..rounds {
+        checkpoint = Some(craft_vault::Checkpoint::build(&scratch, &trackers)?);
+    }
+    let build = start.elapsed();
+    let checkpoint = checkpoint.ok_or("no checkpoint")?;
+    let signatures = [checkpoint.sign(devices[0].0, &devices[0].1), checkpoint.sign(devices[1].0, &devices[1].1)];
+    let bytes = checkpoint.to_bytes();
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(craft_vault::Checkpoint::from_bytes(&bytes)?);
+    }
+    let decode = start.elapsed();
+    let start = Instant::now();
+    let mut verified = None;
+    for _ in 0..rounds {
+        verified = Some(checkpoint.verify(*first, &first_key.verifying_key(), &signatures)?);
+    }
+    let verify = start.elapsed();
+    let verified = verified.ok_or("no checkpoint")?;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let started = Log::from_checkpoint(&verified);
+        for tracker in &trackers {
+            std::hint::black_box(ItemVersions::from_checkpoint(&verified, &started, tracker.item())?);
+        }
+    }
+    println!(
+        "checkpoint of {items} items ({} B): build {}, decode {}, verify with 2 signatures {}, start the log and every tracker {} each",
+        bytes.len(),
+        per_op(build, rounds),
+        per_op(decode, rounds),
+        per_op(verify, rounds),
         per_op(start.elapsed(), rounds)
     );
     Ok(())

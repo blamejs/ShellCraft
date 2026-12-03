@@ -7,7 +7,8 @@ use std::fmt;
 use craft_keywrap::PublicKey as WrapPublicKey;
 use ed25519_dalek::VerifyingKey;
 
-use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, ItemId, VaultId};
+use crate::checkpoint::VerifiedCheckpoint;
+use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, Header, ItemId, Tombstone, VaultId};
 
 /// The most devices a vault holds.
 pub const MAX_DEVICES: usize = 16;
@@ -86,6 +87,24 @@ pub enum LogError {
     KeyAlreadyAdded,
     /// A device-add entry would make the vault hold more than [`MAX_DEVICES`] devices.
     TooManyDevices,
+    /// A delete entry's body is not a sequence from 1 up to its own, or it sets a counter or a
+    /// wrap-set hash.
+    BadDelete,
+    /// The entry is before the checkpoint the log started from, and it is not one of the
+    /// checkpoint's device-add entries, recovery-key entry or current item versions.
+    BeforeStart {
+        /// The entry's sequence.
+        sequence: u64,
+    },
+    /// A tombstone stands for an entry that is not an item version. Device adds, the recovery key
+    /// and deletes keep their bodies.
+    NotRemovable,
+    /// A tombstone stands for an item version that the checkpoint passed with it does not show as
+    /// deleted, or that is not before the checkpoint.
+    NotDeleted,
+    /// The checkpoint passed with a tombstone is of another vault, or of a log whose first device
+    /// is another one.
+    OtherCheckpoint,
     /// The log already holds `u64::MAX` entries.
     Full,
 }
@@ -105,6 +124,11 @@ impl fmt::Display for LogError {
             Self::DeviceAlreadyAdded(_) => f.write_str("the device is already in the vault"),
             Self::KeyAlreadyAdded => f.write_str("another device in the vault, or the recovery key, has the same key"),
             Self::TooManyDevices => write!(f, "the vault already holds {MAX_DEVICES} devices"),
+            Self::BadDelete => f.write_str("the delete entry is malformed"),
+            Self::BeforeStart { sequence } => write!(f, "entry {sequence} is before the checkpoint the log started from"),
+            Self::NotRemovable => f.write_str("only an item version's body can be removed"),
+            Self::NotDeleted => f.write_str("the checkpoint does not show the removed entry as deleted"),
+            Self::OtherCheckpoint => f.write_str("the checkpoint is of another vault or another first device"),
             Self::Full => f.write_str("the log holds the most entries it can"),
         }
     }
@@ -119,8 +143,14 @@ impl std::error::Error for LogError {}
 /// supplies when it opens the log. It never takes a key from anywhere else: the wrap keys that
 /// item keys are wrapped to come from the same device-add entries, and the recovery key from the
 /// one recovery-key entry the log accepts: the vault's second entry, which only the first device
-/// can sign, since no other device is in the vault yet. It keeps the hash of every entry, 32 bytes each, so that it can tell a fork or a rollback at any
-/// sequence; it does not keep entry bodies, which the caller stores.
+/// can sign, since no other device is in the vault yet. It keeps the hash of every entry, 32 bytes
+/// each, so that it can tell a fork or a rollback at any sequence, and the device-add and
+/// recovery-key entries themselves, at most [`MAX_DEVICES`] + 1,
+/// which a checkpoint carries; it does not keep other entry bodies, which the caller stores.
+///
+/// A log started from a checkpoint ([`Log::from_checkpoint`]) holds the hashes from the
+/// checkpoint's sequence on, and before it only the hashes of the checkpoint's device-add and
+/// recovery-key entries and current item versions.
 #[derive(Clone, Debug)]
 pub struct Log {
     vault: VaultId,
@@ -128,7 +158,15 @@ pub struct Log {
     first_key: VerifyingKey,
     devices: BTreeMap<DeviceId, DeviceKeys>,
     recovery: Option<WrapPublicKey>,
+    /// The sequence of `hashes[0]`: 0, or the sequence of the checkpoint the log started from.
+    start: u64,
     hashes: Vec<EntryHash>,
+    /// The hashes the log holds before `start`: those of its key entries and current item versions.
+    before_start: BTreeMap<u64, EntryHash>,
+    key_entries: Vec<Entry>,
+    /// The positions of the checkpoints the log has not reached yet, given with tombstones, by
+    /// sequence. The entry the log takes at each sequence must have that checkpoint's hash.
+    expected: BTreeMap<u64, EntryHash>,
 }
 
 /// A device's keys, from its verified device-add entry, and that entry's sequence.
@@ -143,7 +181,98 @@ impl Log {
     /// An empty log of `vault`, whose first entry must be `first_device` adding itself with
     /// `first_key`.
     pub fn new(vault: VaultId, first_device: DeviceId, first_key: VerifyingKey) -> Self {
-        Self { vault, first_device, first_key, devices: BTreeMap::new(), recovery: None, hashes: Vec::new() }
+        Self {
+            vault,
+            first_device,
+            first_key,
+            devices: BTreeMap::new(),
+            recovery: None,
+            start: 0,
+            hashes: Vec::new(),
+            before_start: BTreeMap::new(),
+            key_entries: Vec::new(),
+            expected: BTreeMap::new(),
+        }
+    }
+
+    /// The log of a new device that starts from `checkpoint` instead of the vault's first entry.
+    /// It holds the checkpoint's device-add and recovery-key entries, which
+    /// [`crate::Checkpoint::verify`] checked in a chain from the first device, and its head at the
+    /// checkpoint's sequence; it accepts the entries after that. Entries before the checkpoint,
+    /// other than those key entries and the checkpoint's current item versions, are refused as
+    /// [`LogError::BeforeStart`]. With the current versions' hashes, [`crate::check_wraps`] and
+    /// [`crate::open_item`] check and open a current version's entry fetched from a back end.
+    pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint) -> Self {
+        checkpoint.log().clone()
+    }
+
+    /// Replays the key entries of a checkpoint at `position` into a new log of `vault`, as
+    /// [`Self::accept`] would, and starts the log at `position`. Entries at consecutive sequences
+    /// must chain, the first must be the first device adding itself, and an entry at the
+    /// checkpoint's own sequence must have the checkpoint's hash. Current item versions' hashes
+    /// are kept too, and must match any other hash held at the same sequence.
+    pub(crate) fn restore(
+        vault: VaultId,
+        first_device: DeviceId,
+        first_key: VerifyingKey,
+        key_entries: &[Entry],
+        position: Position,
+        current: impl IntoIterator<Item = Position>,
+    ) -> Result<Self, LogError> {
+        if position.sequence == u64::MAX {
+            return Err(LogError::Full);
+        }
+        let mut log = Self::new(vault, first_device, first_key);
+        let mut last: Option<(u64, EntryHash)> = None;
+        for entry in key_entries {
+            let header = entry.header();
+            if header.vault != vault {
+                return Err(LogError::WrongVault);
+            }
+            if header.sequence > position.sequence {
+                return Err(LogError::Gap { expected: position.sequence, found: header.sequence });
+            }
+            match last {
+                None if header.sequence != 0 => return Err(LogError::BadFirstEntry),
+                None if header.previous != EntryHash::ZERO => return Err(LogError::Fork { sequence: 0 }),
+                Some((s, _)) if header.sequence <= s => return Err(LogError::Fork { sequence: header.sequence }),
+                Some((s, h)) if header.sequence == s + 1 && header.previous != h => return Err(LogError::Fork { sequence: header.sequence }),
+                _ => {}
+            }
+            if header.sequence == position.sequence && entry.hash() != position.hash {
+                return Err(LogError::Fork { sequence: header.sequence });
+            }
+            // The checkpoint decoder reads no other kind; a key list built in memory is checked too.
+            if !matches!(header.kind, EntryKind::DeviceAdd | EntryKind::RecoveryKey) {
+                return Err(LogError::BadDeviceAdd);
+            }
+            let signer = log.signer(header, entry, header.sequence == 0)?;
+            if !entry.signed_by(&signer) {
+                return Err(LogError::BadSignature);
+            }
+            log.apply_kind(entry)?;
+            log.before_start.insert(header.sequence, entry.hash());
+            log.key_entries.push(entry.clone());
+            last = Some((header.sequence, entry.hash()));
+        }
+        if last.is_none() {
+            return Err(LogError::BadFirstEntry);
+        }
+        log.before_start.remove(&position.sequence);
+        log.start = position.sequence;
+        log.hashes = vec![position.hash];
+        for version in current {
+            if version.sequence > position.sequence {
+                return Err(LogError::Gap { expected: position.sequence, found: version.sequence });
+            }
+            if log.hash_at(version.sequence).is_some_and(|hash| hash != version.hash) {
+                return Err(LogError::Fork { sequence: version.sequence });
+            }
+            if version.sequence < log.start {
+                log.before_start.insert(version.sequence, version.hash);
+            }
+        }
+        Ok(log)
     }
 
     /// The vault.
@@ -151,14 +280,26 @@ impl Log {
         self.vault
     }
 
-    /// The number of entries.
+    /// The vault's first device and its key, which the log was opened with.
+    pub fn first_device(&self) -> (DeviceId, &VerifyingKey) {
+        (self.first_device, &self.first_key)
+    }
+
+    /// The number of entries, counting those before the checkpoint a log started from: the
+    /// sequence of the next entry.
     pub fn len(&self) -> u64 {
-        self.hashes.len() as u64
+        self.start + self.hashes.len() as u64
     }
 
     /// Whether the log holds no entry yet.
     pub fn is_empty(&self) -> bool {
         self.hashes.is_empty()
+    }
+
+    /// The sequence from which the log holds every entry's hash: 0, or the sequence of the
+    /// checkpoint it started from.
+    pub fn start(&self) -> u64 {
+        self.start
     }
 
     /// The last entry's position, or `None` for an empty log.
@@ -167,9 +308,19 @@ impl Log {
         Some(Position { sequence: self.len() - 1, hash })
     }
 
-    /// The hash of the entry at `sequence`, if the log holds it.
+    /// The hash of the entry at `sequence`, if the log holds it. Before the checkpoint a log
+    /// started from, it holds the hashes of the device-add entries, recovery-key entry and current
+    /// item versions recorded in the checkpoint.
     pub fn hash_at(&self, sequence: u64) -> Option<EntryHash> {
-        self.hashes.get(usize::try_from(sequence).ok()?).copied()
+        if sequence < self.start {
+            return self.before_start.get(&sequence).copied();
+        }
+        self.hashes.get(usize::try_from(sequence - self.start).ok()?).copied()
+    }
+
+    /// The device-add and recovery-key entries, in log order.
+    pub(crate) fn key_entries(&self) -> &[Entry] {
+        &self.key_entries
     }
 
     /// The key of `device`, if a verified device-add entry added it.
@@ -213,18 +364,88 @@ impl Log {
     /// An entry the log already holds at its sequence is [`Accepted::AlreadyHeld`], so a back end
     /// that sends an entry twice is harmless. Every other entry must be the next one: its
     /// sequence is the log's length, its previous hash is the head's hash, its signer is a device
-    /// in the vault (the first device, for the first entry) and its signature verifies.
+    /// in the vault (the first device, for the first entry) and its signature verifies. When a
+    /// tombstone was accepted with a checkpoint the log has not reached yet, the entry at the
+    /// checkpoint's sequence must have the checkpoint's hash.
     pub fn accept(&mut self, entry: &Entry) -> Result<Accepted, LogError> {
         let header = entry.header();
+        if let Some(held) = self.check_place(header, entry.hash())? {
+            return Ok(held);
+        }
+        let signer = self.signer(header, entry, self.is_empty())?;
+        if !entry.signed_by(&signer) {
+            return Err(LogError::BadSignature);
+        }
+        self.apply_kind(entry)?;
+        if matches!(header.kind, EntryKind::DeviceAdd | EntryKind::RecoveryKey) {
+            self.key_entries.push(entry.clone());
+        }
+        self.push(entry.hash());
+        Ok(Accepted::Appended)
+    }
+
+    /// Checks `tombstone`, which stands for an item version whose body was removed, and adds it at
+    /// the end of the log in the entry's place, with the same checks as [`Self::accept`] except
+    /// the body's.
+    ///
+    /// A back end may serve a tombstone only for a version that a delete entry removed before a
+    /// checkpoint that two devices signed, so the log takes it only with such a `checkpoint`,
+    /// verified with [`crate::Checkpoint::verify`] for this log's vault and first device: the
+    /// version must be before the checkpoint and below the delete bound the checkpoint holds for
+    /// its item. The log then expects to reach the checkpoint's head: the entry it takes at the
+    /// checkpoint's sequence must have the checkpoint's hash, and a log already past it must hold
+    /// that hash there. The log keeps this for every checkpoint it is given, also with a tombstone
+    /// it already holds.
+    pub fn accept_tombstone(&mut self, tombstone: &Tombstone, checkpoint: &VerifiedCheckpoint) -> Result<Accepted, LogError> {
+        let header = tombstone.header();
+        let position = checkpoint.position();
+        if checkpoint.vault() != self.vault || checkpoint.log().first_device() != self.first_device() {
+            return Err(LogError::OtherCheckpoint);
+        }
+        if header.kind != EntryKind::Item {
+            return Err(LogError::NotRemovable);
+        }
+        if !checkpoint.deleted(header.item, header.sequence) {
+            return Err(LogError::NotDeleted);
+        }
+        let held = self.hash_at(position.sequence).or_else(|| self.expected.get(&position.sequence).copied());
+        if held.is_some_and(|hash| hash != position.hash) {
+            return Err(LogError::Fork { sequence: position.sequence });
+        }
+        let held = self.check_place(header, tombstone.hash())?;
+        if held.is_none() {
+            if self.is_empty() {
+                return Err(LogError::BadFirstEntry);
+            }
+            let signer = *self.device_key(header.device).ok_or(LogError::UnknownDevice(header.device))?;
+            if !tombstone.signed_by(&signer) {
+                return Err(LogError::BadSignature);
+            }
+        }
+        // Every checkpoint a tombstone is taken with binds the log, including one given with a
+        // tombstone the log already holds.
+        if self.len() <= position.sequence {
+            self.expected.insert(position.sequence, position.hash);
+        }
+        if let Some(held) = held {
+            return Ok(held);
+        }
+        self.push(tombstone.hash());
+        Ok(Accepted::Appended)
+    }
+
+    /// Checks that an entry with `header` and `hash` is the next one, or one the log holds:
+    /// `Some(AlreadyHeld)` for an entry held at its sequence, `None` for the next entry.
+    fn check_place(&self, header: &Header, hash: EntryHash) -> Result<Option<Accepted>, LogError> {
         if header.vault != self.vault {
             return Err(LogError::WrongVault);
         }
         let next = self.len();
         if header.sequence < next {
-            return if self.hash_at(header.sequence) == Some(entry.hash()) {
-                Ok(Accepted::AlreadyHeld)
-            } else {
-                Err(LogError::Fork { sequence: header.sequence })
+            return match self.hash_at(header.sequence) {
+                Some(held) if held == hash => Ok(Some(Accepted::AlreadyHeld)),
+                Some(_) => Err(LogError::Fork { sequence: header.sequence }),
+                None => Err(LogError::BeforeStart { sequence: header.sequence }),
             };
         }
         if header.sequence > next {
@@ -237,21 +458,30 @@ impl Log {
         if header.previous != previous {
             return Err(LogError::Fork { sequence: header.sequence });
         }
-        let signer = if self.is_empty() {
+        if self.expected.get(&header.sequence).is_some_and(|&expected| expected != hash) {
+            return Err(LogError::Fork { sequence: header.sequence });
+        }
+        Ok(None)
+    }
+
+    /// The key that must have signed `entry`: the first device's for the first entry (`first`),
+    /// which must add that device with that key, and otherwise the signing device's.
+    fn signer(&self, header: &Header, entry: &Entry, first: bool) -> Result<VerifyingKey, LogError> {
+        if first {
             if header.device != self.first_device
                 || header.kind != EntryKind::DeviceAdd
                 || entry.added_device() != Some((self.first_device, *self.first_key.as_bytes()))
             {
                 return Err(LogError::BadFirstEntry);
             }
-            self.first_key
-        } else {
-            *self.device_key(header.device).ok_or(LogError::UnknownDevice(header.device))?
-        };
-        if !entry.signed_by(&signer) {
-            return Err(LogError::BadSignature);
+            return Ok(self.first_key);
         }
-        match header.kind {
+        self.device_key(header.device).copied().ok_or(LogError::UnknownDevice(header.device))
+    }
+
+    /// Checks what `entry`'s kind requires and keeps the keys a device add or recovery key sets.
+    fn apply_kind(&mut self, entry: &Entry) -> Result<(), LogError> {
+        match entry.header().kind {
             EntryKind::DeviceAdd => {
                 let (device, keys) = self.check_device_add(entry)?;
                 self.devices.insert(device, keys);
@@ -259,10 +489,15 @@ impl Log {
             EntryKind::RecoveryKey => {
                 self.recovery = Some(self.check_recovery_key(entry)?);
             }
+            EntryKind::Delete => check_delete(entry)?,
             EntryKind::Item => {}
         }
-        self.hashes.push(entry.hash());
-        Ok(Accepted::Appended)
+        Ok(())
+    }
+
+    fn push(&mut self, hash: EntryHash) {
+        self.hashes.push(hash);
+        self.expected.remove(&(self.len() - 1));
     }
 
     fn check_device_add(&self, entry: &Entry) -> Result<(DeviceId, DeviceKeys), LogError> {
@@ -305,21 +540,43 @@ impl Log {
         Ok(key)
     }
 
+    /// Whether the log holds the entry at `position`, which is the case for a checkpoint's head
+    /// once the log has reached it.
+    pub fn holds(&self, position: Position) -> bool {
+        self.hash_at(position.sequence) == Some(position.hash)
+    }
+
     /// Whether a device in the vault, or the recovery key, already has the wrap key `key`.
     fn wrap_key_held(&self, key: &WrapPublicKey) -> bool {
         self.devices.values().any(|k| &k.wrap == key) || self.recovery.as_ref() == Some(key)
     }
 
-    /// How a log whose head is `other` relates to this one. `None` stands for an empty log.
+    /// How a log whose head is `other` relates to this one. `None` stands for an empty log. A head
+    /// before the checkpoint a log started from is behind it, whatever its hash.
     pub fn compare(&self, other: Option<Position>) -> Comparison {
         let Some(other) = other else {
             return if self.is_empty() { Comparison::Same } else { Comparison::Behind };
         };
         match self.hash_at(other.sequence) {
+            None if other.sequence < self.start => Comparison::Behind,
             None => Comparison::Ahead,
             Some(hash) if hash != other.hash => Comparison::Forked,
             Some(_) if other.sequence + 1 == self.len() => Comparison::Same,
             Some(_) => Comparison::Behind,
         }
+    }
+}
+
+/// Checks a delete entry: no counter or wrap-set hash, and a body that names a sequence from 1 up
+/// to the entry's own, so it deletes at least the item's first possible version and nothing after
+/// itself.
+fn check_delete(entry: &Entry) -> Result<(), LogError> {
+    let header = entry.header();
+    if header.counter != 0 || header.wrap_set != EntryHash::ZERO {
+        return Err(LogError::BadDelete);
+    }
+    match entry.deleted_below() {
+        Some(below) if (1..=header.sequence).contains(&below) => Ok(()),
+        _ => Err(LogError::BadDelete),
     }
 }

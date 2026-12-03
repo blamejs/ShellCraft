@@ -854,6 +854,14 @@ impl WrapStore {
         removed
     }
 
+    /// Deletes the records of the version of `item` whose entry carries `wrap_set`, as a delete
+    /// entry does for each version it removes while later versions of the item stay, and returns
+    /// how many it deleted. The caller removes a set only when no version it keeps carries the same
+    /// wrap-set hash.
+    pub fn remove_set(&mut self, item: ItemId, wrap_set: EntryHash) -> usize {
+        self.sets.remove(&(item, wrap_set)).map_or(0, |set| set.len())
+    }
+
     /// Deletes every record of `item`, which leaves every version of it unreadable, and returns
     /// how many it deleted.
     pub fn remove_item(&mut self, item: ItemId) -> usize {

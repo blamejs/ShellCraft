@@ -289,6 +289,8 @@ impl HeadBook {
             let position = head.position;
             match log.hash_at(position.sequence) {
                 Some(hash) if hash != position.hash => report.forked.push(head.device),
+                // Before the checkpoint a log started from, the log holds no hash to compare.
+                None if position.sequence < log.start() => {}
                 None => report.ahead.push(head.device),
                 Some(_) => {}
             }
@@ -302,7 +304,9 @@ impl HeadBook {
             }
             let age = now_ms.saturating_sub(head.time_ms);
             newest = Some(newest.map_or(age, |n| n.min(age)));
-            let matches = log.hash_at(position.sequence) == Some(position.hash);
+            // A head before the checkpoint a log started from has not reached the entries this
+            // device holds, even when it names a key entry the log keeps.
+            let matches = position.sequence >= log.start() && log.hash_at(position.sequence) == Some(position.hash);
             if matches && age < max_age_ms && confirmed.is_none_or(|(_, a)| age < a) {
                 confirmed = Some((head.device, age));
             }

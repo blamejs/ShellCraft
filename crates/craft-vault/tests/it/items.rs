@@ -361,7 +361,14 @@ fn narrowing_starts_a_generation_the_removed_device_cannot_open() {
     assert_eq!(open_as(&v, &v.a, &first, store.wraps(ITEM, first_set)).unwrap_err(), ItemError::WrapSetMismatch);
     assert_eq!(open_as(&v, &v.a, &update, store.wraps(ITEM, update_set)).unwrap_err(), ItemError::WrapSetMismatch);
     assert_eq!(store.len(), 9);
-    assert_eq!(store.remove_item(ITEM), 9);
+    // A delete of the first version removes its set and leaves the others.
+    let first_len = store.wraps(ITEM, first_set).len();
+    assert!(first_len > 0);
+    assert_eq!(store.remove_set(ITEM, first_set), first_len);
+    assert_eq!(store.remove_set(ITEM, first_set), 0);
+    assert!(store.wraps(ITEM, first_set).is_empty());
+    assert_eq!(store.wraps(ITEM, update_set).len() + store.wraps(ITEM, second_set).len(), 9 - first_len);
+    assert_eq!(store.remove_item(ITEM), 9 - first_len);
     assert!(store.is_empty());
     assert!(store.wraps(ITEM, second_set).is_empty());
 }

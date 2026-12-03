@@ -30,6 +30,12 @@ pub const DEVICE_ADD_BODY_LEN: usize = 16 + 32 + WRAP_KEY_LEN;
 /// to.
 pub const RECOVERY_KEY_BODY_LEN: usize = WRAP_KEY_LEN;
 
+/// The length of a delete entry's body: the sequence below which the item's versions are deleted.
+pub const DELETE_BODY_LEN: usize = 8;
+
+/// The length of a [`Tombstone`]'s byte form: an entry's header and signature.
+pub const TOMBSTONE_LEN: usize = HEADER_LEN + SIGNATURE_LEN;
+
 const ENTRY_SIGNATURE_CONTEXT: &[u8] = b"craft-vault entry signature v1\0";
 const ENTRY_HASH_CONTEXT: &str = "craft-vault entry hash v1";
 const BODY_HASH_CONTEXT: &str = "craft-vault entry body v1";
@@ -75,6 +81,10 @@ pub enum EntryKind {
     /// Sets the vault's recovery public key, which every item that leaves its device is also
     /// wrapped to. The log accepts it only as the vault's second entry.
     RecoveryKey,
+    /// Deletes the versions of an item that are earlier in the log than a sequence it names. Their
+    /// bodies may then be removed from the log, leaving [`Tombstone`]s, once a checkpoint that two
+    /// devices signed holds the delete.
+    Delete,
 }
 
 impl EntryKind {
@@ -83,6 +93,7 @@ impl EntryKind {
             Self::DeviceAdd => 1,
             Self::Item => 2,
             Self::RecoveryKey => 3,
+            Self::Delete => 4,
         }
     }
 
@@ -91,6 +102,7 @@ impl EntryKind {
             1 => Ok(Self::DeviceAdd),
             2 => Ok(Self::Item),
             3 => Ok(Self::RecoveryKey),
+            4 => Ok(Self::Delete),
             other => Err(DecodeError::UnknownKind(other)),
         }
     }
@@ -111,11 +123,12 @@ pub struct Header {
     pub device: DeviceId,
     /// When the device wrote the entry, in milliseconds since the Unix epoch, by its own clock.
     pub time_ms: u64,
-    /// The item the entry holds a version of; zero for a device add.
+    /// The item the entry holds a version of or deletes versions of; zero for a device add or a
+    /// recovery key.
     pub item: ItemId,
-    /// The writer's Lamport counter for the item; zero for a device add.
+    /// The writer's Lamport counter for the item; zero for every kind but an item version.
     pub counter: u64,
-    /// The hash of the item's key-wrap set; zero for a device add.
+    /// The hash of the item's key-wrap set; zero for every kind but an item version.
     pub wrap_set: EntryHash,
     /// The BLAKE3 hash of the body.
     pub body_hash: EntryHash,
@@ -226,6 +239,14 @@ impl EntryDraft {
     pub fn recovery_key(key: &WrapPublicKey, time_ms: u64) -> Self {
         let body = key.as_bytes().to_vec();
         Self { kind: EntryKind::RecoveryKey, time_ms, item: ItemId::default(), counter: 0, wrap_set: EntryHash::ZERO, body }
+    }
+
+    /// Deletes the versions of `item` whose entries are at sequences below `below`, written at
+    /// `time_ms`. The log accepts it only at a sequence of `below` or later, and `below` must be
+    /// at least 1.
+    pub fn delete(item: ItemId, below: u64, time_ms: u64) -> Self {
+        let body = below.to_be_bytes().to_vec();
+        Self { kind: EntryKind::Delete, time_ms, item, counter: 0, wrap_set: EntryHash::ZERO, body }
     }
 
     /// What the entry does.
@@ -380,6 +401,21 @@ impl Entry {
         self.body.get(16 + 32..)
     }
 
+    /// The sequence below which a delete entry deletes its item's versions, or `None` for another
+    /// kind or a malformed body. The log checks the value against the entry's sequence.
+    pub fn deleted_below(&self) -> Option<u64> {
+        if self.header.kind != EntryKind::Delete {
+            return None;
+        }
+        Some(u64::from_be_bytes(self.body.as_slice().try_into().ok()?))
+    }
+
+    /// The entry without its body: what the log keeps of an item version once a delete has
+    /// removed it.
+    pub fn tombstone(&self) -> Tombstone {
+        Tombstone { header: self.header, signature: self.signature, hash: self.hash }
+    }
+
     /// The draft the entry was signed from.
     pub fn to_draft(&self) -> EntryDraft {
         EntryDraft {
@@ -416,6 +452,58 @@ impl Entry {
         }
         let hash = entry_hash(header_bytes, &signature);
         Ok(Self { header, signature, body, hash })
+    }
+}
+
+/// An entry whose body was removed: its header and signature, which still give its hash, so the
+/// log's chain verifies through it. Only an item version's entry can become one, and only after a
+/// delete entry removed the version (see [`crate::Log::accept_tombstone`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tombstone {
+    header: Header,
+    signature: [u8; SIGNATURE_LEN],
+    hash: EntryHash,
+}
+
+impl Tombstone {
+    /// The signed fields of the removed entry.
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// The removed entry's hash.
+    pub fn hash(&self) -> EntryHash {
+        self.hash
+    }
+
+    /// Whether `key` made the removed entry's signature, under the strict rules of
+    /// `VerifyingKey::verify_strict`.
+    pub fn signed_by(&self, key: &VerifyingKey) -> bool {
+        let message = signed_message(&self.header.to_bytes());
+        key.verify_strict(&message, &Signature::from_bytes(&self.signature)).is_ok()
+    }
+
+    /// The tombstone's byte form, [`TOMBSTONE_LEN`] bytes: the header, then the signature.
+    pub fn to_bytes(&self) -> [u8; TOMBSTONE_LEN] {
+        let mut out = [0u8; TOMBSTONE_LEN];
+        out[..HEADER_LEN].copy_from_slice(&self.header.to_bytes());
+        out[HEADER_LEN..].copy_from_slice(&self.signature);
+        out
+    }
+
+    /// Reads a tombstone written by [`Self::to_bytes`]. It refuses a header whose body length is
+    /// over [`MAX_BODY`]. The signature is not checked here; the log checks it.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        let header_bytes = r.take(HEADER_LEN)?;
+        let header = Header::read(&mut Reader::new(header_bytes))?;
+        let signature: [u8; SIGNATURE_LEN] = r.array()?;
+        r.finish()?;
+        if usize::try_from(header.body_len).ok().is_none_or(|n| n > MAX_BODY) {
+            return Err(DecodeError::BodyTooLarge(header.body_len));
+        }
+        let hash = entry_hash(header_bytes, &signature);
+        Ok(Self { header, signature, hash })
     }
 }
 
