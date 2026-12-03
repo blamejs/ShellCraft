@@ -16,6 +16,10 @@
 //!   (https://platform.claude.com/docs/en/build-with-claude/thinking). Other models get no
 //!   `thinking` field: later models think without it, and earlier ones refuse `adaptive`. No
 //!   `budget_tokens` is sent, since the models that take `adaptive` refuse or deprecate it.
+//!   A request with [`Thinking::Off`] gets instead the value that turns thinking off on its model
+//!   ([`crate::ThinkingOff`]): no field, `{"type": "disabled"}` or `{"type": "between_tools"}`.
+//!   For a model with no such value it fails with [`CallError::Invalid`] before anything is
+//!   written.
 //! - `output_config.effort`, when the request sets an effort.
 //!
 //! A cache breakpoint becomes `cache_control: {"type": "ephemeral"}` on the block it follows
@@ -42,11 +46,11 @@ use std::io::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use craft_chat::{CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Head, Message, Opaque, Part, Request, Role, ToolDef};
+use craft_chat::{CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Head, Message, Opaque, Part, Request, Role, Thinking, ToolDef};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::{AnthropicWire, MESSAGES_PATH};
+use crate::{AnthropicWire, MESSAGES_PATH, ThinkingOff};
 
 /// The block types this API accepts back as reasoning.
 const REASONING_TYPES: [&str; 2] = ["thinking", "redacted_thinking"];
@@ -57,6 +61,19 @@ const CACHE_CONTROL: &[u8] = br#","cache_control":{"type":"ephemeral"}"#;
 const DOCUMENTS_ONLY_FROM_USER: &str = "2026-10-21";
 
 pub(crate) fn encode(wire: &AnthropicWire, request: &Request, body: &mut Vec<u8>) -> Result<Head, CallError> {
+    // Checked first, so that a model whose thinking cannot be turned off fails before the
+    // conversation is written.
+    let thinking: &[u8] = match request.options.thinking {
+        Thinking::Default if wire.adaptive_thinking.contains(&request.model) => br#","thinking":{"type":"adaptive"}"#,
+        Thinking::Default => b"",
+        Thinking::Off => match wire.thinking_off(&request.model) {
+            Some(ThinkingOff::Omit) => b"",
+            Some(ThinkingOff::Disabled) => br#","thinking":{"type":"disabled"}"#,
+            Some(ThinkingOff::BetweenTools) => br#","thinking":{"type":"between_tools"}"#,
+            None => return Err(invalid(&format!("thinking cannot be turned off for the model {:?}", request.model))),
+        },
+    };
+
     body.extend_from_slice(br#"{"model":"#);
     string(body, &request.model)?;
     let max_output = request.options.max_output.unwrap_or(wire.default_max_output);
@@ -110,9 +127,7 @@ pub(crate) fn encode(wire: &AnthropicWire, request: &Request, body: &mut Vec<u8>
         body.push(b']');
     }
 
-    if wire.adaptive_thinking.contains(&request.model) {
-        body.extend_from_slice(br#","thinking":{"type":"adaptive"}"#);
-    }
+    body.extend_from_slice(thinking);
 
     if let Some(effort) = request.options.effort {
         let effort = match effort {

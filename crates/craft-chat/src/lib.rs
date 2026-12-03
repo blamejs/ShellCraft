@@ -56,7 +56,7 @@ pub use meter::{MeterId, MeterIdError, Shape};
 pub use provider::{EventStream, EventStreamExt, NextEvent, Provider};
 pub use reading::{MeterStatus, Reading, ReadingError, ReadingSource, Refill, Reported, ResetBasis};
 pub use request::{
-    CacheHint, Effort, FileKind, FileRef, FileSource, Message, Opaque, Options, Part, Request, Role, SessionKey, SystemBlock, ToolDef,
+    CacheHint, Effort, FileKind, FileRef, FileSource, Message, Opaque, Options, Part, Request, Role, SessionKey, SystemBlock, Thinking, ToolDef,
 };
 pub use sse::{SseDecoder, SseError, SseEvent};
 pub use time::ServerTime;

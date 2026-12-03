@@ -14,7 +14,8 @@
 //! | API version | https://platform.claude.com/docs/en/api/versioning |
 //! | Request body and content blocks | https://platform.claude.com/docs/en/api/messages |
 //! | Streamed events | https://platform.claude.com/docs/en/build-with-claude/streaming |
-//! | Thinking blocks, their signatures and the models that need thinking turned on | https://platform.claude.com/docs/en/build-with-claude/thinking |
+//! | Thinking blocks, their signatures, and how each model's thinking is turned on and off | https://platform.claude.com/docs/en/build-with-claude/thinking |
+//! | Effort levels and each model's default | https://platform.claude.com/docs/en/build-with-claude/effort |
 //! | Cache breakpoints and usage counts | https://platform.claude.com/docs/en/build-with-claude/prompt-caching |
 //! | Uploaded files | https://platform.claude.com/docs/en/build-with-claude/files |
 //! | Error statuses, types and codes | https://platform.claude.com/docs/en/api/errors |
@@ -58,6 +59,36 @@ pub const DEFAULT_MAX_OUTPUT: u32 = 16_384;
 /// think without the field, and earlier ones refuse `adaptive` with a 400 error.
 pub const ADAPTIVE_THINKING_MODELS: [&str; 4] = ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6"];
 
+/// What a request with [`craft_chat::Thinking::Off`] sends to turn thinking off on one model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ThinkingOff {
+    /// No `thinking` field: the model does not think without one.
+    Omit,
+    /// `thinking: {"type": "disabled"}`.
+    Disabled,
+    /// `thinking: {"type": "between_tools"}`, which turns off thinking before the reply. The
+    /// model still writes its progress notes between tool calls.
+    BetweenTools,
+}
+
+/// The models whose thinking a request can turn off, with the value that does it, by the
+/// thinking page's table (https://platform.claude.com/docs/en/build-with-claude/thinking):
+/// Claude Sonnet 5.5 refuses `disabled` and takes `between_tools`; Haiku 5.5, Opus 5 and Sonnet 5
+/// take `disabled`; Opus 4.5 does not think without the field. Haiku 5.5 and Opus 5 refuse
+/// `disabled`, and Sonnet 5.5 `between_tools`, only at `xhigh` or `max` effort, which
+/// [`craft_chat::Effort`] has no value for and which none of them uses when no effort is sent
+/// (https://platform.claude.com/docs/en/build-with-claude/effort). The models of
+/// [`AnthropicWire::adaptive_thinking_models`] do not think without the field either, so they are
+/// sent none. Claude Opus 5.5 and the Fable and Mythos models refuse every value that turns
+/// thinking off, and are not listed.
+pub const THINKING_OFF_MODELS: [(&str, ThinkingOff); 5] = [
+    ("claude-sonnet-5-5", ThinkingOff::BetweenTools),
+    ("claude-haiku-5-5", ThinkingOff::Disabled),
+    ("claude-opus-5", ThinkingOff::Disabled),
+    ("claude-sonnet-5", ThinkingOff::Disabled),
+    ("claude-opus-4-5-20251101", ThinkingOff::Omit),
+];
+
 /// The Anthropic Messages API, as one provider's [`WireFormat`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnthropicWire {
@@ -65,6 +96,7 @@ pub struct AnthropicWire {
     version: String,
     default_max_output: u32,
     adaptive_thinking: Vec<String>,
+    thinking_off: Vec<(String, ThinkingOff)>,
 }
 
 impl AnthropicWire {
@@ -76,6 +108,7 @@ impl AnthropicWire {
             version: API_VERSION.to_owned(),
             default_max_output: DEFAULT_MAX_OUTPUT,
             adaptive_thinking: ADAPTIVE_THINKING_MODELS.iter().map(|&model| model.to_owned()).collect(),
+            thinking_off: THINKING_OFF_MODELS.iter().map(|&(model, off)| (model.to_owned(), off)).collect(),
         }
     }
 
@@ -90,6 +123,21 @@ impl AnthropicWire {
         I::Item: Into<String>,
     {
         self.adaptive_thinking = models.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The same format, turning thinking off with the values `models` instead of
+    /// [`THINKING_OFF_MODELS`]. A model id matches only when it is equal. The models of
+    /// [`adaptive_thinking_models`](Self::adaptive_thinking_models) that are not listed are still
+    /// sent no `thinking` field. A request that turns thinking off for any other model fails
+    /// before it is sent.
+    #[must_use]
+    pub fn with_thinking_off_models<I, S>(mut self, models: I) -> Self
+    where
+        I: IntoIterator<Item = (S, ThinkingOff)>,
+        S: Into<String>,
+    {
+        self.thinking_off = models.into_iter().map(|(model, off)| (model.into(), off)).collect();
         self
     }
 
@@ -125,6 +173,18 @@ impl AnthropicWire {
     /// The models that are sent `thinking: {"type": "adaptive"}`.
     pub fn adaptive_thinking_models(&self) -> &[String] {
         &self.adaptive_thinking
+    }
+
+    /// The models whose thinking a request can turn off, with the value that does it, besides
+    /// the [`adaptive_thinking_models`](Self::adaptive_thinking_models).
+    pub fn thinking_off_models(&self) -> &[(String, ThinkingOff)] {
+        &self.thinking_off
+    }
+
+    /// What turns thinking off on `model`, when anything does.
+    fn thinking_off(&self, model: &str) -> Option<ThinkingOff> {
+        let listed = self.thinking_off.iter().find(|(listed, _)| listed == model).map(|&(_, off)| off);
+        listed.or_else(|| self.adaptive_thinking.iter().any(|listed| listed == model).then_some(ThinkingOff::Omit))
     }
 }
 

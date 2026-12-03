@@ -168,6 +168,18 @@ pub enum Effort {
     High,
 }
 
+/// Whether the model reasons before it replies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Thinking {
+    /// The adapter's usual setting for the model.
+    #[default]
+    Default,
+    /// No reasoning for this call. The adapter sends the setting that turns reasoning off on the
+    /// request's model, and fails the call with [`CallError::Invalid`](crate::CallError::Invalid)
+    /// before it is sent when it knows of no such setting for that model.
+    Off,
+}
+
 /// Limits and settings for the reply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Options {
@@ -175,6 +187,8 @@ pub struct Options {
     pub max_output: Option<u32>,
     /// The reasoning effort, when the caller sets one.
     pub effort: Option<Effort>,
+    /// Whether the model reasons for this call.
+    pub thinking: Thinking,
 }
 
 /// A tool the model may call.
