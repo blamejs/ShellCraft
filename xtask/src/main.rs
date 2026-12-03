@@ -4,6 +4,7 @@
 //! failure and prints a summary. Each step also runs on its own, for example `cargo xtask clippy`.
 
 mod layers;
+mod test_lint;
 mod version;
 mod wasm;
 mod workspace;
@@ -18,7 +19,7 @@ use craft_xtask::runner::{self, RunOptions, Step, StepLog, TestMode};
 const XTASK_PACKAGE: &str = "xtask";
 
 /// The steps of `cargo xtask ci`, in the order they run.
-const CI_STEPS: &[&str] = &["fmt", "clippy", "test", "layers", "wasm"];
+const CI_STEPS: &[&str] = &["fmt", "clippy", "test", "test-lint", "layers", "wasm"];
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -27,9 +28,11 @@ commands:
   fmt        cargo fmt --all -- --check
   clippy     cargo clippy --workspace --all-targets -- -D warnings
   test       the workspace tests, then the tests of this xtask package
+  test-lint  tests that a wrong result can pass, in the lines changed since a base (xtask/src/test_lint.rs);
+             `test-lint --base <rev>` sets the base, `test-lint --all` lists every hit and does not fail
   layers     the crate layers, the apps' banned dependencies and the manifest rules (AGENTS.md)
   wasm       cargo check --target wasm32-unknown-unknown for the crates that build for the web
-  ci         fmt, clippy, test, layers and wasm in that order, stopping at the first failure (wasm is left
+  ci         fmt, clippy, test, test-lint, layers and wasm in that order, stopping at the first failure (wasm is left
              out while no crate builds for the web); `ci --report <file>` also writes the result
              of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
@@ -41,6 +44,10 @@ fn main() -> ExitCode {
     let rest = args.get(1..).unwrap_or(&[]);
     let result = match args.first().map(|a| a.to_str()) {
         Some(Some("ci")) => root().and_then(|root| ci(&root, rest)),
+        Some(Some("test-lint")) if !rest.is_empty() => text_args(rest).and_then(|rest| {
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            root().and_then(|root| test_lint::run(&root, &rest))
+        }),
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
         Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
         Some(Some("-h" | "--help" | "help")) | None => {
@@ -105,6 +112,10 @@ fn step<'a>(root: &'a Path, name: &str) -> Option<Step<'a>> {
         "fmt" => Step::new("fmt", move |log| fmt(root, log)),
         "clippy" => Step::new("clippy", move |log| clippy(root, log)),
         "test" => Step::new("test", move |log| test(root, log)),
+        "test-lint" => Step::new("test-lint", move |log| {
+            log.command("cargo xtask test-lint");
+            test_lint::run(root, &[])
+        }),
         "layers" => Step::new("layers", move |log| layers::run(root, log)),
         "wasm" => Step::new("wasm", move |log| wasm::run(root, log, wasm::crates())),
         _ => return None,
