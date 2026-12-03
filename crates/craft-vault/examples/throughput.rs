@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use craft_vault::{
     BatchLimits, Class, DeviceId, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, Log, MAX_BODY, Opener,
-    Outbox, Scope, SignedHead, SigningKey, VaultId, VaultKey, WrapSecretKey, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped,
-    wrap_set_hash, wrap_to_scope,
+    Outbox, Scope, SignedHead, SigningKey, VaultId, VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps, open_item, seal_under_vault_key,
+    seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 
 const ENTRIES: usize = 10_000;
@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let rounds = 1_000;
     for _ in 0..rounds {
-        std::hint::black_box(outbox.batch(&log, *first, first_key, BatchLimits::default())?);
+        std::hint::black_box(outbox.batch(&log, &WrapStore::new(), *first, first_key, BatchLimits::default())?);
     }
     println!("outbox: one batch of 32 entries of 4 KiB {} each", per_op(start.elapsed(), rounds));
 
@@ -145,6 +145,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "items: wrap to 16 devices and the recovery key {} per set, check the 17 wraps {} per set, open 4 KiB {} each",
         per_op(wrap, rounds),
         per_op(check, rounds),
+        per_op(start.elapsed(), rounds)
+    );
+
+    let mut store = WrapStore::new();
+    let wrap_set = store.insert(item, wraps);
+    let mut outbox = Outbox::default();
+    for counter in 0..64 {
+        outbox.push(EntryDraft::item(item, counter + 2, wrap_set, entry.body().to_vec(), 0)?)?;
+    }
+    let rounds = 1_000;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(outbox.batch(&log, &store, *first, first_key, BatchLimits::default())?);
+    }
+    let batch = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(outbox.stale(&log, &store));
+    }
+    println!(
+        "outbox: one batch of 32 wrapped entries of 4 KiB checked against 16 devices {} each, stale over 64 drafts {} each",
+        per_op(batch, rounds),
         per_op(start.elapsed(), rounds)
     );
     Ok(())

@@ -62,6 +62,18 @@ When a back end refuses a batch because another device appended first, the calle
 entries into the log and calls `batch` again, which signs the same drafts after the new head. When
 a back end accepts entries, the caller accepts them into the log and calls `Outbox::acknowledge`.
 
+`batch` also takes the device's `WrapStore`. An item whose scope is `AllDevices` and whose key is
+wrapped per device needs a wrap for every device added before its entry, so a draft wrapped before
+another device's add arrived, or before an earlier draft in the outbox that adds a device, is stale.
+`batch` ends before the first stale draft and returns `OutboxError::StaleWraps` when that is the
+oldest one, so it does not sign an entry that `check_wraps` would refuse for a missing device
+wrap. `Outbox::stale` lists the
+stale drafts with their index, item and the devices they leave out; a draft whose wrap set the
+store does not hold leaves out every device. The caller wraps the item key again with
+`wrap_to_scope`, keeps the records with `WrapStore::insert`, and passes the hash it returns to
+`Outbox::replace_wrap_set`, which keeps the draft's place and body. Items under the vault key and
+items scoped to a list of devices or to one device are never stale.
+
 ## Item keys and sync scopes
 
 Every version of an item is sealed with XChaCha20-Poly1305 under the item's own 32-byte `ItemKey`,
@@ -95,8 +107,9 @@ signature, a repeated recipient, a wrap whose header names another vault, recipi
 than the log holds for its recipient, a `ThisDevice` scope that names another device than the
 entry's, and recipients that do not match the scope. For `AllDevices` every device added before the
 entry needs a wrap. The recovery wrap must be made to the vault's recovery key, and it is required
-exactly when the scope leaves the device. Wraps made before the log's head moved past a device add
-must be made again before the entry is signed after it.
+exactly when the scope leaves the device. An `AllDevices` item wrapped before a device add that
+lands ahead of its entry is missing that device's wrap; the outbox stops before such a draft (see
+Outbox).
 
 A narrowing gives the item a new generation with a new item key; `Scope::removed_by` lists the
 devices it leaves out, and `WrapStore::remove_recipient` deletes their records from every set of
