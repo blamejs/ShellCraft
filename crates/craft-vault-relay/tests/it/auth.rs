@@ -1,6 +1,6 @@
 use craft_vault_relay::auth::{MAX_AUTHORIZATION_LEN, MAX_BODY_LEN, MAX_SKEW_SECS};
 use craft_vault_relay::{
-    AuthError, Authorization, DeviceId, Endpoint, Environment, Request, Route, VaultId, Verifier, body_hash, sign, signed_message,
+    AuthError, Authorization, DeviceId, Endpoint, Environment, Request, Route, VaultId, Verifier, body_hash, check_body_len, sign, signed_message,
 };
 use ed25519_dalek::SigningKey;
 
@@ -117,6 +117,19 @@ fn a_bad_signature_is_reported_before_the_counter() -> Result<(), AuthError> {
 }
 
 #[test]
+fn a_bad_signature_is_reported_before_the_time() -> Result<(), AuthError> {
+    let route = route();
+    let other = SigningKey::from_bytes(&[8; 32]).verifying_key();
+    for time in [NOW - MAX_SKEW_SECS - 1, NOW + MAX_SKEW_SECS + 1, 0, u64::MAX] {
+        let mut auth = signed(&route, b"", time, 1)?;
+        assert_eq!(verifier()?.check(&route, b"", &auth, &other, NOW, 0), Err(AuthError::BadSignature), "another key at {time}");
+        auth.signature[0] ^= 1;
+        assert_eq!(check(&verifier()?, &route, b"", &auth, NOW, 0), Err(AuthError::BadSignature), "changed signature at {time}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_request_outside_the_allowed_skew_is_refused() -> Result<(), AuthError> {
     let route = route();
     for time in [NOW - MAX_SKEW_SECS, NOW + MAX_SKEW_SECS] {
@@ -137,6 +150,9 @@ fn a_body_over_the_limit_is_refused() -> Result<(), AuthError> {
     let body = vec![0x5a; MAX_BODY_LEN + 1];
     let auth = signed(&route, &body, NOW, 1)?;
     assert_eq!(check(&verifier()?, &route, &body, &auth, NOW, 0), Err(AuthError::BodyTooLarge { len: body.len() }));
+    // The length alone gives the same answer, with no key and no signature.
+    assert_eq!(check_body_len(body.len()), Err(AuthError::BodyTooLarge { len: body.len() }));
+    assert_eq!(check_body_len(MAX_BODY_LEN), Ok(()));
     let body = &body[..MAX_BODY_LEN];
     assert_eq!(check(&verifier()?, &route, body, &signed(&route, body, NOW, 1)?, NOW, 0), Ok(()));
     Ok(())

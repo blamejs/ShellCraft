@@ -22,6 +22,6 @@ mod text;
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
 
-pub use auth::{AuthError, Authorization, Environment, Request, Verifier, body_hash, sign, signed_message};
+pub use auth::{AuthError, Authorization, Environment, Request, Verifier, body_hash, check_body_len, sign, signed_message};
 pub use id::{DeviceId, IdError, ItemId, ObjectHash, VaultId};
 pub use route::{Endpoint, Method, Route, RouteError};
