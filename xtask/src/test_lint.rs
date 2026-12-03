@@ -781,16 +781,16 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
             "*.rs",
         ],
     )?;
-    // The lines of each base file that start inside a string literal; a file that cannot be read
-    // counts as all such lines.
-    let literal_lines: RefCell<HashMap<String, Option<BTreeSet<usize>>>> = RefCell::default();
-    let in_literal = |path: &str, line: usize| {
-        let mut cache = literal_lines.borrow_mut();
+    // A base line inside a literal or a test can affect a finding even when it looks inert.
+    // A file that cannot be read counts as all such lines.
+    let test_lines: RefCell<HashMap<String, Option<BTreeSet<usize>>>> = RefCell::default();
+    let can_change_test = |path: &str, line: usize| {
+        let mut cache = test_lines.borrow_mut();
         let lines =
-            cache.entry(path.to_owned()).or_insert_with(|| read_git_blob_verbatim(root, base, path, MAX_FILE).map(|src| lines_in_literals(&src)));
+            cache.entry(path.to_owned()).or_insert_with(|| read_git_blob_verbatim(root, base, path, MAX_FILE).map(|src| lines_affecting_tests(&src)));
         lines.as_ref().is_none_or(|l| l.contains(&line))
     };
-    let mut out = parse_diff(&diff, &in_literal);
+    let mut out = parse_diff(&diff, &can_change_test);
     for path in git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", "*.rs"])?.split('\0').filter(|p| !p.is_empty()) {
         out.insert(path.to_owned(), None);
     }
@@ -799,8 +799,8 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
 
 /// The changed new-side lines in each file. A pure deletion includes its anchor and the following
 /// line, or just line 1 when the anchor is 0, unless it deletes only blank lines and line comments
-/// ([`inert_deleted_line`]) that `in_literal(path, old line)` places outside string literals.
-fn parse_diff(diff: &str, in_literal: &dyn Fn(&str, usize) -> bool) -> BTreeMap<String, Option<BTreeSet<usize>>> {
+/// ([`inert_deleted_line`]) that `can_change_test(path, old line)` places outside literals and tests.
+fn parse_diff(diff: &str, can_change_test: &dyn Fn(&str, usize) -> bool) -> BTreeMap<String, Option<BTreeSet<usize>>> {
     let mut out: BTreeMap<String, Option<BTreeSet<usize>>> = BTreeMap::new();
     let mut current: Option<String> = None;
     // Inside a file's header (from `diff --git` to its first hunk), where `+++ ` names the file.
@@ -817,7 +817,7 @@ fn parse_diff(diff: &str, in_literal: &dyn Fn(&str, usize) -> bool) -> BTreeMap<
     for line in diff.lines() {
         if let (Some((_, significant, old_line)), false, Some(path)) = (deletion.as_mut(), header, current.as_deref()) {
             if let Some(deleted) = line.strip_prefix('-') {
-                *significant |= !inert_deleted_line(deleted) || in_literal(path, *old_line);
+                *significant |= !inert_deleted_line(deleted) || can_change_test(path, *old_line);
                 *old_line += 1;
                 continue;
             }
@@ -861,6 +861,16 @@ fn hunk_old_start(hunk: &str) -> Option<usize> {
     old.split(',').next()?.parse().ok()
 }
 
+/// Base lines where deleting a blank line or comment can change a test finding.
+fn lines_affecting_tests(src: &str) -> BTreeSet<usize> {
+    let mut out = lines_in_literals(src);
+    let lines = Lines::new(src);
+    for test in tests_in(&mask(src)) {
+        out.extend(lines.of(test.attr)..=lines.of(test.close));
+    }
+    out
+}
+
 /// The 1-based lines of `src` that start inside a string or character literal, where a blank line
 /// or a `//` line is part of the literal's value.
 fn lines_in_literals(src: &str) -> BTreeSet<usize> {
@@ -879,7 +889,7 @@ fn lines_in_literals(src: &str) -> BTreeSet<usize> {
     out
 }
 
-/// Whether a deleted line cannot change what the code around it does: a blank line, or a line
+/// Whether a deleted line outside tests and literals can be ignored: a blank line, or a line
 /// comment that is not a `test-lint: allow` marker and does not open or close a block comment.
 fn inert_deleted_line(line: &str) -> bool {
     let t = line.trim();
@@ -954,20 +964,73 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
         let start = line.trim_start().strip_prefix("- ").unwrap_or(line.trim_start()).trim_start();
         let mapping =
             start.split_once(':').filter(|(name, rest)| env_assignment_name(name) && (rest.is_empty() || rest.starts_with(char::is_whitespace)));
+        let shell = workflow_scalar(start).unwrap_or_else(|| line.to_owned());
+        let line = workflow_code(&shell);
         let assignments = line.match_indices('=').filter_map(move |(at, _)| {
             let name = line[..at].rsplit(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).next().unwrap_or_default();
             let from = at - name.len();
             let word_start = |p: usize| p == 0 || line.as_bytes().get(p - 1).is_some_and(|c| c.is_ascii_whitespace() || *c == b';');
-            // Inside quotes, only a quote that opens a whole word right before the name starts an
-            // assignment (`echo "NAME=x" >> "$GITHUB_ENV"`), not one inside a value (`m="NAME=x"`).
+            // Inside quotes, only a quote that opens a whole word right before the name starts
+            // an assignment, not one inside a value (`m="NAME=x"`).
             let boundary = match open_quote(line, from) {
                 None => word_start(from),
                 Some(q) => q + 1 == from && word_start(q),
             };
             (boundary && env_assignment_name(name) && !line[at + 1..].starts_with(['=', '>']) && !printed(line, from)).then(|| name.to_owned())
         });
-        mapping.map(|(name, _)| name.to_owned()).into_iter().chain(assignments)
+        mapping.map(|(name, _)| name.to_owned()).into_iter().chain(assignments).collect::<Vec<_>>()
     })
+}
+
+/// Decodes a quoted YAML `run` value so shell quote checks see the command itself.
+fn workflow_scalar(line: &str) -> Option<String> {
+    let (key, value) = line.split_once(':')?;
+    if key != "run" || !value.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let value = value.trim();
+    if let Some(value) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return Some(value.replace("''", "'"));
+    }
+    let value = value.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next()? {
+            '0' => '\0',
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            't' | '\t' => '\t',
+            'n' => '\n',
+            'v' => '\u{b}',
+            'f' => '\u{c}',
+            'r' => '\r',
+            'e' => '\u{1b}',
+            'N' => '\u{85}',
+            '_' => '\u{a0}',
+            'L' => '\u{2028}',
+            'P' => '\u{2029}',
+            c @ (' ' | '"' | '/' | '\\') => c,
+            c @ ('x' | 'u' | 'U') => {
+                let width = match c {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let hex: String = chars.by_ref().take(width).collect();
+                if hex.len() != width {
+                    return None;
+                }
+                char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+            }
+            _ => return None,
+        });
+    }
+    Some(out)
 }
 
 /// Whether the text at `from` is an argument of `echo` or `printf` in its shell command, on a line
@@ -2879,7 +2942,7 @@ fn strip_closure_keywords(head: &str) -> (&str, bool) {
 }
 
 /// Where `b[after..to]` calls the closure that the `let` at `bound` binds to `name`: `name(…)`, not
-/// a method (`other.run()`) or a path (`other::run()`), and not after a later `let` of the same name that is still in scope.
+/// a method (`other.run()`) or a path (`other::run()`), and not under a later binding of the same name.
 /// Calling an async closure only makes a future, so its call counts only when the future is
 /// awaited (`run().await`) or passed to `block_on`.
 fn closure_calls(b: &[u8], name: &str, bound: usize, after: usize, to: usize, asynchronous: bool) -> Vec<usize> {
@@ -2898,7 +2961,8 @@ fn closure_calls(b: &[u8], name: &str, bound: usize, after: usize, to: usize, as
             if before.last() == Some(&b'.') || before.ends_with(b"::") || b.get(open) != Some(&b'(') {
                 return false;
             }
-            if words(b, b"let", bound + 3, at).into_iter().any(|l| rebinds(l, at)) {
+            let pattern = for_binding(b, name, at).max(closure_binding(b, name, at)).max(arm_binding(b, name, at));
+            if pattern.is_some_and(|p| p > bound) || words(b, b"let", bound + 3, at).into_iter().any(|l| rebinds(l, at)) {
                 return false;
             }
             if !asynchronous {
@@ -4441,8 +4505,6 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
     let mut_ref = binds_mut_ref(body, name);
     words(body, name, from, body.len()).into_iter().any(|p| {
         let after = &body[skip_ws(body, p + name.len())..];
-        let assigned = (after.starts_with(b"=") && !after.starts_with(b"==") && !after.starts_with(b"=>"))
-            || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|op| after.starts_with(op.as_bytes()));
         let before = body[from..p].trim_ascii_end();
         let borrowed = before.strip_suffix(b"mut").is_some_and(|b| b.trim_ascii_end().ends_with(b"&"));
         let mut start = p;
@@ -4456,6 +4518,8 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
             end = skip_ws(body, end + 1);
         }
         let method_call = &body[end..];
+        let assigned = (method_call.starts_with(b"=") && !method_call.starts_with(b"==") && !method_call.starts_with(b"=>"))
+            || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|op| method_call.starts_with(op.as_bytes()));
         let called = if method_call.first() == Some(&b'.') {
             let start = skip_ws(method_call, 1);
             let end = start + method_call[start..].iter().copied().take_while(|&c| is_ident(c)).count();
@@ -5966,9 +6030,12 @@ fn mirrors(v: &View) -> Vec<Hit> {
         .collect()
 }
 
-/// Methods that only read a value the test built itself, when that value holds no type of the code
-/// under test ([`inert`]). `into` is not one: its target can be any type with a `From` impl.
-const FIXTURE_READS: &[&str] = &["len", "is_empty", "clone", "to_string", "to_owned", "as_str", "as_ref", "as_slice", "to_vec"];
+/// Methods that inspect a fixture container without running its elements' code.
+const FIXTURE_READS: &[&str] = &["len", "is_empty", "as_str", "as_ref", "as_slice"];
+
+/// Methods that can run element code and are inert only when the fixture holds no user values.
+/// `into` is not one: its target can be any type with a `From` impl.
+const FIXTURE_CONVERSIONS: &[&str] = &["clone", "to_string", "to_owned", "to_vec"];
 
 /// Capitalized names from the standard library that an operand may build or read without reaching
 /// code under test.
@@ -5993,9 +6060,9 @@ fn user_type(name: &str) -> bool {
 /// Whether a (whitespace-free, masked) operand reads only literals, constants, enum variants and the
 /// test's own locals bound to such values: `Some((reads_local, user))`, where `reads_local` says
 /// whether it reads such a local and `user` whether its value is one of a [`user_type`]
-/// ([`user_value`]); `None` when it calls or reads anything else. A [`FIXTURE_READS`] method called
-/// on a value of a user type can run that type's own `Display` or `Clone`, so such an operand is
-/// `None`; on a container of such values (`vec![Input { n: 5 }].len()`) it is a fixture read.
+/// ([`user_value`]); `None` when it calls or reads anything else. A method on a user value can run
+/// its own implementation. A [`FIXTURE_READS`] method on a container of user values is inert, but
+/// a [`FIXTURE_CONVERSIONS`] method on that container can run element code.
 /// `local` gives, for a local whose reaching binding is inert at a position, its `user`, initializer
 /// and binding position.
 fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> Option<(bool, bool)> {
@@ -6019,8 +6086,13 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
         let method = op[..i].ends_with('.') && !op[..i].ends_with("..");
         let path_tail = op[..i].ends_with("::");
         if method {
-            if after.starts_with('(') && (!FIXTURE_READS.contains(&name) || user_value(&op[receiver_start(b, i - 1)..i - 1], pos, local)) {
-                return None;
+            if after.starts_with('(') {
+                let receiver = &op[receiver_start(b, i - 1)..i - 1];
+                let inert_read = FIXTURE_READS.contains(&name) && !user_value(receiver, pos, local);
+                let inert_conversion = FIXTURE_CONVERSIONS.contains(&name) && !holds_user_value(receiver, pos, local);
+                if !inert_read && !inert_conversion {
+                    return None;
+                }
             }
         } else if after.starts_with("::") || PLAIN_NAMES.contains(&name) {
         } else if after.starts_with('!') && !after.starts_with("!=") {
@@ -6031,7 +6103,7 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
         } else if after.starts_with('(') {
             let builder = ["Some", "Ok", "Err"].contains(&name)
                 || (path_tail && ["Box::new", "String::from", "Vec::new"].iter().any(|p| op[..end].ends_with(p)))
-                || (!path_tail && screaming_or_camel(name));
+                || screaming_or_camel(name);
             if !builder {
                 return None;
             }
@@ -6091,7 +6163,7 @@ fn receiver_start(op: &[u8], dot: usize) -> usize {
 }
 
 /// Whether a whitespace-free expression is a value of a [`user_type`]: it starts with such a name
-/// (`Input { n: 5 }`, `Kind::A`, `Input(5)`), or with a local whose reaching binding is one (`local`).
+/// (`Input { n: 5 }`, `model::Input(5)`, `Kind::A`), or with a local whose reaching binding is one (`local`).
 /// A literal, a macro such as `vec!` and a standard builder such as `Some(…)` are not. A field read
 /// (`input.n`, `pair.0`) is the value the struct literal or constructor it reads gives that field,
 /// and not a user value when the test does not show it.
@@ -6102,6 +6174,14 @@ fn user_value(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(boo
     }
     if expr.starts_with('(') {
         return matching(expr.as_bytes(), 0) == Some(expr.len() - 1) && user_value(&expr[1..expr.len() - 1], pos, local);
+    }
+    let mut expr = expr;
+    loop {
+        let n = expr.bytes().take_while(|&c| is_ident(c) || c >= 0x80).count();
+        if n == 0 || !expr.as_bytes()[0].is_ascii_lowercase() || !expr[n..].starts_with("::") {
+            break;
+        }
+        expr = &expr[n + 2..];
     }
     let n = expr.bytes().take_while(|&c| is_ident(c) || c >= 0x80).count();
     if n == 0 || expr.as_bytes()[0].is_ascii_digit() {
@@ -6115,6 +6195,36 @@ fn user_value(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(boo
         return false;
     }
     local(name, pos).is_some_and(|(user, _, _)| user)
+}
+
+/// Whether a fixture value contains a user value, including nested containers and local aliases.
+fn holds_user_value(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> bool {
+    let expr = expr.trim_start_matches(['&', '*']);
+    if let Some(receiver) = [".as_slice()", ".as_ref()", ".clone()", ".to_vec()", ".to_owned()"].iter().find_map(|suffix| expr.strip_suffix(suffix)) {
+        return holds_user_value(receiver, pos, local);
+    }
+    if let Some((base, field)) = last_field(expr) {
+        return field_value(base, field, pos, local).is_some_and(|(v, at)| holds_user_value(&v, at, local));
+    }
+    if plain_local(expr) {
+        return user_value(expr, pos, local) || local(expr, pos).is_some_and(|(_, init, at)| holds_user_value(&init, at, local));
+    }
+    let b = expr.as_bytes();
+    let Some(open) = b.iter().position(|c| matches!(c, b'(' | b'[' | b'{')) else { return user_value(expr, pos, local) };
+    let Some(close) = matching(b, open) else { return false };
+    // Only a whole container exposes its elements, not the result of a method such as `len`.
+    if close + 1 != b.len() || expr[..open].bytes().any(|c| !is_ident(c) && !matches!(c, b':' | b'!')) {
+        return false;
+    }
+    if user_value(expr, pos, local) {
+        return true;
+    }
+    split_args(b, open + 1, close).into_iter().any(|(from, to)| {
+        let arg = &expr[from..to];
+        // A repeated array or vector contains the value before its top-level semicolon.
+        let end = top_level_at(arg, ";").first().copied().unwrap_or(arg.len());
+        holds_user_value(&arg[..end], pos, local)
+    })
 }
 
 /// The base and the field of a whitespace-free expression that ends with a field read: `input` and
@@ -6165,15 +6275,7 @@ fn field_value(base: &str, field: &str, pos: usize, local: &dyn Fn(&str, usize) 
 fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(String, usize)>> {
     let found = let_init(body, name, before);
     // A `for` pattern binds its names inside the loop body only, to values the loop produces.
-    let loop_at = words(body, b"for", 0, before).into_iter().rev().find(|&at| {
-        // `in` is found as a word outside the pattern's brackets, so a line break around it still
-        // ends the pattern, and the braces of `for Row { n } in …` are not the loop body.
-        let Some(kw) = words(body, b"in", at + 3, before).into_iter().find(|&kw| bracket_depth(&body[at + 3..kw]) == 0) else { return false };
-        let Some((open, close)) = block_after(body, kw + 2) else { return false };
-        // Words stay apart, so `mut n` binds `n`.
-        let pattern = norm_words(&body[at + 3..kw]);
-        open < before && before < close && !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty()
-    });
+    let loop_at = for_binding(body, name, before);
     // A match arm's pattern binds its names inside that arm only, and a closure's parameters
     // inside its body only.
     let inner = loop_at.max(arm_binding(body, name, before)).max(closure_binding(body, name, before));
@@ -6182,6 +6284,17 @@ fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(Strin
         (Some(_), _) => Some(None),
         (None, _) => found.map(|(init, _)| init),
     }
+}
+
+/// The offset of the innermost `for` whose pattern binds `name` around `before`.
+fn for_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
+    words(body, b"for", 0, before).into_iter().rev().find(|&at| {
+        // `in` is found as a word outside the pattern's brackets, so a line break around it still
+        // ends the pattern, and the braces of `for Row { n } in …` are not the loop body.
+        let Some(kw) = words(body, b"in", at + 3, before).into_iter().find(|&kw| bracket_depth(&body[at + 3..kw]) == 0) else { return false };
+        let Some((open, close)) = block_after(body, kw + 2) else { return false };
+        open < before && before < close && pattern_binds(body, name.as_bytes(), at + 3, kw)
+    })
 }
 
 /// The offset of the parameter list of the innermost closure whose parameters bind `name` and whose
@@ -6275,14 +6388,7 @@ fn arm_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
         if guard >= before {
             continue;
         }
-        let pattern = norm_words(&body[start..guard]);
-        let p = pattern.as_bytes();
-        // A field label (`Row { body: _ }`) names a field; it binds nothing.
-        let label = |at: usize| {
-            let after = skip_ws(p, at + name.len());
-            p.get(after) == Some(&b':') && p.get(after + 1) != Some(&b':')
-        };
-        if !words(p, name.as_bytes(), 0, p.len()).into_iter().any(|at| !label(at)) {
+        if !pattern_binds(body, name.as_bytes(), start, guard) {
             continue;
         }
         // The arm's body: a block, or an expression up to the `,` or brace that ends the arm.
@@ -8820,6 +8926,7 @@ mod tests {
             "  run: MY_SAMPLES=value cargo test",
             "  echo \"MY_SAMPLES=value\" >> \"$GITHUB_ENV\"",
             "  echo 'MY_SAMPLES=value' >> \"$GITHUB_ENV\"",
+            "  echo \"MY_SAMPLES=fixtures\" | tee -a \"$GITHUB_ENV\"",
             "  MY_SAMPLES=value # OTHER_SAMPLES=value",
             "  MY_SAMPLES=\"#value\"",
             "  MY_SAMPLES=",
@@ -8831,6 +8938,46 @@ mod tests {
         }
         let reads = "env.MY_SAMPLES=value\n${{ env.MY_SAMPLES }}\n$MY_SAMPLES\n${MY_SAMPLES}\nMY_SAMPLES==value\n";
         assert_eq!(upper_words(reads).collect::<Vec<_>>(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn powershell_environment_file_writes_set_workflow_variables() {
+        for line in [
+            "  echo \"MY_SAMPLES=fixtures\" >> $env:GITHUB_ENV",
+            "  echo \"MY_SAMPLES=fixtures\" >> \"$env:GITHUB_ENV\"",
+            "  echo \"MY_SAMPLES=fixtures\" >> ${env:GITHUB_ENV}",
+            "  echo \"MY_SAMPLES=fixtures\" >> \"${env:GITHUB_ENV}\"",
+            "  \"MY_SAMPLES=fixtures\" | Out-File -FilePath $env:GITHUB_ENV -Append",
+            "  echo \"MY_SAMPLES=fixtures\" | Out-File -Append -FilePath \"$env:GITHUB_ENV\"",
+            "  Add-Content -Path $env:GITHUB_ENV -Value \"MY_SAMPLES=fixtures\"",
+            "  \"MY_SAMPLES=fixtures\" | Add-Content -Path ${env:GITHUB_ENV}",
+            "  \"MY_SAMPLES=fixtures\" | out-file -filepath $env:GITHUB_ENV -append",
+            "  \"MY_SAMPLES=fixtures\" | OUT-FILE -FILEPATH $env:GITHUB_ENV -APPEND",
+            "  add-content -path $env:GITHUB_ENV -value \"MY_SAMPLES=fixtures\"",
+            "  AdD-CoNtEnT -pAtH $env:GITHUB_ENV -vAlUe \"MY_SAMPLES=fixtures\"",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+    }
+
+    #[test]
+    fn quoted_yaml_scalars_are_decoded_before_shell_assignments() {
+        for line in [
+            "run: 'export MY_SAMPLES=fixtures; cargo test'",
+            "- run: \"export MY_SAMPLES=fixtures; cargo test\"",
+            "run: 'export MY_SAMPLES=fixtures; echo ''done'''",
+            "run: \"export MY_SAMPLES=fixtures; echo \\\"done\\\"\"",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+        for line in [
+            "run: 'message=\"MY_SAMPLES=fixtures\"'",
+            "run: \"message=\\\"MY_SAMPLES=fixtures\\\"\"",
+            "name: 'Test with MY_SAMPLES=fixtures'",
+            "- name: \"Test with MY_SAMPLES=fixtures\"",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
+        }
     }
 
     #[test]
@@ -8855,6 +9002,30 @@ mod tests {
         }
         for line in ["  echo hi; MY_SAMPLES=x cargo test", "  printf 'MY_SAMPLES=x\\n' >> \"$GITHUB_ENV\""] {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+    }
+
+    #[test]
+    fn quoted_assignment_command_arguments_set_workflow_variables() {
+        for line in [
+            "run: export \"MY_SAMPLES=fixtures\"",
+            "run: export 'MY_SAMPLES=fixtures'",
+            "run: env \"MY_SAMPLES=fixtures\" cargo test",
+            "run: declare -x \"MY_SAMPLES=x\"",
+            "run: typeset -x \"MY_SAMPLES=x\"",
+            "run: local \"MY_SAMPLES=fixtures\"",
+            "run: readonly 'MY_SAMPLES=fixtures'",
+            "run: true; export \"MY_SAMPLES=fixtures\"",
+            "run: if true; then export \"MY_SAMPLES=fixtures\"; fi",
+            "run: while c; do env \"MY_SAMPLES=x\" cmd; done",
+            "run: ! command env \"MY_SAMPLES=x\" cmd",
+            "run: true && env \"MY_SAMPLES=fixtures\" cargo test",
+            "run: true | env \"MY_SAMPLES=fixtures\" cargo test",
+            "run: export OTHER='a;b&c|d' \"MY_SAMPLES=fixtures\"",
+            "run: 'export \"MY_SAMPLES=fixtures\"'",
+            "- run: \"export 'MY_SAMPLES=fixtures'\"",
+        ] {
+            assert!(upper_words(line).any(|name| name == "MY_SAMPLES"), "{line}");
         }
     }
 
@@ -11398,6 +11569,29 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_skip_comment_inside_a_test_exposes_the_return() {
+        let path = "crates/x/src/tests.rs";
+        let base = "#[test]\nfn t() {\n    if unavailable() {\n        // The fixture is optional.\n        return;\n    }\n    assert_eq!(f(), 1);\n}\n// after\n";
+        let src = base.replace("        // The fixture is optional.\n", "");
+        assert_eq!(only("early-return", base), []);
+        assert_eq!(only("early-return", &src), [(4, "early-return")]);
+        let lines = lines_affecting_tests(base);
+        let can_change_test = |p: &str, line: usize| p == path && lines.contains(&line);
+        let diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -4 +3,0 @@\n-        // The fixture is optional.\n");
+        let changed = parse_diff(&diff, &can_change_test);
+        assert_eq!(changed[path], Some([3, 4].into_iter().collect()));
+        let found = lint_file(path, &src, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::EarlyReturn).unwrap();
+        assert!(touches(hit, changed[path].as_ref()));
+        let blank = base.replace("        // The fixture is optional.", "");
+        let blank_lines = lines_affecting_tests(&blank);
+        let diff = diff.replace("-        // The fixture is optional.", "-");
+        assert_eq!(parse_diff(&diff, &|_, line| blank_lines.contains(&line))[path], Some([3, 4].into_iter().collect()));
+        let after = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -9 +8,0 @@\n-// after\n");
+        assert_eq!(parse_diff(&after, &can_change_test)[path], Some(BTreeSet::new()));
+    }
+
+    #[test]
     fn assignment_text_inside_a_quoted_value_sets_no_variable() {
         for line in ["  message=\"MY_SAMPLES=fixtures\"", "  echo \"A=1 MY_SAMPLES=2\" >> \"$GITHUB_ENV\""] {
             assert!(!upper_words(line).any(|n| n == "MY_SAMPLES"), "{line}");
@@ -11411,6 +11605,51 @@ mod tests {
         let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
         assert_eq!(census("let run = || app.run(c); other::run(); assert!(menu(c).is_some());"), [(2, "census")]);
         assert_eq!(census("let run = || app.run(c); run(); assert!(menu(c).is_some());"), []);
+    }
+
+    #[test]
+    fn pattern_bindings_shadow_calls_of_a_stored_closure() {
+        let source = |body: &str| format!("let run = || app.run(c); {body}");
+        for body in ["for run in [|| ()] { run(); }", "consume(|run| { run(); });", "match value { Some(run) => { run(); } _ => {} }"] {
+            let code = mask(&source(body));
+            assert_eq!(closure_calls(&code, "run", 0, 23, code.len(), false), Vec::<usize>::new(), "{body}");
+        }
+        for body in ["for run in [|| ()] { run(); } run();", "for other in [|| ()] { run(); }"] {
+            let code = mask(&source(body));
+            let calls = closure_calls(&code, "run", 0, 23, code.len(), false);
+            assert_eq!(calls.len(), 1, "{body}");
+            assert_eq!(&code[calls[0]..calls[0] + 5], b"run()", "{body}");
+        }
+        let src = "#[test]\nfn t() {\n    let mut app = app();\n    for c in COMMANDS {\n        let run = || app.run(c);\n        for run in [|| ()] { run(); }\n        assert!(menu(c).is_some());\n    }\n}\n";
+        assert_eq!(only("census", src), [(2, "census")]);
+    }
+
+    #[test]
+    fn struct_field_labels_preserve_outer_closure_calls_and_initializers() {
+        for body in [
+            "for Row { run: other } in rows { run(); }",
+            "consume(|Row { run: other }| { run(); });",
+            "match value { Row { run: other } => { run(); } }",
+        ] {
+            let code = mask(&format!("let run = || app.run(c); {body}"));
+            let calls = closure_calls(&code, "run", 0, 23, code.len(), false);
+            assert_eq!(calls.len(), 1, "{body}");
+            assert_eq!(&code[calls[0]..calls[0] + 5], b"run()", "{body}");
+            assert!(reaching_init(&code, "run", calls[0]).flatten().is_some(), "{body}");
+        }
+        for body in [
+            "for Row { run } in rows { run(); }",
+            "for Row { x: run } in rows { run(); }",
+            "consume(|Row { run }| { run(); });",
+            "consume(|Row { x: run }| { run(); });",
+            "match value { Row { run } => { run(); } }",
+            "match value { Row { x: run } => { run(); } }",
+        ] {
+            let code = mask(&format!("let run = || app.run(c); {body}"));
+            assert_eq!(closure_calls(&code, "run", 0, 23, code.len(), false), Vec::<usize>::new(), "{body}");
+            let at = code.windows(5).rposition(|word| word == b"run()").unwrap();
+            assert_eq!(reaching_init(&code, "run", at), Some(None), "{body}");
+        }
     }
 
     #[test]
@@ -11458,6 +11697,19 @@ mod tests {
     }
 
     #[test]
+    fn assigning_a_grouped_collection_invalidates_its_count_guard() {
+        let src =
+            "#[test]\nfn t() {\n    let mut xs = f();\n    let n = xs.len();\n    assert_eq!(n, 1);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(only("all-unguarded", src), []);
+        for change in ["(xs) = vec![];", "((xs)) = vec![];"] {
+            let changed = src.replace("    assert!(xs", &format!("    {change}\n    assert!(xs"));
+            assert_eq!(only("all-unguarded", &changed), [(7, "all-unguarded")], "{change}");
+        }
+        let read = src.replace("    assert!(xs", "    (xs).len();\n    assert!(xs");
+        assert_eq!(only("all-unguarded", &read), []);
+    }
+
+    #[test]
     fn calls_in_a_nested_fn_body_do_not_poll() {
         for item in ["fn unused() {\n            probe();\n        }", "fn unused<F: Fn(u8)>(f: F) -> u8 {\n            probe()\n        }"] {
             let src = format!(
@@ -11502,6 +11754,73 @@ mod tests {
             "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n",
         ] {
             assert_eq!(only("fixture-only", src), [(2, "fixture-only")], "{src}");
+        }
+    }
+
+    #[test]
+    fn container_conversions_can_test_element_implementations() {
+        for (init, field) in
+            [("vec![Input { n: 5 }]", "[0].n"), ("vec![Some(Input { n: 5 })]", "[0].as_ref().unwrap().n"), ("vec![vec![Input { n: 5 }]]", "[0][0].n")]
+        {
+            let src = format!("#[test]\nfn t() {{\n    let xs = {init};\n    let cloned = xs.clone();\n    assert_eq!(cloned{field}, 6);\n}}\n");
+            assert_eq!(only("fixture-only", &src), [], "{init}");
+        }
+        let alias = "#[test]\nfn t() {\n    let input = Input { n: 5 };\n    let xs = vec![input; 2];\n    let alias = xs;\n    assert_eq!(alias.to_vec()[0].n, 6);\n}\n";
+        assert_eq!(only("fixture-only", alias), []);
+        let view = alias.replace("alias.to_vec()", "alias.as_slice().to_vec()");
+        assert_eq!(only("fixture-only", &view), []);
+        for expr in ["vec![Input { n: 5 }].len()", "vec![5].clone().len()"] {
+            let src = format!("#[test]\nfn t() {{\n    assert_eq!({expr}, 1);\n}}\n");
+            assert_eq!(only("constant-echo", &src), [(2, "constant-echo")], "{expr}");
+        }
+    }
+
+    #[test]
+    fn conversions_of_container_method_results_do_not_inspect_elements() {
+        let local = |name: &str, _: usize| match name {
+            "xs" => Some((false, "vec![Input{n:5}]".to_owned(), 0)),
+            "row" => Some((true, "Row{items:vec![Input{n:5}]}".to_owned(), 0)),
+            _ => None,
+        };
+        for receiver in [
+            "vec![Input{n:5}].len()",
+            "[Input{n:5}].is_empty()",
+            "(Input{n:5},).type_id()",
+            "Some(Input{n:5}).is_some()",
+            "xs.len()",
+            "row.items.is_empty()",
+            "vec![Input{n:5}].as_slice().len()",
+        ] {
+            assert!(!holds_user_value(receiver, 0, &local), "{receiver}");
+        }
+        for expr in ["vec![Input { n: 5 }].len().to_string()", "vec![Input { n: 5 }].is_empty().to_string()"] {
+            let src = format!("#[test]\nfn t() {{\n    assert_eq!({expr}, \"1\");\n}}\n");
+            assert_eq!(only("constant-echo", &src), [(2, "constant-echo")], "{expr}");
+        }
+        for receiver in [
+            "vec![Input{n:5}]",
+            "[Input{n:5}]",
+            "(Input{n:5},)",
+            "Some(Input{n:5})",
+            "xs",
+            "row.items",
+            "vec![Input{n:5}].as_slice().as_ref().clone().to_vec().to_owned()",
+        ] {
+            assert!(holds_user_value(receiver, 0, &local), "{receiver}");
+        }
+    }
+
+    #[test]
+    fn qualified_user_types_and_their_fields_keep_their_value_kind() {
+        for init in ["Input { n: 5 }", "model::Input { n: 5 }", "outer::model::Input { n: 5 }", "model::Input(5)"] {
+            let src = format!("#[test]\nfn t() {{\n    let input = {init};\n    assert_eq!(input.to_string(), \"5\");\n}}\n");
+            assert_eq!(only("fixture-only", &src), [], "{init}");
+        }
+        for (init, field) in [("model::Input { n: 5 }", "n"), ("model::Input(5)", "0")] {
+            let src = format!("#[test]\nfn t() {{\n    let input = {init};\n    assert_eq!(input.{field}.to_string(), \"5\");\n}}\n");
+            assert_eq!(only("fixture-only", &src), [(2, "fixture-only")], "{init}");
+            let user = src.replacen('5', "model::Kind::A", 1);
+            assert_eq!(only("fixture-only", &user), [], "{init}");
         }
     }
 
