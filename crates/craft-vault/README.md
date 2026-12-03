@@ -218,8 +218,11 @@ device's head must have the head's hash, and `Log::holds` tells when the log has
 one item, on a log that holds the checkpoint's entry; it then takes the entries after it.
 
 A device that is behind a delete takes tombstones with `Log::accept_tombstone`, which needs a
-verified checkpoint of the same vault and first device, checked against its own log with
-`Checkpoint::verify_with_log`. It accepts a tombstone only of an item
+verified checkpoint of the same vault and first device. However the checkpoint was verified, it
+checks it against its own log as `Checkpoint::verify_with_log` does: every key entry before the
+log's length must be the entry the log holds, and at least 2 of the devices whose signatures counted
+must be devices the log adds, each with the key its signature was checked with. Otherwise it refuses
+the tombstone with `Fork` or `CheckpointSigners`. It accepts a tombstone only of an item
 version that a delete removed before the checkpoint's entry, at the next sequence of the log, and
 signed by a device the log holds. For every checkpoint a tombstone is given with, also one the log
 already holds, the entry the log takes at the checkpoint's sequence must have the checkpoint's hash;

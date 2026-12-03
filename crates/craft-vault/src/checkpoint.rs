@@ -2,7 +2,7 @@
 //! recovery-key entries, and the state of every item that has a version or a delete), from which a
 //! new device starts instead of replaying the log from its first entry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -158,19 +158,19 @@ impl Checkpoint {
             return Err(CheckpointError::EnrollerKey(enroller));
         }
         let message = signed_message(&self.digest());
-        let mut signers = BTreeSet::new();
+        let mut signers = BTreeMap::new();
         for s in signatures {
             let key =
                 if s.device == enroller { &enrollment.key } else { log.device_key(s.device).ok_or(CheckpointError::UnknownSigner(s.device))? };
             if key.verify_strict(&message, &Signature::from_bytes(&s.signature)).is_err() {
                 return Err(CheckpointError::BadSignature(s.device));
             }
-            signers.insert(s.device);
+            signers.insert(s.device, *key);
         }
         if signers.len() < MIN_CHECKPOINT_SIGNERS {
             return Err(CheckpointError::NotEnoughSigners(signers.len()));
         }
-        if !signers.contains(&enroller) {
+        if !signers.contains_key(&enroller) {
             return Err(CheckpointError::EnrollerDidNotSign(enroller));
         }
         log.expect(head);
@@ -191,18 +191,9 @@ impl Checkpoint {
     pub fn verify_with_log(&self, log: &Log, signatures: &[CheckpointSignature]) -> Result<VerifiedCheckpoint, CheckpointError> {
         let (first_device, first_key) = log.first_device();
         let chain = self.key_chain(first_device, first_key, signatures)?;
-        for entry in &self.key_entries {
-            let sequence = entry.header().sequence;
-            if sequence < log.len() && log.hash_at(sequence) != Some(entry.hash()) {
-                return Err(CheckpointError::KeyChain(LogError::Fork { sequence }));
-            }
-        }
-        let position = self.position;
-        if log.hash_at(position.sequence).is_some_and(|hash| hash != position.hash) {
-            return Err(CheckpointError::KeyChain(LogError::Fork { sequence: position.sequence }));
-        }
+        self.check_held(log).map_err(CheckpointError::KeyChain)?;
         let message = signed_message(&self.digest());
-        let mut signers = BTreeSet::new();
+        let mut signers = BTreeMap::new();
         for s in signatures {
             let held = log.device_key(s.device);
             let key = held.or_else(|| chain.device_key(s.device)).ok_or(CheckpointError::UnknownSigner(s.device))?;
@@ -210,13 +201,30 @@ impl Checkpoint {
                 return Err(CheckpointError::BadSignature(s.device));
             }
             if held.is_some() {
-                signers.insert(s.device);
+                signers.insert(s.device, *key);
             }
         }
         if signers.len() < MIN_CHECKPOINT_SIGNERS {
             return Err(CheckpointError::NotEnoughSigners(signers.len()));
         }
         Ok(VerifiedCheckpoint { checkpoint: self.clone(), log: chain, signers })
+    }
+
+    /// Checks the checkpoint against the entries `log` holds: every key entry before `log`'s
+    /// length must be the entry `log` holds at its sequence, and a hash `log` holds at the
+    /// checkpoint's sequence must be the checkpoint's hash.
+    fn check_held(&self, log: &Log) -> Result<(), LogError> {
+        for entry in &self.key_entries {
+            let sequence = entry.header().sequence;
+            if sequence < log.len() && log.hash_at(sequence) != Some(entry.hash()) {
+                return Err(LogError::Fork { sequence });
+            }
+        }
+        let position = self.position;
+        if log.hash_at(position.sequence).is_some_and(|hash| hash != position.hash) {
+            return Err(LogError::Fork { sequence: position.sequence });
+        }
+        Ok(())
     }
 
     /// The log the key entries make, replayed from `first_device` adding itself with `first_key`,
@@ -417,13 +425,14 @@ impl CheckpointSignature {
 }
 
 /// A checkpoint that [`Checkpoint::verify`] or [`Checkpoint::verify_with_log`] accepted, with the
-/// log its key entries make and the devices whose signatures counted. [`Log::from_checkpoint`] and [`ItemVersions::from_checkpoint`] start
+/// log its key entries make and the devices whose signatures counted, each with the key its
+/// signature verified with. [`Log::from_checkpoint`] and [`ItemVersions::from_checkpoint`] start
 /// from it, and [`Log::accept_tombstone`] takes the deletes it holds.
 #[derive(Clone, Debug)]
 pub struct VerifiedCheckpoint {
     checkpoint: Checkpoint,
     log: Log,
-    signers: BTreeSet<DeviceId>,
+    signers: BTreeMap<DeviceId, VerifyingKey>,
 }
 
 impl VerifiedCheckpoint {
@@ -444,7 +453,21 @@ impl VerifiedCheckpoint {
 
     /// The devices whose signatures counted, in id order.
     pub fn signers(&self) -> impl Iterator<Item = DeviceId> + '_ {
-        self.signers.iter().copied()
+        self.signers.keys().copied()
+    }
+
+    /// Checks that `log` may take tombstones with the checkpoint, whichever way it was verified:
+    /// the key entries and head must match the entries `log` holds, as in
+    /// [`Checkpoint::verify_with_log`], and at least [`MIN_CHECKPOINT_SIGNERS`] of the devices
+    /// whose signatures counted must be devices `log` adds, each with the key its signature
+    /// verified with.
+    pub(crate) fn check_for(&self, log: &Log) -> Result<(), LogError> {
+        self.checkpoint.check_held(log)?;
+        let held = self.signers.iter().filter(|&(&device, key)| log.device_key(device) == Some(key)).count();
+        if held < MIN_CHECKPOINT_SIGNERS {
+            return Err(LogError::CheckpointSigners(held));
+        }
+        Ok(())
     }
 
     /// The log its key entries make, started at its position, with its current versions' hashes

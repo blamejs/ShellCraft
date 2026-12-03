@@ -287,6 +287,23 @@ fn one_stolen_device_key_cannot_vouch_for_a_device_it_adds_in_a_checkpoint() {
 }
 
 #[test]
+fn a_device_that_holds_the_log_refuses_a_checkpoint_at_an_entry_it_holds_another_hash_for() {
+    let mut honest = scene();
+    honest.write(X, 1, 3, &[]);
+    honest.write(X, 1, 4, &[(1, 3)]);
+    // A fork with b's version of X at 12, whose key entries are the ones the honest log holds.
+    let mut fork = scene();
+    fork.write(X, 2, 3, &[]);
+    let cp = fork.checkpoint();
+    assert_eq!(cp.position().sequence, 12);
+    let signatures = [cp.sign(fork.a.id, &fork.a.key), cp.sign(fork.b.id, &fork.b.key)];
+    assert_eq!(cp.verify_with_log(&honest.log, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 12 }));
+    // A log that has not reached 12 holds no hash there to compare.
+    let at_11 = replay(&honest, &honest.entries[..12]);
+    assert!(cp.verify_with_log(&at_11, &signatures).is_ok());
+}
+
+#[test]
 fn a_new_device_needs_the_enrolling_devices_key_and_head() {
     let s = scene();
     let cp = s.checkpoint();
@@ -536,6 +553,49 @@ fn a_device_behind_a_delete_takes_tombstones_only_for_the_versions_the_checkpoin
     let rival = rival.verify_with_log(&x_log, &[rival.sign(s.a.id, &s.a.key), rival.sign(s.b.id, &s.b.key)]).unwrap();
     let mut behind = replay(&s, &s.entries[..7]);
     assert_eq!(behind.accept_tombstone(&y_first, &rival), Err(LogError::OtherCheckpoint));
+}
+
+#[test]
+fn a_tombstone_needs_a_checkpoint_that_two_of_the_logs_devices_signed_over_the_entries_it_holds() {
+    let s = scene();
+    let e = &s.entries;
+    let cp = s.checkpoint();
+    let y_first = e[7].tombstone();
+    let mut log = replay(&s, &e[..7]);
+
+    // The checkpoint verified for a new device that d enrolls, where a adds d at 12: of its
+    // signers c and d, only c is a device of a log at 7.
+    let d = Device::new(4);
+    let mut later = scene();
+    let add = sign_next(&later.log, &later.a, &d.add(0));
+    append(&mut later.log, &mut later.entries, add);
+    let at_d = enrolled(&s.a, &d, later.log.head().unwrap());
+    let for_d = cp.verify(&at_d, &[cp.sign(d.id, &d.key), cp.sign(s.c.id, &s.c.key)]).unwrap();
+    assert_eq!(log.accept_tombstone(&y_first, &for_d), Err(LogError::CheckpointSigners(1)));
+    assert_eq!(log.len(), 7);
+    // An enrollment that gives d another key: a log that adds d with d's own key does not count
+    // that signature.
+    let rogue = Device::new(9);
+    let forged = Enrollment { key: rogue.key.verifying_key(), ..at_d };
+    let for_forged = cp.verify(&forged, &[cp.sign(d.id, &rogue.key), cp.sign(s.c.id, &s.c.key)]).unwrap();
+    let mut holder = later.log.clone();
+    assert_eq!(holder.accept_tombstone(&y_first, &for_forged), Err(LogError::CheckpointSigners(1)));
+    assert_eq!(holder.accept_tombstone(&y_first, &for_d), Ok(Accepted::AlreadyHeld));
+
+    // A checkpoint whose key entries put b's add of a rogue device at 5, signed by a and b and
+    // verified against a log that holds entries up to 4: a log that holds X's version at 5
+    // refuses it.
+    let in_place_of_5 = Entry::sign(VAULT, 5, e[4].hash(), s.b.id, &s.b.key, &rogue.add(0));
+    let y = item_bytes(0x0B, 8, &[(1, 2)], &[(1, 2, 8)]);
+    let rewritten = Checkpoint::from_bytes(&with_items(&e[11], &[&e[0], &e[1], &e[2], &e[3], &in_place_of_5], &[y])).unwrap();
+    let both = [rewritten.sign(s.a.id, &s.a.key), rewritten.sign(s.b.id, &s.b.key)];
+    let elsewhere = rewritten.verify_with_log(&replay(&s, &e[..5]), &both).unwrap();
+    assert_eq!(log.accept_tombstone(&y_first, &elsewhere), Err(LogError::Fork { sequence: 5 }));
+    assert_eq!(log.len(), 7);
+
+    // The same checkpoint verified for a new device that a enrolls, signed by a and b, is taken.
+    let for_a = verified_by_a_and_b(&s, &cp).unwrap();
+    assert_eq!(log.accept_tombstone(&y_first, &for_a), Ok(Accepted::Appended));
 }
 
 #[test]

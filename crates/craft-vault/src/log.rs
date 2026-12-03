@@ -7,7 +7,7 @@ use std::fmt;
 use craft_keywrap::PublicKey as WrapPublicKey;
 use ed25519_dalek::VerifyingKey;
 
-use crate::checkpoint::VerifiedCheckpoint;
+use crate::checkpoint::{MIN_CHECKPOINT_SIGNERS, VerifiedCheckpoint};
 use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, Header, ItemId, Tombstone, VaultId};
 
 /// The most devices a vault holds.
@@ -105,6 +105,10 @@ pub enum LogError {
     /// The checkpoint passed with a tombstone is of another vault, or of a log whose first device
     /// is another one.
     OtherCheckpoint,
+    /// Fewer than [`MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted for the
+    /// checkpoint passed with a tombstone are devices the log adds with the same keys: the number
+    /// that are.
+    CheckpointSigners(usize),
     /// The log already holds `u64::MAX` entries.
     Full,
 }
@@ -129,6 +133,7 @@ impl fmt::Display for LogError {
             Self::NotRemovable => f.write_str("only an item version's body can be removed"),
             Self::NotDeleted => f.write_str("the checkpoint does not show the removed entry as deleted"),
             Self::OtherCheckpoint => f.write_str("the checkpoint is of another vault or another first device"),
+            Self::CheckpointSigners(n) => write!(f, "{n} devices of the log signed the checkpoint, fewer than {MIN_CHECKPOINT_SIGNERS}"),
             Self::Full => f.write_str("the log holds the most entries it can"),
         }
     }
@@ -401,11 +406,14 @@ impl Log {
     /// the body's.
     ///
     /// A back end may serve a tombstone only for a version that a delete entry removed before a
-    /// checkpoint that two devices signed, so the log takes it only with such a `checkpoint`,
-    /// verified for this log's vault and first device, which
-    /// [`crate::Checkpoint::verify_with_log`] does against this log: the
-    /// version must be before the checkpoint and below the delete bound the checkpoint holds for
-    /// its item. The log then expects to reach the checkpoint's head: the entry it takes at the
+    /// checkpoint that two devices signed, so the log takes it only with such a `checkpoint`, of
+    /// this log's vault and first device. However the checkpoint was verified, it is checked
+    /// against this log as [`crate::Checkpoint::verify_with_log`] checks it: every key entry
+    /// before the log's length must be the entry the log holds at its sequence, and at least
+    /// [`MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices this log
+    /// adds, each with the key its signature verified with. The version must be before the
+    /// checkpoint and below the delete bound the checkpoint holds for its item. The log then
+    /// expects to reach the checkpoint's head: the entry it takes at the
     /// checkpoint's sequence must have the checkpoint's hash, and a log already past it must hold
     /// that hash there. The log keeps this for every checkpoint it is given, also with a tombstone
     /// it already holds.
@@ -415,6 +423,7 @@ impl Log {
         if checkpoint.vault() != self.vault || checkpoint.log().first_device() != self.first_device() {
             return Err(LogError::OtherCheckpoint);
         }
+        checkpoint.check_for(self)?;
         if header.kind != EntryKind::Item {
             return Err(LogError::NotRemovable);
         }
