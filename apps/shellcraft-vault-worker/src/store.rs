@@ -10,29 +10,56 @@
 //! second append that read the same head before the first one committed finds the head moved
 //! and changes nothing ([`Commit::NotHead`]), so the log stays one chain.
 //!
+//! A store opened on a database with no schema ([`SqlStore::open`]) reads it as holding no vault
+//! and does not write to it. Only [`RelayStore::create`] migrates it, in the transaction that
+//! creates the vault, so a request to a vault that does not exist leaves no storage behind.
+//!
 //! Costs: an append is one transaction of 4 reads and 2 writes plus one write per entry and per
 //! enrolled device. A read of entries is one transaction of two indexed range queries on the
 //! entry positions: the first reads only the entries' lengths, and the second reads at most the
 //! entries that fit in the page, so a page holds at most one entry beyond its byte bound in
 //! memory.
 
+use std::cell::Cell;
 use std::future::{Future, ready};
 
 use craft_vault_relay::{AppendBatch, Commit, CounterStamp, DeviceId, DeviceRecord, ItemId, LogHead, RelayStore, StoreError, VaultId, VaultState};
 
 use crate::db::{Database, MAX_INTEGER, Param, Value};
+use crate::schema::{self, SchemaError, Status};
 
-/// A [`RelayStore`] on a vault's SQLite database, which [`crate::schema::migrate`] has brought
-/// to the current schema.
+/// A [`RelayStore`] on a vault's SQLite database.
 #[derive(Debug)]
 pub struct SqlStore<D> {
     db: D,
+    /// Whether the database has the current schema. Without it, the database holds no vault.
+    schema: Cell<bool>,
 }
 
 impl<D: Database> SqlStore<D> {
-    /// The store on `db`.
+    /// The store on `db`, which [`schema::migrate`] has brought to the current schema.
     pub fn new(db: D) -> Self {
-        Self { db }
+        Self { db, schema: Cell::new(true) }
+    }
+
+    /// The store on `db` as it is. A database with no schema is read as holding no vault, and
+    /// nothing is written to it until a vault is created. A database with an older schema is
+    /// migrated. A database that a newer service migrated is refused.
+    pub fn open(db: D) -> Result<Self, SchemaError> {
+        let schema = match schema::status(&db)? {
+            Status::Absent => false,
+            Status::Older => {
+                schema::migrate(&db)?;
+                true
+            }
+            Status::Current => true,
+        };
+        Ok(Self { db, schema: Cell::new(schema) })
+    }
+
+    /// Whether the database has the current schema.
+    pub fn has_schema(&self) -> bool {
+        self.schema.get()
     }
 
     /// The database.
@@ -87,10 +114,19 @@ impl<D: Database> SqlStore<D> {
         Ok(())
     }
 
+    /// Runs `op` as one transaction, or returns `absent` without touching the database when it
+    /// has no schema and so holds no vault.
+    fn in_vault<T>(&self, absent: T, op: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError> {
+        if !self.schema.get() {
+            return Ok(absent);
+        }
+        self.db.transaction(op)
+    }
+
     /// Runs `write` and stores the stamp's counter in one transaction, if the vault holds the
     /// device and the stamp's counter is higher than its stored one.
     fn change(&self, vault: VaultId, stamp: CounterStamp, write: impl FnOnce() -> Result<(), StoreError>) -> Result<Commit, StoreError> {
-        self.db.transaction(|| {
+        self.in_vault(Commit::NoVault, || {
             if self.head(vault)?.is_none() {
                 return Ok(Commit::NoVault);
             }
@@ -107,7 +143,12 @@ impl<D: Database> SqlStore<D> {
         if head.len != 1 {
             return Err(StoreError);
         }
-        self.db.transaction(|| {
+        let created = self.db.transaction(|| {
+            // The schema is made in the transaction that creates the vault, so a create that
+            // fails leaves the database as empty as it was.
+            if !self.schema.get() && schema::apply(&self.db)?.is_err() {
+                return Err(StoreError);
+            }
             if !self.db.query("SELECT 1 FROM vault WHERE id = 0", &[])?.is_empty() {
                 return Ok(false);
             }
@@ -122,7 +163,9 @@ impl<D: Database> SqlStore<D> {
                 &[Param::Blob(device.device.as_bytes()), Param::Blob(&device.key), Param::Blob(&counter)],
             )?;
             Ok(true)
-        })
+        })?;
+        self.schema.set(true);
+        Ok(created)
     }
 
     fn append_now(&self, vault: VaultId, batch: &AppendBatch<'_>) -> Result<Commit, StoreError> {
@@ -131,7 +174,7 @@ impl<D: Database> SqlStore<D> {
         if start.checked_add(count) != Some(batch.head.len) || integer(batch.head.len).is_err() {
             return Err(StoreError);
         }
-        self.db.transaction(|| {
+        self.in_vault(Commit::NoVault, || {
             let Some(head) = self.head(vault)? else {
                 return Ok(Commit::NoVault);
             };
@@ -163,7 +206,7 @@ impl<D: Database> SqlStore<D> {
         let (Ok(from), Ok(limit)) = (integer(from), i64::try_from(max_entries)) else {
             return Ok(Vec::new());
         };
-        self.db.transaction(|| {
+        self.in_vault(Vec::new(), || {
             if self.head(vault)?.is_none() || limit == 0 {
                 return Ok(Vec::new());
             }
@@ -192,7 +235,7 @@ impl<D: Database> SqlStore<D> {
     }
 
     fn state_now(&self, vault: VaultId) -> Result<Option<VaultState>, StoreError> {
-        self.db.transaction(|| {
+        self.in_vault(None, || {
             let Some(head) = self.head(vault)? else {
                 return Ok(None);
             };
@@ -201,7 +244,7 @@ impl<D: Database> SqlStore<D> {
     }
 
     fn heads_now(&self, vault: VaultId) -> Result<Vec<(DeviceId, Vec<u8>)>, StoreError> {
-        self.db.transaction(|| {
+        self.in_vault(Vec::new(), || {
             if self.head(vault)?.is_none() {
                 return Ok(Vec::new());
             }
@@ -220,7 +263,7 @@ impl<D: Database> SqlStore<D> {
     }
 
     fn wraps_now(&self, vault: VaultId, item: ItemId) -> Result<Option<Vec<u8>>, StoreError> {
-        self.db.transaction(|| {
+        self.in_vault(None, || {
             if self.head(vault)?.is_none() {
                 return Ok(None);
             }

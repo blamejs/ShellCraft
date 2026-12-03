@@ -1,10 +1,11 @@
 //! The Worker's entry points: the front Worker's `fetch` handler and the vault Durable Object.
 //!
 //! The front Worker runs [`front::admit`] and sends a request that passes to the Durable Object
-//! named by the vault id, through the `VAULTS` binding. The Durable Object brings its database to
-//! the current schema on its first request, admits at most [`gate::MAX_WAITING`] requests at once,
-//! reads the body up to [`MAX_BODY_LEN`], and has the relay check and carry out the request on its
-//! SQLite storage.
+//! named by the vault id, through the `VAULTS` binding. The Durable Object admits at most
+//! [`gate::MAX_WAITING`] requests at once, opens its database with [`SqlStore::open`], which
+//! migrates a database with an older schema and writes nothing to one with no schema, reads the
+//! body up to [`MAX_BODY_LEN`], and has the relay check and carry out the request on its SQLite
+//! storage.
 
 use std::cell::Cell;
 
@@ -20,7 +21,6 @@ use crate::db::{Database, Param, Value};
 use crate::entry::VaultEntries;
 use crate::front::{self, route_status};
 use crate::gate::{self, Gate, RETRY_AFTER_SECS};
-use crate::schema;
 use crate::store::SqlStore;
 
 #[wasm_bindgen]
@@ -77,12 +77,17 @@ impl DurableObject for VaultObject {
         let Some(verifier) = self.verifier.clone() else {
             return text(503, "the service is not configured");
         };
-        if !self.migrated.get() {
-            if let Err(error) = schema::migrate(&self.database) {
-                return text(503, &error.to_string());
+        let store = if self.migrated.get() {
+            SqlStore::new(&self.database)
+        } else {
+            match SqlStore::open(&self.database) {
+                Ok(store) => {
+                    self.migrated.set(store.has_schema());
+                    store
+                }
+                Err(error) => return text(503, &error.to_string()),
             }
-            self.migrated.set(true);
-        }
+        };
         let url = req.url()?;
         let Some(method) = Method::parse(req.method().as_ref()) else {
             return text(405, "the service takes GET, PUT and POST");
@@ -100,7 +105,7 @@ impl DurableObject for VaultObject {
             },
             Err(_) => Vec::new(),
         };
-        let relay = Relay::new(SqlStore::new(&self.database), WorkerClock, VaultEntries, verifier);
+        let relay = Relay::new(store, WorkerClock, VaultEntries, verifier);
         match relay.handle(&route, &authorization, &body).await {
             // A 204 response must have no body, not an empty one.
             Ok(Reply::Stored) => Ok(Response::empty()?.with_status(Reply::Stored.status())),

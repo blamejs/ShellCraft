@@ -83,6 +83,28 @@ fn an_unsigned_request_gets_the_same_answer_whether_the_vault_exists_or_not() {
 }
 
 #[test]
+fn a_request_to_a_vault_never_created_leaves_its_database_empty() {
+    let (device, stranger) = (Device::new(1), Device::new(8));
+    let existing = Sqlite::migrated();
+    create(&existing, &device);
+    let empty = Sqlite::new();
+    let entry = device.item(VAULT, EMPTY, b"sealed item");
+    let body = frame::join([&entry[..]]);
+    for endpoint in [Endpoint::Heads, Endpoint::Append, Endpoint::Read { after: 0 }] {
+        let route = Route::new(VAULT, endpoint);
+        // Unsigned and unenrolled requests get the answer they get from a vault that exists.
+        for header in [String::new(), "not a signature".to_owned(), stranger.sign(&route, &body)] {
+            let fresh = Relay::new(SqlStore::open(&empty).unwrap(), FixedClock, VaultEntries, verifier());
+            let there = Relay::new(SqlStore::new(&existing), FixedClock, VaultEntries, verifier());
+            assert_eq!(block_on(fresh.handle(&route, &header, &body)), block_on(there.handle(&route, &header, &body)), "{header:?}");
+        }
+        let fresh = Relay::new(SqlStore::open(&empty).unwrap(), FixedClock, VaultEntries, verifier());
+        assert!(block_on(fresh.handle(&route, &device.sign(&route, &body), &body)).is_err());
+    }
+    assert_eq!(empty.tables(), Vec::<String>::new());
+}
+
+#[test]
 fn an_append_with_an_entry_the_clients_would_not_read_is_refused() {
     let db = Sqlite::migrated();
     let device = Device::new(1);

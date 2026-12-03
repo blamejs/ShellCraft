@@ -20,11 +20,14 @@ ids, public keys, sizes, hashes and times. The protocol and the per-vault state 
   its own clock, and the device's counter against the one it stored, through `craft-vault-relay`.
   Appended entries are read in the vault log's entry format, version 1.
 - Object uploads and downloads are answered with 501.
-- No request creates a vault yet, so a deployment of this version serves no vault: every request
-  with a valid route is answered with 401.
+- No request creates a vault yet, so a deployment of this version serves no vault: a request with
+  a valid route that is not refused with 413, 429 or 503 is answered with 401.
 
-The object brings its database to the current schema on its first request. A database that a newer
-version of the service migrated is left as it is, and the object answers with 503.
+The object reads its database's schema without writing to it. A request to a vault that was never
+created leaves the object's storage empty, and the schema is created in the transaction that
+creates the vault. A database with an older schema is migrated on the object's first request. A
+database that a newer version of the service migrated is left as it is, and the object answers
+with 503.
 
 ## Settings
 

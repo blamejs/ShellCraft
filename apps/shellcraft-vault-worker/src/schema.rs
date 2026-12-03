@@ -3,7 +3,8 @@
 //! Each vault has its own database. `schema_version` holds the number of migrations applied to
 //! it. [`migrate`] applies the ones after that number in one transaction, and leaves a database
 //! that a newer service version migrated further alone, so that a rolled-back service does not
-//! write to tables it does not know.
+//! write to tables it does not know. [`status`] reads the schema without writing, so a request
+//! to a vault that was never created leaves its database empty.
 //!
 //! | Table | Columns |
 //! |-------|---------|
@@ -13,6 +14,7 @@
 //! | `heads` | each device's latest signed head |
 //! | `wraps` | each item's key wraps |
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use craft_vault_relay::StoreError;
@@ -62,28 +64,62 @@ impl From<StoreError> for SchemaError {
     }
 }
 
+/// The schema of a vault's database, as [`status`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The database has none of the service's tables: no vault was created on it.
+    Absent,
+    /// Some migrations are not applied yet.
+    Older,
+    /// Every migration is applied.
+    Current,
+}
+
+/// Reads the schema of `db` without writing to it.
+pub fn status(db: &impl Database) -> Result<Status, SchemaError> {
+    if db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'", &[])?.is_empty() {
+        return Ok(Status::Absent);
+    }
+    let found = version(db)?;
+    match usize::try_from(found).ok().map(|done| done.cmp(&MIGRATIONS.len())) {
+        Some(Ordering::Less) => Ok(Status::Older),
+        Some(Ordering::Equal) => Ok(Status::Current),
+        _ => Err(SchemaError::Newer { found }),
+    }
+}
+
 /// Applies the migrations `db` does not have yet, in one transaction. Returns how many it
 /// applied.
 pub fn migrate(db: &impl Database) -> Result<usize, SchemaError> {
-    db.transaction(|| {
-        db.query(VERSION_TABLE, &[])?;
-        let found = match db.query("SELECT version FROM schema_version WHERE id = 0", &[])?.first() {
-            None => 0,
-            Some(row) => row.first().ok_or(StoreError)?.integer()?,
-        };
-        let Some(pending) = usize::try_from(found).ok().and_then(|done| MIGRATIONS.get(done..)) else {
-            return Ok(Err(SchemaError::Newer { found }));
-        };
-        for statement in pending.iter().flat_map(|migration| migration.iter()) {
-            db.query(statement, &[])?;
-        }
-        if !pending.is_empty() {
-            let version = i64::try_from(MIGRATIONS.len()).map_err(|_| StoreError)?;
-            db.query(
-                "INSERT INTO schema_version (id, version) VALUES (0, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
-                &[Param::Integer(version)],
-            )?;
-        }
-        Ok(Ok(pending.len()))
-    })?
+    db.transaction(|| apply(db))?
+}
+
+/// Applies the migrations `db` does not have yet, in the caller's transaction. An outer error
+/// undoes the transaction; an inner one is a database that a newer service migrated, to which
+/// nothing was written.
+pub(crate) fn apply(db: &impl Database) -> Result<Result<usize, SchemaError>, StoreError> {
+    db.query(VERSION_TABLE, &[])?;
+    let found = version(db)?;
+    let Some(pending) = usize::try_from(found).ok().and_then(|done| MIGRATIONS.get(done..)) else {
+        return Ok(Err(SchemaError::Newer { found }));
+    };
+    for statement in pending.iter().flat_map(|migration| migration.iter()) {
+        db.query(statement, &[])?;
+    }
+    if !pending.is_empty() {
+        let version = i64::try_from(MIGRATIONS.len()).map_err(|_| StoreError)?;
+        db.query(
+            "INSERT INTO schema_version (id, version) VALUES (0, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
+            &[Param::Integer(version)],
+        )?;
+    }
+    Ok(Ok(pending.len()))
+}
+
+/// The number of migrations applied to `db`, whose `schema_version` table exists.
+fn version(db: &impl Database) -> Result<i64, StoreError> {
+    match db.query("SELECT version FROM schema_version WHERE id = 0", &[])?.first() {
+        None => Ok(0),
+        Some(row) => row.first().ok_or(StoreError)?.integer(),
+    }
 }
