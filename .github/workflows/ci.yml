@@ -28,9 +28,10 @@ jobs:
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgbm-dev libegl-dev
 
-  # The benchmarks that measure what only macOS or Windows can, uploaded as bench-<os>. Keep the pin
-  # the same as the gate job's.
+  # The benchmarks that measure what only macOS or Windows can, uploaded as bench-<os>. They run on
+  # pushes to main and on manual runs, not on pull requests. Keep the pin the same as the gate job's.
   bench:
+    if: github.event_name != 'pull_request'
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@ddb472330fe7eff2c5a77ffb551bf119a868f3d3
     with:
       timeout-minutes: 60
@@ -39,4 +40,6 @@ jobs:
       artifact-name: bench
       artifact-path: target/bench/
       cache-name: bench
+      craft-fonts-ref: ""
+      targets: ""
       tools: ""

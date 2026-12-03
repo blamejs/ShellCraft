@@ -1,22 +1,23 @@
 //! `cargo xtask bench`: runs the end-to-end benchmark set, or with `--platform` the benchmarks that
-//! measure what only some operating systems can, and writes a report that names the host and the
-//! commit (AGENTS.md › Benchmarks).
+//! measure what only some operating systems can, and writes a report that describes the host and
+//! names the commit (AGENTS.md › Benchmarks).
 //!
 //! Each benchmark is a bench target of a workspace crate, run as
-//! `cargo bench --locked --package <crate> --bench <target>`. Its output is shown as it runs and is
-//! also written to `<out>/<crate>.<target>.txt`; `<out>/report.json` records each run. With
-//! `--quick`, every benchmark gets `--quick` after `--`, which a Criterion-style harness reads as a
-//! short run.
+//! `cargo bench --locked --package <crate> --bench <target>`. Its standard output and standard error
+//! are shown as it runs and are also written to `<out>/<crate>.<target>.txt`; `<out>/report.json`
+//! records each run. With `--quick`, every benchmark gets `--quick` after `--`, which a
+//! Criterion-style harness reads as a short run.
 //!
-//! The xtask runs one benchmark at a time on its own thread and waits only on the child's output
-//! pipe. It is not on a hot path: its cost is one `cargo metadata` call, one build and one run per
-//! benchmark.
+//! The xtask runs one benchmark at a time. The main thread copies the child's standard output and a
+//! second thread, scoped to the run, copies its standard error; each waits only on its pipe. It is
+//! not on a hot path: its cost is one `cargo metadata` call, one build and one run per benchmark.
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use craft_xtask::runner;
@@ -40,9 +41,9 @@ pub struct PlatformBench {
     pub os: &'static [&'static str],
 }
 
-/// The end-to-end set: throughput into the grid, keystroke latency under a flood, idle CPU with
-/// many sessions, damage-frame encoding and journal sealing. The pull request that adds one of these
-/// benchmarks adds its row here, in order by package and target.
+/// The end-to-end set. It is for throughput into the grid, keystroke latency under a flood, idle
+/// CPU with many sessions, damage-frame encoding and journal sealing; none of these benchmarks
+/// exists yet. The pull request that adds one adds its row here, in order by package and target.
 const END_TO_END: &[Bench] = &[];
 
 /// The platform set, which `cargo xtask bench --platform` runs on the CI gate's macOS and Windows
@@ -50,14 +51,19 @@ const END_TO_END: &[Bench] = &[];
 /// and target.
 const PLATFORM: &[PlatformBench] = &[];
 
+/// The environment variable whose value the report records as the host's name.
+const HOST_LABEL: &str = "BENCH_HOST";
+
 pub const USAGE: &str = "\
 usage: cargo xtask bench [--quick] [--platform] [--out <dir>]
 
   --quick      a short run: every benchmark gets `--quick` after `--`
   --platform   the benchmarks for this operating system's own measurements instead of the
                end-to-end set
-  --out <dir>  where the report and the output of each benchmark go (default: bench/ in
-               Cargo's target folder)
+  --out <dir>  where the report and the output of each benchmark go, relative to the workspace
+               (default: bench/ in Cargo's target folder)
+
+The report names the host by the value of BENCH_HOST when it is set.
 ";
 
 /// The options of `cargo xtask bench`.
@@ -66,10 +72,11 @@ struct Options {
     quick: bool,
     platform: bool,
     out: Option<PathBuf>,
+    help: bool,
 }
 
 /// One benchmark run, as the report records it. `seconds` and `output` are `None` when the
-/// benchmark failed to build.
+/// benchmark failed to build or its run did not start.
 #[derive(Debug)]
 struct Run {
     bench: Bench,
@@ -82,6 +89,14 @@ struct Run {
 /// `cargo xtask bench [--quick] [--platform] [--out <dir>]`.
 pub fn run(root: &Path, args: &[OsString]) -> Result<(), String> {
     let options = parse(args)?;
+    if options.help {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    let duplicates = duplicate_rows(END_TO_END, PLATFORM);
+    if !duplicates.is_empty() {
+        return Err(format!("bench: these benchmarks are listed more than once in xtask/src/bench.rs: {}", duplicates.join(", ")));
+    }
     let metadata = no_deps_metadata(root)?;
     let targets = bench_targets(&metadata)?;
     let missing = missing_targets(END_TO_END, PLATFORM, &targets);
@@ -93,15 +108,22 @@ pub fn run(root: &Path, args: &[OsString]) -> Result<(), String> {
     }
     let set = select(&options, std::env::consts::OS, END_TO_END, PLATFORM);
     let out = match &options.out {
-        Some(dir) => dir.clone(),
+        Some(dir) => out_dir(root, dir),
         None => target_directory(&metadata)?.join("bench"),
     };
     run_set(root, &options, &set, &out, || runner::cargo(root))
 }
 
+/// The folder `--out <dir>` names: `dir` itself when it is absolute, otherwise `dir` in the
+/// workspace, whichever folder the xtask was started from.
+fn out_dir(root: &Path, dir: &Path) -> PathBuf {
+    root.join(dir)
+}
+
 /// Builds and runs each benchmark of `set` in turn, writes `<out>/report.json`, and fails when a
 /// benchmark failed. `cargo` gives the `cargo` command the build and the run add their arguments to.
-/// A benchmark's time is that of its run alone: it is built first, with `--no-run`.
+/// Each benchmark is built first, with `--no-run`; its time is that of the second `cargo bench`
+/// command, which checks that the build is current and runs the benchmark.
 fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, cargo: impl Fn() -> Command) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("bench: {}: {e}", out.display()))?;
     let name = set_name(options);
@@ -126,10 +148,16 @@ fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, cargo: imp
         run.args(bench_args(bench, phase));
         let started = Instant::now();
         let result = run_captured(run, &bench_label(bench, phase), &out.join(&output));
-        let seconds = Some(started.elapsed().as_secs_f64());
-        runs.push(Run { bench: *bench, passed: result.is_ok(), seconds, output: Some(output), error: result.err() });
+        let seconds = started.elapsed().as_secs_f64();
+        runs.push(match result {
+            Ok(()) => Run { bench: *bench, passed: true, seconds: Some(seconds), output: Some(output), error: None },
+            Err(Failure { message, started: true }) => {
+                Run { bench: *bench, passed: false, seconds: Some(seconds), output: Some(output), error: Some(message) }
+            }
+            Err(Failure { message, started: false }) => Run { bench: *bench, passed: false, seconds: None, output: None, error: Some(message) },
+        });
     }
-    let report = report(options, &host(), &commit(root), &runs);
+    let report = report(options, &host(std::env::var(HOST_LABEL).ok()), &commit(root), &runs);
     let path = out.join("report.json");
     let text = serde_json::to_string_pretty(&report).map_err(|e| format!("bench: {e}"))?;
     std::fs::write(&path, format!("{text}\n")).map_err(|e| format!("bench: {}: {e}", path.display()))?;
@@ -137,7 +165,7 @@ fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, cargo: imp
         let state = match (run.passed, run.seconds) {
             (true, Some(s)) => format!("passed in {s:.1} s"),
             (false, Some(s)) => format!("failed after {s:.1} s"),
-            (_, None) => "failed to build".to_owned(),
+            (_, None) => format!("did not run: {}", run.error.as_deref().unwrap_or_default()),
         };
         println!("bench: {}/{} {state}", run.bench.package, run.bench.target);
     }
@@ -151,10 +179,11 @@ fn parse(args: &[OsString]) -> Result<Options, String> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.to_str() {
+            Some("--help" | "-h") => options.help = true,
             Some("--quick") if !options.quick => options.quick = true,
             Some("--platform") if !options.platform => options.platform = true,
             Some("--out") if options.out.is_none() => match it.next() {
-                Some(dir) if !dir.is_empty() => options.out = Some(PathBuf::from(dir)),
+                Some(dir) if !dir.is_empty() && !dir.to_string_lossy().starts_with('-') => options.out = Some(PathBuf::from(dir)),
                 _ => return Err(format!("`--out` needs a folder\n\n{USAGE}")),
             },
             Some(flag @ ("--quick" | "--platform" | "--out")) => return Err(format!("`{flag}` is given more than once\n\n{USAGE}")),
@@ -171,6 +200,21 @@ fn select(options: &Options, os: &str, end_to_end: &[Bench], platform: &[Platfor
 
 fn set_name(options: &Options) -> &'static str {
     if options.platform { "platform" } else { "end-to-end" }
+}
+
+/// The benchmarks that a set lists more than once, as `package/target`, each named once.
+fn duplicate_rows(end_to_end: &[Bench], platform: &[PlatformBench]) -> Vec<String> {
+    let platform: Vec<Bench> = platform.iter().map(|p| p.bench).collect();
+    let mut found = Vec::new();
+    for set in [end_to_end, &platform] {
+        for (i, b) in set.iter().enumerate() {
+            let name = format!("{}/{}", b.package, b.target);
+            if set.get(..i).is_some_and(|earlier| earlier.contains(b)) && !found.contains(&name) {
+                found.push(name);
+            }
+        }
+    }
+    found
 }
 
 /// The listed benchmarks, of either set and for every operating system, that are not bench targets
@@ -243,56 +287,88 @@ fn bench_label(bench: &Bench, phase: Phase) -> String {
     format!("cargo {}", bench_args(bench, phase).join(" "))
 }
 
-/// Runs `cmd` with its standard output copied to this process's standard output and to `log`, and
-/// fails when it cannot be started or exits with a failure status.
-fn run_captured(mut cmd: Command, label: &str, log: &Path) -> Result<(), String> {
+/// Why a benchmark run failed, and whether its process started.
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    started: bool,
+}
+
+/// Why copying a pipe stopped.
+#[derive(Debug)]
+enum CopyError {
+    /// Reading the pipe failed, so the child may still be writing to it.
+    Read(io::Error),
+    /// Writing to the file failed; the pipe was read to its end.
+    Write(io::Error),
+}
+
+/// Runs `cmd` with its standard output and standard error copied to this process's and to `log`,
+/// and fails when it cannot be started or exits with a failure status. When it does not start,
+/// `log` is removed.
+fn run_captured(mut cmd: Command, label: &str, log: &Path) -> Result<(), Failure> {
     eprintln!("$ {label}");
-    let mut file = File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
-    cmd.stdout(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("{label}: failed to spawn: {e}"))?;
-    let copied = match child.stdout.take() {
-        Some(mut pipe) => copy_output(&mut pipe, &mut file, log),
-        None => Err(format!("{label}: no output pipe")),
+    let file = File::create(log).map_err(|e| Failure { message: format!("{}: {e}", log.display()), started: false })?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            drop(file);
+            let _ = std::fs::remove_file(log);
+            return Err(Failure { message: format!("{label}: failed to spawn: {e}"), started: false });
+        }
     };
-    if copied.is_err() {
+    let file = Mutex::new(file);
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let copied = std::thread::scope(|scope| {
+        let errors = scope.spawn(|| stderr.map_or(Ok(()), |mut pipe| copy_output(&mut pipe, &mut io::stderr(), &file)));
+        let output = stdout.map_or(Ok(()), |mut pipe| copy_output(&mut pipe, &mut io::stdout(), &file));
+        let errors = errors.join().unwrap_or_else(|_| Err(CopyError::Read(io::Error::other("the copy of the error output stopped"))));
+        output.and(errors)
+    });
+    if let Err(CopyError::Read(_)) = copied {
         // The child may still be writing; end it so that the wait below returns.
         let _ = child.kill();
     }
-    let status = child.wait().map_err(|e| format!("{label}: {e}"))?;
-    copied?;
-    if status.success() { Ok(()) } else { Err(format!("{label}: exited with {status}")) }
-}
-
-/// Copies `pipe` to standard output and to `file` until the pipe closes. Once standard output fails,
-/// for example because it was closed, the copy goes on to `file` alone.
-fn copy_output(pipe: &mut impl Read, file: &mut File, log: &Path) -> Result<(), String> {
-    let mut buf = [0u8; 8192];
-    let mut stdout = Some(std::io::stdout());
-    loop {
-        let n = match pipe.read(&mut buf) {
-            Ok(0) => return file.flush().map_err(|e| format!("{}: {e}", log.display())),
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("{}: reading the output: {e}", log.display())),
-        };
-        let chunk = buf.get(..n).unwrap_or_default();
-        if let Some(out) = stdout.as_mut()
-            && out.write_all(chunk).and_then(|()| out.flush()).is_err()
-        {
-            stdout = None;
-        }
-        file.write_all(chunk).map_err(|e| format!("{}: {e}", log.display()))?;
+    let status = child.wait().map_err(|e| Failure { message: format!("{label}: {e}"), started: true })?;
+    let flushed = file.into_inner().unwrap_or_else(PoisonError::into_inner).flush();
+    match copied.and(flushed.map_err(CopyError::Write)) {
+        Err(CopyError::Read(e)) => Err(Failure { message: format!("{label}: reading the output: {e}"), started: true }),
+        Err(CopyError::Write(e)) => Err(Failure { message: format!("{}: {e}", log.display()), started: true }),
+        Ok(()) if status.success() => Ok(()),
+        Ok(()) => Err(Failure { message: format!("{label}: exited with {status}"), started: true }),
     }
 }
 
-/// The machine the benchmarks ran on.
-fn host() -> Value {
-    let name = ["HOSTNAME", "COMPUTERNAME"].iter().find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty())).or_else(|| {
-        let out = Command::new("hostname").output().ok().filter(|o| o.status.success())?;
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|n| !n.is_empty())
-    });
+/// Copies `pipe` to `echo` and to `file` until the pipe closes. Once `echo` fails, for example
+/// because it was closed, the copy goes on to `file` alone; once `file` fails, the pipe is still
+/// read to its end and echoed, and the write error is returned.
+fn copy_output(pipe: &mut impl Read, echo: &mut impl Write, file: &Mutex<impl Write>) -> Result<(), CopyError> {
+    let mut buf = [0u8; 8192];
+    let mut echoing = true;
+    let mut written = Ok(());
+    loop {
+        let n = match pipe.read(&mut buf) {
+            Ok(0) => return written.map_err(CopyError::Write),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(CopyError::Read(e)),
+        };
+        let chunk = buf.get(..n).unwrap_or_default();
+        if echoing && echo.write_all(chunk).and_then(|()| echo.flush()).is_err() {
+            echoing = false;
+        }
+        if written.is_ok() {
+            written = file.lock().unwrap_or_else(PoisonError::into_inner).write_all(chunk);
+        }
+    }
+}
+
+/// The machine the benchmarks ran on: its operating system, architecture and CPU count, and as its
+/// name the `label` from `BENCH_HOST` when that is set and not blank.
+fn host(label: Option<String>) -> Value {
     json!({
-        "name": name,
+        "name": label.map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "cpus": std::thread::available_parallelism().map(|n| n.get()).ok(),
@@ -345,22 +421,64 @@ mod tests {
     const B: Bench = Bench { package: "craft-b", target: "fsync" };
     const C: Bench = Bench { package: "craft-b", target: "conpty" };
 
+    /// A writer that always fails.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    /// A reader that hands out `data` a few bytes at a time.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.len().min(buf.len()).min(3);
+            let (head, rest) = self.0.split_at(n);
+            buf.get_mut(..n).unwrap().copy_from_slice(head);
+            self.0 = rest;
+            Ok(n)
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        std::env::temp_dir().join(format!("xtask-bench-{name}-{}-{nanos}", std::process::id()))
+    }
+
     #[test]
     fn parses_the_flags_and_rejects_unknown_repeated_and_incomplete_ones() {
         assert_eq!(parse(&[]).unwrap(), Options::default());
         let all = parse(&args(&["--platform", "--quick", "--out", "x/y"])).unwrap();
-        assert_eq!(all, Options { quick: true, platform: true, out: Some(PathBuf::from("x/y")) });
+        assert_eq!(all, Options { quick: true, platform: true, out: Some(PathBuf::from("x/y")), help: false });
+        assert!(parse(&args(&["--quick", "--help"])).unwrap().help);
+        assert!(parse(&args(&["-h"])).unwrap().help);
         for bad in [
             &["--fast"][..],
             &["--quick", "--quick"],
             &["--platform", "--platform"],
             &["--out"],
             &["--out", ""],
+            &["--out", "--quick"],
+            &["--out", "--help"],
             &["--out", "a", "--out", "b"],
             &["extra"],
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_relative_out_folder_is_in_the_workspace() {
+        let root = std::env::temp_dir().join("w");
+        assert_eq!(out_dir(&root, Path::new("target/bench")), root.join("target").join("bench"));
+        let absolute = std::env::temp_dir().join("elsewhere");
+        assert_eq!(out_dir(&root, &absolute), absolute);
     }
 
     #[test]
@@ -380,6 +498,13 @@ mod tests {
         let platform = [PlatformBench { bench: B, os: &["macos"] }, PlatformBench { bench: C, os: &["windows"] }];
         assert_eq!(missing_targets(&[A], &platform, &targets), ["craft-b/conpty"]);
         assert!(missing_targets(&[A], &platform[..1], &targets).is_empty());
+    }
+
+    #[test]
+    fn a_benchmark_listed_twice_in_one_set_is_reported_once() {
+        let platform = [PlatformBench { bench: B, os: &["macos"] }, PlatformBench { bench: B, os: &["windows"] }];
+        assert_eq!(duplicate_rows(&[A, C, A, A], &platform), ["craft-a/throughput", "craft-b/fsync"]);
+        assert!(duplicate_rows(&[A, B], &[PlatformBench { bench: A, os: &["macos"] }]).is_empty());
     }
 
     #[test]
@@ -405,22 +530,57 @@ mod tests {
     fn the_report_names_the_set_the_host_and_the_commit() {
         let runs = [Run { bench: A, passed: false, seconds: Some(1.5), output: Some("craft-a.throughput.txt".into()), error: Some("exited".into()) }];
         let commit = json!({ "sha": "abc", "dirty": false });
-        let value = report(&Options { quick: true, platform: true, out: None }, &host(), &commit, &runs);
+        let value = report(&Options { quick: true, platform: true, ..Options::default() }, &host(Some(" runner-1 ".into())), &commit, &runs);
         assert_eq!(value["set"], "platform");
         assert_eq!(value["quick"], true);
         assert_eq!(value["host"]["os"], std::env::consts::OS);
+        assert_eq!(value["host"]["name"], "runner-1");
         assert_eq!(value["commit"]["sha"], "abc");
         assert_eq!(value["benchmarks"][0]["status"], "failed");
         assert_eq!(value["benchmarks"][0]["output"], "craft-a.throughput.txt");
     }
 
-    /// A crate with three bench targets: `ok` prints its arguments, `bad` prints them and exits
-    /// with status 3, and `broken` does not compile. Each one is tried, the report records all
-    /// three, and the run fails.
+    #[test]
+    fn the_host_has_no_name_unless_one_is_given() {
+        assert_eq!(host(None)["name"], Value::Null);
+        assert_eq!(host(Some("  ".into()))["name"], Value::Null);
+        assert_eq!(host(None)["arch"], std::env::consts::ARCH);
+    }
+
+    #[test]
+    fn the_copy_goes_on_to_the_file_when_the_echo_fails() {
+        let file = Mutex::new(Vec::new());
+        copy_output(&mut Trickle(b"one two three"), &mut Closed, &file).unwrap();
+        assert_eq!(file.into_inner().unwrap(), b"one two three");
+    }
+
+    #[test]
+    fn a_failing_file_still_reads_the_pipe_to_its_end_and_reports_the_write() {
+        let mut echo = Vec::new();
+        let result = copy_output(&mut Trickle(b"one two three"), &mut echo, &Mutex::new(Closed));
+        assert!(matches!(result, Err(CopyError::Write(_))), "{result:?}");
+        assert_eq!(echo, b"one two three");
+    }
+
+    #[test]
+    fn a_run_that_does_not_start_leaves_no_output_file() {
+        let dir = temp_dir("spawn");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("x.txt");
+        let result = run_captured(Command::new(dir.join("no-such-program")), "no-such-program", &log);
+        let exists = log.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let failure = result.unwrap_err();
+        assert!(!failure.started, "{failure:?}");
+        assert!(!exists);
+    }
+
+    /// A crate with three bench targets: `ok` prints its arguments, `bad` prints them and a line on
+    /// standard error and exits with status 3, and `broken` does not compile. Each one is tried, the
+    /// report records all three, and the run fails.
     #[test]
     fn runs_each_benchmark_records_its_output_and_fails_when_one_fails() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let root = std::env::temp_dir().join(format!("xtask-bench-{}-{nanos}", std::process::id()));
+        let root = temp_dir("fixture");
         std::fs::create_dir(&root).unwrap();
         let root = std::fs::canonicalize(&root).unwrap();
         let write = |path: &str, text: &str| {
@@ -437,7 +597,7 @@ mod tests {
         write("src/lib.rs", "");
         let main = "fn main() { let a: Vec<String> = std::env::args().skip(1).collect(); println!(\"args: {}\", a.join(\" \")); }";
         write("benches/ok.rs", main);
-        write("benches/bad.rs", &main.replace("); }", "); std::process::exit(3); }"));
+        write("benches/bad.rs", &main.replace("); }", "); eprintln!(\"bad: gave up\"); std::process::exit(3); }"));
         write("benches/broken.rs", "fn main() { not_defined(); }");
         let mut lock = runner::cargo(&root);
         lock.args(["generate-lockfile", "--offline"]);
@@ -459,7 +619,7 @@ mod tests {
         let err = result.unwrap_err();
         assert!(err.contains("2 of 3") && err.contains("demo/broken, demo/bad"), "{err}");
         assert!(ok_output.contains("args:") && ok_output.contains("--quick"), "{ok_output}");
-        assert!(bad_output.contains("--quick"), "{bad_output}");
+        assert!(bad_output.contains("--quick") && bad_output.contains("bad: gave up"), "{bad_output}");
         assert_eq!(report["set"], "end-to-end");
         let statuses: Vec<&Value> = (0..3).map(|i| &report["benchmarks"][i]["status"]).collect();
         assert_eq!(statuses, ["passed", "failed", "failed"]);
@@ -467,13 +627,14 @@ mod tests {
         assert_eq!(report["benchmarks"][1]["seconds"], Value::Null);
         assert_eq!(report["benchmarks"][2]["output"], "demo.bad.txt");
         assert_eq!(report["benchmarks"].as_array().map(Vec::len), Some(3));
-        assert!(report["commit"].get("sha").is_some() && report["host"]["os"] == std::env::consts::OS, "{report}");
+        let commit = report["commit"].as_object();
+        assert!(commit.is_some_and(|c| c.contains_key("sha") && c.contains_key("dirty")), "{report}");
+        assert_eq!(report["host"]["os"], std::env::consts::OS);
     }
 
     #[test]
     fn an_empty_set_writes_a_report_with_no_benchmarks() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let out = std::env::temp_dir().join(format!("xtask-bench-empty-{}-{nanos}", std::process::id()));
+        let out = temp_dir("empty");
         let options = Options { platform: true, ..Options::default() };
         let result = run_set(Path::new("."), &options, &[], &out, || Command::new("cargo"));
         let report: Value = serde_json::from_str(&std::fs::read_to_string(out.join("report.json")).unwrap_or_default()).unwrap_or_default();

@@ -35,8 +35,8 @@ commands:
              of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
   bench      the end-to-end benchmarks, or with `--platform` this operating system's own
-             benchmarks; `--quick` makes a short run, and the report goes to bench/ in the target folder
-             (`bench --help` lists the options)
+             benchmarks; `--quick` makes a short run, and the report goes to bench/ in the
+             target folder (`bench --help` lists the options)
 ";
 
 fn main() -> ExitCode {
@@ -47,10 +47,6 @@ fn main() -> ExitCode {
         Some(Some("ci")) => root().and_then(|root| ci(&root, rest)),
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
         Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
-        Some(Some("bench")) if rest.iter().any(|a| a == "--help" || a == "-h") => {
-            print!("{}", bench::USAGE);
-            Ok(())
-        }
         Some(Some("bench")) => root().and_then(|root| bench::run(&root, rest)),
         Some(Some("-h" | "--help" | "help")) | None => {
             print!("{USAGE}");
