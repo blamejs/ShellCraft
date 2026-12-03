@@ -2,17 +2,18 @@
 //!
 //! Run with `cargo bench -p craft-oauth --bench https`. Each request opens a connection, runs a
 //! TLS 1.3 handshake with an ECDSA P-256 certificate, posts the token request and reads a
-//! 145-byte answer. The server runs on the same single-threaded runtime, so the time covers both
-//! sides of the exchange.
+//! 145-byte answer. The second line sends the same requests through a local proxy that answers
+//! each `CONNECT` and copies the bytes. The server and the proxy run on the same single-threaded
+//! runtime, so the time covers every side of the exchange.
 
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
-use craft_oauth::{AuthorizationFlow, Endpoints, TokenClient, TokenRequest};
+use craft_oauth::{AuthorizationFlow, Endpoints, Proxy, TokenClient, TokenRequest};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::ring;
@@ -53,8 +54,42 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         let micros = start.elapsed().as_micros() / u128::from(ROUNDS);
         println!("{:<40} {micros:>6} us", "send: connect, handshake, post, read");
+
+        let relay = TcpListener::bind("127.0.0.1:0").await?;
+        let proxied = client.clone().with_proxy(Proxy::new("127.0.0.1", relay.local_addr()?.port())?);
+        let start = Instant::now();
+        for _ in 0..ROUNDS {
+            let request = request(port)?;
+            let (tokens, relayed, served) =
+                tokio::join!(proxied.send(&request, std::future::pending()), tunnel(&relay, port), serve(&listener, &acceptor));
+            served?;
+            relayed?;
+            tokens?;
+        }
+        let micros = start.elapsed().as_micros() / u128::from(ROUNDS);
+        println!("{:<40} {micros:>6} us", "send through a CONNECT proxy");
         Ok(())
     })
+}
+
+/// Accepts one connection as a proxy, answers its `CONNECT` request with 200 and copies bytes
+/// between it and the server at `port` until both sides close.
+async fn tunnel(relay: &TcpListener, port: u16) -> Result<(), Box<dyn Error>> {
+    let (mut client, _) = relay.accept().await?;
+    let mut read = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !read.ends_with(b"\r\n\r\n") {
+        let n = client.read(&mut chunk).await?;
+        if n == 0 {
+            return Err("the client closed before the tunnel request ended".into());
+        }
+        read.extend_from_slice(chunk.get(..n).unwrap_or_default());
+    }
+    client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+    let mut server = TcpStream::connect(("127.0.0.1", port)).await?;
+    // Either side may close without waiting for the other once the answer is read.
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    Ok(())
 }
 
 fn request(port: u16) -> Result<TokenRequest, Box<dyn Error>> {

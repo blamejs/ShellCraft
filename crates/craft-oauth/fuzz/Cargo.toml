@@ -12,6 +12,13 @@ libfuzzer-sys = "0.4"
 craft-oauth = { path = ".." }
 
 [[bin]]
+name = "connect"
+path = "fuzz_targets/connect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "redirect"
 path = "fuzz_targets/redirect.rs"
 test = false

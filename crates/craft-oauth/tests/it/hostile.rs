@@ -1,7 +1,7 @@
-//! Damaged redirects, pasted codes and token responses fail cleanly, and whatever is accepted keeps
-//! the rules of RFC 6749.
+//! Damaged redirects, pasted codes, token responses and proxy answers fail cleanly, and whatever is
+//! accepted keeps the rules of RFC 6749 and RFC 9110.
 
-use craft_oauth::{AuthorizationFlow, Error, parse_callback, parse_token_response};
+use craft_oauth::{AuthorizationFlow, Error, MAX_PROXY_HEAD, parse_callback, parse_connect_reply, parse_token_response};
 use craft_testkit::hostile::{HammerConfig, hammer};
 
 use crate::support::{endpoints, param};
@@ -15,6 +15,11 @@ const HEADS: [&str; 3] = [
 const TOKENS: [&str; 2] = [
     r#"{"access_token":"at.1-2","token_type":"Bearer","expires_in":3600,"refresh_token":"rt_9","scope":"a b"}"#,
     r#"{"error":"invalid_grant","error_description":"The code has expired"}"#,
+];
+
+const PROXY_ANSWERS: [&str; 2] = [
+    "HTTP/1.1 200 Connection established\r\n\r\n",
+    "HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\n\r\n",
 ];
 
 fn printable(value: &str) -> bool {
@@ -38,6 +43,21 @@ fn damaged_redirects_and_pasted_codes_fail_cleanly() {
                 Err(Error::Denied(code)) => assert!(printable(code.as_str())),
                 Err(_) => {}
             }
+        });
+    }
+}
+
+#[test]
+fn damaged_proxy_answers_fail_cleanly() {
+    for (i, seed) in PROXY_ANSWERS.iter().enumerate() {
+        hammer(&HammerConfig::new(&format!("craft-oauth proxy answer {i}"), 4_000), seed.as_bytes(), |data| match parse_connect_reply(data) {
+            Ok(Some(length)) => {
+                assert!(length <= data.len() && length <= MAX_PROXY_HEAD, "the head runs past what was read");
+                assert!(data[..length].ends_with(b"\r\n\r\n"), "the head does not end with an empty line");
+            }
+            Ok(None) => assert!(data.len() < MAX_PROXY_HEAD, "an unfinished head past the limit was accepted"),
+            Err(Error::ProxyRefused(status)) => assert!((100..600).contains(&status) && !(200..300).contains(&status), "{status}"),
+            Err(error) => assert_eq!(error, Error::ProxyHttp),
         });
     }
 }

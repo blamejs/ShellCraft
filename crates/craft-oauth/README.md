@@ -41,7 +41,8 @@ or an IPv6 address, without a port. `send` then:
 
 - refuses a token endpoint whose host is not on the allowlist with `Error::HostNotAllowed`, before
   it opens a connection. Names are compared without regard to ASCII case, and any port is allowed;
-- connects without a proxy and checks the server's certificate against the Mozilla root store that
+- connects to the token endpoint directly, or through the proxy that `TokenClient::with_proxy`
+  sets (see below), and checks the server's certificate against the Mozilla root store that
   `webpki-roots` ships, with TLS 1.2 or 1.3 through `rustls` and its `ring` cryptography. A
   certificate that does not chain to those roots fails with `Error::Tls`;
 - sends one HTTP/1.1 `POST` with `Content-Type: application/x-www-form-urlencoded` and
@@ -52,6 +53,34 @@ or an IPv6 address, without a port. `send` then:
 - stops when the `deadline` future the caller passes completes, closes the connection and fails
   with `Error::Timeout`. `tokio::time::sleep(duration)` gives a time limit, and a test can pass a
   future it completes itself.
+
+### Proxy
+
+The client uses a proxy only when the caller sets one with `TokenClient::with_proxy`; it does not
+read `HTTPS_PROXY` or any other environment variable, or the operating system's proxy settings.
+`Proxy::new` takes the proxy's host (a DNS name, an IPv4 address or an IPv6 address) and port, and
+`Proxy::with_basic_auth` adds a user name and password, each at most 1024 bytes without control
+characters, and a user name without a colon. Through a proxy, `send`:
+
+- checks the allowlist against the token endpoint's host, as without a proxy, before it connects
+  to the proxy. The proxy's host needs no place on the allowlist;
+- sends `CONNECT host:port HTTP/1.1` for the token endpoint
+  ([RFC 9110 section 9.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6)), with a
+  `Proxy-Authorization: Basic` header when credentials are set
+  ([RFC 7617](https://www.rfc-editor.org/rfc/rfc7617)). The connection to the proxy is not
+  encrypted, so the proxy and the network to it see the credentials and the endpoint's host and
+  port;
+- reads the proxy's answer head, at most 8 KiB (`MAX_PROXY_HEAD`), and runs TLS with the token
+  endpoint through the tunnel, checking the endpoint's certificate and name as without a proxy, so
+  the proxy does not see the request or the answer;
+- fails with `Error::ProxyConnect` when the proxy cannot be reached, `Error::ProxyRefused` with the
+  status when the proxy answers with a status that is not 2xx (407 when it asks for credentials),
+  and `Error::ProxyHttp` when the answer is not HTTP, is longer than 8 KiB, ends early, or is
+  followed by more bytes before the TLS handshake. In each case nothing is sent through the
+  connection after the `CONNECT` request.
+
+The proxy's credentials are kept in memory that is cleared when dropped. `Proxy` does not
+implement `Debug`, `Display`, `Clone` or `Serialize`, and errors never carry the credentials.
 
 The `testing` feature adds `TokenClient::trusting`, which trusts the certificates a test gives it
 instead of the web PKI roots. Release builds leave it off.
@@ -79,6 +108,9 @@ instead of the web PKI roots. Release builds leave it off.
   of `Bearer`, at most 64 KiB long; `expires_in` must be whole seconds. A refusal gives the OAuth
   `error` code ([RFC 6749 section 5.2](https://www.rfc-editor.org/rfc/rfc6749#section-5.2)), and
   the description is not kept.
+- A proxy's answer to `CONNECT` is read only when its head is an `HTTP/1.0` or `HTTP/1.1` status
+  line with a status from 100 to 599 and header lines with a colon, each ending in CRLF, in
+  printable ASCII and tabs, and at most 8 KiB long.
 
 ## Secrets
 
@@ -96,8 +128,9 @@ and it reads each connection on a task of its own. Starting a flow reads 64 rand
 43 bytes with SHA-256. Reading a redirect, a pasted code or a token response is linear in its
 length, and each is bounded as above. `TokenClient::send` is one future on the caller's Tokio
 runtime that drives its own connection; each call opens one TCP connection, runs one TLS handshake
-and keeps at most 64 KiB of the answer. `cargo bench -p craft-oauth` prints the time per
-operation.
+and keeps at most 64 KiB of the answer. Through a proxy, the connection goes to the proxy, and the
+`CONNECT` request adds one round trip and a buffer of 8 KiB for the proxy's answer.
+`cargo bench -p craft-oauth` prints the time per operation.
 
 ## License
 

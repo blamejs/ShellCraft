@@ -50,6 +50,8 @@ pub enum Field {
     Path,
     /// A host on an HTTPS client's allowlist, or the list itself when it is empty or too long.
     AllowedHost,
+    /// The proxy's host, port, user name or password.
+    Proxy,
 }
 
 /// What went wrong in a sign-in.
@@ -101,6 +103,15 @@ pub enum Error {
     TooLarge,
     /// The exchange broke: the connection closed early, or the answer is not valid HTTP/1.1.
     Http,
+    /// The connection to the proxy could not be made. Nothing was sent to the token endpoint.
+    ProxyConnect,
+    /// The proxy refused to open a tunnel to the token endpoint, with this HTTP status, such as 407
+    /// when it asks for credentials. Nothing was sent to the token endpoint.
+    ProxyRefused(u16),
+    /// The proxy's answer to the tunnel request is not usable: the connection closed early, the
+    /// answer is not HTTP, its head is longer than [`crate::MAX_PROXY_HEAD`], or the proxy sent
+    /// more after it. Nothing was sent to the token endpoint.
+    ProxyHttp,
 }
 
 impl fmt::Display for Error {
@@ -125,6 +136,9 @@ impl fmt::Display for Error {
             Self::Redirect(status) => write!(f, "the token endpoint answered with a redirect ({status}), which is not followed"),
             Self::TooLarge => f.write_str("the token endpoint's answer is too long"),
             Self::Http => f.write_str("the exchange with the token endpoint broke off"),
+            Self::ProxyConnect => f.write_str("the connection to the proxy failed"),
+            Self::ProxyRefused(status) => write!(f, "the proxy refused the tunnel to the token endpoint ({status})"),
+            Self::ProxyHttp => f.write_str("the proxy's answer to the tunnel request is not usable"),
         }
     }
 }

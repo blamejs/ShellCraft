@@ -3,10 +3,12 @@
 use std::io::ErrorKind;
 use std::sync::Arc;
 
-use craft_oauth::{AuthorizationFlow, Endpoints, Error, Field, MAX_TOKEN_RESPONSE, TokenClient, TokenRequest};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use craft_oauth::{AuthorizationFlow, Endpoints, Error, Field, MAX_PROXY_HEAD, MAX_TOKEN_RESPONSE, Proxy, TokenClient, TokenRequest};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
@@ -17,19 +19,24 @@ use crate::support::{CLIENT, param};
 
 const CODE: &str = "test-code-0123";
 
-/// A certificate authority made for one test, and a server certificate for `127.0.0.1` that it
+/// A certificate authority made for one test, and a server certificate for one host that it
 /// signed.
 struct Pki {
     ca: CertificateDer<'static>,
     acceptor: TlsAcceptor,
 }
 
+/// A certificate for `127.0.0.1`.
 fn pki() -> Pki {
+    pki_for("127.0.0.1")
+}
+
+fn pki_for(host: &str) -> Pki {
     let mut params = CertificateParams::new(Vec::new()).unwrap();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
     let key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap().signed_by(&key, &ca).unwrap();
+    let leaf = CertificateParams::new(vec![host.to_owned()]).unwrap().signed_by(&key, &ca).unwrap();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
     let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
@@ -48,7 +55,12 @@ impl Pki {
 
 /// A token request for `https://127.0.0.1:<port>/oauth/token?tenant=t`, made through a flow.
 fn request(port: u16) -> TokenRequest {
-    let token_url = format!("https://127.0.0.1:{port}/oauth/token?tenant=t");
+    request_to("127.0.0.1", port)
+}
+
+/// A token request for `https://<host>:<port>/oauth/token?tenant=t`, made through a flow.
+fn request_to(host: &str, port: u16) -> TokenRequest {
+    let token_url = format!("https://{host}:{port}/oauth/token?tenant=t");
     let endpoints = Endpoints::new("https://auth.example/oauth/authorize", &token_url, CLIENT, &["profile"], &[]).unwrap();
     let flow = AuthorizationFlow::new(endpoints, "http://127.0.0.1:49152/callback").unwrap();
     let state = param(&flow.authorization_url(), "state").unwrap();
@@ -234,4 +246,184 @@ async fn the_deadline_ends_an_exchange_the_server_does_not_answer() {
     let (tokens, received) = tokio::join!(call, serve(listener, pki.acceptor.clone(), Vec::new(), Some((seen_tx, done_rx))));
     assert_eq!(tokens.err(), Some(Error::Timeout));
     assert!(received.is_some());
+}
+
+/// What a proxy read: the `CONNECT` request head and, through a tunnel it did not open, every
+/// byte the client sent after the head.
+struct Proxied {
+    head: String,
+    after: Vec<u8>,
+}
+
+/// A proxy that accepts one connection, reads a `CONNECT` request and writes `answer`. With
+/// `upstream`, it then connects to that port on `127.0.0.1` and copies bytes both ways until the
+/// connections close. Without it, it closes its sending side and reads what the client sends
+/// until the client closes. With `hold`, it tells the test it has read the request and waits for
+/// the test to finish instead of answering.
+async fn proxy(listener: TcpListener, answer: Vec<u8>, upstream: Option<u16>, hold: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>) -> Proxied {
+    let (mut tcp, _) = listener.accept().await.unwrap();
+    let mut read = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let end = loop {
+        let n = tcp.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "the client closed before the request ended");
+        read.extend_from_slice(&chunk[..n]);
+        if let Some(end) = read.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end;
+        }
+    };
+    let head = String::from_utf8(read[..end].to_vec()).unwrap();
+    let mut after = read[end + 4..].to_vec();
+    if let Some((seen, done)) = hold {
+        seen.send(()).unwrap();
+        let _ = done.await;
+        return Proxied { head, after };
+    }
+    // The client may close as soon as it has read enough of the answer.
+    let _ = tcp.write_all(&answer).await;
+    match upstream {
+        Some(port) => {
+            let mut endpoint = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            endpoint.write_all(&after).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut endpoint).await;
+        }
+        None => {
+            let _ = tcp.shutdown().await;
+            let _ = tcp.read_to_end(&mut after).await;
+        }
+    }
+    Proxied { head, after }
+}
+
+async fn relay() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+#[tokio::test]
+async fn a_token_request_goes_through_the_proxy_with_tls_to_the_endpoint() {
+    // Only the proxy can reach `provider.test`, and only the endpoint holds a certificate for it.
+    let pki = pki_for("provider.test");
+    let (endpoint, port) = relay().await;
+    let (listener, proxy_port) = relay().await;
+    let body = br#"{"access_token":"at-1","token_type":"Bearer"}"#;
+    let served = tokio::spawn(serve(endpoint, pki.acceptor.clone(), reply("200 OK", "", body), None));
+    let proxied = tokio::spawn(proxy(listener, b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec(), Some(port), None));
+    let client = TokenClient::trusting(&["provider.test"], &[pki.ca.as_ref()]).unwrap().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
+
+    let tokens = client.send(&request_to("provider.test", port), std::future::pending()).await;
+    assert_eq!(tokens.unwrap().access().expose_secret(), "at-1");
+
+    let head = proxied.await.unwrap().head;
+    assert!(head.starts_with(&format!("CONNECT provider.test:{port} HTTP/1.1\r\n")), "{head}");
+    assert!(head.contains(&format!("\r\nHost: provider.test:{port}")), "{head}");
+    assert!(!head.to_ascii_lowercase().contains("proxy-authorization"), "{head}");
+    let received = served.await.unwrap().unwrap();
+    assert!(received.head.to_ascii_lowercase().contains("\r\nhost: provider.test:"), "{}", received.head);
+    assert_eq!(param(&received.body, "code").as_deref(), Some(CODE));
+}
+
+#[tokio::test]
+async fn a_refused_tunnel_carries_nothing_and_the_error_no_credentials() {
+    let (listener, proxy_port) = relay().await;
+    let password = "proxy pass: 7";
+    let proxy_setting = Proxy::new("127.0.0.1", proxy_port).unwrap().with_basic_auth("user", password).unwrap();
+    let client = pki().client().with_proxy(proxy_setting);
+    let answer = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\n\r\n";
+
+    let request = request(443);
+    let (tokens, proxied) = tokio::join!(client.send(&request, std::future::pending()), proxy(listener, answer.to_vec(), None, None));
+    let error = tokens.err().unwrap();
+    assert_eq!(error, Error::ProxyRefused(407));
+    assert!(proxied.after.is_empty(), "the client sent {} bytes through a refused tunnel", proxied.after.len());
+
+    let encoded = STANDARD.encode(format!("user:{password}"));
+    let header = format!("Proxy-Authorization: Basic {encoded}");
+    assert!(proxied.head.lines().any(|line| line == header), "{}", proxied.head);
+    for text in [format!("{error}"), format!("{error:?}")] {
+        assert!(!text.contains(password) && !text.contains(&encoded), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_broken_proxy_answer_fails_before_the_request_is_sent() {
+    let mut long = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+    long.resize(MAX_PROXY_HEAD + 1, b'a');
+    let answers: [&[u8]; 5] = [b"", b"HTTP/1.1 200 OK\r\n", b"SSH-2.0-OpenSSH_9.9\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\nearly", &long];
+    for answer in answers {
+        let (listener, proxy_port) = relay().await;
+        let client = pki().client().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
+        let request = request(443);
+        let (tokens, proxied) = tokio::join!(client.send(&request, std::future::pending()), proxy(listener, answer.to_vec(), None, None));
+        let shown = String::from_utf8_lossy(&answer[..answer.len().min(24)]).into_owned();
+        assert_eq!(tokens.err(), Some(Error::ProxyHttp), "{shown:?}");
+        assert!(proxied.after.is_empty(), "the client sent {} bytes after {shown:?}", proxied.after.len());
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_that_cannot_be_reached_fails_the_request() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let client = pki().client().with_proxy(Proxy::new("127.0.0.1", port).unwrap());
+    assert_eq!(client.send(&request(443), std::future::pending()).await.err(), Some(Error::ProxyConnect));
+}
+
+#[tokio::test]
+async fn the_allowlist_is_checked_against_the_endpoint_not_the_proxy() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let proxy_setting = Proxy::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+    let pki = pki();
+    let client = TokenClient::trusting(&["provider.test"], &[pki.ca.as_ref()]).unwrap().with_proxy(proxy_setting);
+    // The endpoint is on the proxy's host, which is not on the allowlist. The deadline has already
+    // passed, so a client that reached the proxy would fail with a timeout.
+    assert_eq!(client.send(&request(443), std::future::ready(())).await.err(), Some(Error::HostNotAllowed));
+    let accepted = listener.accept();
+    assert!(matches!(&accepted, Err(error) if error.kind() == ErrorKind::WouldBlock), "the client reached the proxy: {accepted:?}");
+}
+
+#[tokio::test]
+async fn the_deadline_ends_a_wait_for_a_proxy_that_does_not_answer() {
+    let (listener, proxy_port) = relay().await;
+    let client = pki().client().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
+    let (seen_tx, seen_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let request = request(443);
+    let call = async {
+        // The deadline passes once the proxy holds the whole tunnel request.
+        let result = client
+            .send(&request, async {
+                let _ = seen_rx.await;
+            })
+            .await;
+        drop(done_tx);
+        result
+    };
+    let (tokens, proxied) = tokio::join!(call, proxy(listener, Vec::new(), None, Some((seen_tx, done_rx))));
+    assert_eq!(tokens.err(), Some(Error::Timeout));
+    assert!(proxied.head.starts_with("CONNECT 127.0.0.1:443 "), "{}", proxied.head);
+}
+
+#[test]
+fn a_proxy_is_a_host_a_port_and_credentials_without_control_characters() {
+    for host in ["", "proxy.example:8080", "http://proxy.example", "proxy..example", "[::1"] {
+        assert_eq!(Proxy::new(host, 8080).err(), Some(Error::Invalid(Field::Proxy)), "{host:?}");
+    }
+    assert_eq!(Proxy::new("proxy.example", 0).err(), Some(Error::Invalid(Field::Proxy)));
+    for host in ["Proxy.Example", "10.0.0.1", "::1", "[::1]"] {
+        assert!(Proxy::new(host, 8080).is_ok(), "{host:?}");
+    }
+
+    let long = "u".repeat(1025);
+    let refused = [("a:b", "p"), ("user", "pass\r\nX-Other: 1"), (long.as_str(), "p"), ("user", long.as_str())];
+    for (user, password) in refused {
+        let proxy = Proxy::new("proxy.example", 8080).unwrap();
+        assert_eq!(proxy.with_basic_auth(user, password).err(), Some(Error::Invalid(Field::Proxy)), "{user:?}");
+    }
+    for (user, password) in [("user", ""), ("", "p"), ("user", "p:a s"), ("\u{fc}ser", "p\u{e4}ss")] {
+        assert!(Proxy::new("proxy.example", 8080).unwrap().with_basic_auth(user, password).is_ok(), "{user:?}");
+    }
 }

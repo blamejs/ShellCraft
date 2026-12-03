@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::endpoints::split_authority;
 use crate::error::{Error, Field};
+use crate::proxy::Proxy;
 use crate::token::{MAX_TOKEN_RESPONSE, TokenRequest, Tokens, parse_token_response};
 
 /// The most hosts an allowlist may hold.
@@ -29,11 +30,14 @@ const MAX_HOSTS: usize = 64;
 /// Each [`TokenClient::send`] opens one connection, checks the server's certificate against the
 /// Mozilla root store as `webpki-roots` ships it, with TLS 1.2 or 1.3 and the `ring` cryptography
 /// of `rustls`, sends one HTTP/1.1 `POST`, reads the answer and closes the connection. The client
-/// uses no proxy. Cloning it is cheap; the clones share the TLS configuration.
+/// connects to the token endpoint directly, or through the [`Proxy`] that
+/// [`TokenClient::with_proxy`] sets; it reads no proxy from the environment. Cloning it is cheap;
+/// the clones share the TLS configuration and the proxy.
 #[derive(Clone)]
 pub struct TokenClient {
     config: Arc<ClientConfig>,
     hosts: Arc<[Host]>,
+    proxy: Option<Arc<Proxy>>,
 }
 
 /// A host on an allowlist: a DNS name in lowercase, or an IP address.
@@ -90,7 +94,20 @@ impl TokenClient {
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Self { config: Arc::new(config), hosts })
+        Ok(Self { config: Arc::new(config), hosts, proxy: None })
+    }
+
+    /// The same client, sending every request through `proxy`.
+    ///
+    /// The allowlist is still checked against the token endpoint's host, before the proxy is
+    /// reached, and the proxy needs no place on it. The client asks the proxy for a `CONNECT`
+    /// tunnel to the token endpoint and runs TLS with the endpoint through it, checking the
+    /// endpoint's certificate as without a proxy. When the proxy cannot be reached or refuses
+    /// the tunnel, [`TokenClient::send`] fails with [`Error::ProxyConnect`],
+    /// [`Error::ProxyRefused`] or [`Error::ProxyHttp`], and the token request is not sent.
+    pub fn with_proxy(mut self, proxy: Proxy) -> Self {
+        self.proxy = Some(Arc::new(proxy));
+        self
     }
 
     /// Sends `request` to its token endpoint and reads the answer with [`parse_token_response`].
@@ -126,9 +143,15 @@ impl TokenClient {
             .map_err(|_| Error::Invalid(Field::TokenUrl))?;
         let name = ServerName::try_from(target.name.to_owned()).map_err(|_| Error::Invalid(Field::TokenUrl))?;
 
-        let tcp = TcpStream::connect((target.name, target.port)).await.map_err(|_| Error::Connect)?;
-        // The request goes out in one write. A failure here only costs latency.
-        let _ = tcp.set_nodelay(true);
+        let tcp = match &self.proxy {
+            Some(proxy) => proxy.tunnel(target.name, target.port).await?,
+            None => {
+                let tcp = TcpStream::connect((target.name, target.port)).await.map_err(|_| Error::Connect)?;
+                // The request goes out in one write. A failure here only costs latency.
+                let _ = tcp.set_nodelay(true);
+                tcp
+            }
+        };
         let tls = tokio_rustls::TlsConnector::from(Arc::clone(&self.config)).connect(name, tcp).await.map_err(|_| Error::Tls)?;
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
             .max_buf_size(MAX_TOKEN_RESPONSE)

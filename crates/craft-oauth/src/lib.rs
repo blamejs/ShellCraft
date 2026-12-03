@@ -20,7 +20,9 @@
 //! [`parse_token_response`] reads the answer; neither opens a connection. With the `https`
 //! feature, `TokenClient` sends the request: one HTTP/1.1 `POST` over TLS 1.2 or later, checked
 //! against the web PKI roots, only to the hosts on the provider's allowlist, without following a
-//! redirect, with the answer's size capped before it is read and a deadline the caller sets.
+//! redirect, with the answer's size capped before it is read and a deadline the caller sets. It
+//! connects directly, or through an HTTP proxy the caller sets (`Proxy`), with a `CONNECT` tunnel
+//! that carries TLS to the token endpoint; [`parse_connect_reply`] reads the proxy's answer.
 //! Without the feature the crate links no HTTP or TLS library, and the caller sends the request
 //! over its own client.
 //!
@@ -40,7 +42,9 @@
 //! Reading a redirect or a pasted code is linear in its length, which is bounded by
 //! [`MAX_REQUEST_HEAD`] and [`MAX_PASTE_LEN`]. `TokenClient::send` is one future on the caller's
 //! Tokio runtime that drives its own connection: per call, one TCP connection, one TLS handshake,
-//! one request and an answer of at most [`MAX_TOKEN_RESPONSE`] bytes.
+//! one request and an answer of at most [`MAX_TOKEN_RESPONSE`] bytes, and through a proxy one
+//! more round trip for the `CONNECT` request and an answer head of at most [`MAX_PROXY_HEAD`]
+//! bytes.
 
 mod endpoints;
 mod error;
@@ -49,6 +53,7 @@ mod flow;
 mod https;
 mod loopback;
 mod pkce;
+mod proxy;
 mod redirect;
 mod secret;
 mod text;
@@ -61,6 +66,9 @@ pub use flow::AuthorizationFlow;
 pub use https::TokenClient;
 pub use loopback::{LoopbackListener, MAX_CONNECTIONS, Pages};
 pub use pkce::code_challenge;
+#[cfg(feature = "https")]
+pub use proxy::Proxy;
+pub use proxy::{MAX_PROXY_HEAD, parse_connect_reply};
 pub use redirect::{Callback, MAX_PASTE_LEN, MAX_REQUEST_HEAD, parse_callback};
 pub use secret::{AccessToken, AuthorizationCode, CodeVerifier, RefreshToken};
 pub use token::{MAX_TOKEN_RESPONSE, TokenRequest, Tokens, parse_token_response};
