@@ -12,6 +12,8 @@
 //! - [`DeviceState`]: the facts about this device's sign-in, which never leave the device.
 //! - [`AccountState`]: both, and whether the account can take a call now.
 //! - [`IdentityKey`] and [`match_sign_in`]: which saved account a new sign-in belongs to.
+//! - [`order`]: the order in which a call tries the accounts of a [`Binding`], in the ordered,
+//!   balanced, single or pinned mode.
 //!
 //! The crate does no I/O and starts no threads. Every value is plain data that the caller owns,
 //! and every function takes the current time as an argument, so a caller can drive it from any
@@ -33,8 +35,10 @@
 
 mod id;
 mod identity;
+mod order;
 mod state;
 
 pub use id::{AccountId, IdError, MAX_ID_LEN, MeterId, ProviderId};
 pub use identity::{IdentityKey, KnownAccount, SignIn, SignInMatch, match_sign_in};
+pub use order::{Binding, Order, Pick, Unavailable, order};
 pub use state::{AccountState, BlockKind, DeviceState, Limit, LimitRecord, SyncedState, Timestamp, Toggle};

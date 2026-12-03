@@ -4,11 +4,15 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
-description = "Per-account limit state, its merge rules across devices, and sign-in identity for chat provider accounts"
+description = "Per-account limit state, its merge rules across devices, sign-in identity, and the order in which calls try chat provider accounts"
 
 [lints]
 workspace = true
 
 [[bench]]
 name = "state"
+harness = false
+
+[[bench]]
+name = "order"
 harness = false

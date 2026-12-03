@@ -1,8 +1,8 @@
 # craft-accounts
 
 `craft-accounts` holds the per-account state of an app that sends model calls through any number of
-accounts at any number of chat providers, the rules that merge that state across devices, and the
-rules that match a sign-in to a saved account.
+accounts at any number of chat providers, the rules that merge that state across devices, the
+rules that match a sign-in to a saved account, and the order in which a call tries the accounts.
 
 The crate does no I/O and starts no threads. Every function takes the current time as an argument.
 
@@ -53,11 +53,38 @@ account's login session, is a new account, or needs the user to choose:
 - A sign-in without an identity lists every account of the provider, when it has any.
 - Anything else is a new account.
 
+## Order
+
+`order` lists the accounts of a binding in the order a call tries them, for the call's meters at a
+given time. A binding has one of four modes:
+
+| Mode | Order |
+|------|-------|
+| `Binding::Ordered` | the conversation's sticky account if it is available, then the other available accounts in list order, then the limited accounts by soonest reset |
+| `Binding::Balanced` | the sticky account if it is available, then the available accounts by when each was last given to a new conversation on this device (an account never given counts as the oldest), then the limited accounts by soonest reset |
+| `Binding::Single` | only the first account in the list |
+| `Binding::Pinned` | only the one account the binding names |
+
+An account is available when no limit is in effect for the call's meters. Ordered and balanced
+orders leave out every account that is off, not signed in on this device, needs a new sign-in on
+this device or has no state, and take an account listed twice at its first position. Ties keep
+list order. When no account is left, `order` returns `Unavailable::NoAccount`.
+
+Single and pinned bindings never fall back to another account. When their account has no state, is
+not signed in on this device, needs a new sign-in or is off, `order` returns the matching
+`Unavailable` value, so the caller can offer Sign in or Turn on. A limited account is still
+returned, with its limit, so the caller can wait out a brief limit or report a lasting one with its
+reset time.
+
+The caller records the account it gives to a new conversation with `DeviceState::given_at`, which
+the balanced mode reads.
+
 ## Cost
 
 `SyncedState::limit` does not allocate: it looks up each of the call's meters in a sorted map.
 Recording a limit for a meter allocates one map entry the first time the meter is seen and replaces
-it in place after that. `cargo bench -p craft-accounts` prints the time per operation.
+it in place after that. `order` allocates its result once and sorts the bound accounts once.
+`cargo bench -p craft-accounts` prints the time per operation.
 
 ## License
 
