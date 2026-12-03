@@ -22,12 +22,12 @@ cargo xtask ci
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
+| `formats` | every format ShellCraft writes has a row in the format registry and fixtures for each of its versions, as `AGENTS.md` describes |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `wasm` step needs the target:
-`rustup target add wasm32-unknown-unknown`. No crate builds for the web yet, so `ci` leaves the
-`wasm` step out and says so, and `cargo xtask wasm` on its own exits with an error that says the
-check did not run. `cargo xtask ci --report <file>` also writes the result
+`rustup target add wasm32-unknown-unknown`. The crates it checks are listed in `xtask/src/wasm.rs`.
+`cargo xtask ci --report <file>` also writes the result
 of each step to `<file>` as JSON.
 
 `cargo xtask version` prints the workspace version, and `cargo xtask version set <version>` changes
