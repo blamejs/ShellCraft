@@ -1,0 +1,27 @@
+[package]
+name = "craft-layered-file"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Text files assembled from a shared base and per-device sections: scopes, section markers in the file's comment syntax, composition, a check of the last-written hash before each write, a three-way line diff and the conflict choices"
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+similar = { version = "2", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-atomic.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", default-features = false }
+
+[dev-dependencies]
+craft-testkit.workspace = true
+
+[[bench]]
+name = "layered"
+harness = false
+
+[lints]
+workspace = true
