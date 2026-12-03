@@ -12,6 +12,11 @@ vte.workspace = true
 
 [dev-dependencies]
 craft-testkit.workspace = true
+stats_alloc.workspace = true
+
+[[test]]
+name = "alloc"
+harness = false
 
 [[bench]]
 name = "parse"

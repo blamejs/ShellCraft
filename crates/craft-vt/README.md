@@ -10,14 +10,15 @@ it finds. It has no I/O, no `unsafe`, and builds for `wasm32-unknown-unknown`.
 |-------|---------------|
 | a printable character | `print` |
 | CR (0x0D) | `carriage_return` |
-| LF (0x0A) | `line_feed` |
+| LF (0x0A), VT (0x0B) and FF (0x0C) | `line_feed` |
 | BS (0x08) | `backspace` |
 | HT (0x09) | `tab` |
 
 The parser reads Select Graphic Rendition (`CSI ... m`) and every other escape sequence and
-control string to its end and reports nothing for it. It also drops the other C0 and C1 controls
-and DEL (0x7F). Bytes that are not valid UTF-8 print U+FFFD. A character or a sequence may be split
-between two calls to `Parser::advance`.
+control string to its end and reports nothing for it. This version does not report OSC strings.
+It also drops the other C0 controls, DEL (0x7F) and the C1 controls, whether written as UTF-8 or
+as a single byte from 0x80 to 0x9F. Other bytes that are not valid UTF-8 print U+FFFD. A character
+or a sequence may be split between two calls to `Parser::advance`.
 
 The control functions are those of the xterm control-sequence reference
 (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>), and the parser states follow the DEC
@@ -45,17 +46,20 @@ parser.advance(&mut Screen, b"\x1b[1mbold\x1b[0m\r\n");
 ## Threads and cost
 
 A `Parser` belongs to one stream and is owned by the thread that reads it. It is `Send` and holds
-no lock. `Parser::advance` does not allocate: the crate builds `vte` without its `std` feature, so
-an OSC string is kept in a fixed 1,024-byte buffer and its later bytes are dropped. A crate that
-turns on `vte`'s `std` feature in the same build replaces that buffer with one that grows.
+no lock. `Parser::advance` does not allocate. The crate builds `vte` without its `std` feature,
+and `vte` then keeps an OSC string in a fixed 1,024-byte buffer. A crate that turns on `vte`'s
+`std` feature in the same build replaces that buffer with one that grows, and `tests/alloc.rs`
+then fails.
 
-`cargo bench -p craft-vt` prints the throughput for plain text, text with SGR sequences, UTF-8
-text and control-heavy input.
+`cargo bench -p craft-vt` prints the throughput of `craft-vt` and of `vte` alone for plain text,
+text with SGR sequences, UTF-8 text and control-heavy input, and the allocations `craft-vt` made.
+It exits with an error when that count is above zero.
 
 ## Tests
 
 `tests/it` covers the actions, splits at every byte, and a hostile-input sweep on `craft-testkit`
-(`CRAFT_HOSTILE_DIVISOR` runs a fraction of it). `fuzz/` holds a `cargo fuzz` target,
+(`CRAFT_HOSTILE_DIVISOR` runs a fraction of it). `tests/alloc.rs` counts the allocations of a
+parse with a counting global allocator and fails on any. `fuzz/` holds a `cargo fuzz` target,
 `cargo +nightly fuzz run advance`, run from this folder.
 
 ## License

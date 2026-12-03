@@ -1,20 +1,22 @@
 //! The escape-sequence front end of a terminal emulator, on [`vte`].
 //!
 //! [`Parser`] reads the bytes a program writes to a terminal and calls a [`Sink`] for each action
-//! it finds. This version passes on printable text and four C0 controls:
+//! it finds. This version passes on printable text and six C0 controls:
 //!
 //! | Input | [`Sink`] method |
 //! |-------|-----------------|
 //! | a printable character | [`Sink::print`] |
 //! | CR (0x0D) | [`Sink::carriage_return`] |
-//! | LF (0x0A) | [`Sink::line_feed`] |
+//! | LF (0x0A), VT (0x0B) and FF (0x0C) | [`Sink::line_feed`] |
 //! | BS (0x08) | [`Sink::backspace`] |
 //! | HT (0x09) | [`Sink::tab`] |
 //!
 //! The parser reads Select Graphic Rendition (`CSI ... m`) and every other escape sequence and
-//! control string to its end and calls no [`Sink`] method for it. It also drops the other C0 and C1
-//! controls and DEL (0x7F). Bytes that are not valid UTF-8 print U+FFFD. The parser keeps its state
-//! between calls to [`Parser::advance`], so a character or a sequence may be split between reads.
+//! control string to its end and calls no [`Sink`] method for it. This version does not report OSC
+//! strings. It also drops the other C0 controls, DEL (0x7F) and the C1 controls, whether written as
+//! UTF-8 or as a single byte from 0x80 to 0x9F. Other bytes that are not valid UTF-8 print U+FFFD.
+//! The parser keeps its state between calls to [`Parser::advance`], so a character or a sequence
+//! may be split between reads.
 //!
 //! The control functions are those of the xterm control-sequence reference
 //! (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>), and the parser states follow the
@@ -23,11 +25,13 @@
 //! # Threads and cost
 //!
 //! A [`Parser`] belongs to one stream and is owned by the thread that reads it; it is `Send` and
-//! holds no lock. [`Parser::advance`] does not allocate: `vte` is built without its `std` feature,
-//! so an OSC string is kept in a fixed 1,024-byte buffer and its later bytes are dropped. The cost
-//! per byte is that of `vte`'s state machine and one call to the [`Sink`] per action, which the
-//! compiler can inline because [`Parser::advance`] is generic over the [`Sink`].
-//! `benches/parse.rs` measures the throughput.
+//! holds no lock. [`Parser::advance`] does not allocate, which `tests/alloc.rs` checks with a
+//! counting allocator. The crate builds `vte` without its `std` feature, and `vte` then keeps an OSC
+//! string in a fixed 1,024-byte buffer. If another crate in the same build turns that feature on,
+//! the buffer grows and the allocation test fails. The cost per byte is that of `vte`'s state
+//! machine, a range check per character and control, and one call to the [`Sink`] per action.
+//! [`Parser::advance`] is generic over the [`Sink`]. `benches/parse.rs` measures the throughput
+//! against `vte` alone.
 //!
 //! ```
 //! use craft_vt::{Parser, Sink};
@@ -66,7 +70,7 @@ pub trait Sink {
     /// CR (0x0D).
     fn carriage_return(&mut self);
 
-    /// LF (0x0A).
+    /// LF (0x0A), VT (0x0B) or FF (0x0C).
     fn line_feed(&mut self);
 
     /// BS (0x08).
@@ -153,16 +157,24 @@ struct Actions<'s, S> {
 
 impl<S: Sink> Perform for Actions<'_, S> {
     fn print(&mut self, c: char) {
-        // vte reports DEL, and a C1 control that a read ended inside of, as printed characters.
-        if !matches!(c, '\x7f'..='\u{9f}') {
-            self.sink.print(c);
+        match c {
+            // vte reports DEL as a printed character.
+            '\x7f' => {}
+            // vte executes a C1 control written as UTF-8, but prints one that a read ended inside of.
+            '\u{80}'..='\u{9f}' => {
+                if let Ok(byte) = u8::try_from(c) {
+                    self.execute(byte);
+                }
+            }
+            _ => self.sink.print(c),
         }
     }
 
     fn execute(&mut self, byte: u8) {
         match byte {
             b'\r' => self.sink.carriage_return(),
-            b'\n' => self.sink.line_feed(),
+            // The xterm reference treats VT and FF as LF.
+            b'\n' | 0x0B | 0x0C => self.sink.line_feed(),
             0x08 => self.sink.backspace(),
             b'\t' => self.sink.tab(),
             _ => {}

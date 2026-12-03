@@ -53,8 +53,8 @@ fn is_control(c: char) -> bool {
     matches!(c, '\0'..='\x1f' | '\x7f'..='\u{9f}')
 }
 
-/// Text, the four controls, SGR and other sequences, controls that are dropped (a C1 control
-/// written as UTF-8 among them), and characters of two, three and four bytes.
+/// Text, the four controls, VT and FF, SGR and other sequences, controls that are dropped (a C1
+/// control written as UTF-8 among them), and characters of two, three and four bytes.
 const MIXED: &[u8] = b"$ ls\r\n\x1b[1;34mbin\x1b[0m\tdocs\x08\x08s\r\n\
 \x1b[38;2;255;128;0mor\x1b[38:2::0:128:255mange\x1b[m caf\xc3\xa9 \xe2\x86\x92 \xf0\x9f\xa6\xa6\r\n\
 \x1b]0;title\x07\x1b]2;other\x1b\\\x1b[2J\x1b[H\x1b7\x1b8\x1bPq#0;2;0;0;0\x1b\\\x07\x00\x0b\x0c\x7f\xc2\x85end";
@@ -88,7 +88,29 @@ fn other_sequences_and_controls_leave_only_the_text() {
     let got = actions(&[MIXED]);
     assert_eq!(text(&got), "$ lsbindocssorange caf\u{e9} \u{2192} \u{1f9a6}end");
     let controls = got.iter().filter(|a| !matches!(a, Action::Print(_))).count();
-    assert_eq!(controls, 9, "three CR LF pairs, a tab and two backspaces: {got:?}");
+    assert_eq!(controls, 11, "three CR LF pairs, a tab, two backspaces, VT and FF: {got:?}");
+}
+
+#[test]
+fn vt_and_ff_are_line_feeds() {
+    let got = actions(&[b"a\x0bb\x0cc"]);
+    let want = [Action::Print('a'), Action::LineFeed, Action::Print('b'), Action::LineFeed, Action::Print('c')];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn bytes_that_are_not_utf_8_print_replacement_characters() {
+    // A lone 0xFF and a three-byte character cut after two bytes print U+FFFD. A single 8-bit byte
+    // from 0x80 to 0x9F is a C1 control and is dropped.
+    let got = actions(&[b"\xffa\xe2\x82b\x85c"]);
+    assert_eq!(text(&got), "\u{fffd}a\u{fffd}bc");
+    assert_eq!(got.len(), 5, "{got:?}");
+}
+
+#[test]
+fn a_parser_is_send() {
+    fn send<T: Send>() {}
+    send::<Parser>();
 }
 
 #[test]
