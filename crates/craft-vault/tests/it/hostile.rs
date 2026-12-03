@@ -3,9 +3,9 @@
 
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vault::{
-    Basis, Checkpoint, CheckpointSignature, Class, DeviceId, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log,
-    MAX_BASIS, Opener, Scope, SignedHead, Tombstone, VersionId, WrapRecord, Writer, open_item, read_item_header, seal_wrapped, wrap_set_hash,
-    wrap_to_scope,
+    Basis, Checkpoint, CheckpointSignature, Class, DeviceId, Enrollment, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemId, ItemKey,
+    ItemVersions, Log, MAX_BASIS, Opener, Scope, SignedHead, Tombstone, VersionId, WrapRecord, Writer, open_item, read_item_header, seal_wrapped,
+    wrap_set_hash, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -121,13 +121,19 @@ fn checkpoints_signatures_and_tombstones_survive_hostile_input() {
     let checkpoint = Checkpoint::build(&log, [&tracker]).unwrap();
     let signatures = [checkpoint.sign(a.id, &a.key), checkpoint.sign(b.id, &b.key)];
     let first_key = a.key.verifying_key();
+    let enrollment = Enrollment { first_device: a.id, first_key, device: b.id, key: b.key.verifying_key(), head: checkpoint.position() };
 
-    let (signed, first_device) = (checkpoint.clone(), a.id);
+    let signed = checkpoint.clone();
+    let full = log.clone();
     hammer(&HammerConfig::new("craft-vault checkpoint", 2_000), &checkpoint.to_bytes(), move |bytes| {
         if let Ok(read) = Checkpoint::from_bytes(bytes) {
             assert_eq!(Checkpoint::from_bytes(&read.to_bytes()).as_ref(), Ok(&read));
-            // Only the checkpoint the two devices signed verifies with their signatures.
-            if read.verify(first_device, &first_key, &signatures).is_ok() {
+            // Only the checkpoint the two devices signed verifies with their signatures, for a
+            // new device and for one that holds the log.
+            if read.verify(&enrollment, &signatures).is_ok() {
+                assert_eq!(read, signed);
+            }
+            if read.verify_with_log(&full, &signatures).is_ok() {
                 assert_eq!(read, signed);
             }
         }
@@ -137,11 +143,11 @@ fn checkpoints_signatures_and_tombstones_survive_hostile_input() {
             assert_eq!(CheckpointSignature::from_bytes(&read.to_bytes()), Ok(read));
         }
     });
-    let verified = checkpoint.verify(a.id, &first_key, &signatures).unwrap();
     let mut behind = Log::new(VAULT, a.id, first_key);
     for e in &entries[..2] {
         behind.accept(e).unwrap();
     }
+    let verified = checkpoint.verify_with_log(&behind, &signatures).unwrap();
     hammer(&HammerConfig::new("craft-vault tombstone", 2_000), &version.tombstone().to_bytes(), move |bytes| {
         if let Ok(read) = Tombstone::from_bytes(bytes) {
             assert_eq!(Tombstone::from_bytes(&read.to_bytes()), Ok(read));

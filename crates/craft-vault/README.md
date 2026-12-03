@@ -181,15 +181,29 @@ second device builds its own, compares the two, and signs with `Checkpoint::sign
 are equal. A `CheckpointSignature` (82 bytes) is a device id and an Ed25519 signature over the
 checkpoint's BLAKE3 digest; the digest and the signature each use their own context string.
 
-`Checkpoint::verify` checks a checkpoint for a device that knows the vault's first device and its
-key from enrollment. It refuses more than 16 signatures before checking any. It replays the
-device-add and recovery-key entries as the log accepts them, starting from the first device adding
-itself: the recovery key is still accepted only at sequence 1, entries at consecutive sequences
-must chain, and an entry at the checkpoint's sequence must have the checkpoint's hash. A current
-version's entry hash must match any key entry, checkpoint head or other current version at the
-same sequence. Every writer an item's state names must be a device those entries add, and at
-least `MIN_CHECKPOINT_SIGNERS` (2) different devices that they add must have signed it. The result
-is a `VerifiedCheckpoint`.
+`Checkpoint::verify` checks a checkpoint for a new device. It takes an `Enrollment`: the vault's
+first device and its key, the enrolling device and its key, and the enrolling device's head, all
+from the enrollment code and the fingerprint the user confirmed, not from a back end. It refuses
+more than 16 signatures before checking any. It replays the device-add and recovery-key entries as
+the log accepts them, starting from the first device adding itself: the recovery key is still
+accepted only at sequence 1, entries at consecutive sequences must chain, and an entry at the
+checkpoint's sequence must have the checkpoint's hash. A current version's entry hash must match
+any key entry, checkpoint head or other current version at the same sequence. Every writer an
+item's state names must be a device those entries add. The checkpoint must be at or before the
+enrolling device's head, with the head's hash where it holds one at that sequence. A key entry that
+adds the enrolling device must add it with the enrollment's key, and no other device may have that
+key. The enrolling device must have signed, checked with the enrollment's key, and at least
+`MIN_CHECKPOINT_SIGNERS` (2) different devices must have signed in all, each other one a device the
+key entries add. The enrolling device signs only the checkpoint it builds from its own log, so a
+device whose key was stolen cannot add a device of its own in a checkpoint's key entries and sign
+with both. The result is a `VerifiedCheckpoint`.
+
+`Checkpoint::verify_with_log` checks a checkpoint for a device that holds a log, against that log:
+the same checks of the key entries, current versions and writers from the log's first device, and
+every key entry before the log's length must be the entry the log holds at that sequence, as must
+the checkpoint's head when the log holds its sequence. A signature counts only when the log adds
+its device; one from a device that only the checkpoint adds is checked and not counted, and at
+least 2 must count.
 
 `Log::from_checkpoint` starts a log at a verified checkpoint's entry. It holds the hashes of the
 key entries and current item versions before that entry, so `check_wraps` and `open_item` can check
@@ -198,12 +212,14 @@ and open fetched current versions with valid bodies, wraps and keys. `Log::accep
 Other entries before the checkpoint are refused as `BeforeStart`. `Log::compare` reports a head
 before the start as behind unless its hash conflicts with a recorded hash. `HeadBook::report`
 reports those conflicts as forks; a head before the start never confirms the view or counts as
-ahead. The caller refuses an enrollment head before the checkpoint when the log has no hash to
-compare it with. `ItemVersions::from_checkpoint` starts a tracker from the checkpoint's state of
+ahead. For a checkpoint from `Checkpoint::verify`, the entry the log takes at the enrolling
+device's head must have the head's hash, and `Log::holds` tells when the log has reached it.
+`ItemVersions::from_checkpoint` starts a tracker from the checkpoint's state of
 one item, on a log that holds the checkpoint's entry; it then takes the entries after it.
 
 A device that is behind a delete takes tombstones with `Log::accept_tombstone`, which needs a
-verified checkpoint of the same vault and first device. It accepts a tombstone only of an item
+verified checkpoint of the same vault and first device, checked against its own log with
+`Checkpoint::verify_with_log`. It accepts a tombstone only of an item
 version that a delete removed before the checkpoint's entry, at the next sequence of the log, and
 signed by a device the log holds. For every checkpoint a tombstone is given with, also one the log
 already holds, the entry the log takes at the checkpoint's sequence must have the checkpoint's hash;

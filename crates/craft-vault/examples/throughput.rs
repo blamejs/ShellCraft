@@ -236,10 +236,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::hint::black_box(craft_vault::Checkpoint::from_bytes(&bytes)?);
     }
     let decode = start.elapsed();
+    let enrollment = craft_vault::Enrollment {
+        first_device: *first,
+        first_key: first_key.verifying_key(),
+        device: devices[1].0,
+        key: devices[1].1.verifying_key(),
+        head: checkpoint.position(),
+    };
     let start = Instant::now();
     let mut verified = None;
     for _ in 0..rounds {
-        verified = Some(checkpoint.verify(*first, &first_key.verifying_key(), &signatures)?);
+        verified = Some(checkpoint.verify(&enrollment, &signatures)?);
     }
     let verify = start.elapsed();
     let verified = verified.ok_or("no checkpoint")?;

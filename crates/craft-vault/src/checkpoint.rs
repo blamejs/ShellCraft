@@ -20,7 +20,9 @@ pub const CHECKPOINT_INTERVAL: u64 = 10_000;
 pub const CHECKPOINT_FORMAT_VERSION: u16 = 1;
 
 /// The fewest devices whose signatures make a checkpoint one that a device starts from: the device
-/// that wrote it and another enrolled device that built the same checkpoint from its own log.
+/// that wrote it and another enrolled device that built the same checkpoint from its own log. A
+/// new device also needs the enrolling device among them ([`Checkpoint::verify`]), and a device
+/// that holds a log counts only devices its own log adds ([`Checkpoint::verify_with_log`]).
 pub const MIN_CHECKPOINT_SIGNERS: usize = 2;
 
 /// The length of a [`CheckpointSignature`]'s byte form.
@@ -31,6 +33,23 @@ const MAX_KEY_ENTRY_LEN: usize = HEADER_LEN + SIGNATURE_LEN + DEVICE_ADD_BODY_LE
 
 const CHECKPOINT_DIGEST_CONTEXT: &str = "craft-vault checkpoint v1";
 const CHECKPOINT_SIGNATURE_CONTEXT: &[u8] = b"craft-vault checkpoint signature v1\0";
+
+/// What a new device learns at enrollment, from the enrolling device and not from a back end: the
+/// vault's first device and its key, the enrolling device and its key, which the user confirmed
+/// with the fingerprint both screens show, and the enrolling device's head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Enrollment {
+    /// The vault's first device.
+    pub first_device: DeviceId,
+    /// The first device's key.
+    pub first_key: VerifyingKey,
+    /// The enrolling device.
+    pub device: DeviceId,
+    /// The enrolling device's key.
+    pub key: VerifyingKey,
+    /// The enrolling device's head when it showed the enrollment code.
+    pub head: Position,
+}
 
 /// What a checkpoint records of one item: the delete bound, each writer's latest counter, and the
 /// current versions with their entries' sequences, entry hashes and wrap-set hashes.
@@ -107,23 +126,103 @@ impl Checkpoint {
         CheckpointSignature { device, signature }
     }
 
-    /// Checks the checkpoint and `signatures` for a device that knows the vault's first device and
-    /// its key, as enrollment gives them.
+    /// Checks the checkpoint and `signatures` for a new device, with what `enrollment` gave it.
     ///
     /// The device-add and recovery-key entries are replayed as the log would accept them, in a
-    /// chain from `first_device` adding itself with `first_key`; entries at consecutive sequences
-    /// must chain, and one at the checkpoint's own sequence must have the checkpoint's hash. Every
-    /// current version's entry hash must match any key entry, checkpoint head or other current
-    /// version at the same sequence. Every writer an item's state names must be a device those
-    /// entries add. At least [`MIN_CHECKPOINT_SIGNERS`] different devices that those entries add
-    /// must have signed the checkpoint; more than [`MAX_DEVICES`] signatures are refused before any
-    /// is checked.
-    pub fn verify(
-        &self,
-        first_device: DeviceId,
-        first_key: &VerifyingKey,
-        signatures: &[CheckpointSignature],
-    ) -> Result<VerifiedCheckpoint, CheckpointError> {
+    /// chain from the enrollment's first device adding itself with its key; entries at consecutive
+    /// sequences must chain, and one at the checkpoint's own sequence must have the checkpoint's
+    /// hash. Every current version's entry hash must match any key entry, checkpoint head or other
+    /// current version at the same sequence, and every writer an item's state names must be a
+    /// device those entries add. More than [`MAX_DEVICES`] signatures are refused before anything
+    /// is checked. The checkpoint must be at or before the enrolling device's head, and a hash the
+    /// checkpoint holds at the head's sequence must be the head's hash. When a key entry adds the
+    /// enrolling device, it must add it with the enrollment's key, and no other device may have that
+    /// key. The enrolling device must have signed, checked with the enrollment's key, and at least
+    /// [`MIN_CHECKPOINT_SIGNERS`] different devices must have signed in all, each other one a
+    /// device the key entries add. A checkpoint whose key entries add a device that the enrolling
+    /// device's log does not hold therefore does not verify, since the enrolling device signs only
+    /// the checkpoint it builds from its own log. The log [`Log::from_checkpoint`] starts from the
+    /// result must reach the enrolling device's head: the entry it takes at the head's sequence must
+    /// have the head's hash.
+    pub fn verify(&self, enrollment: &Enrollment, signatures: &[CheckpointSignature]) -> Result<VerifiedCheckpoint, CheckpointError> {
+        let mut log = self.key_chain(enrollment.first_device, &enrollment.first_key, signatures)?;
+        let head = enrollment.head;
+        if self.position.sequence > head.sequence {
+            return Err(CheckpointError::PastEnrollmentHead);
+        }
+        if log.hash_at(head.sequence).is_some_and(|hash| hash != head.hash) {
+            return Err(CheckpointError::KeyChain(LogError::Fork { sequence: head.sequence }));
+        }
+        let enroller = enrollment.device;
+        if log.devices().any(|d| (d == enroller) != (log.device_key(d) == Some(&enrollment.key))) {
+            return Err(CheckpointError::EnrollerKey(enroller));
+        }
+        let message = signed_message(&self.digest());
+        let mut signers = BTreeSet::new();
+        for s in signatures {
+            let key =
+                if s.device == enroller { &enrollment.key } else { log.device_key(s.device).ok_or(CheckpointError::UnknownSigner(s.device))? };
+            if key.verify_strict(&message, &Signature::from_bytes(&s.signature)).is_err() {
+                return Err(CheckpointError::BadSignature(s.device));
+            }
+            signers.insert(s.device);
+        }
+        if signers.len() < MIN_CHECKPOINT_SIGNERS {
+            return Err(CheckpointError::NotEnoughSigners(signers.len()));
+        }
+        if !signers.contains(&enroller) {
+            return Err(CheckpointError::EnrollerDidNotSign(enroller));
+        }
+        log.expect(head);
+        Ok(VerifiedCheckpoint { checkpoint: self.clone(), log, signers })
+    }
+
+    /// Checks the checkpoint and `signatures` for a device that holds `log`, such as a device
+    /// behind a delete that takes tombstones with it.
+    ///
+    /// The key entries, current versions and writers are checked as [`Self::verify`] checks them,
+    /// from `log`'s first device, and more than [`MAX_DEVICES`] signatures are refused the same
+    /// way. Every key entry before `log`'s length must be the entry `log` holds at its sequence, and a
+    /// hash `log` holds at the checkpoint's sequence must be the checkpoint's hash. A signature
+    /// counts only when `log` adds its device and it verifies with that device's key; one from a
+    /// device that only the checkpoint's key entries add is checked with that key and not
+    /// counted. At least [`MIN_CHECKPOINT_SIGNERS`] signatures must count, so a device that a
+    /// checkpoint adds after `log`'s head cannot vouch for that checkpoint.
+    pub fn verify_with_log(&self, log: &Log, signatures: &[CheckpointSignature]) -> Result<VerifiedCheckpoint, CheckpointError> {
+        let (first_device, first_key) = log.first_device();
+        let chain = self.key_chain(first_device, first_key, signatures)?;
+        for entry in &self.key_entries {
+            let sequence = entry.header().sequence;
+            if sequence < log.len() && log.hash_at(sequence) != Some(entry.hash()) {
+                return Err(CheckpointError::KeyChain(LogError::Fork { sequence }));
+            }
+        }
+        let position = self.position;
+        if log.hash_at(position.sequence).is_some_and(|hash| hash != position.hash) {
+            return Err(CheckpointError::KeyChain(LogError::Fork { sequence: position.sequence }));
+        }
+        let message = signed_message(&self.digest());
+        let mut signers = BTreeSet::new();
+        for s in signatures {
+            let held = log.device_key(s.device);
+            let key = held.or_else(|| chain.device_key(s.device)).ok_or(CheckpointError::UnknownSigner(s.device))?;
+            if key.verify_strict(&message, &Signature::from_bytes(&s.signature)).is_err() {
+                return Err(CheckpointError::BadSignature(s.device));
+            }
+            if held.is_some() {
+                signers.insert(s.device);
+            }
+        }
+        if signers.len() < MIN_CHECKPOINT_SIGNERS {
+            return Err(CheckpointError::NotEnoughSigners(signers.len()));
+        }
+        Ok(VerifiedCheckpoint { checkpoint: self.clone(), log: chain, signers })
+    }
+
+    /// The log the key entries make, replayed from `first_device` adding itself with `first_key`,
+    /// after the checks [`Self::verify`] describes for the key entries, current versions, writers
+    /// and the number of signatures.
+    fn key_chain(&self, first_device: DeviceId, first_key: &VerifyingKey, signatures: &[CheckpointSignature]) -> Result<Log, CheckpointError> {
         if signatures.len() > MAX_DEVICES {
             return Err(CheckpointError::TooManySignatures(signatures.len()));
         }
@@ -134,19 +233,7 @@ impl Checkpoint {
                 return Err(CheckpointError::UnknownWriter(device));
             }
         }
-        let message = signed_message(&self.digest());
-        let mut signers = BTreeSet::new();
-        for s in signatures {
-            let key = log.device_key(s.device).ok_or(CheckpointError::UnknownSigner(s.device))?;
-            if key.verify_strict(&message, &Signature::from_bytes(&s.signature)).is_err() {
-                return Err(CheckpointError::BadSignature(s.device));
-            }
-            signers.insert(s.device);
-        }
-        if signers.len() < MIN_CHECKPOINT_SIGNERS {
-            return Err(CheckpointError::NotEnoughSigners(signers.len()));
-        }
-        Ok(VerifiedCheckpoint { checkpoint: self.clone(), log, signers })
+        Ok(log)
     }
 
     /// The checkpoint's byte form: the format version, the vault, the position, the key entries
@@ -329,8 +416,8 @@ impl CheckpointSignature {
     }
 }
 
-/// A checkpoint that [`Checkpoint::verify`] accepted, with the log its key entries make and the
-/// devices that signed it. [`Log::from_checkpoint`] and [`ItemVersions::from_checkpoint`] start
+/// A checkpoint that [`Checkpoint::verify`] or [`Checkpoint::verify_with_log`] accepted, with the
+/// log its key entries make and the devices whose signatures counted. [`Log::from_checkpoint`] and [`ItemVersions::from_checkpoint`] start
 /// from it, and [`Log::accept_tombstone`] takes the deletes it holds.
 #[derive(Clone, Debug)]
 pub struct VerifiedCheckpoint {
@@ -355,12 +442,13 @@ impl VerifiedCheckpoint {
         self.checkpoint.position
     }
 
-    /// The devices whose signatures verified, in id order.
+    /// The devices whose signatures counted, in id order.
     pub fn signers(&self) -> impl Iterator<Item = DeviceId> + '_ {
         self.signers.iter().copied()
     }
 
-    /// The log its key entries make, started at its position, with its current versions' hashes.
+    /// The log its key entries make, started at its position, with its current versions' hashes
+    /// and, from [`Checkpoint::verify`], the enrolling device's head it must reach.
     pub(crate) fn log(&self) -> &Log {
         &self.log
     }
@@ -397,8 +485,16 @@ pub enum CheckpointError {
     UnknownSigner(DeviceId),
     /// A device's signature does not verify.
     BadSignature(DeviceId),
-    /// Fewer than [`MIN_CHECKPOINT_SIGNERS`] different devices signed.
+    /// Fewer than [`MIN_CHECKPOINT_SIGNERS`] different devices signed, counting, for a device that
+    /// holds a log, only devices its log adds.
     NotEnoughSigners(usize),
+    /// The checkpoint is after the enrolling device's head.
+    PastEnrollmentHead,
+    /// The key entries add the enrolling device with another key than the enrollment's, or add
+    /// another device with the enrollment's key.
+    EnrollerKey(DeviceId),
+    /// The enrolling device did not sign the checkpoint.
+    EnrollerDidNotSign(DeviceId),
 }
 
 impl fmt::Display for CheckpointError {
@@ -414,6 +510,9 @@ impl fmt::Display for CheckpointError {
             Self::UnknownSigner(_) => f.write_str("a signature is from a device that is not in the vault"),
             Self::BadSignature(_) => f.write_str("a checkpoint signature does not verify"),
             Self::NotEnoughSigners(n) => write!(f, "{n} devices signed the checkpoint, fewer than {MIN_CHECKPOINT_SIGNERS}"),
+            Self::PastEnrollmentHead => f.write_str("the checkpoint is after the enrolling device's head"),
+            Self::EnrollerKey(_) => f.write_str("the checkpoint's device entries do not match the enrolling device's key"),
+            Self::EnrollerDidNotSign(_) => f.write_str("the enrolling device did not sign the checkpoint"),
         }
     }
 }

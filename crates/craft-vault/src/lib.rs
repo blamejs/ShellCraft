@@ -37,10 +37,12 @@
 //! - A delete entry ([`EntryDraft::delete`]) removes an item's versions below a bound, and a
 //!   deleted version's body and wraps can then go while its header and signature stay as a
 //!   [`Tombstone`]. A [`Checkpoint`] records the log at one entry: its key entries and every
-//!   item's tracker state. A device that joins, or that is behind a delete, verifies a checkpoint
-//!   that at least [`MIN_CHECKPOINT_SIGNERS`] devices signed ([`Checkpoint::verify`]) and starts
-//!   its log ([`Log::from_checkpoint`]) and trackers ([`ItemVersions::from_checkpoint`]) from it,
-//!   or takes tombstones with [`Log::accept_tombstone`]. Trackers never apply a tombstone, since
+//!   item's tracker state. A device that joins verifies a checkpoint that the enrolling device
+//!   and at least one other device signed ([`Checkpoint::verify`], with its [`Enrollment`]) and
+//!   starts its log ([`Log::from_checkpoint`]) and trackers ([`ItemVersions::from_checkpoint`])
+//!   from it. A device behind a delete verifies one that at least [`MIN_CHECKPOINT_SIGNERS`]
+//!   devices of its own log signed ([`Checkpoint::verify_with_log`]) and takes tombstones with
+//!   [`Log::accept_tombstone`]. Trackers never apply a tombstone, since
 //!   it has no basis.
 //!
 //! The crate does no I/O, reads no clock and takes its randomness from the caller: callers pass
@@ -79,7 +81,7 @@ mod merge;
 mod outbox;
 
 pub use checkpoint::{
-    CHECKPOINT_FORMAT_VERSION, CHECKPOINT_INTERVAL, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature,
+    CHECKPOINT_FORMAT_VERSION, CHECKPOINT_INTERVAL, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Enrollment,
     MIN_CHECKPOINT_SIGNERS, VerifiedCheckpoint,
 };
 pub use codec::DecodeError;

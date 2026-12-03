@@ -1,12 +1,13 @@
 #![no_main]
 
 use craft_vault::{
-    Checkpoint, CheckpointSignature, DeviceId, Entry, EntryDraft, Log, SignedHead, SigningKey, Tombstone, VaultId, WrapRecord, read_item_header,
+    Checkpoint, CheckpointSignature, DeviceId, Enrollment, Entry, EntryDraft, Log, SignedHead, SigningKey, Tombstone, VaultId, WrapRecord,
+    read_item_header,
 };
 use libfuzzer_sys::fuzz_target;
 
 // Every decoder, a log fed whatever decodes as an entry, and a checkpoint checked against the
-// first device whatever decodes as one.
+// first device, for a new device and for one that holds an empty log, whatever decodes as one.
 fuzz_target!(|bytes: &[u8]| {
     let _ = EntryDraft::from_bytes(bytes);
     let _ = SignedHead::from_bytes(bytes);
@@ -20,6 +21,8 @@ fuzz_target!(|bytes: &[u8]| {
         let _ = log.accept(&entry);
     }
     if let Ok(checkpoint) = Checkpoint::from_bytes(bytes) {
-        let _ = checkpoint.verify(DeviceId([1; 16]), &key, &[]);
+        let enrollment = Enrollment { first_device: DeviceId([1; 16]), first_key: key, device: DeviceId([1; 16]), key, head: checkpoint.position() };
+        let _ = checkpoint.verify(&enrollment, &[]);
+        let _ = checkpoint.verify_with_log(&Log::new(checkpoint.vault(), DeviceId([1; 16]), key), &[]);
     }
 });

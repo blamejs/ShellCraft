@@ -1,13 +1,13 @@
-//! Checkpoints, deletes and tombstones: a new device that starts from a checkpoint two devices
-//! signed, the checks on the checkpoint's signatures and key entries, a device behind a delete
+//! Checkpoints, deletes and tombstones: a new device that starts from a checkpoint the enrolling
+//! device and another device signed, the checks on the checkpoint's signatures and key entries, a device behind a delete
 //! that takes tombstones for the removed versions, and the trackers that continue from a
 //! checkpoint.
 
 use craft_vault::{
-    Accepted, Basis, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class, Comparison, DecodeError, DeviceId, Entry,
-    EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log, LogError, MAX_BODY,
-    MAX_DEVICES, MergeError, Opener, Position, SignedHead, TOMBSTONE_LEN, Tombstone, VaultKey, VersionId, ViewCheck, WrapSecretKey, check_wraps,
-    open_item, seal_under_vault_key,
+    Accepted, Basis, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class, Comparison, DecodeError, DeviceId,
+    Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log, LogError,
+    MAX_BODY, MAX_DEVICES, MergeError, Opener, Position, SignedHead, TOMBSTONE_LEN, Tombstone, VaultKey, VerifiedCheckpoint, VersionId, ViewCheck,
+    WrapSecretKey, check_wraps, open_item, seal_under_vault_key,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, new_log, sign_next};
@@ -110,6 +110,18 @@ fn replay(s: &Scene, entries: &[Entry]) -> Log {
     log
 }
 
+/// What a device enrolled by `by` learns, in a vault whose first device is `first`, with `head`
+/// as the enrolling device's head.
+fn enrolled(first: &Device, by: &Device, head: Position) -> Enrollment {
+    Enrollment { first_device: first.id, first_key: first.key.verifying_key(), device: by.id, key: by.key.verifying_key(), head }
+}
+
+/// `cp` verified for a device that a enrolls at the checkpoint's own entry, with a's and b's
+/// signatures.
+fn verified_by_a_and_b(s: &Scene, cp: &Checkpoint) -> Result<VerifiedCheckpoint, CheckpointError> {
+    cp.verify(&enrolled(&s.a, &s.a, cp.position()), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)])
+}
+
 fn current_ids(t: &ItemVersions) -> Vec<VersionId> {
     t.current().iter().map(|c| c.id).collect()
 }
@@ -125,7 +137,8 @@ fn a_new_device_starts_from_a_checkpoint_two_devices_signed_and_keeps_the_same_v
     let signatures = [by_a.sign(s.a.id, &s.a.key), by_b.sign(s.b.id, &s.b.key)];
 
     let read = Checkpoint::from_bytes(&by_a.to_bytes()).unwrap();
-    let verified = read.verify(s.a.id, &s.a.key.verifying_key(), &signatures).unwrap();
+    // b enrolls the new device at its head.
+    let verified = read.verify(&enrolled(&s.a, &s.b, s.log.head().unwrap()), &signatures).unwrap();
     assert_eq!(verified.signers().collect::<Vec<_>>(), vec![s.a.id, s.b.id]);
     let mut new_log = Log::from_checkpoint(&verified);
     assert_eq!(new_log.head(), s.log.head());
@@ -160,7 +173,7 @@ fn a_new_device_starts_from_a_checkpoint_two_devices_signed_and_keeps_the_same_v
 fn a_device_started_from_a_checkpoint_opens_current_versions_before_its_head() {
     let s = scene();
     let cp = Checkpoint::from_bytes(&s.checkpoint().to_bytes()).unwrap();
-    let verified = cp.verify(s.a.id, &s.a.key.verifying_key(), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    let verified = verified_by_a_and_b(&s, &cp).unwrap();
     let mut log = Log::from_checkpoint(&verified);
     for sequence in [5, 6, 8] {
         let entry = &s.entries[sequence];
@@ -178,26 +191,26 @@ fn a_device_started_from_a_checkpoint_opens_current_versions_before_its_head() {
 fn a_checkpoint_needs_two_different_devices_of_its_key_chain() {
     let s = scene();
     let cp = s.checkpoint();
-    let first = s.a.key.verifying_key();
+    let first = enrolled(&s.a, &s.a, cp.position());
     let by_a = cp.sign(s.a.id, &s.a.key);
-    assert_eq!(cp.verify(s.a.id, &first, &[by_a]).unwrap_err(), CheckpointError::NotEnoughSigners(1));
+    assert_eq!(cp.verify(&first, &[by_a]).unwrap_err(), CheckpointError::NotEnoughSigners(1));
     // One device signing twice counts once.
-    assert_eq!(cp.verify(s.a.id, &first, &[by_a, by_a]).unwrap_err(), CheckpointError::NotEnoughSigners(1));
+    assert_eq!(cp.verify(&first, &[by_a, by_a]).unwrap_err(), CheckpointError::NotEnoughSigners(1));
     // A device the key entries do not add.
     let outsider = Device::new(9);
-    assert_eq!(cp.verify(s.a.id, &first, &[by_a, cp.sign(outsider.id, &outsider.key)]).unwrap_err(), CheckpointError::UnknownSigner(outsider.id));
+    assert_eq!(cp.verify(&first, &[by_a, cp.sign(outsider.id, &outsider.key)]).unwrap_err(), CheckpointError::UnknownSigner(outsider.id));
     // b's signature of another checkpoint, and b's id with c's signature.
     let mut other = scene();
     other.write(X, 1, 3, &[]);
     let of_other = other.checkpoint().sign(s.b.id, &s.b.key);
-    assert_eq!(cp.verify(s.a.id, &first, &[by_a, of_other]).unwrap_err(), CheckpointError::BadSignature(s.b.id));
+    assert_eq!(cp.verify(&first, &[by_a, of_other]).unwrap_err(), CheckpointError::BadSignature(s.b.id));
     let mut forged = cp.sign(s.c.id, &s.c.key).to_bytes();
     forged[2..18].copy_from_slice(&s.b.id.0);
     let forged = CheckpointSignature::from_bytes(&forged).unwrap();
-    assert_eq!(cp.verify(s.a.id, &first, &[by_a, forged]).unwrap_err(), CheckpointError::BadSignature(s.b.id));
-    assert!(cp.verify(s.a.id, &first, &[by_a, cp.sign(s.c.id, &s.c.key)]).is_ok());
+    assert_eq!(cp.verify(&first, &[by_a, forged]).unwrap_err(), CheckpointError::BadSignature(s.b.id));
+    assert!(cp.verify(&first, &[by_a, cp.sign(s.c.id, &s.c.key)]).is_ok());
     let many = vec![by_a; MAX_DEVICES + 1];
-    assert_eq!(cp.verify(s.a.id, &first, &many).unwrap_err(), CheckpointError::TooManySignatures(MAX_DEVICES + 1));
+    assert_eq!(cp.verify(&first, &many).unwrap_err(), CheckpointError::TooManySignatures(MAX_DEVICES + 1));
 }
 
 #[test]
@@ -206,8 +219,10 @@ fn a_checkpoint_whose_key_chain_does_not_start_at_the_first_device_is_refused() 
     let cp = s.checkpoint();
     let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
     // The device that enrolls this one names b as the first device, or a with b's key.
-    assert_eq!(cp.verify(s.b.id, &s.b.key.verifying_key(), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
-    assert_eq!(cp.verify(s.a.id, &s.b.key.verifying_key(), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
+    let head = cp.position();
+    assert_eq!(cp.verify(&enrolled(&s.b, &s.a, head), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
+    let a_with_b_key = Enrollment { first_key: s.b.key.verifying_key(), ..enrolled(&s.a, &s.a, head) };
+    assert_eq!(cp.verify(&a_with_b_key, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
 
     // A vault whose first device is x, holding a, b and c: its checkpoint does not verify for a
     // device that was told a is the first.
@@ -218,8 +233,93 @@ fn a_checkpoint_whose_key_chain_does_not_start_at_the_first_device_is_refused() 
     }
     let rival = Checkpoint::build(&log, &[]).unwrap();
     let signatures = [rival.sign(s.a.id, &s.a.key), rival.sign(s.b.id, &s.b.key)];
-    assert!(rival.verify(x.id, &x.key.verifying_key(), &signatures).is_ok());
-    assert_eq!(rival.verify(s.a.id, &s.a.key.verifying_key(), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
+    assert!(rival.verify(&enrolled(&x, &s.a, rival.position()), &signatures).is_ok());
+    assert_eq!(rival.verify(&enrolled(&s.a, &s.a, rival.position()), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
+}
+
+/// The honest scene with two more versions of X, at 12 and 13, and a fork of it in which b, whose
+/// key was stolen, adds a device `rogue` at 12, with the checkpoint of the fork at that add.
+fn stolen_key_fork(rogue: &Device) -> (Scene, Checkpoint) {
+    let mut honest = scene();
+    honest.write(X, 1, 3, &[]);
+    honest.write(X, 1, 4, &[(1, 3)]);
+    let mut forked = scene();
+    let add = sign_next(&forked.log, &forked.b, &rogue.add(0));
+    append(&mut forked.log, &mut forked.entries, add);
+    let checkpoint = forked.checkpoint();
+    assert_eq!(checkpoint.position().sequence, 12);
+    (honest, checkpoint)
+}
+
+#[test]
+fn one_stolen_device_key_cannot_vouch_for_a_device_it_adds_in_a_checkpoint() {
+    let rogue = Device::new(9);
+    let (s, forged) = stolen_key_fork(&rogue);
+    let signatures = [forged.sign(s.b.id, &s.b.key), forged.sign(rogue.id, &rogue.key)];
+    let head = s.log.head().unwrap();
+    assert_eq!(head.sequence, 13);
+    // The forged checkpoint names two devices its key entries add, but a enrolls the new device,
+    // and a did not sign it.
+    assert_eq!(forged.verify(&enrolled(&s.a, &s.a, head), &signatures).unwrap_err(), CheckpointError::EnrollerDidNotSign(s.a.id));
+    assert_eq!(forged.verify(&enrolled(&s.a, &s.c, head), &signatures).unwrap_err(), CheckpointError::EnrollerDidNotSign(s.c.id));
+    // A device b enrolled before the add has a head before the forged checkpoint.
+    let before = Position { sequence: 11, hash: s.entries[11].hash() };
+    assert_eq!(forged.verify(&enrolled(&s.a, &s.b, before), &signatures).unwrap_err(), CheckpointError::PastEnrollmentHead);
+    // With b as the enrolling device and its head at 13, the stolen key's signature counts, but
+    // the log started from the forged checkpoint cannot reach the enrolling device's head.
+    let verified = forged.verify(&enrolled(&s.a, &s.b, head), &signatures).unwrap();
+    let mut log = Log::from_checkpoint(&verified);
+    let at_head = sign_next(&log, &s.b, &EntryDraft::delete(Z, 1, 0));
+    assert_eq!(log.accept(&at_head), Err(LogError::Fork { sequence: 13 }));
+    assert!(!log.holds(head));
+
+    // A device that holds the honest log refuses the forged add at 12, and one that has not
+    // reached 12 does not count the rogue device's signature.
+    assert_eq!(forged.verify_with_log(&s.log, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 12 }));
+    let at_11 = replay(&s, &s.entries[..12]);
+    assert_eq!(forged.verify_with_log(&at_11, &signatures).unwrap_err(), CheckpointError::NotEnoughSigners(1));
+    // Nor does it take key entries it holds other entries for, at the honest head, whoever signed.
+    let e = &s.entries;
+    let in_place_of_5 = Entry::sign(VAULT, 5, e[4].hash(), s.b.id, &s.b.key, &rogue.add(0));
+    let rewritten = Checkpoint::from_bytes(&checkpoint_bytes(&e[11], &[&e[0], &e[1], &e[2], &e[3], &in_place_of_5])).unwrap();
+    let both = [rewritten.sign(s.a.id, &s.a.key), rewritten.sign(s.b.id, &s.b.key)];
+    assert_eq!(rewritten.verify_with_log(&s.log, &both).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 5 }));
+}
+
+#[test]
+fn a_new_device_needs_the_enrolling_devices_key_and_head() {
+    let s = scene();
+    let cp = s.checkpoint();
+    let head = cp.position();
+    let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
+    // The key entries add b with another key than the enrollment's, or the enrollment gives a
+    // new id b's key.
+    let wrong_key = Enrollment { key: s.c.key.verifying_key(), ..enrolled(&s.a, &s.b, head) };
+    let b_with_c_key = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.c.key)];
+    assert_eq!(cp.verify(&wrong_key, &b_with_c_key).unwrap_err(), CheckpointError::EnrollerKey(s.b.id));
+    let other_id = Enrollment { device: DeviceId([0x55; 16]), ..enrolled(&s.a, &s.b, head) };
+    let one_key_twice = [cp.sign(DeviceId([0x55; 16]), &s.b.key), cp.sign(s.b.id, &s.b.key)];
+    assert_eq!(cp.verify(&other_id, &one_key_twice).unwrap_err(), CheckpointError::EnrollerKey(DeviceId([0x55; 16])));
+    // A head at the checkpoint's sequence with another hash.
+    let forked_head = Position { sequence: head.sequence, hash: EntryHash([7; 32]) };
+    assert_eq!(
+        cp.verify(&enrolled(&s.a, &s.b, forked_head), &signatures).unwrap_err(),
+        CheckpointError::KeyChain(LogError::Fork { sequence: head.sequence })
+    );
+    assert!(cp.verify(&enrolled(&s.a, &s.b, head), &signatures).is_ok());
+
+    // A device enrolled after the checkpoint vouches for it with the key the user confirmed.
+    let d = Device::new(4);
+    let mut later = scene();
+    let add = sign_next(&later.log, &later.a, &d.add(0));
+    append(&mut later.log, &mut later.entries, add);
+    let at_d = enrolled(&s.a, &d, later.log.head().unwrap());
+    let verified = cp.verify(&at_d, &[cp.sign(d.id, &d.key), cp.sign(s.c.id, &s.c.key)]).unwrap();
+    assert_eq!(verified.signers().collect::<Vec<_>>(), vec![s.c.id, d.id]);
+    assert_eq!(cp.verify(&at_d, &[cp.sign(d.id, &s.b.key), cp.sign(s.c.id, &s.c.key)]).unwrap_err(), CheckpointError::BadSignature(d.id));
+    let mut log = Log::from_checkpoint(&verified);
+    assert_eq!(log.accept(&later.entries[12]), Ok(Accepted::Appended));
+    assert!(log.holds(later.log.head().unwrap()));
 }
 
 /// The byte form of a checkpoint at `head` with `key_entries` and no item, as a back end could
@@ -304,8 +404,7 @@ fn item_states_in_another_form_than_a_tracker_writes_are_refused() {
 /// The error `verify` gives for `bytes`, read as a checkpoint, for a device told that a is the
 /// vault's first device.
 fn key_chain_error(s: &Scene, bytes: &[u8]) -> CheckpointError {
-    let cp = Checkpoint::from_bytes(bytes).unwrap();
-    cp.verify(s.a.id, &s.a.key.verifying_key(), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap_err()
+    verified_by_a_and_b(s, &Checkpoint::from_bytes(bytes).unwrap()).unwrap_err()
 }
 
 #[test]
@@ -315,8 +414,7 @@ fn key_entries_that_do_not_chain_from_the_first_device_are_refused() {
     // The checkpoint at c's device add, sequence 3, verifies as a back end serves it.
     let genuine = checkpoint_bytes(&e[3], &[&e[0], &e[1], &e[2], &e[3]]);
     assert_eq!(Checkpoint::from_bytes(&genuine).unwrap(), Checkpoint::build(&replay(&s, &e[..4]), []).unwrap());
-    let cp = Checkpoint::from_bytes(&genuine).unwrap();
-    assert!(cp.verify(s.a.id, &s.a.key.verifying_key(), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).is_ok());
+    assert!(verified_by_a_and_b(&s, &Checkpoint::from_bytes(&genuine).unwrap()).is_ok());
 
     // A head hash that is not the hash of the key entry at the head's sequence.
     let mut changed = genuine.clone();
@@ -389,18 +487,17 @@ fn an_item_state_that_names_a_writer_outside_the_vault_is_refused() {
     bytes[writer_at..writer_at + 16].copy_from_slice(&[0x77; 16]);
     bytes[current_at..current_at + 16].copy_from_slice(&[0x77; 16]);
     let changed = Checkpoint::from_bytes(&bytes).unwrap();
-    let signatures = [changed.sign(s.a.id, &s.a.key), changed.sign(s.b.id, &s.b.key)];
-    assert_eq!(changed.verify(s.a.id, &s.a.key.verifying_key(), &signatures).unwrap_err(), CheckpointError::UnknownWriter(DeviceId([0x77; 16])));
+    assert_eq!(verified_by_a_and_b(&s, &changed).unwrap_err(), CheckpointError::UnknownWriter(DeviceId([0x77; 16])));
 }
 
 #[test]
 fn a_device_behind_a_delete_takes_tombstones_only_for_the_versions_the_checkpoint_shows_deleted() {
     let s = scene();
     let cp = s.checkpoint();
-    let verified = cp.verify(s.a.id, &s.a.key.verifying_key(), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.c.id, &s.c.key)]).unwrap();
     // c last synced at sequence 6; the back end now serves Y's first version (7) and Z's version
     // (10) without their bodies.
     let mut log = replay(&s, &s.entries[..7]);
+    let verified = cp.verify_with_log(&log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.c.id, &s.c.key)]).unwrap();
     let y_first = s.entries[7].tombstone();
     let y_second = s.entries[8].tombstone();
     let z_version = s.entries[10].tombstone();
@@ -411,8 +508,8 @@ fn a_device_behind_a_delete_takes_tombstones_only_for_the_versions_the_checkpoin
     let mut later = scene();
     later.delete(Y, 1, 10);
     let cp = later.checkpoint();
-    let later = cp.verify(s.a.id, &s.a.key.verifying_key(), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
     let mut at_delete = replay(&s, &s.entries[..9]);
+    let later = cp.verify_with_log(&at_delete, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
     assert_eq!(at_delete.accept_tombstone(&s.entries[9].tombstone(), &later), Err(LogError::NotRemovable));
     assert_eq!(at_delete.len(), 9);
     assert_eq!(log.accept_tombstone(&y_first, &verified), Ok(Accepted::Appended));
@@ -436,7 +533,7 @@ fn a_device_behind_a_delete_takes_tombstones_only_for_the_versions_the_checkpoin
         x_log.accept(&sign_next(&x_log, &x, &d.add(0))).unwrap();
     }
     let rival = Checkpoint::build(&x_log, &[]).unwrap();
-    let rival = rival.verify(x.id, &x.key.verifying_key(), &[rival.sign(s.a.id, &s.a.key), rival.sign(s.b.id, &s.b.key)]).unwrap();
+    let rival = rival.verify_with_log(&x_log, &[rival.sign(s.a.id, &s.a.key), rival.sign(s.b.id, &s.b.key)]).unwrap();
     let mut behind = replay(&s, &s.entries[..7]);
     assert_eq!(behind.accept_tombstone(&y_first, &rival), Err(LogError::OtherCheckpoint));
 }
@@ -445,8 +542,8 @@ fn a_device_behind_a_delete_takes_tombstones_only_for_the_versions_the_checkpoin
 fn an_already_held_tombstone_binds_the_checkpoint_at_the_next_sequence() {
     let s = scene();
     let cp = s.checkpoint();
-    let verified = cp.verify(s.a.id, &s.a.key.verifying_key(), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
     let mut log = replay(&s, &s.entries[..11]);
+    let verified = cp.verify_with_log(&log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
     assert_eq!(log.len(), verified.position().sequence);
     assert_eq!(log.accept_tombstone(&s.entries[7].tombstone(), &verified), Ok(Accepted::AlreadyHeld));
     let rival = sign_next(&log, &s.b, &EntryDraft::delete(Z, 10, 0));
@@ -458,8 +555,8 @@ fn an_already_held_tombstone_binds_the_checkpoint_at_the_next_sequence() {
 fn after_a_tombstone_the_entry_at_the_checkpoints_sequence_must_have_its_hash() {
     let s = scene();
     let cp = s.checkpoint();
-    let verified = cp.verify(s.a.id, &s.a.key.verifying_key(), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
     let mut log = replay(&s, &s.entries[..7]);
+    let verified = cp.verify_with_log(&log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
     log.accept_tombstone(&s.entries[7].tombstone(), &verified).unwrap();
     for entry in &s.entries[8..11] {
         log.accept(entry).unwrap();
@@ -484,7 +581,7 @@ fn after_a_tombstone_the_entry_at_the_checkpoints_sequence_must_have_its_hash() 
     f.delete(Z, 2, 10);
     f.write(X, 1, 3, &[]);
     let fork_cp = f.checkpoint();
-    let fork = fork_cp.verify(s.a.id, &s.a.key.verifying_key(), &[fork_cp.sign(s.a.id, &s.a.key), fork_cp.sign(s.b.id, &s.b.key)]).unwrap();
+    let fork = fork_cp.verify_with_log(&replay(&s, &s.entries[..7]), &[fork_cp.sign(s.a.id, &s.a.key), fork_cp.sign(s.b.id, &s.b.key)]).unwrap();
     for order in [[&fork, &verified], [&verified, &fork]] {
         let mut log = replay(&s, &s.entries[..7]);
         assert_eq!(log.accept_tombstone(&s.entries[7].tombstone(), order[0]), Ok(Accepted::Appended));
@@ -500,7 +597,7 @@ fn after_a_tombstone_the_entry_at_the_checkpoints_sequence_must_have_its_hash() 
 fn a_log_started_from_a_checkpoint_refuses_unrecorded_entries_before_it_and_compares_heads_after_it() {
     let s = scene();
     let cp = s.checkpoint();
-    let verified = cp.verify(s.a.id, &s.a.key.verifying_key(), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    let verified = verified_by_a_and_b(&s, &cp).unwrap();
     let mut log = Log::from_checkpoint(&verified);
     assert_eq!(log.start(), 11);
     assert_eq!(log.accept(&s.entries[2]), Ok(Accepted::AlreadyHeld));
@@ -533,7 +630,7 @@ fn a_log_started_from_a_checkpoint_refuses_unrecorded_entries_before_it_and_comp
 fn a_tracker_starts_from_a_checkpoint_only_on_a_log_that_holds_its_head() {
     let s = scene();
     let cp = s.checkpoint();
-    let verified = cp.verify(s.a.id, &s.a.key.verifying_key(), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    let verified = cp.verify_with_log(&s.log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
     let behind = replay(&s, &s.entries[..9]);
     assert_eq!(ItemVersions::from_checkpoint(&verified, &behind, X), Err(MergeError::CheckpointNotInLog));
     let tracker = ItemVersions::from_checkpoint(&verified, &s.log, X).unwrap();

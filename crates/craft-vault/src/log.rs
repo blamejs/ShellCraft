@@ -164,8 +164,9 @@ pub struct Log {
     /// The hashes the log holds before `start`: those of its key entries and current item versions.
     before_start: BTreeMap<u64, EntryHash>,
     key_entries: Vec<Entry>,
-    /// The positions of the checkpoints the log has not reached yet, given with tombstones, by
-    /// sequence. The entry the log takes at each sequence must have that checkpoint's hash.
+    /// The positions the log has not reached yet and must reach, by sequence: those of the
+    /// checkpoints given with tombstones, and the enrolling device's head for a log started from a
+    /// checkpoint. The entry the log takes at each sequence must have that position's hash.
     expected: BTreeMap<u64, EntryHash>,
 }
 
@@ -201,9 +202,20 @@ impl Log {
     /// checkpoint's sequence; it accepts the entries after that. Entries before the checkpoint,
     /// other than those key entries and the checkpoint's current item versions, are refused as
     /// [`LogError::BeforeStart`]. With the current versions' hashes, [`crate::check_wraps`] and
-    /// [`crate::open_item`] check and open a current version's entry fetched from a back end.
+    /// [`crate::open_item`] check and open a current version's entry fetched from a back end. For
+    /// a checkpoint from [`crate::Checkpoint::verify`], the entry the log takes at the enrolling
+    /// device's head must have the head's hash, and [`Self::holds`] tells when the log has reached
+    /// it.
     pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint) -> Self {
         checkpoint.log().clone()
+    }
+
+    /// Makes the log refuse, at `position`'s sequence, an entry with another hash than
+    /// `position`'s, when the log has not reached that sequence yet.
+    pub(crate) fn expect(&mut self, position: Position) {
+        if self.len() <= position.sequence {
+            self.expected.insert(position.sequence, position.hash);
+        }
     }
 
     /// Replays the key entries of a checkpoint at `position` into a new log of `vault`, as
@@ -390,7 +402,8 @@ impl Log {
     ///
     /// A back end may serve a tombstone only for a version that a delete entry removed before a
     /// checkpoint that two devices signed, so the log takes it only with such a `checkpoint`,
-    /// verified with [`crate::Checkpoint::verify`] for this log's vault and first device: the
+    /// verified for this log's vault and first device, which
+    /// [`crate::Checkpoint::verify_with_log`] does against this log: the
     /// version must be before the checkpoint and below the delete bound the checkpoint holds for
     /// its item. The log then expects to reach the checkpoint's head: the entry it takes at the
     /// checkpoint's sequence must have the checkpoint's hash, and a log already past it must hold
@@ -424,9 +437,7 @@ impl Log {
         }
         // Every checkpoint a tombstone is taken with binds the log, including one given with a
         // tombstone the log already holds.
-        if self.len() <= position.sequence {
-            self.expected.insert(position.sequence, position.hash);
-        }
+        self.expect(position);
         if let Some(held) = held {
             return Ok(held);
         }
