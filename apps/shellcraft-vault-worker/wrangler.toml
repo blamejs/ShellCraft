@@ -1,0 +1,25 @@
+# The vault Worker's configuration for the local Workers runtime (`wrangler dev`). Deployments set
+# their own name, route, variables and bindings for each environment.
+
+name = "shellcraft-vault"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-12-01"
+
+[build]
+command = "cargo install --locked --quiet worker-build@0.9.0 && worker-build --release"
+
+[vars]
+# `prod` or `staging`: requests must be signed for this environment.
+VAULT_ENVIRONMENT = "staging"
+# The host requests must be signed for, with its port.
+VAULT_HOST = "localhost:8787"
+
+[[durable_objects.bindings]]
+name = "VAULTS"
+class_name = "VaultObject"
+
+# The class keeps its state in SQLite storage. A deployed migration is never changed; a new one is
+# added after it.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VaultObject"]

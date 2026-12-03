@@ -111,6 +111,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | Crate | Layer |
 |-------|-------|
 | `craft-vault-relay` | L0 |
+| `shellcraft-vault-worker` | L3 |
 | `xtask` | tooling, outside the layers |
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
@@ -130,7 +131,7 @@ The other apps must not link:
 | `apps/shellcraft-agent` | `craft-keystore`, `craft-vault`, tokio-postgres and a UI crate, also checked for the static Linux builds `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` |
 | `apps/shellcraft-web` | tokio, rusqlite, `craft-ipc`, `craft-keystore`, `craft-vault`, `craft-keywrap`, `craft-scrub`, `craft-oauth`, `craft-chat`'s `http` feature, `craft-chat-store`, `craft-web-api`, `craft-web-host`, and the facade's `update`, `dialogs`, `font-subset`, `mcp-server`, `control-agents` and `automation-agents` features |
 | `apps/shellcraft-webgate` | `craft-vault`, `craft-keystore`, `craft-keywrap`, `craft-scrub`, `craft-oauth`, `craft-chat`, and every `shellcraft` crate but `shellcraft-proto` |
-| `apps/shellcraft-vault-worker` | every `shellcraft` crate, `craft-vault`, `craft-keywrap`, `craft-keystore` and tokio |
+| `apps/shellcraft-vault-worker` | every `shellcraft` crate, `craft-vault`, `craft-keywrap`, `craft-keystore`, and tokio with its `rt` feature, which every tokio runtime turns on (`workers-rs` links tokio without a runtime, for its I/O traits) |
 
 `cargo xtask layers` resolves each app on its own (`cargo tree -p` without dev-dependencies), as
 its release build does, with every feature of the app on except the test-only ones, whose names end
