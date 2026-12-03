@@ -85,8 +85,9 @@ mod client {
         /// The proxy at `host` and `port`, without credentials.
         ///
         /// `host` is a DNS name, an IPv4 address or an IPv6 address with or without its brackets.
-        /// Fails with [`Error::Invalid`] for [`Field::Proxy`] when `host` is not one of those or
-        /// `port` is 0.
+        /// A DNS name is labels of ASCII letters, digits and hyphens separated by dots, without a
+        /// trailing dot, and no label starts or ends with a hyphen. Fails with [`Error::Invalid`]
+        /// for [`Field::Proxy`] when `host` is not one of those or `port` is 0.
         pub fn new(host: &str, port: u16) -> Result<Self, Error> {
             let host = if host.parse::<IpAddr>().is_ok() {
                 host
@@ -125,16 +126,17 @@ mod client {
 
         /// Connects to the proxy and opens a tunnel to `host` and `port`, the token endpoint.
         ///
-        /// Fails with [`Error::ProxyConnect`] when the proxy cannot be reached,
-        /// [`Error::ProxyRefused`] when it answers with a status that is not a success, and
-        /// [`Error::ProxyHttp`] when its answer is not usable or it sends bytes after its answer
-        /// before the TLS handshake starts. Nothing else is sent through a tunnel that failed.
+        /// Fails with [`Error::ProxyConnect`] when the proxy cannot be reached or the connection
+        /// breaks while the request is sent, [`Error::ProxyRefused`] when it answers with a status
+        /// that is not a success, and [`Error::ProxyHttp`] when its answer is not usable or more
+        /// bytes arrive in the same read as its answer. Bytes that arrive later go to the TLS
+        /// handshake, which fails on them. Nothing else is sent through a tunnel that failed.
         pub(crate) async fn tunnel(&self, host: &str, port: u16) -> Result<TcpStream, Error> {
             let mut tcp = TcpStream::connect((self.host.as_str(), self.port)).await.map_err(|_| Error::ProxyConnect)?;
             // The request and the TLS handshake each go out in one write. A failure here only
             // costs latency.
             let _ = tcp.set_nodelay(true);
-            tcp.write_all(&self.request(host, port)).await.map_err(|_| Error::ProxyHttp)?;
+            tcp.write_all(&self.request(host, port)).await.map_err(|_| Error::ProxyConnect)?;
 
             let mut head = vec![0u8; MAX_PROXY_HEAD];
             let mut filled = 0;

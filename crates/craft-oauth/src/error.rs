@@ -103,14 +103,16 @@ pub enum Error {
     TooLarge,
     /// The exchange broke: the connection closed early, or the answer is not valid HTTP/1.1.
     Http,
-    /// The connection to the proxy could not be made. Nothing was sent to the token endpoint.
+    /// The connection to the proxy could not be made, or it broke while the tunnel request was
+    /// sent. Nothing was sent to the token endpoint.
     ProxyConnect,
     /// The proxy refused to open a tunnel to the token endpoint, with this HTTP status, such as 407
     /// when it asks for credentials. Nothing was sent to the token endpoint.
     ProxyRefused(u16),
     /// The proxy's answer to the tunnel request is not usable: the connection closed early, the
-    /// answer is not HTTP, its head is longer than [`crate::MAX_PROXY_HEAD`], or the proxy sent
-    /// more after it. Nothing was sent to the token endpoint.
+    /// answer is not HTTP, its head is longer than [`crate::MAX_PROXY_HEAD`], or more bytes
+    /// arrived in the same read as the head. Nothing was sent to the token endpoint. Bytes that
+    /// arrive after the head go to the TLS handshake and fail it with [`Error::Tls`].
     ProxyHttp,
 }
 

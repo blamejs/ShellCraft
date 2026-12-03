@@ -58,13 +58,14 @@ or an IPv6 address, without a port. `send` then:
 
 The client uses a proxy only when the caller sets one with `TokenClient::with_proxy`; it does not
 read `HTTPS_PROXY` or any other environment variable, or the operating system's proxy settings.
-`Proxy::new` takes the proxy's host (a DNS name, an IPv4 address or an IPv6 address) and port, and
+`Proxy::new` takes the proxy's host (an IPv4 address, an IPv6 address, or a DNS name of letters,
+digits and hyphens in dot-separated labels, without a trailing dot) and port, and
 `Proxy::with_basic_auth` adds a user name and password, each at most 1024 bytes without control
 characters, and a user name without a colon. Through a proxy, `send`:
 
 - checks the allowlist against the token endpoint's host, as without a proxy, before it connects
   to the proxy. The proxy's host needs no place on the allowlist;
-- sends `CONNECT host:port HTTP/1.1` for the token endpoint
+- sends `CONNECT host:port HTTP/1.1` for the token endpoint, with an IPv6 address in brackets
   ([RFC 9110 section 9.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6)), with a
   `Proxy-Authorization: Basic` header when credentials are set
   ([RFC 7617](https://www.rfc-editor.org/rfc/rfc7617)). The connection to the proxy is not
@@ -73,11 +74,13 @@ characters, and a user name without a colon. Through a proxy, `send`:
 - reads the proxy's answer head, at most 8 KiB (`MAX_PROXY_HEAD`), and runs TLS with the token
   endpoint through the tunnel, checking the endpoint's certificate and name as without a proxy, so
   the proxy does not see the request or the answer;
-- fails with `Error::ProxyConnect` when the proxy cannot be reached, `Error::ProxyRefused` with the
-  status when the proxy answers with a status that is not 2xx (407 when it asks for credentials),
-  and `Error::ProxyHttp` when the answer is not HTTP, is longer than 8 KiB, ends early, or is
-  followed by more bytes before the TLS handshake. In each case nothing is sent through the
-  connection after the `CONNECT` request.
+- fails with `Error::ProxyConnect` when the proxy cannot be reached or the connection breaks while
+  the `CONNECT` request is sent, `Error::ProxyRefused` with the status when the proxy answers with
+  a status that is not 2xx (407 when it asks for credentials), and `Error::ProxyHttp` when the
+  answer is not HTTP, is longer than 8 KiB, ends early, or arrives in the same read as more bytes.
+  In each case nothing is sent through the connection after the `CONNECT` request. Bytes the proxy
+  sends after its answer go to the TLS handshake, which fails with `Error::Tls` before the token
+  request is sent.
 
 The proxy's credentials are kept in memory that is cleared when dropped. `Proxy` does not
 implement `Debug`, `Display`, `Clone` or `Serialize`, and errors never carry the credentials.

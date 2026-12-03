@@ -325,6 +325,26 @@ async fn a_token_request_goes_through_the_proxy_with_tls_to_the_endpoint() {
 }
 
 #[tokio::test]
+async fn a_tunnel_to_an_ipv6_endpoint_names_the_address_in_brackets() {
+    let pki = pki_for("::1");
+    let (endpoint, port) = relay().await;
+    let (listener, proxy_port) = relay().await;
+    let body = br#"{"access_token":"at-6","token_type":"Bearer"}"#;
+    let served = tokio::spawn(serve(endpoint, pki.acceptor.clone(), reply("200 OK", "", body), None));
+    // The proxy reaches the endpoint on `127.0.0.1`, so the test needs no IPv6 on the host.
+    let proxied = tokio::spawn(proxy(listener, b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec(), Some(port), None));
+    let client = TokenClient::trusting(&["::1"], &[pki.ca.as_ref()]).unwrap().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
+
+    let tokens = client.send(&request_to("[::1]", port), std::future::pending()).await;
+    assert_eq!(tokens.unwrap().access().expose_secret(), "at-6");
+
+    let head = proxied.await.unwrap().head;
+    assert!(head.starts_with(&format!("CONNECT [::1]:{port} HTTP/1.1\r\n")), "{head}");
+    assert!(head.contains(&format!("\r\nHost: [::1]:{port}")), "{head}");
+    served.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_refused_tunnel_carries_nothing_and_the_error_no_credentials() {
     let (listener, proxy_port) = relay().await;
     let password = "proxy pass: 7";
@@ -409,7 +429,7 @@ async fn the_deadline_ends_a_wait_for_a_proxy_that_does_not_answer() {
 
 #[test]
 fn a_proxy_is_a_host_a_port_and_credentials_without_control_characters() {
-    for host in ["", "proxy.example:8080", "http://proxy.example", "proxy..example", "[::1"] {
+    for host in ["", "proxy.example:8080", "http://proxy.example", "proxy..example", "[::1", "proxy_1.example", "proxy.example.", "-proxy.example"] {
         assert_eq!(Proxy::new(host, 8080).err(), Some(Error::Invalid(Field::Proxy)), "{host:?}");
     }
     assert_eq!(Proxy::new("proxy.example", 0).err(), Some(Error::Invalid(Field::Proxy)));

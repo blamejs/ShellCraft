@@ -63,6 +63,23 @@ fn damaged_proxy_answers_fail_cleanly() {
 }
 
 #[test]
+fn a_proxy_answer_with_bytes_outside_printable_ascii_or_a_line_without_a_colon_is_refused() {
+    let refused: [&[u8]; 6] = [
+        b"HTTP/1.1 200 OK\r\nX-Note: a\x01b\r\n\r\n",
+        b"HTTP/1.1 200 OK\x7f\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-Note: caf\u{e9}\r\n\r\n".as_bytes(),
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nX-Note: \x00\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nno colon here\r\n\r\n",
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate\r\n\r\n",
+    ];
+    for answer in refused {
+        assert_eq!(parse_connect_reply(answer), Err(Error::ProxyHttp), "{:?}", String::from_utf8_lossy(answer));
+    }
+    let accepted = b"HTTP/1.1 200 OK\r\nX-Note: a\tb\r\nVia: 1.1 proxy\r\n\r\n";
+    assert_eq!(parse_connect_reply(accepted), Ok(Some(accepted.len())));
+}
+
+#[test]
 fn damaged_token_responses_fail_cleanly() {
     for (i, seed) in TOKENS.iter().enumerate() {
         hammer(&HammerConfig::new(&format!("craft-oauth token response {i}"), 4_000), seed.as_bytes(), |data| {
