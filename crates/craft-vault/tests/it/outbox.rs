@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use craft_vault::{
-    Accepted, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError, MAX_BODY,
-    Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps, open_item,
-    seal_under_vault_key, seal_wrapped, wrap_to_scope,
+    Accepted, Access, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError,
+    MAX_BODY, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps,
+    open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -161,7 +161,7 @@ impl Wrapped {
     fn draft(&mut self, counter: u64, text: &[u8]) -> EntryDraft {
         let mut rng = TestRng::new(counter as u8);
         let context = ItemContext { vault: VAULT, item: ITEM, counter, basis: Basis::default() };
-        let body = seal_wrapped(&mut rng, &context, Class::Secret, 0, &Scope::AllDevices, &self.key, text).unwrap();
+        let body = seal_wrapped(&mut rng, &context, Class::Secret(Access::Unattended), 0, &Scope::AllDevices, &self.key, text).unwrap();
         let wrap_set = self.wrap(counter);
         EntryDraft::item(ITEM, counter, wrap_set, body, 0).unwrap()
     }
@@ -332,7 +332,7 @@ fn items_under_the_vault_key_or_scoped_to_listed_devices_are_never_stale() {
     outbox.push(EntryDraft::item(ITEM, 1, EntryHash::ZERO, body, 0).unwrap()).unwrap();
     for scope in [Scope::Devices(ids(&[&v.a, &v.b])), Scope::ThisDevice(v.a.id)] {
         let context = ItemContext { vault: VAULT, item: ITEM, counter: 2, basis: Basis::default() };
-        let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &v.key, b"x").unwrap();
+        let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Unattended), 0, &scope, &v.key, b"x").unwrap();
         let writer = Writer { log: &v.a_log, device: v.a.id, signing_key: &v.a.key, epoch: 0 };
         let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, ITEM, 0, &scope, &v.key).unwrap();
         let wrap_set = v.store.insert(ITEM, wraps);
