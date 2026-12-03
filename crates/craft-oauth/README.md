@@ -1,0 +1,76 @@
+# craft-oauth
+
+`craft-oauth` runs the OAuth 2.0 authorization code flow with PKCE for a desktop app, as
+[RFC 8252](https://www.rfc-editor.org/rfc/rfc8252) (OAuth 2.0 for Native Apps) describes: the app
+opens the authorization request in the system browser, and the code comes back through a loopback
+redirect or is pasted into the app by the user. The provider's endpoints, client id and scopes are
+data the caller supplies; the crate holds no provider data.
+
+## The flow
+
+1. `Endpoints::new` checks the provider data: `https` endpoints without a fragment or user
+   information, a client id and scopes in the characters RFC 6749 allows, and extra authorization
+   parameters that do not replace one the flow sets.
+2. `AuthorizationFlow::new` makes a new PKCE code verifier and a new `state` for the flow, each
+   from 32 bytes of the operating system's random source, base64url-encoded to 43 characters.
+3. `AuthorizationFlow::authorization_url` gives the URL to open in the browser, with
+   `response_type=code`, the client id, the redirect URI, the scopes, the `state`, the code
+   challenge and `code_challenge_method=S256`
+   ([RFC 7636 section 4.3](https://www.rfc-editor.org/rfc/rfc7636#section-4.3)). The challenge is
+   `BASE64URL(SHA256(verifier))` (section 4.2); `S256` is the only method the crate sends.
+4. The code comes back in one of two ways:
+   - `LoopbackListener::bind` listens on `127.0.0.1` and a port the operating system picks, and
+     `redirect_uri` gives `http://127.0.0.1:<port><path>`
+     ([RFC 8252 section 7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3); the address is
+     used rather than `localhost`, as section 8.3 recommends). `wait` answers each request and
+     returns at the first one whose `state` matches the flow, then closes the listener.
+   - `AuthorizationFlow::check_pasted` reads what the user pasted: the redirect URL, its query
+     string, or the code and its `state` joined by `#`. Surrounding whitespace is ignored, and
+     spaces within the code are preserved.
+5. `AuthorizationFlow::token_request` gives the token request: the token endpoint and the form body
+   with `grant_type=authorization_code`, the code, the redirect URI, the client id and the code
+   verifier ([RFC 7636 section 4.5](https://www.rfc-editor.org/rfc/rfc7636#section-4.5)). The
+   caller sends it over its own HTTPS client.
+6. `parse_token_response` reads the answer.
+
+## Checks
+
+- The `state` of a redirect or a pasted code is compared with the flow's in constant time. A
+  redirect or pasted code without the flow's `state` is refused, including one that carries an
+  `error`, so another local process cannot end a sign-in by guessing.
+- The loopback listener binds the IPv4 loopback address only. It answers a request for another
+  path with `404` and one that is not the flow's redirect with `400` and the failure page, and
+  goes on waiting. It reads at most 8 connections at once and closes the oldest when another one
+  arrives, so connections that send nothing do not hold up the browser's redirect. A request head
+  longer than 8 KiB is refused. Each answer is written without waiting on the browser: as much of
+  it as the connection takes at once, after which the connection closes, so a page should stay
+  within a few KiB. Dropping the `wait` future cancels the sign-in and closes the listener and
+  every connection.
+- The authorization endpoint's own query and the extra parameters may not hold a parameter the
+  flow sets, and no parameter may appear twice.
+- A pasted input longer than 8 KiB, or with control characters or non-ASCII after trimming, is
+  refused, as is a redirect that repeats `code`, `state` or `error`. A code must be at most 4096
+  bytes of the `VSCHAR` characters of
+  [RFC 6749 Appendix A](https://www.rfc-editor.org/rfc/rfc6749#appendix-A).
+- A token response is read only when it is a JSON object with an `access_token` and a `token_type`
+  of `Bearer`, at most 64 KiB long; `expires_in` must be whole seconds. A refusal gives the OAuth
+  `error` code ([RFC 6749 section 5.2](https://www.rfc-editor.org/rfc/rfc6749#section-5.2)), and
+  the description is not kept.
+
+## Secrets
+
+Authorization codes, code verifiers, `state` values and tokens are kept in types that do not
+implement `Debug`, `Display`, `Clone` or `Serialize`, and that clear their memory when dropped, as
+do the token request's body and the buffers the listener reads requests into. Errors never carry
+any of them. `expose_secret` gives a value to the one place that has to send it.
+
+## Threads and cost
+
+The crate starts no threads. `LoopbackListener::wait` is one future on the caller's Tokio runtime,
+and it reads each connection on a task of its own. Starting a flow reads 64 random bytes and hashes
+43 bytes with SHA-256. Reading a redirect, a pasted code or a token response is linear in its
+length, and each is bounded as above. `cargo bench -p craft-oauth` prints the time per operation.
+
+## License
+
+MIT OR Apache-2.0.
