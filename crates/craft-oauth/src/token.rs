@@ -1,0 +1,131 @@
+//! The token request and its response (RFC 6749 sections 4.1.3, 4.1.4, 5.1 and 5.2).
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
+use crate::error::{Error, ErrorCode};
+use crate::secret::{AccessToken, RefreshToken};
+use crate::text::{all_in, is_nqchar, is_vschar};
+
+/// The longest token response read, in bytes. A longer one is refused.
+pub const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
+
+/// The longest access or refresh token accepted, in bytes.
+const MAX_TOKEN: usize = 16 * 1024;
+
+/// The longest `scope` value accepted, in bytes.
+const MAX_SCOPE: usize = 4096;
+
+/// The request that redeems an authorization code: a `POST` of a form body to the token endpoint.
+///
+/// The body holds the code and the code verifier, so it is cleared when the request is dropped.
+/// Send it over HTTPS only, with `Content-Type` set to [`TokenRequest::content_type`] and
+/// `Accept: application/json`.
+pub struct TokenRequest {
+    url: String,
+    body: Zeroizing<String>,
+}
+
+impl TokenRequest {
+    pub(crate) fn new(url: String, body: Zeroizing<String>) -> Self {
+        Self { url, body }
+    }
+
+    /// The token endpoint.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The body's media type.
+    pub fn content_type(&self) -> &'static str {
+        "application/x-www-form-urlencoded"
+    }
+
+    /// The form body, which holds the code and the code verifier.
+    pub fn expose_body(&self) -> &str {
+        &self.body
+    }
+}
+
+/// The tokens a successful token response carries.
+pub struct Tokens {
+    access: AccessToken,
+    refresh: Option<RefreshToken>,
+    expires_in: Option<Duration>,
+    scope: Option<String>,
+}
+
+impl Tokens {
+    /// The access token.
+    pub fn access(&self) -> &AccessToken {
+        &self.access
+    }
+
+    /// The refresh token, when the server issued one.
+    pub fn refresh(&self) -> Option<&RefreshToken> {
+        self.refresh.as_ref()
+    }
+
+    /// How long the access token lasts from when the response was received, when the server said.
+    pub fn expires_in(&self) -> Option<Duration> {
+        self.expires_in
+    }
+
+    /// The scopes granted, when the server listed them.
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
+    /// Takes the tokens apart: the access token and the refresh token.
+    pub fn into_parts(self) -> (AccessToken, Option<RefreshToken>) {
+        (self.access, self.refresh)
+    }
+}
+
+/// The fields of a token response that the crate reads; others are ignored.
+#[derive(Deserialize)]
+struct Wire {
+    access_token: Option<Zeroizing<String>>,
+    token_type: Option<String>,
+    expires_in: Option<u64>,
+    refresh_token: Option<Zeroizing<String>>,
+    scope: Option<String>,
+    error: Option<String>,
+}
+
+/// Reads the token endpoint's answer: its HTTP status and body.
+///
+/// A success (2xx) must be a JSON object with an `access_token` and a `token_type` of `Bearer`
+/// (in any case), and may carry `expires_in` in whole seconds, a `refresh_token` and a `scope`;
+/// anything else is [`Error::BadTokenResponse`]. Any other status gives [`Error::Refused`] when
+/// the body is an OAuth error response with a well-formed `error`, and [`Error::Status`]
+/// otherwise. A body longer than [`MAX_TOKEN_RESPONSE`] is not read.
+pub fn parse_token_response(status: u16, body: &[u8]) -> Result<Tokens, Error> {
+    let success = (200..300).contains(&status);
+    if body.len() > MAX_TOKEN_RESPONSE || body.iter().copied().find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r')) != Some(b'{') {
+        return Err(if success { Error::BadTokenResponse } else { Error::Status(status) });
+    }
+    let wire = serde_json::from_slice::<Wire>(body);
+    if !success {
+        let code = wire.ok().and_then(|wire| wire.error).and_then(|error| ErrorCode::parse(&error));
+        return Err(code.map_or(Error::Status(status), |code| Error::Refused { status, code }));
+    }
+    let Ok(wire) = wire else { return Err(Error::BadTokenResponse) };
+    let bearer = wire.token_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("bearer"));
+    let token = |value: &Zeroizing<String>| all_in(value, MAX_TOKEN, is_vschar);
+    let scope_ok = |scope: &String| scope.split(' ').all(|part| all_in(part, MAX_SCOPE, is_nqchar)) && scope.len() <= MAX_SCOPE;
+    let usable = wire.error.is_none()
+        && bearer
+        && wire.access_token.as_ref().is_some_and(token)
+        && wire.refresh_token.as_ref().is_none_or(token)
+        && wire.scope.as_ref().is_none_or(scope_ok);
+    let (true, Some(access)) = (usable, wire.access_token) else { return Err(Error::BadTokenResponse) };
+    Ok(Tokens {
+        access: AccessToken::new(access),
+        refresh: wire.refresh_token.map(RefreshToken::new),
+        expires_in: wire.expires_in.map(Duration::from_secs),
+        scope: wire.scope,
+    })
+}
