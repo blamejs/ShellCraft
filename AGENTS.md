@@ -246,6 +246,7 @@ failure:
 | `fmt` | `cargo fmt --all -- --check` |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
+| `test-lint` | tests that a wrong result can pass, in the lines changed since a base (see Tests) |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
@@ -261,3 +262,35 @@ If `version set` stops before it updates `Cargo.lock` and no other `version set`
 
 Clippy denies `unwrap_used`, `expect_used` and `panic` outside tests, and `todo`, `unimplemented`
 and `unreachable` everywhere.
+
+### Tests
+
+These rules add to shared rules 27 to 32:
+
+- A new test fails without the change it comes with. Break the code, run the test, see it fail,
+  then restore the code.
+- A test checks one or a few representative entries of a table and its edge cases. It does not
+  loop over every entry of a table to check that each one exists or parses.
+- A layout test checks relationships: inside its container, not overlapping, in order, a gap of at
+  least a spacing token. It does not compare a rect with numbers written out.
+- A test waits on a handshake (a channel or a barrier) or a controllable clock. It does not sleep,
+  and it has no wall-clock bound.
+- A test compares a result with an expected value written out or with an independent computation,
+  never with itself or with a second call of the same function.
+
+`cargo xtask test-lint` checks the tests in the lines and tests a change touches, and fails on a hit
+of any of its rules: `self-compare`, `ignore-without-reason`, `sleep`, `reads-source`, `never-run`,
+`census`, `mirror`, `no-assertion`, `all-unguarded`, `early-return`, `only-weak`, `env-gate-unset`,
+`exact-pixel`, `constant-echo`, `fixture-only` and `exit-status-only`. `xtask/src/test_lint.rs`
+describes each rule. `never-run` counts the targets CI tests on: Linux and Windows on x86_64 and
+macOS on aarch64. It lists a test that builds only on another release target (Linux or Windows on
+aarch64, macOS on x86_64) without failing.
+
+The base is `--base <rev>` or `TEST_LINT_BASE`. In CI it is the first parent of the checked-out
+commit, and elsewhere it is the merge base with `upstream/main` or `origin/main`. Uncommitted and
+untracked files count as changed. Hits on unchanged lines are counted but do not fail the check.
+`cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
+
+A comment `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it. For
+a rule about a whole test, it can be on any line from the line above the test attribute to the `fn`
+line. An allow without a reason exempts nothing.
