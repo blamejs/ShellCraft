@@ -413,7 +413,7 @@ fn a_new_recovery_key_leaves_earlier_items_readable_and_takes_later_ones() {
     let (before, before_wraps) = write_scoped(&mut v, &scope, 0, &key, b"old");
 
     let second = WrapSecretKey::from_seed(&[0xEF; 32]);
-    let rotate = sign_next(&v.log, &v.b, &EntryDraft::recovery_key(second.public_key(), 0));
+    let rotate = sign_next(&v.log, &v.a, &EntryDraft::recovery_key(second.public_key(), 0));
     append(&mut v.log, &mut v.entries, rotate);
     assert_eq!(v.log.recovery_key(), Some(second.public_key()));
     let by_first = open_item(&opener(&v.log, Holder::Recovery(&v.recovery)), &before, &before_wraps).unwrap();
@@ -431,6 +431,24 @@ fn a_new_recovery_key_leaves_earlier_items_readable_and_takes_later_ones() {
     // A recovery key the vault held before cannot be set again.
     let again = sign_next(&v.log, &v.a, &EntryDraft::recovery_key(v.recovery.public_key(), 0));
     assert_eq!(v.log.accept(&again), Err(LogError::KeyAlreadyAdded));
+}
+
+#[test]
+fn a_device_outside_a_scope_cannot_set_a_recovery_key_to_receive_its_item_keys() {
+    let mut v = vault();
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    let scope = devices(&[&v.a, &v.b]);
+    // `c` is outside the scope and makes a key pair it holds the private half of.
+    let held_by_c = WrapSecretKey::from_seed(&[0xC3; 32]);
+    for by in [&v.c, &v.b] {
+        let take = sign_next(&v.log, by, &EntryDraft::recovery_key(held_by_c.public_key(), 0));
+        assert_eq!(v.log.accept(&take), Err(LogError::RecoveryKeyNotByFirstDevice(by.id)));
+    }
+    assert_eq!(v.log.recovery_key(), Some(v.recovery.public_key()));
+
+    let (entry, wraps) = write_scoped(&mut v, &scope, 0, &key, b"token");
+    assert_eq!(open_item(&opener(&v.log, Holder::Recovery(&held_by_c)), &entry, &wraps).unwrap_err(), ItemError::Unwrap(UnwrapError::WrongKey));
+    assert_eq!(open_as(&v, &v.c, &entry, &wraps).unwrap_err(), ItemError::NotARecipient);
 }
 
 #[test]

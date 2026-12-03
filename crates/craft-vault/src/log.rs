@@ -75,6 +75,9 @@ pub enum LogError {
     /// A recovery-key entry's body is not a valid wrap key, or it sets an item, a counter or a
     /// wrap-set hash.
     BadRecoveryKey,
+    /// A recovery-key entry is signed by a device other than the vault's first device, the only
+    /// device that may set or change the recovery key.
+    RecoveryKeyNotByFirstDevice(DeviceId),
     /// A device-add entry adds a device id that is already in the vault.
     DeviceAlreadyAdded(DeviceId),
     /// A device-add or recovery-key entry adds a public key that another device in the vault, or
@@ -97,6 +100,7 @@ impl fmt::Display for LogError {
             Self::BadSignature => f.write_str("the entry's signature does not verify"),
             Self::BadDeviceAdd => f.write_str("the device-add entry is malformed"),
             Self::BadRecoveryKey => f.write_str("the recovery-key entry is malformed"),
+            Self::RecoveryKeyNotByFirstDevice(_) => f.write_str("only the vault's first device may set the recovery key"),
             Self::DeviceAlreadyAdded(_) => f.write_str("the device is already in the vault"),
             Self::KeyAlreadyAdded => f.write_str("another device in the vault, or a recovery key it has held, has the same key"),
             Self::TooManyDevices => write!(f, "the vault already holds {MAX_DEVICES} devices"),
@@ -113,9 +117,9 @@ impl std::error::Error for LogError {}
 /// has verified, in a chain that starts at the vault's first device, whose id and key the caller
 /// supplies when it opens the log. It never takes a key from anywhere else: the wrap keys that
 /// item keys are wrapped to come from the same device-add entries, and the recovery key from
-/// recovery-key entries signed by a device in the vault. It keeps the hash of every entry, 32
-/// bytes each, so that it can tell a fork or a rollback at any sequence; it does not keep entry
-/// bodies, which the caller stores.
+/// recovery-key entries signed by the vault's first device, the only device that may set it. It
+/// keeps the hash of every entry, 32 bytes each, so that it can tell a fork or a rollback at any
+/// sequence; it does not keep entry bodies, which the caller stores.
 #[derive(Clone, Debug)]
 pub struct Log {
     vault: VaultId,
@@ -295,6 +299,9 @@ impl Log {
 
     fn check_recovery_key(&self, entry: &Entry) -> Result<WrapPublicKey, LogError> {
         let header = entry.header();
+        if header.device != self.first_device {
+            return Err(LogError::RecoveryKeyNotByFirstDevice(header.device));
+        }
         if header.item != ItemId::default() || header.counter != 0 || header.wrap_set != EntryHash::ZERO {
             return Err(LogError::BadRecoveryKey);
         }

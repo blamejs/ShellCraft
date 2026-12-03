@@ -9,8 +9,8 @@
 //!   hash.
 //! - [`Log`] verifies entries in order. It takes signing keys and wrap keys only from device-add
 //!   entries it has verified, in a chain that starts at the vault's first device, whose id and key
-//!   the caller supplies, and the recovery key only from recovery-key entries that a device in the
-//!   vault signed. It refuses an entry from another vault, a gap, a fork, an unknown device, a bad
+//!   the caller supplies, and the recovery key only from recovery-key entries that the first device
+//!   signed. It refuses an entry from another vault, a gap, a fork, an unknown device, a bad
 //!   signature, a malformed device add or recovery key, a wrap key already in use, and a 17th
 //!   device.
 //! - [`SignedHead`] is a device's signed statement of the last entry it holds. [`HeadBook`] keeps

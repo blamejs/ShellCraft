@@ -22,8 +22,10 @@ head's hash, and its signature verifies against the key of a device that a verif
 entry added. A device-add entry's body is the new device's id, its 32-byte Ed25519 key and its
 1,216-byte X-Wing wrap key (`craft-keywrap`). It must name a new device id, a new, usable signing
 key and a valid wrap key that no device and no recovery key in the vault has, and a vault holds at
-most 16 devices. A recovery-key entry, signed by a device in the vault, sets the vault's recovery
-key: its body is one wrap key, which no device may already have. A later recovery-key entry
+most 16 devices. A recovery-key entry sets the vault's recovery key: its body is one wrap key,
+which no device and no earlier recovery key may already have. Only the vault's first device may
+sign one, so a device outside an item's scope cannot set a recovery key whose private half it
+holds and receive the item keys wrapped to it. A later recovery-key entry from the first device
 replaces it. An entry the log already holds is reported as `AlreadyHeld`; a different entry
 at a held sequence is a fork. The log keeps 32 bytes per entry, the entry hashes, and not the
 bodies.
