@@ -247,11 +247,25 @@ failure:
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `secrets` | no file Git tracks or would add holds a token shape (see below) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`
 on its own exits with an error that says the check did not run. A pull request
 that adds such a crate adds it to `xtask/src/wasm.rs`.
+
+`cargo xtask secrets` reads every file Git tracks and every untracked file it would add, as they
+are on disk. It leaves out Cargo's output folders, the files of a submodule or nested repository,
+and a tracked file deleted on disk, and it reads a symbolic link as the path it holds. It fails on
+a key or token with a known prefix, a JSON Web Token, a private-key header, a random-looking
+password in a URL, or a high-entropy value assigned to a name such as `api_key`, `client_secret`
+or `password`; `xtask/src/secrets.rs` lists the shapes, the names it leaves out (such as
+`token_id` and `secret_sha256`) and the lengths and entropy a value needs. It prints the file and
+line of each one and never the value. It reads no list of names. A file larger than 64 MiB, a
+tracked file a sparse checkout left off the disk, a file reached through a folder link that leads
+out of the repository, and a path that is neither a regular file nor a symbolic link fail the
+check. A test that needs a token shape builds it from pieces at run time and does not store it in
+a file.
 
 Each step also runs on its own, for example `cargo xtask clippy`. `cargo xtask version` prints the
 workspace version, and `cargo xtask version set <version>` changes it and `Cargo.lock`.
