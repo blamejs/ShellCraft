@@ -114,7 +114,7 @@ impl OpenAiDecoder {
             (Item::Message, "message") => {}
             (Item::Reasoning, "reasoning") => self.keep(raw, out)?,
             (Item::Call { streamed }, "function_call") => {
-                // An item that arrives with its arguments and no deltas keeps those arguments.
+                // An item that arrives with its arguments and no nonempty deltas keeps those arguments.
                 if let (false, Some(arguments)) = (streamed, wire.arguments) {
                     let arguments = arguments.trim();
                     if !arguments.is_empty() && arguments != "{}" {
@@ -176,7 +176,11 @@ impl StreamDecoder for OpenAiDecoder {
                 let index = frame.output_index.ok_or(MALFORMED)?;
                 let delta = frame.delta.ok_or(MALFORMED)?;
                 match self.item(index)? {
-                    Item::Call { streamed } => *streamed = true,
+                    Item::Call { streamed } => {
+                        if !delta.is_empty() {
+                            *streamed = true;
+                        }
+                    }
                     Item::Skipped => return Ok(()),
                     Item::Message | Item::Reasoning => return Err(MALFORMED),
                 }

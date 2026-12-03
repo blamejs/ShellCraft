@@ -84,6 +84,22 @@ fn a_function_call_without_deltas_takes_its_arguments_from_the_done_item() {
 }
 
 #[test]
+fn a_function_call_with_an_empty_delta_takes_its_arguments_from_the_done_item() {
+    let stream = [
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"list","arguments":""}}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":""}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"list","arguments":"{\"a\":1}"}}"#,
+    ]
+    .map(frame)
+    .concat();
+    let (events, error) = support::decode(&stream);
+    assert_eq!(error, None);
+    let arguments = events.iter().position(|e| e == &Event::ToolArguments { index: 0, delta: r#"{"a":1}"#.into() });
+    let end = events.iter().position(|e| e == &Event::ToolCallEnd { index: 0 });
+    assert!(arguments < end && arguments.is_some(), "{events:?}");
+}
+
+#[test]
 fn a_refusal_is_shown_and_stops_as_refused() {
     let (events, error) = support::decode(REFUSAL);
     assert_eq!(error, None);
