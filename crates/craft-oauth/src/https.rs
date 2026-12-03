@@ -1,0 +1,230 @@
+//! The `https` feature: [`TokenClient`], which sends a [`TokenRequest`] to the token endpoint and
+//! reads the answer.
+
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::pin;
+use std::sync::Arc;
+
+use bytes::Buf;
+use http_body_util::{BodyExt, Full};
+use hyper::Method;
+use hyper::body::Incoming;
+use hyper::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto, version};
+use zeroize::Zeroizing;
+
+use crate::endpoints::split_authority;
+use crate::error::{Error, Field};
+use crate::token::{MAX_TOKEN_RESPONSE, TokenRequest, Tokens, parse_token_response};
+
+/// The most hosts an allowlist may hold.
+const MAX_HOSTS: usize = 64;
+
+/// Sends token requests over HTTPS to the hosts of one provider's allowlist.
+///
+/// Each [`TokenClient::send`] opens one connection, checks the server's certificate against the
+/// Mozilla root store as `webpki-roots` ships it, with TLS 1.2 or 1.3 and the `ring` cryptography
+/// of `rustls`, sends one HTTP/1.1 `POST`, reads the answer and closes the connection. The client
+/// uses no proxy. Cloning it is cheap; the clones share the TLS configuration.
+#[derive(Clone)]
+pub struct TokenClient {
+    config: Arc<ClientConfig>,
+    hosts: Arc<[Host]>,
+}
+
+/// A host on an allowlist: a DNS name in lowercase, or an IP address.
+#[derive(PartialEq, Eq)]
+enum Host {
+    Name(String),
+    Ip(IpAddr),
+}
+
+impl Host {
+    /// Reads a host as it appears in a URL: a DNS name, an IPv4 address, or an IPv6 address with
+    /// or without its brackets.
+    fn parse(host: &str) -> Option<Self> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Some(Self::Ip(ip));
+        }
+        match split_authority(host)? {
+            (name, None) => Some(name.parse::<IpAddr>().map_or_else(|_| Self::Name(name.to_ascii_lowercase()), Self::Ip)),
+            (_, Some(_)) => None,
+        }
+    }
+}
+
+impl TokenClient {
+    /// A client that sends requests only to `allowed_hosts` and trusts the web PKI roots.
+    ///
+    /// Each host is a DNS name, an IPv4 address or an IPv6 address, without a port; names are
+    /// compared without regard to ASCII case, and any port is allowed. The list must hold 1 to 64
+    /// hosts. Fails with [`Error::Invalid`] for [`Field::AllowedHost`] otherwise, and with
+    /// [`Error::Tls`] when the TLS configuration cannot be built.
+    pub fn new(allowed_hosts: &[&str]) -> Result<Self, Error> {
+        Self::build(allowed_hosts, RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
+    }
+
+    /// For tests: a client like [`TokenClient::new`] that trusts only `roots`, DER-encoded
+    /// certificates, instead of the web PKI roots.
+    #[cfg(feature = "testing")]
+    pub fn trusting(allowed_hosts: &[&str], roots: &[&[u8]]) -> Result<Self, Error> {
+        let mut store = RootCertStore::empty();
+        for root in roots {
+            store.add(tokio_rustls::rustls::pki_types::CertificateDer::from(root.to_vec())).map_err(|_| Error::Tls)?;
+        }
+        Self::build(allowed_hosts, store)
+    }
+
+    fn build(allowed_hosts: &[&str], roots: RootCertStore) -> Result<Self, Error> {
+        if allowed_hosts.is_empty() || allowed_hosts.len() > MAX_HOSTS {
+            return Err(Error::Invalid(Field::AllowedHost));
+        }
+        let hosts = allowed_hosts.iter().map(|host| Host::parse(host)).collect::<Option<Arc<[Host]>>>().ok_or(Error::Invalid(Field::AllowedHost))?;
+        let mut config = ClientConfig::builder_with_provider(Arc::new(crypto::ring::default_provider()))
+            .with_protocol_versions(&[&version::TLS13, &version::TLS12])
+            .map_err(|_| Error::Tls)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Self { config: Arc::new(config), hosts })
+    }
+
+    /// Sends `request` to its token endpoint and reads the answer with [`parse_token_response`].
+    ///
+    /// The endpoint's host must be on the allowlist; otherwise the call fails with
+    /// [`Error::HostNotAllowed`] before any connection is made. A redirect (3xx) fails with
+    /// [`Error::Redirect`] and is not followed. An answer longer than [`MAX_TOKEN_RESPONSE`] fails
+    /// with [`Error::TooLarge`], as soon as its `Content-Length` or the bytes read so far exceed
+    /// the limit. When `deadline` completes first, the exchange stops, the connection closes and
+    /// the call fails with [`Error::Timeout`]; pass `tokio::time::sleep(duration)` for a time
+    /// limit. Dropping the returned future closes the connection.
+    pub async fn send(&self, request: &TokenRequest, deadline: impl Future<Output = ()>) -> Result<Tokens, Error> {
+        let target = Target::parse(request.url()).ok_or(Error::Invalid(Field::TokenUrl))?;
+        if !self.hosts.contains(&target.host) {
+            return Err(Error::HostNotAllowed);
+        }
+        let exchange = self.exchange(&target, request);
+        tokio::select! {
+            biased;
+            result = exchange => result,
+            () = deadline => Err(Error::Timeout),
+        }
+    }
+
+    async fn exchange(&self, target: &Target<'_>, request: &TokenRequest) -> Result<Tokens, Error> {
+        let http = hyper::Request::builder()
+            .method(Method::POST)
+            .uri(target.path.as_str())
+            .header(HOST, target.authority)
+            .header(CONTENT_TYPE, request.content_type())
+            .header(ACCEPT, "application/json")
+            .body(Full::new(SecretBytes::new(request.expose_body().as_bytes())))
+            .map_err(|_| Error::Invalid(Field::TokenUrl))?;
+        let name = ServerName::try_from(target.name.to_owned()).map_err(|_| Error::Invalid(Field::TokenUrl))?;
+
+        let tcp = TcpStream::connect((target.name, target.port)).await.map_err(|_| Error::Connect)?;
+        // The request goes out in one write. A failure here only costs latency.
+        let _ = tcp.set_nodelay(true);
+        let tls = tokio_rustls::TlsConnector::from(Arc::clone(&self.config)).connect(name, tcp).await.map_err(|_| Error::Tls)?;
+        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(MAX_TOKEN_RESPONSE)
+            .handshake(TokioIo::new(tls))
+            .await
+            .map_err(|_| Error::Http)?;
+
+        let exchange = async move {
+            let response = sender.send_request(http).await.map_err(|_| Error::Http)?;
+            read(response).await
+        };
+        // The connection is driven here rather than on a task of its own, so dropping this future
+        // closes it. Once it ends, the exchange still reads what it delivered.
+        let mut exchange = pin!(exchange);
+        let mut connection = pin!(connection);
+        let mut open = true;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut exchange => return result,
+                // The exchange reads every failure from the response and its body.
+                _ = &mut connection, if open => open = false,
+            }
+        }
+    }
+}
+
+/// Reads the answer: a redirect is refused before its body is read, and the body is read up to
+/// [`MAX_TOKEN_RESPONSE`] into a buffer that is cleared when dropped.
+async fn read(response: hyper::Response<Incoming>) -> Result<Tokens, Error> {
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(Error::Redirect(status.as_u16()));
+    }
+    let declared = response.headers().get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > MAX_TOKEN_RESPONSE as u64) {
+        return Err(Error::TooLarge);
+    }
+    let mut body = response.into_body();
+    // The buffer never grows, so it leaves no copy of a token behind in freed memory.
+    let mut kept = Zeroizing::new(Vec::with_capacity(MAX_TOKEN_RESPONSE));
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(|_| Error::Http)?.into_data() else { continue };
+        if data.len() > MAX_TOKEN_RESPONSE - kept.len() {
+            return Err(Error::TooLarge);
+        }
+        kept.extend_from_slice(&data);
+    }
+    parse_token_response(status.as_u16(), &kept)
+}
+
+/// Where a token request goes: the parts of an `https` URL that [`crate::Endpoints`] accepted.
+struct Target<'a> {
+    /// The host compared with the allowlist.
+    host: Host,
+    /// The host to connect to and to check the certificate against, without IPv6 brackets.
+    name: &'a str,
+    port: u16,
+    /// The `Host` header: the URL's authority as written.
+    authority: &'a str,
+    /// The request target: the path and query.
+    path: String,
+}
+
+impl<'a> Target<'a> {
+    fn parse(url: &'a str) -> Option<Self> {
+        let rest = url.strip_prefix("https://")?;
+        let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let (name, port) = split_authority(authority)?;
+        let path = if tail.starts_with('/') { tail.to_owned() } else { format!("/{tail}") };
+        Some(Self { host: Host::parse(name)?, name, port: port.unwrap_or(443), authority, path })
+    }
+}
+
+/// A request body that is cleared when dropped.
+struct SecretBytes {
+    bytes: Zeroizing<Vec<u8>>,
+    read: usize,
+}
+
+impl SecretBytes {
+    fn new(bytes: &[u8]) -> Self {
+        Self { bytes: Zeroizing::new(bytes.to_vec()), read: 0 }
+    }
+}
+
+impl Buf for SecretBytes {
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.read
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.bytes.get(self.read..).unwrap_or_default()
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.read = self.read.saturating_add(count).min(self.bytes.len());
+    }
+}

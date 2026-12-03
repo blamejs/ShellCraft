@@ -29,9 +29,32 @@ data the caller supplies; the crate holds no provider data.
      spaces within the code are preserved.
 5. `AuthorizationFlow::token_request` gives the token request: the token endpoint and the form body
    with `grant_type=authorization_code`, the code, the redirect URI, the client id and the code
-   verifier ([RFC 7636 section 4.5](https://www.rfc-editor.org/rfc/rfc7636#section-4.5)). The
-   caller sends it over its own HTTPS client.
-6. `parse_token_response` reads the answer.
+   verifier ([RFC 7636 section 4.5](https://www.rfc-editor.org/rfc/rfc7636#section-4.5)).
+6. `TokenClient::send`, with the `https` feature, posts the request and reads the answer with
+   `parse_token_response`. Without the feature, the caller sends the request over its own HTTPS
+   client and passes the answer's status and body to `parse_token_response`.
+
+## The `https` feature
+
+`TokenClient::new` takes the provider's allowlist: 1 to 64 hosts, each a DNS name, an IPv4 address
+or an IPv6 address, without a port. `send` then:
+
+- refuses a token endpoint whose host is not on the allowlist with `Error::HostNotAllowed`, before
+  it opens a connection. Names are compared without regard to ASCII case, and any port is allowed;
+- connects without a proxy and checks the server's certificate against the Mozilla root store that
+  `webpki-roots` ships, with TLS 1.2 or 1.3 through `rustls` and its `ring` cryptography. A
+  certificate that does not chain to those roots fails with `Error::Tls`;
+- sends one HTTP/1.1 `POST` with `Content-Type: application/x-www-form-urlencoded` and
+  `Accept: application/json`, and closes the connection after the answer;
+- refuses a redirect (any 3xx status) with `Error::Redirect` and does not follow it;
+- refuses an answer longer than 64 KiB with `Error::TooLarge`, from its `Content-Length` before
+  the body is read, or as soon as the bytes read pass the limit;
+- stops when the `deadline` future the caller passes completes, closes the connection and fails
+  with `Error::Timeout`. `tokio::time::sleep(duration)` gives a time limit, and a test can pass a
+  future it completes itself.
+
+The `testing` feature adds `TokenClient::trusting`, which trusts the certificates a test gives it
+instead of the web PKI roots. Release builds leave it off.
 
 ## Checks
 
@@ -61,15 +84,20 @@ data the caller supplies; the crate holds no provider data.
 
 Authorization codes, code verifiers, `state` values and tokens are kept in types that do not
 implement `Debug`, `Display`, `Clone` or `Serialize`, and that clear their memory when dropped, as
-do the token request's body and the buffers the listener reads requests into. Errors never carry
-any of them. `expose_secret` gives a value to the one place that has to send it.
+do the token request's body, the buffers the listener reads requests into, and the copies of the
+request body and the answer that `TokenClient` keeps. The I/O buffers inside `hyper` and `rustls`
+are not cleared. Errors never carry any of them. `expose_secret` gives a value to the one place
+that has to send it.
 
 ## Threads and cost
 
 The crate starts no threads. `LoopbackListener::wait` is one future on the caller's Tokio runtime,
 and it reads each connection on a task of its own. Starting a flow reads 64 random bytes and hashes
 43 bytes with SHA-256. Reading a redirect, a pasted code or a token response is linear in its
-length, and each is bounded as above. `cargo bench -p craft-oauth` prints the time per operation.
+length, and each is bounded as above. `TokenClient::send` is one future on the caller's Tokio
+runtime that drives its own connection; each call opens one TCP connection, runs one TLS handshake
+and keeps at most 64 KiB of the answer. `cargo bench -p craft-oauth` prints the time per
+operation.
 
 ## License
 

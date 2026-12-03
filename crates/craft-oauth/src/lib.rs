@@ -16,9 +16,13 @@
 //! The provider's endpoints, client id, scopes and any extra authorization parameters are data the
 //! caller supplies in [`Endpoints`]. The crate holds no provider data.
 //!
-//! The crate does not open connections to the provider. [`AuthorizationFlow::token_request`]
-//! returns the token request's URL and form body, the caller sends it over its own HTTPS client,
-//! and [`parse_token_response`] reads the answer.
+//! [`AuthorizationFlow::token_request`] returns the token request's URL and form body, and
+//! [`parse_token_response`] reads the answer; neither opens a connection. With the `https`
+//! feature, `TokenClient` sends the request: one HTTP/1.1 `POST` over TLS 1.2 or later, checked
+//! against the web PKI roots, only to the hosts on the provider's allowlist, without following a
+//! redirect, with the answer's size capped before it is read and a deadline the caller sets.
+//! Without the feature the crate links no HTTP or TLS library, and the caller sends the request
+//! over its own client.
 //!
 //! # Secrets
 //!
@@ -34,11 +38,15 @@
 //! so a connection that sends nothing does not hold up the browser's redirect. Starting a flow
 //! reads 64 bytes from the operating system's random source and hashes 43 bytes with SHA-256.
 //! Reading a redirect or a pasted code is linear in its length, which is bounded by
-//! [`MAX_REQUEST_HEAD`] and [`MAX_PASTE_LEN`].
+//! [`MAX_REQUEST_HEAD`] and [`MAX_PASTE_LEN`]. `TokenClient::send` is one future on the caller's
+//! Tokio runtime that drives its own connection: per call, one TCP connection, one TLS handshake,
+//! one request and an answer of at most [`MAX_TOKEN_RESPONSE`] bytes.
 
 mod endpoints;
 mod error;
 mod flow;
+#[cfg(feature = "https")]
+mod https;
 mod loopback;
 mod pkce;
 mod redirect;
@@ -49,6 +57,8 @@ mod token;
 pub use endpoints::Endpoints;
 pub use error::{Error, ErrorCode, Field};
 pub use flow::AuthorizationFlow;
+#[cfg(feature = "https")]
+pub use https::TokenClient;
 pub use loopback::{LoopbackListener, MAX_CONNECTIONS, Pages};
 pub use pkce::code_challenge;
 pub use redirect::{Callback, MAX_PASTE_LEN, MAX_REQUEST_HEAD, parse_callback};

@@ -48,6 +48,8 @@ pub enum Field {
     RedirectUri,
     /// The loopback listener's path.
     Path,
+    /// A host on an HTTPS client's allowlist, or the list itself when it is empty or too long.
+    AllowedHost,
 }
 
 /// What went wrong in a sign-in.
@@ -84,6 +86,21 @@ pub enum Error {
     Status(u16),
     /// The token response is not a usable token response.
     BadTokenResponse,
+    /// The token endpoint's host is not on the HTTPS client's allowlist. No connection was made.
+    HostNotAllowed,
+    /// The connection to the token endpoint could not be made.
+    Connect,
+    /// The TLS handshake failed, for example because the server's certificate is not trusted.
+    Tls,
+    /// The deadline passed before the token endpoint's answer was read in full.
+    Timeout,
+    /// The token endpoint answered with a redirect, with this HTTP status. Redirects are not
+    /// followed.
+    Redirect(u16),
+    /// The token endpoint's answer is longer than [`crate::MAX_TOKEN_RESPONSE`].
+    TooLarge,
+    /// The exchange broke: the connection closed early, or the answer is not valid HTTP/1.1.
+    Http,
 }
 
 impl fmt::Display for Error {
@@ -101,6 +118,13 @@ impl fmt::Display for Error {
             Self::Refused { status, code } => write!(f, "the token endpoint refused the code ({status}): {code}"),
             Self::Status(status) => write!(f, "the token endpoint answered {status}"),
             Self::BadTokenResponse => f.write_str("the token endpoint's answer is not a token response"),
+            Self::HostNotAllowed => f.write_str("the token endpoint's host is not on the provider's allowlist"),
+            Self::Connect => f.write_str("the connection to the token endpoint failed"),
+            Self::Tls => f.write_str("the TLS handshake with the token endpoint failed"),
+            Self::Timeout => f.write_str("the token endpoint did not answer in time"),
+            Self::Redirect(status) => write!(f, "the token endpoint answered with a redirect ({status}), which is not followed"),
+            Self::TooLarge => f.write_str("the token endpoint's answer is too long"),
+            Self::Http => f.write_str("the exchange with the token endpoint broke off"),
         }
     }
 }

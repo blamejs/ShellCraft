@@ -99,24 +99,18 @@ pub(crate) fn check_url(url: &str, field: Field) -> Result<(), Error> {
         return Err(Error::Invalid(field));
     };
     let authority = rest.split(['/', '?']).next().unwrap_or_default();
-    let usable = all_in(url, MAX_VALUE, |byte| byte > 0x20 && byte < 0x7f) && !url.contains('#') && check_authority(authority);
+    let usable = all_in(url, MAX_VALUE, |byte| byte > 0x20 && byte < 0x7f) && !url.contains('#') && split_authority(authority).is_some();
     if usable { Ok(()) } else { Err(Error::Invalid(field)) }
 }
 
-/// A DNS name, IPv4 address or bracketed IPv6 address, with an optional nonzero decimal port.
-fn check_authority(authority: &str) -> bool {
-    let port = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = rest.split_once(']') else { return false };
-        if Ipv6Addr::from_str(host).is_err() {
-            return false;
-        }
-        if suffix.is_empty() {
-            None
-        } else if let Some(port) = suffix.strip_prefix(':') {
-            Some(port)
-        } else {
-            return false;
-        }
+/// The host and port of an authority that is a DNS name, an IPv4 address or a bracketed IPv6
+/// address, with an optional nonzero decimal port. An IPv6 host is returned without its brackets.
+pub(crate) fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, suffix) = rest.split_once(']')?;
+        Ipv6Addr::from_str(host).ok()?;
+        let port = if suffix.is_empty() { None } else { Some(suffix.strip_prefix(':')?) };
+        (host, port)
     } else {
         let (host, port) = authority.split_once(':').map_or((authority, None), |(host, port)| (host, Some(port)));
         if !host.split('.').all(|label| {
@@ -125,9 +119,14 @@ fn check_authority(authority: &str) -> bool {
                 && !label.ends_with('-')
                 && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         }) {
-            return false;
+            return None;
         }
-        port
+        (host, port)
     };
-    port.is_none_or(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port != 0))
+    let port = match port {
+        None => None,
+        Some(port) if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) => Some(port.parse::<u16>().ok().filter(|port| *port != 0)?),
+        Some(_) => return None,
+    };
+    Some((host, port))
 }
