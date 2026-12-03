@@ -1,0 +1,37 @@
+[package]
+name = "craft-queue"
+description = "Bounded lock-free rings with drop policies and wake hooks, a coalescing queue and a pool of shared slots"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+
+[features]
+# `Wake` for `mio::Waker`. Native targets only: on `wasm32` the feature adds nothing.
+mio = ["dep:mio"]
+# `TaskWake`, a `Wake` that wakes an async task.
+async = []
+
+[dependencies]
+# The bounded lock-free queue under every ring, coalescing queue and slot pool.
+crossbeam-queue = "0.3.14"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mio = { version = "1.2", optional = true, features = ["os-poll"] }
+
+[dev-dependencies]
+# The crate's own tests and benchmarks build it with its optional features.
+craft-queue = { path = ".", features = ["mio", "async"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+# The counting global allocator of the benchmarks' allocation check.
+stats_alloc = "0.1.10"
+
+# `cargo test` also runs the benchmarks once each, with the allocation check.
+[[bench]]
+name = "queue"
+harness = false
+test = true
+
+[lints]
+workspace = true

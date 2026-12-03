@@ -25,7 +25,7 @@ cargo xtask ci
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `wasm` step needs the target:
-`rustup target add wasm32-unknown-unknown`. No crate builds for the web yet, so `ci` leaves the
+`rustup target add wasm32-unknown-unknown`. While no crate builds for the web, `ci` leaves the
 `wasm` step out and says so, and `cargo xtask wasm` on its own exits with an error that says the
 check did not run. `cargo xtask ci --report <file>` also writes the result
 of each step to `<file>` as JSON.

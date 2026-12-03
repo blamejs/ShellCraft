@@ -110,7 +110,11 @@ check, and CI runs it on Linux, macOS and Windows.
 
 | Crate | Layer |
 |-------|-------|
+| `craft-queue` | L0 |
 | `xtask` | tooling, outside the layers |
+
+`craft-queue`'s `mio` feature links an OS poller and counts as L2: only a crate at L2 or above turns
+it on.
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
 `craft-keywrap`, `craft-scrub`, `craft-term-grid`, `craft-oauth`, `craft-chat`'s `http` feature or
@@ -222,11 +226,15 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 ### Hot-path modules
 
 The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check,
-which does not exist yet and arrives with the first hot-path module, reads the modules listed here
-and fails on `Mutex` and `RwLock` in them.
+which does not exist yet, reads the modules listed here and fails on `Mutex` and `RwLock` in them.
 
 | Module | Part of the hot path |
 |--------|----------------------|
+| `craft-queue::ring` | the rings that carry terminal reads, input and screen updates between threads |
+| `craft-queue::pool` | the slots that hold each terminal read until every reader releases it |
+| `craft-queue::coalesce` | the queues that keep only the latest value per key, such as a screen's damage |
+| `craft-queue::signal` | the wake handshake on each send and receive |
+| `craft-queue::wake` | the wakes that the queues call |
 
 ### Translations
 
