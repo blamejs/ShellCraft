@@ -1,0 +1,56 @@
+//! `Parser::advance` does not allocate. A counting global allocator watches a new parser read mixed
+//! output in 7-byte reads, an OSC string four times longer than `vte`'s fixed buffer among it. The
+//! test runs without the test harness, so no other thread allocates while it counts.
+
+use std::alloc::System;
+use std::process::ExitCode;
+
+use craft_vt::{Parser, Sink};
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
+
+#[global_allocator]
+static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+
+/// Counts the actions.
+struct Count(u64);
+
+impl Sink for Count {
+    fn print(&mut self, _: char) {
+        self.0 += 1;
+    }
+    fn carriage_return(&mut self) {
+        self.0 += 1;
+    }
+    fn line_feed(&mut self) {
+        self.0 += 1;
+    }
+    fn backspace(&mut self) {
+        self.0 += 1;
+    }
+    fn tab(&mut self) {
+        self.0 += 1;
+    }
+}
+
+fn main() -> ExitCode {
+    let mut input = b"$ ls\r\n\x1b[1;34mbin\x1b[0m\tdocs\x08 caf\xc3\xa9 \xe2\x86\x92 \xf0\x9f\xa6\xa6\x0c\xff\xc2\x85".to_vec();
+    input.extend_from_slice(b"\x1b]0;");
+    input.extend(std::iter::repeat_n(b'x', 4096));
+    input.extend_from_slice(b"\x07\x1bPq#0;2;0;0;0\x1b\\end\r\n");
+    let mut parser = Parser::new();
+    let mut sink = Count(0);
+
+    let region = Region::new(GLOBAL);
+    for chunk in input.chunks(7) {
+        parser.advance(&mut sink, chunk);
+    }
+    let change = region.change();
+
+    let allocations = change.allocations + change.reallocations;
+    if allocations > 0 || sink.0 == 0 {
+        eprintln!("craft-vt alloc: {allocations} allocations while parsing, {} actions", sink.0);
+        return ExitCode::FAILURE;
+    }
+    println!("craft-vt alloc: 0 allocations while parsing, {} actions", sink.0);
+    ExitCode::SUCCESS
+}

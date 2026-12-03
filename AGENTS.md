@@ -110,6 +110,7 @@ check, and CI runs it on Linux, macOS and Windows.
 
 | Crate | Layer |
 |-------|-------|
+| `craft-vt` | L0 |
 | `xtask` | tooling, outside the layers |
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
@@ -221,12 +222,13 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 
 ### Hot-path modules
 
-The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check,
-which does not exist yet and arrives with the first hot-path module, reads the modules listed here
-and fails on `Mutex` and `RwLock` in them.
+The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check
+does not exist yet. When it is added, it reads the modules listed here and fails on `Mutex` and
+`RwLock` in them.
 
 | Module | Part of the hot path |
 |--------|----------------------|
+| `crates/craft-vt` | parsing PTY output |
 
 ### Translations
 

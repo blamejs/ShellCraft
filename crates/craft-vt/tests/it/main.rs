@@ -1,0 +1,139 @@
+//! Tests of `craft-vt`'s actions, through its public API.
+
+use craft_testkit::hostile::{HammerConfig, hammer};
+use craft_vt::{Parser, Sink};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Print(char),
+    CarriageReturn,
+    LineFeed,
+    Backspace,
+    Tab,
+}
+
+#[derive(Default)]
+struct Record(Vec<Action>);
+
+impl Sink for Record {
+    fn print(&mut self, c: char) {
+        self.0.push(Action::Print(c));
+    }
+    fn carriage_return(&mut self) {
+        self.0.push(Action::CarriageReturn);
+    }
+    fn line_feed(&mut self) {
+        self.0.push(Action::LineFeed);
+    }
+    fn backspace(&mut self) {
+        self.0.push(Action::Backspace);
+    }
+    fn tab(&mut self) {
+        self.0.push(Action::Tab);
+    }
+}
+
+/// The actions for `chunks`, given to one parser one after another.
+fn actions(chunks: &[&[u8]]) -> Vec<Action> {
+    let mut parser = Parser::new();
+    let mut record = Record::default();
+    for chunk in chunks {
+        parser.advance(&mut record, chunk);
+    }
+    record.0
+}
+
+/// The printed text of `actions`.
+fn text(actions: &[Action]) -> String {
+    actions.iter().filter_map(|a| if let Action::Print(c) = a { Some(*c) } else { None }).collect()
+}
+
+/// Every C0 control, DEL and every C1 control: characters that a terminal never prints.
+fn is_control(c: char) -> bool {
+    matches!(c, '\0'..='\x1f' | '\x7f'..='\u{9f}')
+}
+
+/// Text, the four controls, VT and FF, SGR and other sequences, controls that are dropped (a C1
+/// control written as UTF-8 among them), and characters of two, three and four bytes.
+const MIXED: &[u8] = b"$ ls\r\n\x1b[1;34mbin\x1b[0m\tdocs\x08\x08s\r\n\
+\x1b[38;2;255;128;0mor\x1b[38:2::0:128:255mange\x1b[m caf\xc3\xa9 \xe2\x86\x92 \xf0\x9f\xa6\xa6\r\n\
+\x1b]0;title\x07\x1b]2;other\x1b\\\x1b[2J\x1b[H\x1b7\x1b8\x1bPq#0;2;0;0;0\x1b\\\x07\x00\x0b\x0c\x7f\xc2\x85end";
+
+#[test]
+fn text_and_the_four_controls_arrive_in_order() {
+    let got = actions(&[b"ab\rc\nd\x08e\tf"]);
+    let want = [
+        Action::Print('a'),
+        Action::Print('b'),
+        Action::CarriageReturn,
+        Action::Print('c'),
+        Action::LineFeed,
+        Action::Print('d'),
+        Action::Backspace,
+        Action::Print('e'),
+        Action::Tab,
+        Action::Print('f'),
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn sgr_sequences_leave_only_the_text_around_them() {
+    let got = actions(&[b"a\x1b[1;31mb\x1b[0mc\x1b[38:2::255:0:0md\x1b[m\x1b[38;5;196;48;5;21me"]);
+    assert_eq!(got, "abcde".chars().map(Action::Print).collect::<Vec<_>>());
+}
+
+#[test]
+fn other_sequences_and_controls_leave_only_the_text() {
+    let got = actions(&[MIXED]);
+    assert_eq!(text(&got), "$ lsbindocssorange caf\u{e9} \u{2192} \u{1f9a6}end");
+    let controls = got.iter().filter(|a| !matches!(a, Action::Print(_))).count();
+    assert_eq!(controls, 11, "three CR LF pairs, a tab, two backspaces, VT and FF: {got:?}");
+}
+
+#[test]
+fn vt_and_ff_are_line_feeds() {
+    let got = actions(&[b"a\x0bb\x0cc"]);
+    let want = [Action::Print('a'), Action::LineFeed, Action::Print('b'), Action::LineFeed, Action::Print('c')];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn bytes_that_are_not_utf_8_print_replacement_characters() {
+    // A lone 0xFF and a three-byte character cut after two bytes print U+FFFD. A single 8-bit byte
+    // from 0x80 to 0x9F is a C1 control and is dropped.
+    let got = actions(&[b"\xffa\xe2\x82b\x85c"]);
+    assert_eq!(text(&got), "\u{fffd}a\u{fffd}bc");
+    assert_eq!(got.len(), 5, "{got:?}");
+}
+
+#[test]
+fn a_parser_is_send() {
+    fn send<T: Send>() {}
+    send::<Parser>();
+}
+
+#[test]
+fn a_split_anywhere_gives_the_same_actions() {
+    let whole = actions(&[MIXED]);
+    for at in 0..=MIXED.len() {
+        let (head, tail) = MIXED.split_at(at);
+        assert_eq!(actions(&[head, tail]), whole, "split at byte {at}");
+    }
+    let bytes: Vec<&[u8]> = MIXED.chunks(1).collect();
+    assert_eq!(actions(&bytes), whole, "one byte at a time");
+}
+
+#[test]
+fn damaged_input_prints_no_control_and_splits_change_nothing() {
+    hammer(&HammerConfig::new("craft-vt mixed output", 4_000), MIXED, |data| {
+        let whole = actions(&[data]);
+        if let Some(c) = text(&whole).chars().find(|c| is_control(*c)) {
+            panic!("printed the control {c:?}");
+        }
+        let (head, tail) = data.split_at(data.len() / 2);
+        assert_eq!(actions(&[head, tail]), whole, "split in half");
+        let bytes: Vec<&[u8]> = data.chunks(1).collect();
+        assert_eq!(actions(&bytes), whole, "one byte at a time");
+    });
+}
