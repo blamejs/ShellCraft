@@ -108,9 +108,9 @@ fn escaped_delimiters_in_an_ssh_or_git_user_name_are_refused() {
 }
 
 #[test]
-fn escaped_delimiters_in_an_ssh_or_git_host_are_refused() {
+fn escaped_delimiters_in_a_host_are_refused() {
     for escape in ["%2F", "%2f", "%40", "%3A", "%5B", "%5D", "%25", "%3F", "%23", "%5C", "%00", "%0A", "%20", "%7F", "%C3%A9"] {
-        for scheme in ["ssh", "git+ssh", "ssh+git", "git"] {
+        for scheme in ["ssh", "git+ssh", "ssh+git", "git", "http", "https"] {
             let url = format!("{scheme}://host{escape}evil.example/team/app");
             assert_eq!(normalize_remote(&url), Err(UrlError::Host), "{url}");
         }
@@ -122,10 +122,24 @@ fn escaped_delimiters_in_an_ssh_or_git_host_are_refused() {
     assert_eq!(normalize_remote("ssh://host%zz.example/team/app"), Err(UrlError::Host));
     assert_eq!(normalize_remote("ssh://host.example:2%2/team/app"), Err(UrlError::Port));
     assert_eq!(normalize_remote("ssh://h%256Fst.example/team/app"), Err(UrlError::Host));
-    // HTTP and HTTPS hosts and ports, and the `scp` form, are not decoded.
-    assert_eq!(normalize_remote("https://h%6Fst.example/team/app"), Err(UrlError::Host));
+    assert_eq!(normalize_remote("https://h%256Fst.example/team/app"), Err(UrlError::Host));
+    // HTTP and HTTPS ports, and the host of the `scp` form, are not decoded.
     assert_eq!(normalize_remote("https://host.example:%34%34%33/team/app"), Err(UrlError::Port));
+    assert_eq!(normalize_remote("https://h%6Fst.example:%34%34%33/team/app"), Err(UrlError::Port));
     assert_eq!(normalize_remote("git@h%6Fst.example:team/app"), Err(UrlError::Host));
+}
+
+#[test]
+fn http_and_https_urls_decode_the_host() {
+    for scheme in ["http", "https"] {
+        let plain = normalize_remote(&format!("{scheme}://host.example/team/app")).unwrap();
+        assert_eq!(normalize_remote(&format!("{scheme}://h%6Fst.example/team/app")).unwrap(), plain);
+        assert_eq!(normalize_remote(&format!("{scheme}://git@H%4fST.example/team/app")).unwrap(), plain);
+        let with_port = normalize_remote(&format!("{scheme}://h%6Fst.example:8443/team/app")).unwrap();
+        assert_eq!(with_port, normalize_remote(&format!("{scheme}://host.example:8443/team/app")).unwrap());
+    }
+    // An escaped `:` is not read as the port separator.
+    assert_eq!(normalize_remote("https://host.example%3A8443/team/app"), Err(UrlError::Host));
 }
 
 #[test]
@@ -185,7 +199,7 @@ fn malformed_remotes_are_refused() {
         "https://exa mple.com/app",
         "https://example.com/team/../app",
         "https://example.com/team/app?x=1",
-        "https://ex%41mple.com/app",
+        "https://ex%2Fmple.com/app",
         "host:",
         "host:~",
         "host:.git",

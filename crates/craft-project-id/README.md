@@ -32,9 +32,11 @@ names the host `host.example`, and `ssh://host.example:%32%32/app` names port 22
 may stand only for an ASCII letter, a digit, `-`, `.` or `_`; one that decodes to `/`, `@`, `:`,
 `[`, `]`, `%` or a control character returns `UrlError::Host`. In the user name and password of
 an SSH or Git URL, an escape that decodes to `/`, `@`, `:`, `[`, `]` or a control character also
-returns `UrlError::Host`, so `ssh://evil%2F@host.example/app` is refused. HTTP and HTTPS hosts
-and ports, and the host of the `scp` form, are not decoded, so an escape in them returns
-`UrlError::Host` or `UrlError::Port`.
+returns `UrlError::Host`, so `ssh://evil%2F@host.example/app` is refused. HTTP and HTTPS URLs
+decode escapes in the host under the same rule, as Git's HTTP client does
+(`https://h%6Fst.example/app` names `host.example`), but not in the port, so
+`https://host.example:%34%34%33/app` returns `UrlError::Port`. The host of the `scp` form is not
+decoded, so an escape in it returns `UrlError::Host`.
 
 The scheme, the user name and any password are dropped, so `https://host/team/app.git`,
 `git@host:team/app` and `ssh://git@host:22/team/app/` give the same `RemoteUrl`. In the `scp` form

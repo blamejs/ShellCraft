@@ -66,8 +66,8 @@ pub enum UrlError {
     /// The URL names no host.
     MissingHost,
     /// The host holds a character other than ASCII letters, digits, `-`, `.` and `_`, the text
-    /// in brackets is not an IPv6 address, a `%XX` escape in the host or port of an SSH or Git
-    /// URL decodes to a byte other than those, or one in the user name or password of an SSH or
+    /// in brackets is not an IPv6 address, a `%XX` escape in the host (or in the port of an SSH or
+    /// Git URL) decodes to a byte other than those, or one in the user name or password of an SSH or
     /// Git URL decodes to `/`, `@`, `:`, `[`, `]` or a control character.
     Host,
     /// The port is not a number from 1 to 65535.
@@ -165,7 +165,7 @@ fn with_scheme(scheme: &str, rest: &str) -> Result<RemoteUrl, UrlError> {
     let (user, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
     let is_http = matches!(scheme, "http" | "https");
     let (host, port) = if is_http {
-        host_and_port(host_port)?
+        host_and_port(&decode_http_host(host_port)?)?
     } else {
         check_user_escapes(user)?;
         host_and_port(&decode_authority(host_port)?)?
@@ -208,9 +208,22 @@ fn percent_decode(path: &str, preserve_slashes: bool) -> Result<String, UrlError
     Ok(decoded)
 }
 
+/// Decodes the valid `%XX` escapes in the host of an HTTP or HTTPS URL, which the HTTP client
+/// decodes after it has read the port. The port is not decoded, so an escape in it returns
+/// [`UrlError::Port`]. The escapes follow the rule of [`decode_authority`]. An IPv6 host in
+/// brackets is not decoded.
+fn decode_http_host(host_port: &str) -> Result<String, UrlError> {
+    if host_port.starts_with('[') {
+        return Ok(host_port.to_owned());
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) => Ok(format!("{}:{port}", decode_authority(host)?)),
+        None => decode_authority(host_port),
+    }
+}
+
 /// Decodes the valid `%XX` escapes in the `host[:port]` of an SSH or Git URL, as Git decodes the
-/// whole of such a URL before it reads the host and port. HTTP and HTTPS hosts are not decoded,
-/// and an escape in one is refused as a host character.
+/// whole of such a URL before it reads the host and port.
 ///
 /// An escape may stand only for an ASCII letter, a digit, `-`, `.` or `_`. One that decodes to
 /// any other byte, such as `/`, `@`, `:`, `[`, `%`, a NUL or another control character, returns
