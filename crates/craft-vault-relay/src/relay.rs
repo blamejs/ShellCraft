@@ -102,7 +102,8 @@ pub enum RelayError {
     /// replayed.
     Auth(AuthError),
     /// The device is not enrolled in the vault, or the store holds no such vault. The two are not
-    /// told apart, so that an unsigned request learns nothing about which vaults exist.
+    /// told apart, so that a request naming a device the vault has not enrolled learns nothing
+    /// about which vaults exist.
     UnknownDevice,
     /// The body is not what the endpoint takes.
     BadBody,
