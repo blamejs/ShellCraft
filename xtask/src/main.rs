@@ -31,9 +31,9 @@ commands:
   layers     the crate layers, the apps' banned dependencies and the manifest rules (AGENTS.md)
   unsafe     `unsafe` code only in the modules AGENTS.md lists, and the lints that forbid it elsewhere
   wasm       cargo check --target wasm32-unknown-unknown for the crates that build for the web
-  ci         fmt, clippy, test, layers, unsafe and wasm in that order, stopping at the first failure (wasm is left
-             out while no crate builds for the web); `ci --report <file>` also writes the result
-             of each step to <file> as JSON
+  ci         fmt, clippy, test, layers, unsafe and wasm in that order, stopping at the first
+             failure (wasm is left out while no crate builds for the web); `ci --report <file>`
+             also writes the result of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
 ";
 

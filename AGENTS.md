@@ -166,7 +166,8 @@ storytold/craft-libs with one `Cargo.toml` change.
 - It holds no `unsafe`.
 - Its manifest sets its own `version` (starting at `0.1.0`), `license`, `edition` and
   `rust-version` (the craft-libs minimum), and has no `repository`, `homepage` or `authors` field.
-  It may inherit `[lints]`. It must not use `version.workspace` or `repository.workspace`.
+  It inherits `[lints]` (`[lints] workspace = true`). It must not use `version.workspace` or
+  `repository.workspace`.
 - Every parser it holds is in its hostile-input sweep, built on `craft-testkit`, and has a fuzz
   target.
 
@@ -205,32 +206,48 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 Each row names a module of a `shellcraft` crate's library as `<crate>::<module path>`, such as
 `shellcraft-platform::macos::secure_input`. A `craft-<name>` crate holds no `unsafe` and has no
 row. The listed module is a file module, declared `#[allow(unsafe_code)] mod <name>;` in its parent
-module's file, and the declaration is not `pub`. The crate that holds it does not use the workspace
-lints: its `[lints.rust]` sets `unsafe_code = "deny"` and `unsafe_op_in_unsafe_fn = "deny"`, its
-`[lints.clippy]` sets `undocumented_unsafe_blocks = "deny"`, which requires the `// SAFETY:`
-comment on each block, and it repeats every other workspace lint at the workspace's level. Inside
-the module, no item is declared plain `pub` (it uses `pub(crate)` or narrower) and no macro is
-`#[macro_export]`. In that crate, no file outside the module writes a raw pointer type, and no
-module is declared with a `path` attribute.
+module's file, and the declaration has no visibility (neither `pub` nor `pub(...)`). The crate that
+holds it does not use the workspace lints: its `[lints.rust]` sets `unsafe_code = "deny"` and
+`unsafe_op_in_unsafe_fn` to `"deny"` or `"forbid"`, its `[lints.clippy]` sets
+`undocumented_unsafe_blocks` to `"deny"` or `"forbid"`, which requires the `// SAFETY:` comment on
+each block, and it repeats every other workspace lint at the workspace's level. No file relaxes
+`unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks` or the groups that hold them,
+`rust_2024_compatibility` and `clippy::restriction`. Inside the module, no item, field or method is
+declared plain `pub` (each uses `pub(crate)` or narrower), and no macro is defined with
+`macro_rules!`. In that crate, no file outside the module writes a raw pointer type, `&raw const`,
+`&raw mut`, `addr_of` or `addr_of_mut`, or calls `include!`, and no module is declared with a
+`path` attribute. A raw pointer that a call returns, such as `as_ptr()`, is not detected.
 
-`cargo xtask unsafe` reads this table, the root `Cargo.toml`, the manifest of each workspace member
-and every `.rs` file that Git tracks or would add, along with each target's root file. It reads the
-files as Rust tokens: words in comments and in string and character literals are skipped, and code
-behind `cfg` is read like any other code. It fails when:
+`cargo xtask unsafe` reads this table, the root `Cargo.toml`, the manifest of each workspace member,
+every `.rs` file and Cargo configuration file (`.cargo/config.toml` or `.cargo/config`) that Git
+tracks or would add, and each target's root file. It reads the files as Rust tokens: words in
+comments and in string and character literals are skipped, and code behind `cfg` is read like any
+other code. Rustdoc compiles the code blocks of doc comments as doc tests without the crate's lints,
+so the check reads every doc comment line as Rust code, in code blocks or not, outside inline code
+spans whose text holds no quote or slash. It does not read doc tests in `#[doc = ...]` attributes or
+in files that `include_str!` brings in, files that `#[path]` or `include!` names when they do not
+end in `.rs`, or Cargo configuration and `RUSTFLAGS` outside the repository; the crate lints still
+cover the code in those files. It fails when:
 
 - `[workspace.lints.rust]` does not set `unsafe_code = "forbid"`;
 - a crate that holds no listed module does not use the workspace lints (`[lints] workspace = true`),
   or a crate that holds one does not set its lints as above;
-- a file uses `unsafe` code outside a listed module: the `unsafe` keyword, or the `no_mangle`,
-  `export_name` or `link_section` attribute;
+- a file uses `unsafe` code outside a listed module: the `unsafe` keyword, `global_asm`, or the
+  `no_mangle`, `export_name` or `link_section` attribute;
+- a doc comment line holds `unsafe` followed by `{`, `fn`, `impl`, `trait`, `extern`, `static`, `mod`
+  or `auto` (on the same line or the next line with code), `#[unsafe(`, `global_asm`, `naked_asm`, or
+  `no_mangle`, `export_name` or `link_section`;
 - a file relaxes `unsafe_code` with `allow`, `warn` or `expect`, `cfg_attr` included, other than
-  with the `#[allow(unsafe_code)]` on a listed module's declaration;
-- inside a listed module, an item is declared plain `pub` or a macro is `#[macro_export]`; in a
-  crate that holds one, a file outside it writes a raw pointer type, or any file has a `path`
-  attribute;
+  with the `#[allow(unsafe_code)]` on a listed module's declaration, or relaxes one of the other
+  lints and groups named above;
+- inside a listed module, an item, field or method is declared plain `pub` or a macro is defined
+  with `macro_rules!`; in a crate that holds one, a file outside it writes a raw pointer or calls
+  `include!`, or any file has a `path` attribute;
 - a row names a module that is not in a `shellcraft` crate's library or has no file, or whose
-  declaration is missing, is `pub` or uses another lint level;
-- a target's root file is not among the files Git tracks or would add, or a Rust file is larger
+  declaration is missing, has a visibility or uses another lint level;
+- a `rustflags` or `rustdocflags` value in a Cargo configuration file holds `-A`, `-W`, `--allow`,
+  `--warn`, `--force-warn` or `--cap-lints`;
+- a target's root file is not among the files Git tracks or would add, or a file it reads is larger
   than 8 MiB or is not UTF-8.
 
 ### Performance
