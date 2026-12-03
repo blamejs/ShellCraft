@@ -89,6 +89,25 @@ fn ssh_and_git_urls_decode_the_host_and_port() {
 }
 
 #[test]
+fn escaped_delimiters_in_an_ssh_or_git_user_name_are_refused() {
+    for escape in ["%2F", "%2f", "%40", "%3A", "%5B", "%5D", "%00", "%0A", "%7F"] {
+        for scheme in ["ssh", "git+ssh", "ssh+git", "git"] {
+            for user in [format!("evil{escape}"), format!("evil{escape}:secret"), format!("evil:se{escape}cret"), format!("%%{escape}")] {
+                let url = format!("{scheme}://{user}@host.example/team/app");
+                assert_eq!(normalize_remote(&url), Err(UrlError::Host), "{url}");
+            }
+        }
+    }
+    // Other escapes in the user name are accepted, and an escape is decoded once.
+    let plain = normalize_remote("ssh://host.example/team/app").unwrap();
+    for user in ["g%69t", "evil%252F", "%zz", "a%20b", "%C3%A9"] {
+        assert_eq!(normalize_remote(&format!("ssh://{user}@host.example/team/app")).unwrap(), plain, "{user}");
+    }
+    // HTTP and HTTPS user names are not checked.
+    assert_eq!(normalize_remote("https://evil%2F@host.example/team/app").unwrap().host(), "host.example");
+}
+
+#[test]
 fn escaped_delimiters_in_an_ssh_or_git_host_are_refused() {
     for escape in ["%2F", "%2f", "%40", "%3A", "%5B", "%5D", "%25", "%3F", "%23", "%5C", "%00", "%0A", "%20", "%7F", "%C3%A9"] {
         for scheme in ["ssh", "git+ssh", "ssh+git", "git"] {

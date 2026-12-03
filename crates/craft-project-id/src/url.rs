@@ -66,8 +66,9 @@ pub enum UrlError {
     /// The URL names no host.
     MissingHost,
     /// The host holds a character other than ASCII letters, digits, `-`, `.` and `_`, the text
-    /// in brackets is not an IPv6 address, or a `%XX` escape in the host or port of an SSH or Git
-    /// URL decodes to a byte other than those.
+    /// in brackets is not an IPv6 address, a `%XX` escape in the host or port of an SSH or Git
+    /// URL decodes to a byte other than those, or one in the user name or password of an SSH or
+    /// Git URL decodes to `/`, `@`, `:`, `[`, `]` or a control character.
     Host,
     /// The port is not a number from 1 to 65535.
     Port,
@@ -161,9 +162,14 @@ fn with_scheme(scheme: &str, rest: &str) -> Result<RemoteUrl, UrlError> {
         Some(i) => rest.split_at(i),
         None => (rest, ""),
     };
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (user, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
     let is_http = matches!(scheme, "http" | "https");
-    let (host, port) = if is_http { host_and_port(host_port)? } else { host_and_port(&decode_authority(host_port)?)? };
+    let (host, port) = if is_http {
+        host_and_port(host_port)?
+    } else {
+        check_user_escapes(user)?;
+        host_and_port(&decode_authority(host_port)?)?
+    };
     let path = repository_path(&percent_decode(path, is_http)?)?;
     Ok(RemoteUrl { host, port: port.filter(|&p| p != default_port), path })
 }
@@ -228,6 +234,16 @@ fn decode_authority(authority: &str) -> Result<String, UrlError> {
     }
     // Only ASCII bytes replace escapes, so text that was UTF-8 stays UTF-8.
     String::from_utf8(out).map_err(|_| UrlError::Host)
+}
+
+/// Checks the valid `%XX` escapes in the user name and password of an SSH or Git URL, which Git
+/// decodes with the rest of the URL. An escape that decodes to `/`, `@`, `:`, `[`, `]` or a control
+/// character returns [`UrlError::Host`]. The user name is not kept, so other escapes in it are
+/// accepted.
+fn check_user_escapes(user: &str) -> Result<(), UrlError> {
+    let bytes = user.as_bytes();
+    let refused = (0..bytes.len()).filter_map(|i| escape_at(bytes, i)).any(|b| b.is_ascii_control() || matches!(b, b'/' | b'@' | b':' | b'[' | b']'));
+    if refused { Err(UrlError::Host) } else { Ok(()) }
 }
 
 /// The byte a valid `%XX` escape at `bytes[i]` stands for, or `None` when no valid escape starts there.
