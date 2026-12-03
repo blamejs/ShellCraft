@@ -395,7 +395,9 @@ fn every_entry_of_a_refused_batch_leaves_the_log_as_it_was() {
 fn unusable_keys(held: [u8; 32]) -> [(&'static str, [u8; 32]); 4] {
     let mut identity = [0; 32];
     identity[0] = 1;
-    // A point whose y coordinate is below 19 has a second encoding, y + 2^255 - 19.
+    // A point whose y coordinate is below 19 has a second encoding, y + 2^255 - 19. Every such
+    // point that is not of small order is outside the prime-order subgroup, so the subgroup check
+    // refuses the second encoding.
     let (y, point) = (2..19u8)
         .find_map(|y| {
             let mut bytes = [0; 32];
