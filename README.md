@@ -22,7 +22,7 @@ cargo xtask ci
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
-| `formats` | every format ShellCraft writes has a row in the format registry and fixtures for each of its versions, as `AGENTS.md` describes |
+| `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources; `AGENTS.md` › Save formats lists the formats it does not find |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `wasm` step needs the target:

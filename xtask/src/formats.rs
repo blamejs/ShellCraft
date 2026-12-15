@@ -114,7 +114,7 @@ pub fn check(root: &Path, formats: &[Format], members: &[Member], output_dirs: &
             continue;
         }
         if let Some(owner) = members.iter().find(|m| m.name == format.owner) {
-            report.problems.extend(fixture_problems(root, format, &owner.dir)?);
+            report.problems.extend(fixture_problems(root, format, &owner.dir, output_dirs)?);
         }
     }
     for member in members.iter().filter(|m| m.name != XTASK && !is_craft_crate(&m.name)) {
@@ -187,8 +187,9 @@ pub fn registry_problems(formats: &[Format], members: &[&str]) -> Vec<String> {
 
 /// The fixture rules for `format`, whose owner's folder is `owner_dir`: its `tests/fixtures/<name>/`
 /// holds a `v<N>/` folder with a file in it for each version from 1 to the current one, and nothing
-/// else except names that start with a dot.
-fn fixture_problems(root: &Path, format: &Format, owner_dir: &Path) -> Result<Vec<String>, String> {
+/// else except names that start with a dot. A file counts only outside the folders of other packages
+/// and the folders in `output_dirs`, Cargo's output folders.
+fn fixture_problems(root: &Path, format: &Format, owner_dir: &Path, output_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
     let (name, current) = (format.name, format.current);
     let dir = owner_dir.join(FIXTURES).join(name);
     let rule = format!("each version from 1 to {current} has a folder there");
@@ -206,7 +207,7 @@ fn fixture_problems(root: &Path, format: &Format, owner_dir: &Path) -> Result<Ve
         match (version_folder(&entry), kind(&path)?) {
             (Some(n), Kind::Folder) if n <= current => {
                 present.push(n);
-                if !holds_file(&path)? {
+                if !holds_file(&path, output_dirs)? {
                     problems.push(format!("`{name}`: {} holds no file", shown(root, &path)));
                 }
             }
@@ -547,8 +548,9 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 }
 
 /// Whether the folder `dir`, or a folder below it, holds a file whose name does not start with a
-/// dot. Symbolic links are not followed.
-fn holds_file(dir: &Path) -> Result<bool, String> {
+/// dot. The folders of other packages (those with a `Cargo.toml`), the folders in `output_dirs` and
+/// symbolic links are not read.
+fn holds_file(dir: &Path, output_dirs: &[PathBuf]) -> Result<bool, String> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(folder) = stack.pop() {
         for (name, path) in entries(&folder)? {
@@ -557,12 +559,19 @@ fn holds_file(dir: &Path) -> Result<bool, String> {
             }
             match kind(&path)? {
                 Kind::File => return Ok(true),
-                Kind::Folder => stack.push(path),
-                Kind::Missing | Kind::Other => {}
+                Kind::Folder if is_scanned(&path, output_dirs)? => stack.push(path),
+                Kind::Folder | Kind::Missing | Kind::Other => {}
             }
         }
     }
     Ok(false)
+}
+
+/// Whether the scans read the folder `dir`: it is not one of `output_dirs` and holds no `Cargo.toml`
+/// file or symbolic link, which would make it the folder of another package. A folder named
+/// `Cargo.toml` does not.
+fn is_scanned(dir: &Path, output_dirs: &[PathBuf]) -> Result<bool, String> {
+    Ok(!output_dirs.iter().any(|d| d == dir) && matches!(kind(&dir.join("Cargo.toml"))?, Kind::Missing | Kind::Folder))
 }
 
 /// The `.rs` files in `dir` and the folders below it, except the folders of other packages (those
@@ -577,7 +586,7 @@ fn source_files(dir: &Path, output_dirs: &[PathBuf]) -> Result<Vec<PathBuf>, Str
                 continue;
             }
             match kind(&path)? {
-                Kind::Folder if !output_dirs.contains(&path) && kind(&path.join("Cargo.toml"))? == Kind::Missing => stack.push(path),
+                Kind::Folder if is_scanned(&path, output_dirs)? => stack.push(path),
                 Kind::File if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rs")) => files.push(path),
                 _ => {}
             }
@@ -742,7 +751,7 @@ mod tests {
         let dir = temp_dir("fixtures");
         let fixtures = dir.join("crates/engine/tests/fixtures");
         let format = Format { name: "usage", owner: "shellcraft-engine", marker: Marker::UserVersion, current: 3 };
-        let problems = |format: &Format| fixture_problems(&dir, format, &dir.join("crates/engine")).unwrap();
+        let problems = |format: &Format| fixture_problems(&dir, format, &dir.join("crates/engine"), &[]).unwrap();
         let missing = problems(&format);
         write(&fixtures.join("usage/v1/usage.db"), "1");
         write(&fixtures.join("usage/v2/data/usage.db"), "2");
@@ -775,6 +784,44 @@ mod tests {
             "{later:?}"
         );
         assert_eq!(not_a_folder, ["`config`: crates/engine/tests/fixtures/config is not a folder; each version from 1 to 3 has a folder there"]);
+    }
+
+    #[test]
+    fn a_version_folder_needs_a_file_outside_packages_and_output_folders() {
+        let dir = temp_dir("fixture-packages");
+        let fixtures = dir.join("crates/engine/tests/fixtures/usage");
+        let format = Format { name: "usage", owner: "shellcraft-engine", marker: Marker::UserVersion, current: 1 };
+        let output = fixtures.join("v1/out");
+        let problems = || fixture_problems(&dir, &format, &dir.join("crates/engine"), std::slice::from_ref(&output)).unwrap();
+        write(&fixtures.join("v1/helper/Cargo.toml"), "");
+        write(&fixtures.join("v1/helper/src/lib.rs"), "");
+        write(&output.join("debug/usage.db"), "");
+        let excluded_only = problems();
+        write(&fixtures.join("v1/data/Cargo.toml/usage.db"), "1");
+        let nested_fixture = problems();
+        assert_eq!(excluded_only, ["`usage`: crates/engine/tests/fixtures/usage/v1 holds no file"]);
+        assert_eq!(nested_fixture, Vec::<String>::new(), "a folder named Cargo.toml does not make a package");
+    }
+
+    #[test]
+    fn a_folder_named_cargo_toml_does_not_make_a_package() {
+        let dir = temp_dir("cargo-toml-folder");
+        write(&dir.join("src/gen/Cargo.toml/keep.txt"), "");
+        write(&dir.join("src/gen/tags.rs"), "");
+        write(&dir.join("fuzz/Cargo.toml"), "");
+        write(&dir.join("fuzz/src/main.rs"), "");
+        assert_eq!(source_files(&dir, &[]).unwrap(), [dir.join("src/gen/tags.rs")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_manifest_makes_a_package() {
+        let dir = temp_dir("linked-manifest");
+        write(&dir.join("shared/Cargo.toml"), "");
+        write(&dir.join("fuzz/src/main.rs"), "");
+        write(&dir.join("src/lib.rs"), "");
+        std::os::unix::fs::symlink(dir.join("shared/Cargo.toml"), dir.join("fuzz/Cargo.toml")).unwrap();
+        assert_eq!(source_files(&dir, &[]).unwrap(), [dir.join("src/lib.rs")]);
     }
 
     #[test]
