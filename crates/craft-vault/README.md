@@ -71,8 +71,11 @@ wrap. `Outbox::stale` lists the
 stale drafts with their index, item and the devices they leave out; a draft whose wrap set the
 store does not hold leaves out every device. The caller wraps the item key again with
 `wrap_to_scope`, keeps the records with `WrapStore::insert`, and passes the hash it returns to
-`Outbox::replace_wrap_set`, which keeps the draft's place and body. Items under the vault key and
-items scoped to a list of devices or to one device are never stale.
+`Outbox::replace_wrap_set`, which keeps the draft's place and body. A caller that keeps the outbox
+across restarts also keeps the item key of every pending draft that is wrapped per device and
+scoped to `AllDevices`, stale or not, in the device's key store, never beside the drafts: `ItemKey::to_bytes`
+returns the key and `ItemKey::from_bytes` restores it. Items under the vault key and items scoped to a list of devices or to
+one device are never stale.
 
 ## Item keys and sync scopes
 
