@@ -33,7 +33,9 @@
 //!   and no `#[should_panic]`. An asserting helper passed by name as a value
 //!   (`keeping_settings(the_body)`) counts, unless a local binding or parameter shadows the name,
 //!   and so does an `#[ignore = "…"]` test that prints. A top-level test's call reaches the helper
-//!   of its own file when the file defines one of that name at its top level;
+//!   of its own file when the file defines one of that name at its top level. A call of an async
+//!   helper counts unless its future is never polled: a whole statement, `let _ = …;` or the only
+//!   argument of the standard `drop`;
 //! * `early-return`: a silent bare `return` before the end of the test whose guard tests a value
 //!   from the code under test. Left out: a return after an assertion in its block, one whose
 //!   statement or line has a comment or a printed note saying why, and guards on files, fonts,
@@ -275,12 +277,14 @@ impl Hit {
     }
 }
 
-/// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
-/// `cfg` predicates each file's module inherits from the `mod` declarations above it, and the
-/// source audits ([`SOURCE_AUDITS`]).
+/// What the rules need beyond the file: asserting helper names by crate, the names of async test
+/// functions by crate, the variables CI sets, the `cfg` predicates each file's module inherits from
+/// the `mod` declarations above it, and the source audits ([`SOURCE_AUDITS`]).
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
+    /// [`async_fns_in`]: calling one of these only makes a future.
+    pub async_fns: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub source_audits: &'static [&'static str],
@@ -338,7 +342,13 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let ctx = Ctx { helpers: asserting_helpers_in(&sources, &module_cfgs), ci_env, module_cfgs, source_audits: SOURCE_AUDITS };
+        let ctx = Ctx {
+            helpers: asserting_helpers_in(&sources, &module_cfgs),
+            async_fns: async_fns_in(&sources, &module_cfgs),
+            ci_env,
+            module_cfgs,
+            source_audits: SOURCE_AUDITS,
+        };
         let hits: Vec<Hit> = sources.iter().flat_map(|(p, s)| lint_file(p, s, &ctx)).collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -375,12 +385,25 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     for path in lost.keys() {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
-    let ctx = Ctx { helpers: asserting_helpers_in(&read_all(root, &helper_files)?, &helper_cfgs), ci_env, module_cfgs, source_audits: SOURCE_AUDITS };
+    let helper_sources = read_all(root, &helper_files)?;
+    let ctx = Ctx {
+        helpers: asserting_helpers_in(&helper_sources, &helper_cfgs),
+        async_fns: async_fns_in(&helper_sources, &helper_cfgs),
+        ci_env,
+        module_cfgs,
+        source_audits: SOURCE_AUDITS,
+    };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
     let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
-    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs, source_audits: ctx.source_audits };
+    let base_ctx = Ctx {
+        helpers: ctx.helpers.clone(),
+        async_fns: ctx.async_fns.clone(),
+        ci_env: ctx.ci_env.clone(),
+        module_cfgs: base_cfgs,
+        source_audits: ctx.source_audits,
+    };
     // The base's `never-run` hits on the file as it was at the base (the current source when the
     // file is new or moved), computed once per file on its first parent-attributed hit.
     let base_off: RefCell<HashMap<String, (String, Vec<Hit>)>> = RefCell::new(HashMap::new());
@@ -2180,6 +2203,71 @@ fn asserting_helpers_in(files: &[(String, String)], module_cfgs: &HashMap<String
     out
 }
 
+/// For each crate of `files` ([`crate_of`]), the names of the functions whose every definition in
+/// its test code, and in `crates/testkit`'s, is an `async fn` (with `module_cfgs` as in
+/// [`asserting_helpers_in`]). Calling one only makes a future, and its body runs only when the
+/// future is polled ([`unpolled_call`]).
+fn async_fns_in(files: &[(String, String)], module_cfgs: &HashMap<String, Vec<String>>) -> HashMap<String, HashSet<String>> {
+    // Per crate, each function name and whether all its definitions so far are async.
+    let mut defs: HashMap<String, HashMap<String, bool>> = HashMap::new();
+    for (path, src) in files {
+        let m = mask(src);
+        let regions = test_regions(path, &m, &tests_in(&m), module_test_only(path, module_cfgs));
+        let own = defs.entry(crate_of(path)).or_default();
+        for at in words(&m, b"fn", 0, m.len()).into_iter().filter(|&at| in_regions(&regions, at)) {
+            let Some((name, ..)) = item_at(&m, at) else { continue };
+            let asynchronous = declared_async(&m, at);
+            own.entry(String::from_utf8_lossy(name).into_owned()).and_modify(|all| *all &= asynchronous).or_insert(asynchronous);
+        }
+    }
+    let testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    defs.iter()
+        .map(|(krate, own)| {
+            let mut all = own.clone();
+            if krate != TESTKIT {
+                for (name, asynchronous) in &testkit {
+                    all.entry(name.clone()).and_modify(|a| *a &= *asynchronous).or_insert(*asynchronous);
+                }
+            }
+            (krate.clone(), all.into_iter().filter(|&(_, asynchronous)| asynchronous).map(|(name, _)| name).collect())
+        })
+        .collect()
+}
+
+/// Whether the `fn` at `at` is declared `async` (`async fn`, `pub async unsafe fn`).
+fn declared_async(m: &[u8], at: usize) -> bool {
+    let head = m[..at].trim_ascii_end();
+    let head = head.strip_suffix(b"unsafe").filter(|h| !h.last().copied().is_some_and(is_ident)).map_or(head, <[u8]>::trim_ascii_end);
+    head.strip_suffix(b"async").is_some_and(|h| !h.last().copied().is_some_and(is_ident))
+}
+
+/// Whether the function call of `name` at `at` makes a future that is never polled: the call is a
+/// whole statement (`validate();`), the whole value of `let _ = validate();`, or the only argument
+/// of the standard `drop` (`drop(validate())`). `drops` is [`local_drop_bindings`] of `m`.
+fn unpolled_call(m: &[u8], t: &TestFn, at: usize, name: &str, drops: (bool, bool)) -> bool {
+    let open = skip_turbofish(m, skip_ws(m, at + name.len()));
+    let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { return false };
+    // The start of the call's path (`helpers::validate`).
+    let mut start = at;
+    while let Some(head) = m[..start].trim_ascii_end().strip_suffix(b"::") {
+        let head = head.trim_ascii_end();
+        start = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+    }
+    let before = m[..start].trim_ascii_end();
+    let after = m[close + 1..].trim_ascii_start();
+    if after.first() == Some(&b';') {
+        if before.last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')) {
+            return true;
+        }
+        let wild = before.strip_suffix(b"=").map(<[u8]>::trim_ascii_end).and_then(|h| h.strip_suffix(b"_")).map(<[u8]>::trim_ascii_end);
+        if wild.and_then(|h| h.strip_suffix(b"let")).is_some_and(|h| !h.last().copied().is_some_and(is_ident)) {
+            return true;
+        }
+    }
+    let (local_drop, local_mem) = drops;
+    after.first() == Some(&b')') && std_drop_call(before, local_mem, |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call))
+}
+
 /// Whether the masked file names `name` (a function, or `name!` for a macro) after a `::` path,
 /// other than in a `use` declaration that renames it (`use other::near as comparison;`). An import
 /// that keeps the name can bring another module's `name` into scope.
@@ -2386,21 +2474,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
 /// (`let check = async { … }; drop(check);`), so its statement is replaced too.
 fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
     let mut out = m.to_vec();
-    // A file that declares its own `fn drop`, or imports another `drop`, may call it with a bare `drop(…)`.
-    let mut local_drop = words(m, b"drop", 0, m.len()).into_iter().any(|at| {
-        let before = m[..at].strip_suffix(b"r#").unwrap_or(&m[..at]).trim_ascii_end();
-        before.ends_with(b"fn") && !before.len().checked_sub(3).and_then(|i| before.get(i)).copied().is_some_and(is_ident)
-    });
-    let mut local_mem = words(m, b"mod", 0, m.len()).into_iter().any(|at| {
-        let name = m[at + 3..].trim_ascii_start();
-        let name = name.strip_prefix(b"r#").unwrap_or(name);
-        name.strip_prefix(b"mem").is_some_and(|tail| matches!(tail.trim_ascii_start().first(), Some(b'{' | b';')))
-    });
-    for at in words(m, b"use", 0, m.len()) {
-        let tree = norm_words(&m[at + 3..statement_end(m, at)]);
-        local_drop |= imports_nonstandard(&tree, "", "drop", &["std::mem::drop", "core::mem::drop"], 64);
-        local_mem |= imports_nonstandard(&tree, "", "mem", &["std::mem", "core::mem"], 64);
-    }
+    let (local_drop, local_mem) = local_drop_bindings(m);
     for t in tests {
         for at in words(m, b"fn", t.open, t.close).into_iter().chain(words(m, b"macro_rules", t.open, t.close)) {
             if let Some((_, _, _, close)) = item_at(m, at).filter(|&(_, _, _, close)| close < t.close) {
@@ -2459,6 +2533,27 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Whether the masked file declares its own `fn drop` or imports another `drop`, which a bare
+/// `drop(…)` may call, and whether it declares or imports its own `mem`, which `mem::drop(…)` may
+/// reach.
+fn local_drop_bindings(m: &[u8]) -> (bool, bool) {
+    let mut local_drop = words(m, b"drop", 0, m.len()).into_iter().any(|at| {
+        let before = m[..at].strip_suffix(b"r#").unwrap_or(&m[..at]).trim_ascii_end();
+        before.ends_with(b"fn") && !before.len().checked_sub(3).and_then(|i| before.get(i)).copied().is_some_and(is_ident)
+    });
+    let mut local_mem = words(m, b"mod", 0, m.len()).into_iter().any(|at| {
+        let name = m[at + 3..].trim_ascii_start();
+        let name = name.strip_prefix(b"r#").unwrap_or(name);
+        name.strip_prefix(b"mem").is_some_and(|tail| matches!(tail.trim_ascii_start().first(), Some(b'{' | b';')))
+    });
+    for at in words(m, b"use", 0, m.len()) {
+        let tree = norm_words(&m[at + 3..statement_end(m, at)]);
+        local_drop |= imports_nonstandard(&tree, "", "drop", &["std::mem::drop", "core::mem::drop"], 64);
+        local_mem |= imports_nonstandard(&tree, "", "mem", &["std::mem", "core::mem"], 64);
+    }
+    (local_drop, local_mem)
 }
 
 /// Whether a use tree explicitly binds `binding` to a path outside `standard`.
@@ -2569,11 +2664,21 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     // Failure messages run only after an assertion has failed, so a helper there does not check.
     let messages: Vec<(usize, usize)> = asserts.iter().flat_map(|a| a.args.iter().skip(guard_arg_count(&a.name)).copied()).collect();
     let quiet = |at: usize| !messages.iter().any(|&(from, to)| from <= at && at < to);
+    // Calling an async helper only makes a future: a call whose future is never polled checks nothing.
+    let async_fns = ctx.async_fns.get(&crate_of(file.path));
+    let drops = OnceCell::new();
+    let polled = |at: usize, n: &str, method: bool| {
+        method
+            || n.ends_with('!')
+            || !async_fns.is_some_and(|names| names.contains(n))
+            || !unpolled_call(m, t, at, n, *drops.get_or_init(|| local_drop_bindings(&file.m)))
+    };
     // A bare call of a helper's name reaches a local binding of that name where one is in scope; a
     // name that says it checks (`check_…`) counts either way.
     let delegates = calls_at(m, t.open, t.close).iter().any(|(at, n, method)| {
         n != &t.name
             && quiet(*at)
+            && polled(*at, n, *method)
             && !(n.ends_with('!') && is_assert_macro(n))
             && is_helper_call(n, *method, helpers)
             && (*method
@@ -9648,6 +9753,31 @@ mod tests {
         let files = [("crates/x/src/tests.rs".to_owned(), called.clone())];
         let with_helpers = Ctx { helpers: asserting_helpers(&files), ..ctx() };
         assert_eq!(hits_in("crates/x/src/tests.rs", &called, &with_helpers), [], "a call to it checks");
+    }
+
+    #[test]
+    fn an_async_helper_checks_only_when_its_future_is_polled() {
+        let helper = "async fn validate() {\n    assert_eq!(parse(\"invalid\"), Err(\"invalid\"));\n}\n";
+        let lint = |helper: &str, call: &str| {
+            let src = format!("{helper}#[tokio::test]\nasync fn t() {{\n    {call}\n}}\n");
+            let files = [("crates/x/src/tests.rs".to_owned(), src.clone())];
+            let ctx = Ctx { helpers: asserting_helpers(&files), async_fns: async_fns_in(&files, &HashMap::new()), ..ctx() };
+            hits_in("crates/x/src/tests.rs", &src, &ctx)
+        };
+        for unpolled in ["drop(validate());", "std::mem::drop(validate());", "let _ = validate();", "validate();", "self::validate();"] {
+            assert_eq!(lint(helper, unpolled), [(5, "no-assertion")], "{unpolled}");
+        }
+        for polled in
+            ["validate().await;", "block_on(validate());", "let check = validate();\n    check.await;", "tokio::spawn(validate()).await.unwrap();"]
+        {
+            assert_eq!(lint(helper, polled), [], "{polled}");
+        }
+        let sync = helper.replace("async fn", "fn");
+        assert_eq!(lint(&sync, "drop(validate());"), [], "a plain helper runs where it is called");
+        let unsafe_async = helper.replace("async fn", "async unsafe fn");
+        assert_eq!(lint(&unsafe_async, "let _ = validate();"), [(5, "no-assertion")], "an async unsafe fn makes a future too");
+        let own_drop = format!("fn drop<T>(_: T) {{}}\n{helper}");
+        assert_eq!(lint(&own_drop, "drop(validate());"), [], "the file's own drop may poll it");
     }
 
     #[test]
