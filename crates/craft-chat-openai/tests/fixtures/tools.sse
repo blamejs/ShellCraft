@@ -1,0 +1,45 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_fixture02","object":"response","status":"in_progress","model":"model-a","output":[],"store":false,"usage":null},"sequence_number":0}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_fixture02","type":"reasoning","summary":[]},"sequence_number":1}
+
+event: response.reasoning_summary_part.added
+data: {"type":"response.reasoning_summary_part.added","item_id":"rs_fixture02","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""},"sequence_number":2}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_fixture02","output_index":0,"summary_index":0,"delta":"Looking for the test folder.","sequence_number":3}
+
+event: response.reasoning_summary_text.done
+data: {"type":"response.reasoning_summary_text.done","item_id":"rs_fixture02","output_index":0,"summary_index":0,"text":"Looking for the test folder.","sequence_number":4}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_fixture02","type":"reasoning","summary":[{"type":"summary_text","text":"Looking for the test folder."}],"encrypted_content":"ZW5jcnlwdGVkLXJlYXNvbmluZy1maXh0dXJl","status":"completed"},"sequence_number":5}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_fixture02","type":"message","status":"in_progress","role":"assistant","phase":"commentary","content":[]},"sequence_number":6}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_fixture02","output_index":1,"content_index":0,"delta":"Reading the test entry point.","logprobs":[],"sequence_number":7}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_fixture02","type":"message","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Reading the test entry point.","annotations":[]}]},"sequence_number":8}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":2,"item":{"id":"fc_fixture02","type":"function_call","call_id":"call_fixture02","name":"read_file","namespace":"tools","arguments":"","status":"in_progress"},"sequence_number":9}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_fixture02","output_index":2,"delta":"{\"path\":","sequence_number":10}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_fixture02","output_index":2,"delta":"\"tests/it/main.rs\"}","sequence_number":11}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","item_id":"fc_fixture02","output_index":2,"arguments":"{\"path\":\"tests/it/main.rs\"}","sequence_number":12}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":2,"item":{"id":"fc_fixture02","type":"function_call","call_id":"call_fixture02","name":"read_file","namespace":"tools","arguments":"{\"path\":\"tests/it/main.rs\"}","status":"completed"},"sequence_number":13}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_fixture02","object":"response","status":"completed","model":"model-a","store":false,"incomplete_details":null,"error":null,"usage":{"input_tokens":4000,"input_tokens_details":{"cached_tokens":2048,"cache_write_tokens":1536},"output_tokens":180,"output_tokens_details":{"reasoning_tokens":96},"total_tokens":4180}},"sequence_number":14}
+
