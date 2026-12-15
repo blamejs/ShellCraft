@@ -299,7 +299,11 @@ aarch64, macOS on x86_64) without failing.
 
 The base is `--base <rev>` or `TEST_LINT_BASE`. In CI it is the first parent of the checked-out
 commit, and elsewhere it is the merge base with `upstream/main` or `origin/main`. Uncommitted and
-untracked files count as changed. Hits on unchanged lines are counted but do not fail the check.
+untracked files count as changed. Hits on unchanged lines are counted but do not fail the check,
+with one exception: when a change edits the `mod` declaration or the `cfg` gate that loads a file
+(for example a `#[cfg(target_os = "freebsd")]` added above `mod child;`), a `never-run` hit for a
+test that the edit newly leaves without a CI target fails in that file even though the file itself
+is unchanged. The fix then belongs in the parent's declaration.
 `cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
 
 A comment `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it. For
