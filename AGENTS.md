@@ -255,8 +255,9 @@ on its own exits with an error that says the check did not run. A pull request
 that adds such a crate adds it to `xtask/src/wasm.rs`.
 
 `cargo xtask secrets` reads every file Git tracks and every untracked file it would add, as they
-are on disk. It leaves out Cargo's output folders, the files of a submodule or nested repository,
-and a tracked file deleted on disk, and it reads a symbolic link as the path it holds. It fails on
+are on disk. It leaves out the untracked files in Cargo's output folders, the files of a submodule
+or nested repository, and a tracked file deleted on disk, and it reads a symbolic link as the path
+it holds. It fails on
 a key or token with a known prefix, a JSON Web Token, a private-key header, a random-looking
 password in a URL, or a high-entropy value assigned to a name such as `api_key`, `client_secret`
 or `password`; `xtask/src/secrets.rs` lists the shapes, the names it leaves out (such as

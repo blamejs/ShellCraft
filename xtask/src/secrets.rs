@@ -2,9 +2,10 @@
 //!
 //! The step reads the files that `git ls-files` lists as tracked and the untracked files that the
 //! ignore rules do not exclude, as they are on disk, as `cargo xtask layers` lists a crate's files.
-//! It reads no list of names. It leaves out Cargo's output folders, the files of a submodule or
-//! nested repository (which that repository checks), and a tracked file deleted on disk, and it
-//! reads a symbolic link as the path it holds, not the file it leads to. It fails on:
+//! It reads no list of names. It leaves out the untracked files in Cargo's output folders, the
+//! files of a submodule or nested repository (which that repository checks), and a tracked file
+//! deleted on disk, and it reads a symbolic link as the path it holds, not the file it leads to. It
+//! fails on:
 //!
 //! - A key or token with a fixed prefix at the start of a word ([`PREFIXED`]): access key ids
 //!   (`AKIA`, `ASIA`, `ABIA` or `ACCA` and 16 uppercase letters and digits), API keys (`AIza`,
@@ -337,7 +338,8 @@ fn starts_word(text: &[u8], at: usize) -> bool {
 }
 
 /// The password in a URL whose `://` starts at `at`, as in `scheme://user:password@host`, when it
-/// looks random: where it starts and where the URL's user and password end.
+/// looks random: where it starts and where the URL's user and password end. The first colon ends
+/// the user, and the password may hold more colons.
 fn url_password(text: &[u8], at: usize) -> Option<(usize, usize)> {
     if !text.get(at..)?.starts_with(b"://") {
         return None;
@@ -348,7 +350,7 @@ fn url_password(text: &[u8], at: usize) -> Option<(usize, usize)> {
         return None;
     }
     let password = colon + 1;
-    let end = password + run_len(text, password, |b| is_userinfo_byte(b) && b != b':');
+    let end = password + run_len(text, password, |b| is_userinfo_byte(b) || b == b':');
     (text.get(end) == Some(&b'@') && looks_random(text.get(password..end)?)).then_some((password, end + 1))
 }
 
@@ -426,17 +428,29 @@ fn assignment(text: &[u8], start: usize, end: usize, bare: bool) -> Option<(usiz
     let bare = bare || (opening.is_some() && !quoted_name);
     let mut wrapped;
     (at, wrapped) = skip_to_value(text, at);
-    if colon && !starts_value(text, at, bare && !wrapped) {
+    if colon && !starts_value(text, at, false) {
         // A type between the name and the value, as in `NAME: &str = "..."`.
-        let ty = text.get(at..)?.iter().take(MAX_TYPE).take_while(|b| is_type_byte(**b)).count();
-        let rest = text.get(at + ty..)?;
-        if !rest.starts_with(b"=") || rest.starts_with(b"==") || rest.starts_with(b"=>") {
-            return None;
+        let typed = typed_value(text, at);
+        if starts_value(text, at, bare && !wrapped) {
+            // Where a value may stand outside quotes, the text after the colon is either a value,
+            // as in `client_secret: <value>`, or a type, as in `api_key: string = "..."`. A string
+            // literal after the type, or a value that stands outside quotes after the colon, counts
+            // when it looks random.
+            if let Some((value_start, value_end)) = typed.and_then(|(next, _)| value_at(text, next, false)) {
+                return Some((value_start, value_end, word));
+            }
+        } else {
+            (at, wrapped) = typed?;
         }
-        (at, wrapped) = skip_to_value(text, at + ty + 1);
     }
-    let bare = bare && !wrapped;
-    at = string_start(text, at);
+    let (value_start, value_end) = value_at(text, at, bare && !wrapped)?;
+    Some((value_start, value_end, word))
+}
+
+/// The range of the value that starts at `at`, a string literal or with `bare` a value outside
+/// quotes, when it looks random.
+fn value_at(text: &[u8], at: usize, bare: bool) -> Option<(usize, usize)> {
+    let mut at = string_start(text, at);
     let quote = text.get(at).copied().filter(|b| is_quote(*b));
     if quote.is_some() {
         at += 1;
@@ -450,7 +464,18 @@ fn assignment(text: &[u8], start: usize, end: usize, bare: bool) -> Option<(usiz
         Some(q) => text.get(value_end) == Some(&q),
         None => text.get(value_end).is_none_or(|b| BARE_VALUE_ENDS.contains(b)),
     };
-    (closed && looks_random(text.get(value_start..value_end)?)).then_some((value_start, value_end, word))
+    (closed && looks_random(text.get(value_start..value_end)?)).then_some((value_start, value_end))
+}
+
+/// Where the value after a type that starts at `at` and the `=` after it starts, as in
+/// `NAME: &str = "..."`, and whether a line break comes before the value.
+fn typed_value(text: &[u8], at: usize) -> Option<(usize, bool)> {
+    let ty = text.get(at..)?.iter().take(MAX_TYPE).take_while(|b| is_type_byte(**b)).count();
+    let rest = text.get(at + ty..)?;
+    if !rest.starts_with(b"=") || rest.starts_with(b"==") || rest.starts_with(b"=>") {
+        return None;
+    }
+    Some(skip_to_value(text, at + ty + 1))
 }
 
 /// The first of [`SECRET_WORDS`] that `name` holds, when its last part is none of
@@ -493,7 +518,9 @@ fn looks_random(value: &[u8]) -> bool {
     if value.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-') {
         let hex = || value.iter().copied().filter(u8::is_ascii_hexdigit);
         let letter = value.iter().any(u8::is_ascii_alphabetic);
-        return hex().count() >= MIN_HEX_VALUE && digit && letter && entropy(hex()) >= MIN_HEX_ENTROPY;
+        if hex().count() >= MIN_HEX_VALUE && digit && letter && entropy(hex()) >= MIN_HEX_ENTROPY {
+            return true;
+        }
     }
     if upper && lower {
         return value.len() >= MIN_VALUE && digit && entropy(value.iter().copied()) >= MIN_ENTROPY;
@@ -617,6 +644,9 @@ fn allows_bare_values(path: &str) -> bool {
     !LITERAL_VALUE_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(extension))
 }
 
+/// The problem with a file reached through a folder link that leads out of the repository.
+const OUTSIDE: &str = "reached through a symbolic link that leads out of the repository, so the check did not read it";
+
 /// Reads the files of one check into a buffer it reuses.
 struct Reader {
     /// The repository root with its symbolic links resolved.
@@ -639,14 +669,22 @@ impl Reader {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return if file.sparse { Err("not checked out (sparse checkout), so the check cannot read it".to_owned()) } else { Ok(false) };
+                if file.sparse {
+                    return Err("not checked out (sparse checkout), so the check cannot read it".to_owned());
+                }
+                // A folder above the missing file may now be a link that leads out of the
+                // repository; the nearest one that exists tells.
+                return match path.ancestors().skip(1).find(|a| a.exists()) {
+                    Some(folder) if !self.inside(folder)? => Err(OUTSIDE.to_owned()),
+                    _ => Ok(false),
+                };
             }
             Err(e) => return Err(format!("cannot be read: {e}")),
         };
         if let Some(folder) = path.parent()
             && !self.inside(folder)?
         {
-            return Err("reached through a symbolic link that leads out of the repository, so the check did not read it".to_owned());
+            return Err(OUTSIDE.to_owned());
         }
         if meta.is_symlink() {
             let target = std::fs::read_link(path).map_err(|e| format!("cannot be read: {e}"))?;
@@ -730,6 +768,7 @@ mod tests {
     const PUNCTUATED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&*?@^~";
     const DIGITS: &[u8] = b"0123456789";
     const HEX: &[u8] = b"0123456789abcdef";
+    const MIXED_HEX: &[u8] = b"0123456789abcdefABCDEF";
 
     /// A folder the test removes when it ends, however it ends.
     struct TempDir(PathBuf);
@@ -829,6 +868,7 @@ mod tests {
             format!("password = \"{value}.json\""),
             format!("if password == \"{value}\""),
             format!("api_key::{value}"),
+            format!("password: str = {value}"),
         ];
         for line in &lines {
             for bare in [false, true] {
@@ -876,6 +916,13 @@ mod tests {
             (format!("Protocol=https;AccountName=demo;AccountKey={}==;Suffix=example", random(86, 40, BASE64)), true, "AccountKey"),
             (format!("CLIENT_SECRET_ANDROID = \"{value}\""), false, "CLIENT_SECRET_ANDROID"),
             (format!("DATABASE_URL=postgres://admin:{value}@db:5432/app"), true, "password in a URL"),
+            // Only the first colon separates the user from the password.
+            (format!("DATABASE_URL=postgres://admin:{}:{}@db/app", random(20, 42, BASE62), random(20, 43, BASE62)), true, "password in a URL"),
+            // A type annotation before the value where a value may stand outside quotes.
+            (format!("const api_key: string = \"{value}\";"), true, "api_key"),
+            (format!("client_secret: {value}=\n\"other\": \"x\""), true, "client_secret"),
+            // Hexadecimal digits in both cases, too short for the hexadecimal rule.
+            (format!("token = \"{}\"", random(24, 44, MIXED_HEX)), false, "token"),
             (format!("run --secret-{value}={hex}"), true, "a name holding secret"),
         ];
         for (line, bare, name) in &cases {
@@ -954,14 +1001,26 @@ mod tests {
             std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
             std::fs::write(dir.join("elsewhere/inner.txt"), format!("{token}\n")).unwrap();
             std::os::unix::fs::symlink(dir.join("elsewhere"), repo.join("away")).unwrap();
+            // The same, with the file missing from the folder outside.
+            std::fs::create_dir_all(repo.join("absent")).unwrap();
+            std::fs::write(repo.join("absent/inner.txt"), "six\n").unwrap();
+            git(&repo, &["add", "absent/inner.txt"]);
+            std::fs::remove_dir_all(repo.join("absent")).unwrap();
+            std::fs::create_dir_all(dir.join("empty")).unwrap();
+            std::os::unix::fs::symlink(dir.join("empty"), repo.join("absent")).unwrap();
         }
+        // A tracked file whose folder was deleted.
+        std::fs::create_dir_all(repo.join("removed")).unwrap();
+        std::fs::write(repo.join("removed/inner.txt"), "seven\n").unwrap();
+        git(&repo, &["add", "removed/inner.txt"]);
+        std::fs::remove_dir_all(repo.join("removed")).unwrap();
         let (_, problems) = layers::git_files(&repo, &[]).and_then(|files| check_files(&repo, &files, 100)).unwrap();
         let mut places: Vec<&str> = problems.iter().filter_map(|p| p.split_once(": ").map(|(place, _)| place)).collect();
         places.sort_unstable();
         let mut expected =
             vec!["gone.txt", "image.bin:1", "large.txt", "skipped.txt", "tracked.txt:2", "untracked.txt:1", "utf16be.txt:2", "utf16le.txt:2"];
         if cfg!(unix) {
-            expected.insert(0, "away/inner.txt");
+            expected.splice(0..0, ["absent/inner.txt", "away/inner.txt"]);
         }
         assert_eq!(places, expected, "{problems:?}");
     }
