@@ -8,16 +8,16 @@ use std::sync::Arc;
 
 use bytes::Buf;
 use http_body_util::{BodyExt, Full};
-use hyper::Method;
 use hyper::body::Incoming;
 use hyper::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use hyper::{Method, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto, version};
 use zeroize::Zeroizing;
 
-use crate::endpoints::split_authority;
+use crate::endpoints::{check_url, split_authority};
 use crate::error::{Error, Field};
 use crate::token::{MAX_TOKEN_RESPONSE, TokenRequest, Tokens, parse_token_response};
 
@@ -44,14 +44,20 @@ enum Host {
 }
 
 impl Host {
-    /// Reads a host as it appears in a URL: a DNS name, an IPv4 address, or an IPv6 address with
-    /// or without its brackets.
+    /// Reads a host as it appears in a URL: a DNS name that `rustls` accepts as a server name, an
+    /// IPv4 address, or an IPv6 address with or without its brackets.
     fn parse(host: &str) -> Option<Self> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Some(Self::Ip(ip));
         }
         match split_authority(host)? {
-            (name, None) => Some(name.parse::<IpAddr>().map_or_else(|_| Self::Name(name.to_ascii_lowercase()), Self::Ip)),
+            (name, None) => match name.parse::<IpAddr>() {
+                Ok(ip) => Some(Self::Ip(ip)),
+                Err(_) => {
+                    ServerName::try_from(name).ok()?;
+                    Some(Self::Name(name.to_ascii_lowercase()))
+                }
+            },
             (_, Some(_)) => None,
         }
     }
@@ -103,10 +109,7 @@ impl TokenClient {
     /// the call fails with [`Error::Timeout`]; pass `tokio::time::sleep(duration)` for a time
     /// limit. Dropping the returned future closes the connection.
     pub async fn send(&self, request: &TokenRequest, deadline: impl Future<Output = ()>) -> Result<Tokens, Error> {
-        let target = Target::parse(request.url()).ok_or(Error::Invalid(Field::TokenUrl))?;
-        if !self.hosts.contains(&target.host) {
-            return Err(Error::HostNotAllowed);
-        }
+        let target = self.target(request.url())?;
         let exchange = self.exchange(&target, request);
         tokio::select! {
             biased;
@@ -115,10 +118,34 @@ impl TokenClient {
         }
     }
 
+    /// Checks a token endpoint as [`TokenClient::send`] does before it connects, without opening a
+    /// connection. Fails with [`Error::Invalid`] for [`Field::TokenUrl`] when `token_url` is not a
+    /// token endpoint [`crate::Endpoints::new`] accepts or its host is a DNS name that `rustls`
+    /// does not accept as a server name (a label longer than 63 bytes, for example), then with
+    /// [`Error::HostNotAllowed`] when its host is not on the allowlist, and with [`Error::Invalid`]
+    /// when the path and query of an allowed URL are not a request target HTTP allows.
+    pub fn check_host(&self, token_url: &str) -> Result<(), Error> {
+        self.target(token_url).map(|_| ())
+    }
+
+    fn target<'a>(&self, url: &'a str) -> Result<Target<'a>, Error> {
+        check_url(url, Field::TokenUrl)?;
+        let rest = url.strip_prefix("https://").ok_or(Error::Invalid(Field::TokenUrl))?;
+        let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let (name, port) = split_authority(authority).ok_or(Error::Invalid(Field::TokenUrl))?;
+        let host = Host::parse(name).ok_or(Error::Invalid(Field::TokenUrl))?;
+        if !self.hosts.contains(&host) {
+            return Err(Error::HostNotAllowed);
+        }
+        let path = if tail.starts_with('/') { tail.to_owned() } else { format!("/{tail}") };
+        let path = path.parse::<Uri>().map_err(|_| Error::Invalid(Field::TokenUrl))?;
+        Ok(Target { name, port: port.unwrap_or(443), authority, path })
+    }
+
     async fn exchange(&self, target: &Target<'_>, request: &TokenRequest) -> Result<Tokens, Error> {
         let http = hyper::Request::builder()
             .method(Method::POST)
-            .uri(target.path.as_str())
+            .uri(target.path.clone())
             .header(HOST, target.authority)
             .header(CONTENT_TYPE, request.content_type())
             .header(ACCEPT, "application/json")
@@ -182,25 +209,13 @@ async fn read(response: hyper::Response<Incoming>) -> Result<Tokens, Error> {
 
 /// Where a token request goes: the parts of an `https` URL that [`crate::Endpoints`] accepted.
 struct Target<'a> {
-    /// The host compared with the allowlist.
-    host: Host,
     /// The host to connect to and to check the certificate against, without IPv6 brackets.
     name: &'a str,
     port: u16,
     /// The `Host` header: the URL's authority as written.
     authority: &'a str,
     /// The request target: the path and query.
-    path: String,
-}
-
-impl<'a> Target<'a> {
-    fn parse(url: &'a str) -> Option<Self> {
-        let rest = url.strip_prefix("https://")?;
-        let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
-        let (name, port) = split_authority(authority)?;
-        let path = if tail.starts_with('/') { tail.to_owned() } else { format!("/{tail}") };
-        Some(Self { host: Host::parse(name)?, name, port: port.unwrap_or(443), authority, path })
-    }
+    path: Uri,
 }
 
 /// A request body that is cleared when dropped.

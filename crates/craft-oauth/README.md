@@ -53,6 +53,9 @@ or an IPv6 address, without a port. `send` then:
   with `Error::Timeout`. `tokio::time::sleep(duration)` gives a time limit, and a test can pass a
   future it completes itself.
 
+`TokenClient::check_host` makes the same host check as `send` without opening a connection, and
+fails with `Error::HostNotAllowed` or `Error::Invalid` as `send` would.
+
 The `testing` feature adds `TokenClient::trusting`, which trusts the certificates a test gives it
 instead of the web PKI roots. Release builds leave it off.
 

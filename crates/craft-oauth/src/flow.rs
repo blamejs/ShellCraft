@@ -108,6 +108,7 @@ fn check_redirect_uri(uri: &str) -> Result<(), Error> {
     let Some(rest) = loopback else { return check_url(uri, Field::RedirectUri) };
     let port = rest.split(['/', '?']).next().unwrap_or_default();
     let usable = !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
         && port.parse::<u16>().is_ok_and(|port| port != 0)
         && uri.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
         && !uri.contains('#')

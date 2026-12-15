@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-craft-oauth = { path = ".." }
+craft-oauth = { path = "..", features = ["https"] }
 
 [[bin]]
 name = "redirect"
@@ -21,6 +21,13 @@ bench = false
 [[bin]]
 name = "token"
 path = "fuzz_targets/token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "urls"
+path = "fuzz_targets/urls.rs"
 test = false
 doc = false
 bench = false
