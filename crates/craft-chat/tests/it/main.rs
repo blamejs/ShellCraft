@@ -11,3 +11,7 @@ mod left;
 mod meter;
 #[cfg(test)]
 mod reading;
+#[cfg(test)]
+mod sse;
+#[cfg(test)]
+mod transport;
