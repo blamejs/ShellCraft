@@ -3,9 +3,10 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use craft_chat::{
-    CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Head, Message, Opaque, Part, Role, SystemBlock, Token, ToolDef, WireFormat as _,
+    CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Head, Message, Opaque, Part, Role, SystemBlock, Thinking, Token, ToolDef,
+    WireFormat as _,
 };
-use craft_chat_anthropic::{API_VERSION, DEFAULT_MAX_OUTPUT, MESSAGES_PATH};
+use craft_chat_anthropic::{API_VERSION, DEFAULT_MAX_OUTPUT, MESSAGES_PATH, ThinkingOff};
 
 use crate::support::{self, PROVIDER, request, user};
 
@@ -32,6 +33,20 @@ fn a_request_is_a_streamed_call_with_the_version_and_no_credential() {
     assert_eq!(json["messages"][0]["content"][0]["text"], "hello \"there\"\n");
     support::wire().authorize(&Token::new("secret-1"), &mut head);
     assert_eq!(header(&head, "authorization"), Some("Bearer secret-1"));
+    assert_eq!(header(&head, "anthropic-workspace-id"), None, "a workspace is sent when none was set");
+}
+
+#[test]
+fn a_set_workspace_goes_with_the_credential() {
+    let wire = support::wire().with_workspace("wrkspc_01AbCdEfGhJkLmNpQrStUvWx");
+    assert_eq!(wire.workspace(), Some("wrkspc_01AbCdEfGhJkLmNpQrStUvWx"));
+    let request = request(vec![user(vec![Part::Text("hello".into())])]);
+    let mut head = wire.encode(&request, &mut Vec::new()).unwrap();
+    assert_eq!(header(&head, "anthropic-workspace-id"), None, "the workspace is sent by encode instead of with the credential");
+    wire.authorize(&Token::new("secret-1"), &mut head);
+    assert_eq!(header(&head, "authorization"), Some("Bearer secret-1"));
+    assert_eq!(header(&head, "anthropic-workspace-id"), Some("wrkspc_01AbCdEfGhJkLmNpQrStUvWx"));
+    assert_eq!(support::wire().workspace(), None);
 }
 
 #[test]
@@ -79,6 +94,70 @@ fn the_callers_adaptive_thinking_models_replace_the_default() {
     assert!(body(&deployments, &request).get("thinking").is_none(), "a model left off the caller's list is still sent thinking");
     let none = support::wire().with_adaptive_thinking_models(Vec::<String>::new());
     assert!(body(&none, &request).get("thinking").is_none(), "an empty list still sends thinking");
+}
+
+/// The thinking page's table: the models that are off without a `thinking` field get none, by
+/// their dated ids and by the aliases that resolve to them,
+/// Sonnet 5.5 refuses `disabled` and takes `between_tools` with no other field, and the others
+/// that think by default take `disabled`.
+#[test]
+fn thinking_off_sends_what_each_model_accepts() {
+    let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
+    request.options.thinking = Thinking::Off;
+    request.options.effort = Some(Effort::High);
+    for model in ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-5-20251101", "claude-opus-4-5"] {
+        request.model = model.into();
+        let json = support::body(&request);
+        assert!(json.get("thinking").is_none(), "{model} is sent a thinking field with thinking off");
+        assert_eq!(json["output_config"]["effort"], "high", "{model} loses its effort");
+    }
+    // Haiku 4.5 takes no effort.
+    request.options.effort = None;
+    for model in ["claude-haiku-4-5-20251001", "claude-haiku-4-5"] {
+        request.model = model.into();
+        assert!(support::body(&request).get("thinking").is_none(), "{model} is sent a thinking field with thinking off");
+    }
+    request.options.effort = Some(Effort::High);
+    for model in ["claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5"] {
+        request.model = model.into();
+        assert_eq!(support::body(&request)["thinking"], serde_json::json!({"type": "disabled"}), "{model} is not sent disabled");
+    }
+    request.model = "claude-sonnet-5-5".into();
+    assert_eq!(support::body(&request)["thinking"], serde_json::json!({"type": "between_tools"}));
+}
+
+/// Opus 5.5 and the Fable and Mythos models refuse every value that turns thinking off.
+#[test]
+fn thinking_off_fails_before_sending_for_a_model_that_cannot_turn_it_off() {
+    let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
+    request.options.thinking = Thinking::Off;
+    for model in ["claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-1", "model-a"] {
+        request.model = model.into();
+        let mut body = Vec::new();
+        let error = support::wire().encode(&request, &mut body).unwrap_err();
+        assert!(matches!(&error, CallError::Invalid { status: None, message } if message.contains(model)), "{model}: {error:?}");
+        assert!(body.is_empty(), "{model}: the conversation is written before the call fails");
+    }
+}
+
+#[test]
+fn the_callers_thinking_off_models_replace_the_default() {
+    let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
+    request.options.thinking = Thinking::Off;
+    let wire = support::wire()
+        .with_adaptive_thinking_models(["my-opus-deployment"])
+        .with_thinking_off_models([("my-sonnet-deployment", ThinkingOff::BetweenTools)]);
+    let body = |request: &craft_chat::Request| -> serde_json::Value {
+        let mut body = Vec::new();
+        wire.encode(request, &mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    request.model = "my-sonnet-deployment".into();
+    assert_eq!(body(&request)["thinking"]["type"], "between_tools");
+    request.model = "my-opus-deployment".into();
+    assert!(body(&request).get("thinking").is_none(), "an adaptive model is sent a thinking field with thinking off");
+    request.model = "claude-sonnet-5".into();
+    assert!(wire.encode(&request, &mut Vec::new()).is_err(), "a model left off the caller's list is still turned off");
 }
 
 #[test]

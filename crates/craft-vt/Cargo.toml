@@ -1,0 +1,26 @@
+[package]
+name = "craft-vt"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Escape-sequence front end for terminal emulators, on vte"
+publish = false
+
+[dependencies]
+vte.workspace = true
+
+[dev-dependencies]
+craft-testkit.workspace = true
+stats_alloc.workspace = true
+
+[[test]]
+name = "alloc"
+harness = false
+
+[[bench]]
+name = "parse"
+harness = false
+
+[lints]
+workspace = true

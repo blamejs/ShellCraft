@@ -178,13 +178,12 @@ impl ScriptedServer {
         if let Some(seen) = read_request(&mut io).await {
             let reply = match seen {
                 Ok(seen) => {
+                    // The request is recorded and its reply taken under both locks, so the order of
+                    // `requests()` is the order in which replies went out. Only this function
+                    // holds both, `replies` first.
+                    let mut replies = self.shared.replies.lock().unwrap_or_else(PoisonError::into_inner);
                     self.shared.seen.lock().unwrap_or_else(PoisonError::into_inner).push(seen);
-                    self.shared
-                        .replies
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pop_front()
-                        .unwrap_or_else(|| Reply::refuse(500, "the script has no reply left"))
+                    replies.pop_front().unwrap_or_else(|| Reply::refuse(500, "the script has no reply left"))
                 }
                 Err(status) => Reply::refuse(status, "the request could not be read"),
             };
@@ -229,11 +228,13 @@ async fn read_request(io: &mut DuplexStream) -> Option<Result<Seen, u16>> {
                 break (method, path, headers, start);
             }
             Ok(httparse::Status::Partial) if buf.len() < MAX_REQUEST => {}
-            _ => return Some(Err(400)),
+            Ok(httparse::Status::Partial) => return Some(Err(413)),
+            Err(_) => return Some(Err(400)),
         }
     };
     let length = headers.iter().find(|(n, _)| n == "content-length").and_then(|(_, v)| v.trim().parse::<usize>().ok()).unwrap_or(0);
-    if length > MAX_REQUEST {
+    // The head counts toward the limit too, and a head that ends past it is refused on its own.
+    if MAX_REQUEST.checked_sub(start).is_none_or(|room| length > room) {
         return Some(Err(413));
     }
     let mut body = buf.split_off(start.min(buf.len()));
