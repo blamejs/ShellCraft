@@ -739,13 +739,16 @@ fn rust_text(src: &str) -> RustText {
                 // A `const`, `static` or `let` keeps its exclusion through the blocks of its
                 // initializer, up to its `;`. A block inside the item's `<…>`, `(…)` or `[…]`, such as
                 // a const expression in its generics or a parameter type, does not end the item. Nor
-                // does a block in a pattern, or a block in a condition that does not follow an operand
-                // or a `..`, as in `if { … } { … }` or `for x in { … } { … }`.
+                // does a block in a pattern, a block in a closure's parameter list, or a block in a
+                // condition that does not follow an operand or a `..`, as in `if { … } { … }`,
+                // `for x in { … } { … }` or `for x in unsafe { … } { … }`.
                 let inner = pending.is_some_and(|p| {
                     depth > p.depth
                         || nest > p.nest
                         || p.angle > 0
-                        || (depth == p.depth && nest == p.nest && (p.pattern || (p.cond && !previous_operand && previous_token != Some(b'.'))))
+                        || (depth == p.depth
+                            && nest == p.nest
+                            && (p.pattern || p.closure || (p.cond && !previous_operand && previous_token != Some(b'.'))))
                 });
                 if !inner && !pending.is_some_and(|p| p.semi) {
                     if let Some(p) = pending.filter(|_| test_depth.is_none()) {
@@ -957,6 +960,7 @@ fn rust_text(src: &str) -> RustText {
                             b"as"
                                 | b"async"
                                 | b"break"
+                                | b"const"
                                 | b"else"
                                 | b"for"
                                 | b"if"
@@ -966,6 +970,7 @@ fn rust_text(src: &str) -> RustText {
                                 | b"match"
                                 | b"move"
                                 | b"return"
+                                | b"unsafe"
                                 | b"while"
                                 | b"yield"
                         )
@@ -1576,6 +1581,10 @@ const AFTER: &str = "cmux";
             "fn f(n: u8) { #[cfg(test)] if 'a: { break 'a n > 0 } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
             "fn f() { #[cfg(test)] for _ in loop { break [1]; } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
             "fn f() { #[cfg(test)] if loop { break true } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] for _ in unsafe { [1] } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] for _ in const { [1] } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] if unsafe { true } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] while const { false } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
         ] {
             assert_eq!(rust(src), [(1, "tilix")], "{src}");
         }
@@ -1605,6 +1614,11 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(or_pattern), [(1, "ghostty")], "a leading `|` in a pattern does not hide the next arm");
         let single = "fn f(a: u8) -> &'static str { match a { #[cfg(test)] | 0 => \"x\", _ => \"Ghostty\" } }\n";
         assert_eq!(rust(single), [(1, "ghostty")], "nor does one before a single pattern");
+        let struct_parameter =
+            "fn f(n: u8) -> fn(S, u8) -> &'static str { match n { #[cfg(test)] 0 => |S { a: _ }, _| \"Ghostty\", _ => |_, _| \"Konsole\" } }\n";
+        assert_eq!(rust(struct_parameter), [(1, "konsole")], "a struct pattern in a closure's parameters does not end the arm");
+        let struct_pattern = "fn f(s: S) -> &'static str { match s { #[cfg(test)] | S { a: 0 } => \"x\", _ => \"Ghostty\" } }\n";
+        assert_eq!(rust(struct_pattern), [(1, "ghostty")], "a struct pattern after a leading `|` does not hide the next arm");
     }
 
     #[test]
