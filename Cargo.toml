@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["xtask"]
+members = ["crates/craft-vt", "xtask"]
 
 # Inherited by the `shellcraft-*` crates and `xtask`. The standalone `craft-<name>` crates set their own
 # package fields (AGENTS.md › `craft-<name>` crates).
@@ -17,11 +17,16 @@ repository = "https://github.com/blamejs/ShellCraft"
 # has its own entry at the same rev. `cargo xtask egui-fork` reads the `craft` entry's `rev`.
 craft = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6", default-features = false }
 craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6", features = ["report"] }
+craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
 
 # The `cargo metadata` output that xtask reads.
 serde_json = "1"
 # `cargo xtask version set`: changes the workspace version and keeps the rest of Cargo.toml as it is.
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+# The counting global allocator of `craft-vt`'s allocation test and bench.
+stats_alloc = "0.1"
+# `craft-vt`'s parser. Without the `std` feature `vte` keeps an OSC string in a fixed buffer.
+vte = { version = "0.15", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
