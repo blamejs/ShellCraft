@@ -90,6 +90,13 @@ its result and a hash set of the account ids it has seen, hashes each id once, c
 n log n. A single or pinned call looks up one account and allocates a result of one entry.
 `cargo bench -p craft-accounts` prints the time per operation.
 
+## Tests
+
+`tests/it` covers the state, identity and order rules, and a hostile-input sweep on `craft-testkit`
+over every identifier constructor and `IdentityKey::new` (`CRAFT_HOSTILE_DIVISOR` runs a fraction
+of it). `fuzz/` holds the fuzz target `ids`. Run it with `cargo fuzz run ids` from this folder,
+with a nightly toolchain on Linux or macOS.
+
 ## License
 
 MIT OR Apache-2.0.

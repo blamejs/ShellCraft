@@ -6,6 +6,9 @@ rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "Per-account limit state, its merge rules across devices, sign-in identity, and the order in which calls try chat provider accounts"
 
+[dev-dependencies]
+craft-testkit = { workspace = true }
+
 [lints]
 workspace = true
 
