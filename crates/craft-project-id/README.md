@@ -107,10 +107,11 @@ POSIX paths compare byte for byte, and `Hash` agrees with equality.
 A `RelPath` is a path relative to a folder, written with `/` and never leading above the folder.
 `StoredPath::record` stores a path inside a project root as a `RelPath` and any other path as
 written, marked machine specific. A Windows path inside the root with a name that `join` refuses,
-such as `dir ` or `CON`, is also stored as written. `StoredPath::resolve` resolves a stored
+such as `dir ` or `CON`, is also stored as written, and so is one whose `RelPath` joined to the
+root would pass the length limit below. `StoredPath::resolve` resolves a stored
 `RelPath` under the root the project has on the reading machine, in either style. `join` and
 `resolve` refuse a result longer than 32 KiB when written out, the limit the parsers read. In the
-Windows style they refuse names Windows paths cannot hold (`<>:"|?*`, control characters, a
+Windows style they refuse names Windows paths cannot hold (`<>:"|?*`, characters U+0001 to U+001F, a
 trailing dot or space, and device names such as `CON`, `COM1` and `LPT²`).
 
 ## Tests and fuzzing

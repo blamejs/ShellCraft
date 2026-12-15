@@ -202,14 +202,29 @@ fn relative_paths_stay_inside_their_folder() {
 fn names_windows_cannot_hold_are_refused_there_only() {
     let posix_root = posix("/work/app");
     let windows_root = windows(r"C:\work\app");
-    for name in ["a:b", "con", "Com1.txt", "lpt9", "COM¹.txt", "lpt²", "trailing.", "trailing ", "q?", "t\u{1}"] {
+    for name in ["a:b", "con", "Com1.txt", "lpt9", "COM¹.txt", "lpt²", "trailing.", "trailing ", "q?", "t\u{1}", "t\u{1f}"] {
         let rel = RelPath::parse(name).unwrap();
         assert!(posix_root.join(&rel).is_ok(), "{name:?}");
         assert!(matches!(windows_root.join(&rel), Err(PathError::NotRepresentable(_))), "{name:?}");
     }
-    for name in ["com0", "com10", "com⁴", "console", "nul-free", "a.b"] {
+    // Windows refuses only the control characters U+0001 to U+001F in a name.
+    for name in ["com0", "com10", "com⁴", "console", "nul-free", "a.b", "t\u{7f}", "t\u{85}", "t\u{9f}"] {
         assert!(windows_root.join(&RelPath::parse(name).unwrap()).is_ok(), "{name:?}");
     }
+}
+
+#[test]
+fn a_recorded_path_at_the_length_limit_resolves_against_its_own_root() {
+    // `ⱥ` and `Ⱥ` are one name on Windows, and `ⱥ` takes one more byte in UTF-8.
+    let root = windows(r"C:\ⱥ");
+    let head = r"C:\Ⱥ\";
+    let path = windows(&format!("{head}{}", "a".repeat(MAX_PATH_BYTES - head.len())));
+    assert!(path.starts_with(&root));
+    let stored = StoredPath::record(&root, &path);
+    assert!(stored.resolve(&root).is_ok_and(|back| back == path));
+    // A root spelled the way the path spells it keeps the record relative.
+    let same = windows(r"C:\Ⱥ");
+    assert!(matches!(StoredPath::record(&same, &path), StoredPath::InProject(_)));
 }
 
 #[test]

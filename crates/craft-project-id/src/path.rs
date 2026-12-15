@@ -54,7 +54,7 @@ pub enum PathError {
     Escapes,
     /// A relative path holds a `\`. Relative paths use `/` as their only separator.
     Backslash,
-    /// A name cannot be used in a Windows path: it holds `<>:"|?*` or a control character, ends
+    /// A name cannot be used in a Windows path: it holds `<>:"|?*` or a character from U+0001 to U+001F, ends
     /// with a dot or a space, or is a device name such as `CON`, `COM1` or `LPT²`.
     NotRepresentable(String),
 }
@@ -196,6 +196,22 @@ impl AbsPath {
         let mut path = self.clone();
         path.names.extend(rel.names.iter().cloned());
         path.within_length()
+    }
+
+    /// Whether `rel`, the names of `self` below `root`, joined to `root` is no longer than
+    /// [`MAX_PATH_BYTES`] when written out. It is no longer than `self` when `root` spells its
+    /// share and names in no more bytes than `self` spells them, and the join is only built when
+    /// `root` spells them in more.
+    fn rejoins_within_length(&self, root: &AbsPath, rel: &RelPath) -> bool {
+        let depth = root.names.len();
+        let spelled = |path: &AbsPath| {
+            let prefix = match &path.prefix {
+                Prefix::Share { server, share } => server.len() + share.len(),
+                Prefix::Root | Prefix::Drive(_) => 0,
+            };
+            prefix + path.names.iter().take(depth).map(String::len).sum::<usize>()
+        };
+        spelled(root) <= spelled(self) || root.join(rel).is_ok()
     }
 
     /// `self`, when its written form is no longer than [`MAX_PATH_BYTES`], so that it parses
@@ -641,7 +657,7 @@ impl fmt::Display for AbsPath {
 
 /// Whether a Windows path can hold `name`.
 fn windows_name_ok(name: &str) -> bool {
-    if name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '/')) {
+    if name.chars().any(|c| matches!(c, '\0'..='\x1f' | '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '/')) {
         return false;
     }
     if name.ends_with(['.', ' ']) {
@@ -734,11 +750,13 @@ pub enum StoredPath {
 impl StoredPath {
     /// The stored form of `path` for a project whose root on this machine is `root`.
     /// A path that [`AbsPath::relative_to`] cannot write relative to `root`, such as
-    /// `C:\work\app\dir \file` under `C:\work\app`, is stored as machine specific.
+    /// `C:\work\app\dir \file` under `C:\work\app`, is stored as machine specific. So is a path
+    /// whose relative form, joined to `root`, is longer than [`MAX_PATH_BYTES`]: in the Windows
+    /// style `root` can spell its names with more bytes than `path` does (`ⱥ` against `Ⱥ`).
     pub fn record(root: &AbsPath, path: &AbsPath) -> Self {
         match path.relative_to(root) {
-            Some(rel) => Self::InProject(rel),
-            None => Self::MachineSpecific(path.to_string()),
+            Some(rel) if path.rejoins_within_length(root, &rel) => Self::InProject(rel),
+            _ => Self::MachineSpecific(path.to_string()),
         }
     }
 
