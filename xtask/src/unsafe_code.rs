@@ -614,7 +614,7 @@ fn scan_tokens(source: &str) -> Scan<'_> {
                 lexer = ahead;
                 let relaxing = attribute(&mut lexer, &mut out.uses, &mut out.paths);
                 if !relaxing.is_empty() {
-                    let module = if inner || depth > 0 {
+                    let module = if inner || depth > 0 || groups > 0 {
                         None
                     } else {
                         match item {
@@ -637,7 +637,7 @@ fn scan_tokens(source: &str) -> Scan<'_> {
         match (t.kind, t.text) {
             (Kind::Punct, "{") => depth += 1,
             (Kind::Punct, "}") => depth = depth.saturating_sub(1),
-            (Kind::Word, "pub") if !lexer.clone().next().is_some_and(|n| n.is_punct("(")) => out.public_items.push(t.line),
+            (Kind::Word, "pub") if !restricted_visibility(lexer.clone()) => out.public_items.push(t.line),
             (Kind::Punct, "(" | "[") => groups += 1,
             (Kind::Punct, ")" | "]") => groups = groups.saturating_sub(1),
             (Kind::Word, "mod") if depth == 0 && groups == 0 => {
@@ -873,6 +873,14 @@ fn doc_line_uses(text: &str, following: &[(usize, String)]) -> bool {
     false
 }
 
+/// Whether the tokens after a `pub` that `lexer` has just read make it a restricted visibility:
+/// `(` followed by `crate`, `super`, `self` or `in`. Any other `(` starts a type, as in a tuple
+/// field `pub (u8, u8)`.
+fn restricted_visibility(mut lexer: Lexer<'_>) -> bool {
+    lexer.next().is_some_and(|t| t.is_punct("("))
+        && lexer.next().is_some_and(|t| t.kind == Kind::Word && matches!(t.text, "crate" | "super" | "self" | "in"))
+}
+
 /// The item after the outer attribute that `lexer` has just read, skipping the item's other outer
 /// attributes: where the item starts, and its module when the item is `[pub[(...)]] mod <name>;`.
 /// The module's flag is whether the declaration has a visibility.
@@ -900,8 +908,9 @@ fn declared_module(mut lexer: Lexer<'_>) -> (usize, Option<(&str, bool)>) {
     let mut public = false;
     if t.is_some_and(|t| t.is_word("pub")) {
         public = true;
+        let restricted = restricted_visibility(lexer.clone());
         t = lexer.next();
-        if t.is_some_and(|t| t.is_punct("(")) {
+        if restricted {
             // `pub(crate)`, `pub(super)`, `pub(self)` or `pub(in <path>)`.
             loop {
                 match lexer.next() {
@@ -1465,10 +1474,16 @@ unsafe {}
             "#[allow(unsafe_code)]\nmod ffi {}\n",
             "#[allow(unsafe_code)]\nfn ffi() {}\n",
             "#[allow(unsafe_code)]\npub(crate) fn ffi() {}\n",
+            "#[allow(unsafe_code)]\npub(other) mod ffi;\n",
             "mod outer {\n    #[allow(unsafe_code)]\n    mod ffi;\n}\n",
             "#![allow(unsafe_code)]\nmod ffi;\n",
         ] {
             assert_eq!(module(source), None, "{source}");
+        }
+        for source in ["m!(#[allow(unsafe_code)] mod ffi;);", "m![#[allow(unsafe_code)] mod ffi;];"] {
+            let s = scan(source);
+            assert_eq!(s.relaxed.len(), 1, "{source}");
+            assert_eq!(s.relaxed[0].module, None, "{source}");
         }
         let both = scan("#[allow(unsafe_code)]\n#[cfg_attr(unix, allow(unsafe_code))]\nmod ffi;\n");
         assert_eq!(both.relaxed.iter().map(|r| r.module).collect::<Vec<_>>(), [Some(("ffi", false)); 2]);
@@ -1594,6 +1609,7 @@ unsafe {}
              const TEXT: &str = \"pub\";\n/* pub */\nimpl S { pub fn method() {} }\n",
         );
         assert_eq!(s.public_items, [1, 2, 10]);
+        assert_eq!(scan("struct Pair(pub (u8, u8));\n").public_items, [1]);
     }
 
     /// Macro definitions and `include!` calls are recorded, with plain or raw names.
