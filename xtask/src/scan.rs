@@ -515,6 +515,8 @@ struct Pending {
     pattern: bool,
     /// The scan is inside a closure's parameter list, between its `|` and `|`.
     closure: bool,
+    /// The item is a type alias, whose `=` is followed by a type.
+    alias: bool,
 }
 
 /// The string literals and doc comments of the Rust source `src` outside items under
@@ -532,7 +534,8 @@ struct Pending {
 /// block in a `for` pattern or in the pattern of a `let` in a condition. A `,` at that level ends
 /// the item outside any `<` it opened, outside a `where` clause and outside a closure's parameter
 /// list, which a `|` that does not follow an operand opens. In a match guard, in an arm's
-/// expression after `=>` and in a statement that starts with `while`, `match`, `for`, `loop` or `return`, a `<` outside open angle brackets
+/// expression after `=>`, after the `=` of a declaration or an enum discriminant outside any `<` the
+/// item opened, and in a statement that starts with `while`, `match`, `for`, `loop` or `return`, a `<` outside open angle brackets
 /// that follows an operand is a comparison or part of a shift operator, except that the first `<`
 /// in a cast type opens generic arguments or a qualified path. A name, a literal (including a float
 /// with a trailing dot) or a closing bracket ends an operand, and a postfix `?` preserves that
@@ -709,6 +712,7 @@ fn rust_text(src: &str) -> RustText {
                         cond: false,
                         pattern: false,
                         closure: false,
+                        alias: false,
                     });
                 }
                 // The doc comments and attribute strings above belong to the test item.
@@ -784,6 +788,7 @@ fn rust_text(src: &str) -> RustText {
                             cond: false,
                             pattern: false,
                             closure: false,
+                            alias: false,
                         });
                     }
                 }
@@ -819,6 +824,12 @@ fn rust_text(src: &str) -> RustText {
                 {
                     p.assigned = true;
                     p.pattern = false;
+                    // An expression follows the `=` of a declaration or an enum discriminant, but a
+                    // type follows the `=` of a type alias, of an associated type binding inside `<…>`
+                    // and of a generic parameter's default.
+                    if p.angle == 0 && !p.generic && !p.alias {
+                        p.expr = true;
+                    }
                 }
                 if b.get(i + 1) == Some(&b'>')
                     && let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest)
@@ -1001,6 +1012,10 @@ fn rust_text(src: &str) -> RustText {
                         }
                         Some(b"const" | b"static" | b"let") if !p.generic => p.semi = true,
                         Some(b"pub" | b"unsafe" | b"async" | b"extern" | b"default") => {}
+                        Some(b"type") if !raw => {
+                            p.alias = true;
+                            p.settled = true;
+                        }
                         Some(b"fn") => {
                             p.semi = false;
                             p.settled = true;
@@ -1197,8 +1212,8 @@ fn attribute_start(b: &[u8], i: usize) -> Option<bool> {
 }
 
 /// When the `#` at `i` starts `#[cfg(test)]` or `#![cfg(test)]`, with any white space and comments
-/// between its tokens and one optional comma after `test`: whether it is the inner form, and the
-/// index after its `]`.
+/// between its tokens, one optional comma after `test`, and `cfg` and `test` each spelled plainly or
+/// as a raw identifier: whether it is the inner form, and the index after its `]`.
 fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
     let mut j = skip_trivia(b, i + 1);
     let inner = b.get(j) == Some(&b'!');
@@ -1207,6 +1222,10 @@ fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
     }
     let tokens: [&[u8]; 6] = [b"[", b"cfg", b"(", b"test", b")", b"]"];
     for (n, token) in tokens.iter().enumerate() {
+        // `cfg` and `test` may be spelled as raw identifiers, `r#cfg` and `r#test`.
+        if token.first().is_some_and(u8::is_ascii_alphabetic) && b.get(j..)?.starts_with(b"r#") {
+            j += 2;
+        }
         if !b.get(j..)?.starts_with(token) {
             return None;
         }
@@ -1598,6 +1617,14 @@ const AFTER: &str = "cmux";
     }
 
     #[test]
+    fn a_test_attribute_may_spell_its_names_as_raw_identifiers() {
+        let raw = "#[r#cfg(test)]\nconst A: &str = \"Ghostty\";\n#[cfg(r#test)]\nconst B: &str = \"Konsole\";\nconst C: &str = \"Tilix\";\n";
+        assert_eq!(rust(raw), [(5, "tilix")]);
+        assert!(rust("#![r#cfg(r#test)]\nconst A: &str = \"Ghostty\";\n").is_empty(), "and so may an inner one");
+        assert_eq!(rust("#[r#cfgx(test)]\nconst A: &str = \"Ghostty\";\n"), [(2, "ghostty")], "the whole name must match");
+    }
+
+    #[test]
     fn a_test_constant_ends_at_its_semicolon() {
         let src = "#[cfg(test)]\nconst PROFILE: &str = if true { \"safe\" } else { \"Ghostty\" };\nconst AFTER: &str = \"Konsole\";\n";
         assert_eq!(rust(src), [(3, "konsole")]);
@@ -1645,6 +1672,14 @@ const AFTER: &str = "cmux";
         let guarded_arm = "fn f(k: u8) -> &'static str { match k { 0 => \"a\", #[cfg(test)] n if n > 0 => \"Ghostty\", _ => \"b\" } }\n\
                            const X: &str = \"Konsole\";\n";
         assert_eq!(rust(guarded_arm), [(2, "konsole")]);
+        let shifted_discriminant = "enum E { #[cfg(test)] A = 1 << 1, #[doc = \"Ghostty\"] B = 3 }\n";
+        assert_eq!(rust(shifted_discriminant), [(1, "ghostty")], "a shift in a test variant's discriminant opens no angle brackets");
+        let compared_discriminant = "enum E { #[cfg(test)] A = (1 < 2) as isize + X < Y, #[doc = \"Ghostty\"] B = 3 }\n";
+        assert_eq!(rust(compared_discriminant), [(1, "ghostty")], "and neither does a comparison");
+        let alias = "#[cfg(test)]\ntype A = HashMap<u8, [u8; \"Konsole\".len()]>;\nconst B: &str = \"Ghostty\";\n";
+        assert_eq!(rust(alias), [(3, "ghostty")], "a `<` in a test type alias opens generic arguments");
+        let bound = "#[cfg(test)]\nfn f() -> impl Iterator<Item = u8> + Into<HashMap<u8, u8>> { \"Konsole\" }\nconst B: &str = \"Ghostty\";\n";
+        assert_eq!(rust(bound), [(3, "ghostty")], "and so does one after an associated type binding");
         let guard_comparison = "fn f(n: i8) -> &'static str { match n { #[cfg(test)] n if n < 0 => \"Konsole\", _ => \"Ghostty\" } }\n";
         assert_eq!(rust(guard_comparison), [(1, "ghostty")], "a `<` in a guard is a comparison");
         let block_guard = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] n if { n == 0 } => \"Ghostty\", _ => \"Tilix\" } }\n";
