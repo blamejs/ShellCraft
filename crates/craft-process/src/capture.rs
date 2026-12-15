@@ -172,9 +172,152 @@ fn complete_utf8_len(buf: &[u8]) -> usize {
     if at > 0 && at + need > buf.len() { at } else { buf.len() }
 }
 
+/// Checks the line splitter and the capped buffer on `data`, for the hostile-input sweep and the
+/// fuzz targets. The first byte picks the line limit and the cap, the second the size of the reads,
+/// and the rest is the stream. Returns the first rule the output breaks.
+///
+/// The rules: reads of any size give the same lines and the same capture; no line holds a `\n` or
+/// is longer than the limit; the pieces match each original line after removing its line break
+/// and applying the limit; every line of a stream that is valid UTF-8 is valid UTF-8; and the
+/// capture holds the stream's first `cap` bytes, its length, and a tail that ends the stream.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn check(data: &[u8]) -> Result<(), String> {
+    let (params, body) = data.split_at(data.len().min(2));
+    let pick = params.first().copied().unwrap_or(0);
+    let read = 1 + usize::from(params.get(1).copied().unwrap_or(0) % 17);
+    let max = usize::from(pick % 64);
+
+    let split = |chunks: &mut dyn Iterator<Item = &[u8]>| {
+        let mut out = Vec::new();
+        let mut lines = Lines::new(max);
+        for chunk in chunks {
+            lines.feed(chunk, &mut |l| out.push(l.to_vec()));
+        }
+        lines.finish(&mut |l| out.push(l.to_vec()));
+        out
+    };
+    let whole = split(&mut std::iter::once(body));
+    if split(&mut body.chunks(read)) != whole || split(&mut body.chunks(1)) != whole {
+        return Err(format!("reads of {read} bytes or of 1 byte give other lines than one read"));
+    }
+    let limit = max.max(MIN_LINE);
+    if let Some(line) = whole.iter().find(|l| l.len() > limit || l.contains(&b'\n')) {
+        return Err(format!("a line of {} bytes breaks the limit of {limit} or holds a line break", line.len()));
+    }
+    check_lines(body, limit, &whole)?;
+    if std::str::from_utf8(body).is_ok() && whole.iter().any(|l| std::str::from_utf8(l).is_err()) {
+        return Err("a line of a valid UTF-8 stream is not valid UTF-8".to_owned());
+    }
+
+    let cap = usize::from(pick) * 3;
+    check_capture(body, cap, read)?;
+    // The stream repeated past a cap above the tail limit, so that the tail limit applies.
+    if !body.is_empty() {
+        let long = body.repeat((2 * TAIL_KEEP + cap) / body.len() + 1);
+        check_capture(&long, TAIL_KEEP + cap, read * 997)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+fn check_lines(body: &[u8], limit: usize, whole: &[Vec<u8>]) -> Result<(), String> {
+    let mut emitted = whole.iter().map(Vec::as_slice);
+    for (i, line) in body.split_inclusive(|&b| b == b'\n').enumerate() {
+        let mut rest = match line.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => line,
+        };
+        loop {
+            let len = match rest.get(..limit) {
+                Some(prefix) => reference_cut(prefix),
+                None => rest.len(),
+            };
+            let (expected, remaining) = rest.split_at(len);
+            if emitted.next() != Some(expected) {
+                return Err(format!("the emitted pieces for line {} do not match the stream at limit {limit}", i + 1));
+            }
+            if remaining.is_empty() {
+                break;
+            }
+            rest = remaining;
+        }
+    }
+    if emitted.next().is_some() {
+        return Err("the splitter emitted an extra piece after the last line".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+fn reference_cut(prefix: &[u8]) -> usize {
+    for width in 1..=3 {
+        let start = prefix.len().saturating_sub(width);
+        let Some((&lead, continuation)) = prefix.get(start..).and_then(<[u8]>::split_first) else {
+            continue;
+        };
+        // Use the lead byte's width even when the stream contains invalid UTF-8.
+        let crosses_limit = match lead {
+            0xC0..=0xDF => width < 2,
+            0xE0..=0xEF => width < 3,
+            0xF0..=0xF7 => true,
+            _ => false,
+        };
+        if start > 0 && crosses_limit && continuation.iter().all(|b| matches!(b, 0x80..=0xBF)) {
+            return start;
+        }
+    }
+    prefix.len()
+}
+
+/// Checks what [`Capped`] keeps of `body` with `cap`, read in one piece and in pieces of `read`.
+#[cfg(any(test, feature = "fuzzing"))]
+fn check_capture(body: &[u8], cap: usize, read: usize) -> Result<(), String> {
+    let capture = |chunks: &mut dyn Iterator<Item = &[u8]>| {
+        let mut capped = Capped::new(cap);
+        for chunk in chunks {
+            capped.push(chunk);
+        }
+        capped.take()
+    };
+    let stream = capture(&mut std::iter::once(body));
+    if capture(&mut body.chunks(read)) != stream {
+        return Err(format!("reads of {read} bytes give another capture than one read"));
+    }
+    let over = body.get(cap..).unwrap_or_default();
+    let tail = over.get(over.len().saturating_sub(TAIL_KEEP.min(cap))..).unwrap_or_default();
+    if stream.head != body.get(..cap.min(body.len())).unwrap_or_default()
+        || stream.total != u64::try_from(body.len()).unwrap_or(u64::MAX)
+        || stream.tail != tail
+    {
+        return Err(format!("a stream of {} bytes capped at {cap} is captured wrong", body.len()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Streams that cross every case of the line splitter: CRLF and lone `\r`, empty lines, lines
+    /// longer than the limit, multi-byte UTF-8 at the limit and bytes that are not UTF-8.
+    const SEEDS: [&[u8]; 3] = [
+        b"\x05\x03one\r\ntwo\n\nthree\rfour\r\r\nabcdefghijklmnop\r\n",
+        "\x07\x02abc\u{e9}d\u{20ac}\u{1f600}x\r\n\u{20ac}\u{20ac}\u{20ac}\n\u{e9}".as_bytes(),
+        b"\x40\x10\xff\xfe\xc3\r\n\xe2\x82\n\xf0\x9f\x98\r\r\r\n\n",
+    ];
+
+    #[test]
+    fn hostile_streams_keep_the_line_and_capture_rules() {
+        for (i, seed) in SEEDS.iter().enumerate() {
+            assert_eq!(check(seed), Ok(()), "seed {i}");
+            let label = format!("craft-process lines seed {i}");
+            craft_testkit::hostile::hammer(&craft_testkit::hostile::HammerConfig::new(&label, 2_000), seed, |data| {
+                if let Err(broken) = check(data) {
+                    panic!("{broken}");
+                }
+            });
+        }
+    }
 
     #[test]
     fn a_stream_debug_shows_lengths_and_not_the_output() {

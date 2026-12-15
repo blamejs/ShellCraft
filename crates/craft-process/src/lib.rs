@@ -51,6 +51,9 @@
 
 pub mod cancel;
 mod capture;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod platform;
 pub mod process;
 pub mod read;

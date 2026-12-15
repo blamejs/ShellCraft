@@ -7,11 +7,13 @@ captured up to a cap, and whatever it started is stopped with it.
 use std::time::Duration;
 use craft_process::{Command, End};
 
-let out = Command::new("git").arg("--version").timeout(Duration::from_secs(5)).run()?;
-if let End::Exited(status) = out.end {
-    println!("{status}: {}", out.stdout.text());
+fn main() -> Result<(), craft_process::Error> {
+    let out = Command::new("git").arg("--version").timeout(Duration::from_secs(5)).run()?;
+    if let End::Exited(status) = out.end {
+        println!("{status}: {}", out.stdout.text());
+    }
+    Ok(())
 }
-# Ok::<(), craft_process::Error>(())
 ```
 
 ## What it does
@@ -28,7 +30,12 @@ if let End::Exited(status) = out.end {
 - stdout and stderr are read on their own threads into capped buffers (16 MiB and 1 MiB unless
   set). Past its cap a stream keeps counting its bytes and keeps its last bytes, at most 16 KiB,
   in `Stream::tail`. `on_stdout_line` and `on_stderr_line` get each line as it arrives; a line
-  longer than `max_line` (1 MiB unless set) arrives in pieces.
+  longer than `max_line` (1 MiB unless set) arrives in pieces. A callback runs on its stream's
+  reader thread, which reads no more of the stream until the callback returns, so a slow
+  callback slows a program that fills the pipe. No callback call is admitted once the result is
+  being made, and the result waits for a call admitted before then until the end of the 2 s grace
+  for the output pipes. A callback that returns within the grace lets the reader resume capturing
+  output. If the grace expires before the reader gets back to the pipe, the unread output is lost.
 - On Unix the program leads a new process group, and on Windows it runs in a Job Object that
   kills its processes when it closes. When the run ends, for any reason, the whole group or job
   is killed, along with every background process the program started in it. A process outside
@@ -69,6 +76,10 @@ hot path.
 
 `cargo bench -p craft-process` (Unix) prints the time of one run of `true` and the capture
 throughput of 64 MiB through `cat`.
+
+The line splitter and the capped buffer have a hostile-input sweep in the unit tests and a
+cargo-fuzz target, `lines`, in `fuzz/`: run `cargo +nightly fuzz run lines` from
+`crates/craft-process`.
 
 ## Platforms
 

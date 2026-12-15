@@ -10,11 +10,12 @@ fn a_missing_program_is_not_found() {
 
 #[cfg(windows)]
 mod windows {
+    use std::io::Write;
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use craft_process::{Command, End};
+    use craft_process::{Command, End, Stdin};
 
     /// A program in the system folder, so that a program of the same name earlier on `PATH` is
     /// not run instead.
@@ -60,11 +61,18 @@ mod windows {
         assert!(out.streams_closed);
     }
 
+    /// Runs `script` once a line arrives on its stdin. The test writes that line after `spawn` has
+    /// returned and the program is in its job, so that what the script starts is in the job too.
+    fn after_go(script: &str) -> (Command, mpsc::Receiver<String>) {
+        with_lines(cmd(&format!("set /p go=& {script}")).stdin(Stdin::Piped).timeout(Duration::from_secs(3600)))
+    }
+
     #[test]
     fn a_kill_stops_the_program_and_what_it_started() {
         // The background ping shares the stdout pipe; only closing the job ends it and closes it.
-        let (cmd, lines) = with_lines(cmd(&format!("start /b {PING} & echo ready& {PING} >nul")).timeout(Duration::from_secs(3600)));
-        let running = cmd.spawn().unwrap();
+        let (cmd, lines) = after_go(&format!("start /b {PING} & echo ready& {PING} >nul"));
+        let mut running = cmd.spawn().unwrap();
+        running.take_stdin().unwrap().write_all(b"go\r\n").unwrap();
         assert!(wait_ready(&lines));
         running.kill();
         let out = running.wait().unwrap();
@@ -74,8 +82,10 @@ mod windows {
 
     #[test]
     fn a_program_that_exits_takes_its_background_processes_with_it() {
-        let (cmd, lines) = with_lines(cmd(&format!("start /b {PING} & echo ready")).timeout(Duration::from_secs(3600)));
-        let out = cmd.run().unwrap();
+        let (cmd, lines) = after_go(&format!("start /b {PING} & echo ready"));
+        let mut running = cmd.spawn().unwrap();
+        running.take_stdin().unwrap().write_all(b"go\r\n").unwrap();
+        let out = running.wait().unwrap();
         assert!(wait_ready(&lines));
         assert!(out.success());
         assert!(out.streams_closed);
