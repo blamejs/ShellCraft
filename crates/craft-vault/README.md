@@ -83,8 +83,11 @@ class (`Settings` or `Secret`), how the key is protected, the key generation and
 moved to another item or version, or with a changed header, does not open.
 
 A `Scope` is `AllDevices`, `Devices` (1 to 16 device ids, written in ascending order) or
-`ThisDevice`, which must name the device that writes the item. The item key is protected in one of
-two ways:
+`ThisDevice`, which must name the device that writes the item. A `ThisDevice` item's entry goes
+into the log and the outbox like any other entry, so the chain that other devices sync has no gap.
+Its key is wrapped only to the writing device, and the caller keeps that wrap record on the device,
+so no other device and no back end can open the item. The item key is protected in one of two
+ways:
 
 - `seal_under_vault_key` seals the item key in the body under a key derived from the `VaultKey`.
   Its scope is always `AllDevices`, and its entry carries the zero wrap-set hash and no wrap
@@ -94,7 +97,8 @@ two ways:
   `WrapRecord` names the vault, item, generation, recipient and writer, holds the 1,274-byte wrap,
   and is signed by the writer, 1,409 bytes in all. The entry carries their `wrap_set_hash`, which
   does not depend on their order. The records are kept apart from the log in a `WrapStore`, which
-  holds one set per item version and finds it by the item and that hash.
+  holds the records of one vault, one set per item version, and finds a set by the item and that
+  hash. `WrapStore::insert` refuses a record for another vault or item.
 
 `wrap_to_scope` takes every recipient key from the log: device wrap keys from verified device-add
 entries, and the recovery key from the recovery-key entry the vault was created with. It refuses a writer whose signing
@@ -111,10 +115,20 @@ exactly when the scope leaves the device. An `AllDevices` item wrapped before a 
 lands ahead of its entry is missing that device's wrap; the outbox stops before such a draft (see
 Outbox).
 
-A narrowing gives the item a new generation with a new item key; `Scope::removed_by` lists the
-devices it leaves out, and `WrapStore::remove_recipient` deletes their records from every set of
-every generation. A set that loses a record no longer matches its entry, so the versions written
-before the narrowing are no longer readable from the store.
+A narrowing gives the item a new generation with a new item key. `Scope::removed_by` lists the
+devices the narrowing removes. For each removed device, `WrapStore::remove_recipient` deletes every
+set the store currently holds for the item that contains one of the device's records, across all
+key generations. A partial set would fail to match its entry's wrap-set hash. The store deletes
+the whole set, which prevents anyone from opening that version from the store. `WrapStore::remove_item`
+deletes every wrap set the store holds for an item. Versions sealed under the vault key have no
+wrap records and still open with the vault key.
+
+The store remembers each set it deleted records from, 48 bytes per set. `insert` refuses those sets,
+including copies fetched later. A caller that has not loaded every set for the item uses
+`WrapStore::restore_removed` to mark each set the narrowing removes before or instead of loading
+it, using the item and the wrap-set hash its entry carries. A caller that keeps the store across
+restarts saves `WrapStore::removed_sets` with the records and passes each one to
+`WrapStore::restore_removed` when it rebuilds the store.
 
 The caller passes the vault's epoch to the writer and the oldest accepted epoch to the opener, and
 `craft-keywrap` refuses wraps from an earlier epoch. Vault keys, item keys and opened content are
@@ -122,14 +136,19 @@ zeroed when dropped, and their `Debug` forms show none of them.
 
 ## Byte forms
 
-`Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`. `WrapRecord` has
-both as well, and `read_item_header` reads a sealed body's header after checking the whole body's
-form; it refuses an unknown format version, class or key protection, a scope that is not in its one
-written form, and a body under the vault key whose scope is not `AllDevices`. Integers are big
-endian. Each decoder reads one record, refuses trailing bytes, an unknown format version or entry
-kind, and a body over 64 KiB before reading it, and `Entry::from_bytes` refuses a body that does
-not match the header's body hash. Signatures are checked by the log and the head book, against
-keys they have verified.
+`Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`, and `WrapRecord` has
+both as well. Integers are big endian. Each of these decoders reads one record and refuses
+trailing bytes, an unknown format version or entry kind, and a body over 64 KiB before reading it,
+and `Entry::from_bytes` refuses a body that does not match the header's body hash. Signatures are
+checked by the log and the head book, against keys they have verified.
+
+`read_item_header` reads a sealed body's header. It refuses a body over 64 KiB before reading it,
+an unknown format version, class or key protection, a scope that is not in its one written form, a
+body under the vault key whose scope is not `AllDevices`, and a body too short for its sealed key,
+nonce and tag. If the item key is sealed under the vault key, its 24-byte nonce and 48-byte sealed
+key follow the header. The content's 24-byte nonce comes next. The reader treats all bytes after
+the content nonce as ciphertext, including the 16-byte tag and any appended bytes. `open_item`
+authenticates the ciphertext and refuses a changed body.
 
 ## Tests
 

@@ -154,12 +154,18 @@ pub enum Scope {
     AllDevices,
     /// The listed devices: at least one, and at most [`MAX_DEVICES`].
     Devices(BTreeSet<DeviceId>),
-    /// Only this device. The item has no recovery wrap, and back ends do not receive it.
+    /// Only this device. The item's entry goes into the log and the outbox like any other, so the
+    /// chain other devices sync has no gap. Its key is wrapped only to this device, with no
+    /// recovery wrap, and the caller keeps that one wrap record on this device, so no other device
+    /// or back end can open the item.
     ThisDevice(DeviceId),
 }
 
 impl Scope {
-    /// Whether the item leaves the device that wrote it: false only for [`Scope::ThisDevice`].
+    /// Whether the item's key is wrapped beyond the device that wrote it, to other devices or to
+    /// the recovery key: false only for [`Scope::ThisDevice`]. It decides where the key's wraps go,
+    /// not which entries sync: every signed entry, a [`Scope::ThisDevice`] item's included, goes to
+    /// the back ends, because later entries chain to it.
     pub fn leaves_device(&self) -> bool {
         !matches!(self, Self::ThisDevice(_))
     }
@@ -280,6 +286,9 @@ struct SealedItem<'a> {
 
 impl<'a> SealedItem<'a> {
     fn parse(body: &'a [u8]) -> Result<Self, DecodeError> {
+        if body.len() > MAX_BODY {
+            return Err(DecodeError::BodyTooLarge(u32::try_from(body.len()).unwrap_or(u32::MAX)));
+        }
         let mut r = Reader::new(body);
         let header = ItemHeader::read(&mut r)?;
         let header_len = body.len() - r.rest_len();
@@ -298,7 +307,10 @@ impl<'a> SealedItem<'a> {
 }
 
 /// Reads the header of a sealed item body, after checking that the whole body has the form
-/// [`seal_under_vault_key`] and [`seal_wrapped`] write.
+/// [`seal_under_vault_key`] and [`seal_wrapped`] write. It refuses a body longer than [`MAX_BODY`]
+/// before reading it. If the item key is sealed under the vault key, its 24-byte nonce and
+/// 48-byte sealed key follow the header. The reader treats the bytes after the content's 24-byte
+/// nonce as ciphertext, including its 16-byte tag. [`open_item`] authenticates the ciphertext.
 pub fn read_item_header(body: &[u8]) -> Result<ItemHeader, DecodeError> {
     SealedItem::parse(body).map(|s| s.header)
 }
@@ -803,25 +815,50 @@ pub fn open_item(opener: &Opener<'_>, entry: &Entry, wraps: &[WrapRecord]) -> Re
 
 /// The wrap records a device keeps: one set per item version, found by the item and the wrap-set
 /// hash its entry carries. Every version keeps its own set, so a later version of the same key
-/// generation, whose wraps differ, does not replace an earlier one's. It holds sets the caller
-/// has checked with [`check_wraps`]; it does no I/O.
-#[derive(Clone, Debug, Default)]
+/// generation, whose wraps differ, does not replace an earlier one's. A store holds the records of
+/// one vault. It holds sets the caller has checked with [`check_wraps`]; it does no I/O.
+///
+/// The store remembers the item and hash of every set that [`Self::remove_recipient`] or
+/// [`Self::remove_item`] deleted records from, 48 bytes each, and refuses to take that set again.
+/// The removal and refusal cover the affected sets the store holds at the time of the call.
+/// A caller that has not loaded every set for the item uses [`Self::restore_removed`] to mark
+/// each set the narrowing removes before or instead of loading it, using the item and the
+/// wrap-set hash its entry carries.
+/// A caller that keeps the store across restarts saves [`Self::removed_sets`] with the records and
+/// passes each one to [`Self::restore_removed`] when it rebuilds the store.
+#[derive(Clone, Debug)]
 pub struct WrapStore {
+    vault: VaultId,
     sets: BTreeMap<(ItemId, EntryHash), Vec<WrapRecord>>,
+    removed: BTreeSet<(ItemId, EntryHash)>,
 }
 
 impl WrapStore {
-    /// An empty store.
-    pub fn new() -> Self {
-        Self::default()
+    /// An empty store for the records of `vault`.
+    pub fn new(vault: VaultId) -> Self {
+        Self { vault, sets: BTreeMap::new(), removed: BTreeSet::new() }
+    }
+
+    /// The vault whose records the store holds.
+    pub fn vault(&self) -> VaultId {
+        self.vault
     }
 
     /// Keeps the wrap set of a version of `item` and returns its [`wrap_set_hash`], under which
-    /// [`Self::wraps`] finds it. A set with the same hash replaces the one held.
-    pub fn insert(&mut self, item: ItemId, wraps: Vec<WrapRecord>) -> EntryHash {
+    /// [`Self::wraps`] finds it. A set with the same hash replaces the one held. It refuses a set
+    /// with a record for another vault or item ([`ItemError::WrapNotForEntry`]), and a set that a
+    /// removal deleted records from ([`ItemError::WrapSetRemoved`]), so a copy taken before the
+    /// removal does not bring the deleted records back.
+    pub fn insert(&mut self, item: ItemId, wraps: Vec<WrapRecord>) -> Result<EntryHash, ItemError> {
+        if wraps.iter().any(|w| w.vault != self.vault || w.item != item) {
+            return Err(ItemError::WrapNotForEntry);
+        }
         let hash = wrap_set_hash(&wraps);
+        if self.removed.contains(&(item, hash)) {
+            return Err(ItemError::WrapSetRemoved);
+        }
         self.sets.insert((item, hash), wraps);
-        hash
+        Ok(hash)
     }
 
     /// The records of the version of `item` whose entry carries `wrap_set`; empty when the store
@@ -830,33 +867,59 @@ impl WrapStore {
         self.sets.get(&(item, wrap_set)).map_or(&[], Vec::as_slice)
     }
 
-    /// Deletes `recipient`'s records from every set of `item`, of every key generation, as a
-    /// narrowing does for each device it removes, and returns how many it deleted. A set it
-    /// deletes a record from no longer matches its entry's wrap-set hash, so no one opens that
-    /// version from the store afterwards.
+    /// Deletes each wrap set the store currently holds for `item` that contains a record for
+    /// `recipient`, across all key generations, and returns the number of `recipient`'s records
+    /// it deleted. A partial set would fail to match its entry's wrap-set hash. The store deletes
+    /// the whole set, which prevents anyone from opening that version from the store.
+    /// [`Self::insert`] refuses the sets this call deleted.
+    ///
+    /// A narrowing calls for this removal for each device it removes. A caller that has not
+    /// loaded every set for the item uses [`Self::restore_removed`] to mark each set the narrowing
+    /// removes before or instead of loading it, using the item and the wrap-set hash its entry
+    /// carries.
     pub fn remove_recipient(&mut self, item: ItemId, recipient: Recipient) -> usize {
         let mut removed = 0;
-        for ((i, _), set) in self.sets.iter_mut() {
-            if *i == item {
-                let before = set.len();
-                set.retain(|w| w.recipient != recipient);
-                removed += before - set.len();
+        let pruned = &mut self.removed;
+        self.sets.retain(|&(i, hash), set| {
+            let held = if i == item { set.iter().filter(|w| w.recipient == recipient).count() } else { 0 };
+            if held > 0 {
+                removed += held;
+                pruned.insert((i, hash));
             }
-        }
+            held == 0
+        });
         removed
     }
 
-    /// Deletes every record of `item`, which leaves every version of it unreadable, and returns
-    /// how many it deleted.
+    /// Deletes every wrap set of `item` and returns how many records it deleted. Versions sealed
+    /// with [`seal_wrapped`] can no longer be opened from the store; versions sealed with
+    /// [`seal_under_vault_key`] have no wrap records and still open with the vault key.
+    /// [`Self::insert`] refuses the deleted sets again.
     pub fn remove_item(&mut self, item: ItemId) -> usize {
         let mut removed = 0;
-        self.sets.retain(|&(i, _), set| {
+        let pruned = &mut self.removed;
+        self.sets.retain(|&(i, hash), set| {
             if i == item {
                 removed += set.len();
+                pruned.insert((i, hash));
             }
             i != item
         });
         removed
+    }
+
+    /// The item and wrap-set hash of every set a removal deleted records from, for the caller to
+    /// save with the store.
+    pub fn removed_sets(&self) -> impl Iterator<Item = (ItemId, EntryHash)> + '_ {
+        self.removed.iter().copied()
+    }
+
+    /// Marks the set of `item` with `wrap_set` as removed, as [`Self::removed_sets`] listed it
+    /// before a restart: deletes the records held under it, if any, and refuses that set from now
+    /// on. Returns how many records it deleted.
+    pub fn restore_removed(&mut self, item: ItemId, wrap_set: EntryHash) -> usize {
+        self.removed.insert((item, wrap_set));
+        self.sets.remove(&(item, wrap_set)).map_or(0, |set| set.len())
     }
 
     /// The number of records.
@@ -900,6 +963,8 @@ pub enum ItemError {
     WrapNotForEntry,
     /// A wrap record's signature does not verify against the writer's key.
     BadWrapSignature,
+    /// The key-wrap store deleted records from this wrap set and does not take it again.
+    WrapSetRemoved,
     /// Two wrap records name the same recipient.
     DuplicateRecipient,
     /// A wrap is not made to the key the log holds for its recipient, or names another vault,
@@ -939,8 +1004,9 @@ impl fmt::Display for ItemError {
             Self::Decode(e) => write!(f, "the sealed item could not be read: {e}"),
             Self::WrapSetMismatch => f.write_str("the wraps are not the ones the entry commits to"),
             Self::TooManyWraps(n) => write!(f, "{n} wrap records were supplied, more than an item can have"),
-            Self::WrapNotForEntry => f.write_str("a wrap record is for another item, generation or writer"),
+            Self::WrapNotForEntry => f.write_str("a wrap record is for another vault, item, generation or writer"),
             Self::BadWrapSignature => f.write_str("a wrap record's signature does not verify"),
+            Self::WrapSetRemoved => f.write_str("records were deleted from this wrap set, and it is not kept again"),
             Self::DuplicateRecipient => f.write_str("two wrap records name the same recipient"),
             Self::WrapKeyMismatch => f.write_str("a wrap is not made to the key the vault holds for its recipient"),
             Self::RecipientOutsideScope => f.write_str("a wrap names a recipient outside the item's scope"),

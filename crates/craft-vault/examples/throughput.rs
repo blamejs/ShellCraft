@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let rounds = 1_000;
     for _ in 0..rounds {
-        std::hint::black_box(outbox.batch(&log, &WrapStore::new(), *first, first_key, BatchLimits::default())?);
+        std::hint::black_box(outbox.batch(&log, &WrapStore::new(vault), *first, first_key, BatchLimits::default())?);
     }
     println!("outbox: one batch of 32 entries of 4 KiB {} each", per_op(start.elapsed(), rounds));
 
@@ -148,8 +148,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         per_op(start.elapsed(), rounds)
     );
 
-    let mut store = WrapStore::new();
-    let wrap_set = store.insert(item, wraps);
+    let mut store = WrapStore::new(vault);
+    let wrap_set = store.insert(item, wraps)?;
     let mut outbox = Outbox::default();
     for counter in 0..64 {
         outbox.push(EntryDraft::item(item, counter + 2, wrap_set, entry.body().to_vec(), 0)?)?;

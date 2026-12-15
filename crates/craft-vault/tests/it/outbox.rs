@@ -18,7 +18,7 @@ fn two_devices() -> (Device, Device, Log) {
 }
 
 fn no_wraps() -> WrapStore {
-    WrapStore::new()
+    WrapStore::new(VAULT)
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn wrapped() -> Wrapped {
     let add = sign_next(&log, &a, &b.add(0));
     append(&mut log, &mut entries, add);
     let a_log = log.clone();
-    Wrapped { a, b, key: ItemKey::generate(&mut TestRng::new(9)), log, a_log, store: WrapStore::new() }
+    Wrapped { a, b, key: ItemKey::generate(&mut TestRng::new(9)), log, a_log, store: WrapStore::new(VAULT) }
 }
 
 impl Wrapped {
@@ -170,7 +170,7 @@ impl Wrapped {
     fn wrap(&mut self, seed: u64) -> EntryHash {
         let writer = Writer { log: &self.a_log, device: self.a.id, signing_key: &self.a.key, epoch: 0 };
         let wraps = wrap_to_scope(&mut TestRng::new(100 + seed as u8), &writer, ITEM, 0, &Scope::AllDevices, &self.key).unwrap();
-        self.store.insert(ITEM, wraps)
+        self.store.insert(ITEM, wraps).unwrap()
     }
 
     /// `by` adds `device` on the back end, and `a` fetches the entry.
@@ -246,7 +246,7 @@ fn a_draft_wrapped_again_between_two_device_adds_is_held_back_again() {
     // Wrapped again from a log that holds c's add and not yet d's.
     let writer = Writer { log: &knows_c, device: v.a.id, signing_key: &v.a.key, epoch: 0 };
     let wraps = wrap_to_scope(&mut TestRng::new(50), &writer, ITEM, 0, &Scope::AllDevices, &v.key).unwrap();
-    let wrap_set = v.store.insert(ITEM, wraps);
+    let wrap_set = v.store.insert(ITEM, wraps).unwrap();
     outbox.replace_wrap_set(0, wrap_set).unwrap();
     assert_eq!(v.batch(&outbox), Err(OutboxError::StaleWraps(ITEM)));
     assert_eq!(outbox.stale(&v.a_log, &v.store)[0].missing, ids(&[&d]));
@@ -317,7 +317,7 @@ fn a_draft_whose_wraps_the_store_does_not_hold_is_stale_for_every_device() {
     let mut outbox = Outbox::default();
     let draft = v.draft(1, b"x");
     outbox.push(draft).unwrap();
-    let empty = WrapStore::new();
+    let empty = WrapStore::new(VAULT);
     assert_eq!(outbox.stale(&v.a_log, &empty)[0].missing, ids(&[&v.a, &v.b]));
     assert_eq!(outbox.batch(&v.a_log, &empty, v.a.id, &v.a.key, BatchLimits::default()), Err(OutboxError::StaleWraps(ITEM)));
 }
@@ -335,7 +335,7 @@ fn items_under_the_vault_key_or_scoped_to_listed_devices_are_never_stale() {
         let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &v.key, b"x").unwrap();
         let writer = Writer { log: &v.a_log, device: v.a.id, signing_key: &v.a.key, epoch: 0 };
         let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, ITEM, 0, &scope, &v.key).unwrap();
-        let wrap_set = v.store.insert(ITEM, wraps);
+        let wrap_set = v.store.insert(ITEM, wraps).unwrap();
         outbox.push(EntryDraft::item(ITEM, 2, wrap_set, body, 0).unwrap()).unwrap();
     }
     v.add_elsewhere(&Device::new(2), &Device::new(3));
