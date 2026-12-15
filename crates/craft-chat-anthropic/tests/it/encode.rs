@@ -33,6 +33,20 @@ fn a_request_is_a_streamed_call_with_the_version_and_no_credential() {
     assert_eq!(json["messages"][0]["content"][0]["text"], "hello \"there\"\n");
     support::wire().authorize(&Token::new("secret-1"), &mut head);
     assert_eq!(header(&head, "authorization"), Some("Bearer secret-1"));
+    assert_eq!(header(&head, "anthropic-workspace-id"), None, "a workspace is sent when none was set");
+}
+
+#[test]
+fn a_set_workspace_goes_with_the_credential() {
+    let wire = support::wire().with_workspace("wrkspc_01AbCdEfGhJkLmNpQrStUvWx");
+    assert_eq!(wire.workspace(), Some("wrkspc_01AbCdEfGhJkLmNpQrStUvWx"));
+    let request = request(vec![user(vec![Part::Text("hello".into())])]);
+    let mut head = wire.encode(&request, &mut Vec::new()).unwrap();
+    assert_eq!(header(&head, "anthropic-workspace-id"), None, "the workspace is sent by encode instead of with the credential");
+    wire.authorize(&Token::new("secret-1"), &mut head);
+    assert_eq!(header(&head, "authorization"), Some("Bearer secret-1"));
+    assert_eq!(header(&head, "anthropic-workspace-id"), Some("wrkspc_01AbCdEfGhJkLmNpQrStUvWx"));
+    assert_eq!(support::wire().workspace(), None);
 }
 
 #[test]
