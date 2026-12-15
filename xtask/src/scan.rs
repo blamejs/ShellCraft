@@ -537,7 +537,9 @@ struct Pending {
 /// at the `}`, `)` or `]` that closes the list holding it. A block followed by `else` continues the
 /// item through its `else if` and `else` blocks. A block followed by `?` or by a `.` that does not
 /// start `..` continues the item through the method calls, field accesses and `?` after it. A block
-/// in a match arm's guard continues the arm to its `=>` and through the arm's expression. A block
+/// in a match arm's guard continues the arm to its `=>` and through the arm's expression. In an arm's
+/// expression, a block followed by an operator continues the arm to its `,` or to the `}` that closes
+/// the match, unless the code after the block reaches the next arm's `=>` first. A block
 /// inside the item's own `<…>`, `(…)` or `[…]` does not end it. Neither does a block in the condition of an `if` or `while`, the iterator of a
 /// `for` or the scrutinee of a `match` when the block does not follow an operand or a `..`, nor a
 /// block in a `for` pattern or in the pattern of a `let` in a condition. A `,` at that level ends
@@ -815,7 +817,10 @@ fn rust_text(src: &str) -> RustText {
                     // A test `if` keeps its exclusion through its `else if` and `else` blocks, a test
                     // match arm through the rest of a guard that holds a block, and a test item through
                     // the method calls, field accesses and `?` after its block. A `..` after the block
-                    // starts a range pattern in the next arm.
+                    // starts a range pattern in the next arm. In a test arm's expression, a block
+                    // followed by an operator keeps the arm going to its `,` or to the `}` that closes
+                    // the match; the block ends the arm when the code after it reaches the next arm's
+                    // `=>` first.
                     let next = skip_trivia(b, i + 1);
                     let is_else = b.get(next..).is_some_and(|rest| rest.starts_with(b"else")) && !name_byte_at(b, next + 4);
                     let postfix = match b.get(next) {
@@ -823,7 +828,9 @@ fn rust_text(src: &str) -> RustText {
                         Some(b'.') => b.get(next + 1) != Some(&b'.'),
                         _ => false,
                     };
-                    if is_else || postfix || (!test_arrow && reaches_arm_arrow(src, i + 1)) {
+                    let arm_goes_on =
+                        test_arrow && !matches!(b.get(next), None | Some(b',' | b'}' | b')' | b']' | b';' | b'#')) && !reaches_arm_arrow(src, i + 1);
+                    if is_else || postfix || arm_goes_on || (!test_arrow && reaches_arm_arrow(src, i + 1)) {
                         pending = Some(Pending {
                             depth,
                             nest,
@@ -1687,6 +1694,28 @@ const AFTER: &str = "cmux";
         }
         let range = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => { \"\" } ..=5 => \"Ghostty\", _ => \"Tilix\" } }\n";
         assert_eq!(rust(range), [(1, "ghostty"), (1, "tilix")], "a range pattern after the block starts the next arm");
+    }
+
+    #[test]
+    fn a_test_arm_keeps_the_operators_after_a_block() {
+        for src in [
+            "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => &{ true } == &\"Ghostty\".is_empty(), _ => \"Tilix\".is_empty() } }\n",
+            "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => !{ false } && \"Ghostty\".is_empty(), _ => \"Tilix\".is_empty() } }\n",
+            "fn f(n: u8) -> i32 { match n { #[cfg(test)] 0 => -{ 1 } - i32::from(\"Ghostty\".is_empty()), _ => i32::from(\"Tilix\".is_empty()) } }\n",
+            "fn f(n: u8) -> bool { match n { _ => \"Tilix\".is_empty(), #[cfg(test)] 0 => &{ true } == &\"Ghostty\".is_empty() } }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "tilix")], "{src}");
+        }
+        for src in [
+            "fn f(n: i8) -> &'static str { match n { #[cfg(test)] 0 => { \"\" } -1 => \"Ghostty\", _ => \"Tilix\" } }\n",
+            "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => { \"\" } 1 => \"Ghostty\", _ => \"Tilix\" } }\n",
+            "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => { \"\" } #[allow(unused)] 1 => \"Ghostty\", _ => \"Tilix\" } }\n",
+            "fn f(n: u8, k: bool) -> &'static str { match n { #[cfg(test)] 0 => if k { \"a\" } else { \"b\" } 1 => \"Ghostty\", _ => \"Tilix\" } }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "ghostty"), (1, "tilix")], "a block-like arm needs no `,` before the next arm: {src}");
+        }
+        let after = "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => &{ true } == &\"Ghostty\".is_empty() } }\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(after), [(2, "tilix")], "the `}}` that closes the match ends the arm");
     }
 
     #[test]
