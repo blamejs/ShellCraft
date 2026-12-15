@@ -495,6 +495,8 @@ struct Pending {
     expr: bool,
     /// The scan has seen `as` and is reading the type before its first `<`.
     cast_type: bool,
+    /// The scan has seen a `=>` at the item's level.
+    arrow: bool,
 }
 
 /// The string literals and doc comments of the Rust source `src` outside items under
@@ -504,7 +506,8 @@ struct Pending {
 ///
 /// The item under `#[cfg(test)]` usually ends at its first `{ … }` block, at a `;` at its level, or
 /// at the `}`, `)` or `]` that closes the list holding it. A block followed by `else` continues the
-/// item through its `else if` and `else` blocks. A block inside the item's own `<…>`, `(…)` or `[…]`
+/// item through its `else if` and `else` blocks. A block in a match arm's guard continues the arm
+/// to its `=>` and through the arm's expression. A block inside the item's own `<…>`, `(…)` or `[…]`
 /// does not end it. A `,` at that level ends the item outside any `<` it opened and
 /// outside a `where` clause. In a match guard, in an arm's expression after `=>` and in a statement
 /// that starts with `while`, `match`, `for`, `loop` or `return`, a `<` outside open angle brackets
@@ -531,6 +534,8 @@ fn rust_text(src: &str) -> RustText {
     let (mut i, mut line, mut depth) = (0usize, 1usize, 0usize);
     // The depth at which the test item opened, and the open `(` and `[`.
     let (mut pending, mut test_depth, mut nest) = (None::<Pending>, None::<usize>, 0usize);
+    // Whether the test item had passed a match arm's `=>` when its block at `test_depth` opened.
+    let mut test_arrow = false;
     // The outer doc comments and outer attribute strings whose item has not started yet, the `nest`
     // outside the attribute now open, and whether that attribute is an inner one (`#![…]`).
     let (mut docs, mut in_attr, mut inner_attr) = (Vec::<Literal>::new(), None::<usize>, false);
@@ -672,6 +677,7 @@ fn rust_text(src: &str) -> RustText {
                         assigned: false,
                         expr: false,
                         cast_type: false,
+                        arrow: false,
                     });
                 }
                 // The doc comments and attribute strings above belong to the test item.
@@ -700,8 +706,9 @@ fn rust_text(src: &str) -> RustText {
                 // a const expression in its generics or a parameter type, does not end the item.
                 let inner = pending.is_some_and(|p| depth > p.depth || nest > p.nest || p.angle > 0);
                 if !inner && !pending.is_some_and(|p| p.semi) {
-                    if pending.is_some() && test_depth.is_none() {
+                    if let Some(p) = pending.filter(|_| test_depth.is_none()) {
                         test_depth = Some(depth);
+                        test_arrow = p.arrow;
                     }
                     pending = None;
                 }
@@ -712,11 +719,12 @@ fn rust_text(src: &str) -> RustText {
                 depth = depth.saturating_sub(1);
                 if test_depth == Some(depth) {
                     test_depth = None;
-                    // A test `if` keeps its exclusion through its `else if` and `else` blocks.
+                    // A test `if` keeps its exclusion through its `else if` and `else` blocks, and a
+                    // test match arm through the rest of a guard that holds a block.
                     let next = skip_trivia(b, i + 1);
-                    if b.get(next..).is_some_and(|rest| rest.starts_with(b"else"))
-                        && !b.get(next + 4).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_' || !x.is_ascii())
-                    {
+                    let is_else = b.get(next..).is_some_and(|rest| rest.starts_with(b"else"))
+                        && !b.get(next + 4).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_' || !x.is_ascii());
+                    if is_else || (!test_arrow && reaches_arm_arrow(src, i + 1)) {
                         pending = Some(Pending {
                             depth,
                             nest,
@@ -728,6 +736,7 @@ fn rust_text(src: &str) -> RustText {
                             assigned: false,
                             expr: true,
                             cast_type: false,
+                            arrow: test_arrow,
                         });
                     }
                 }
@@ -768,6 +777,7 @@ fn rust_text(src: &str) -> RustText {
                     p.expr = true;
                     p.generic = false;
                     p.settled = true;
+                    p.arrow = true;
                 }
                 i += 1;
             }
@@ -1066,6 +1076,41 @@ fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
         }
     }
     Some((inner, j))
+}
+
+/// Whether the code from `i` reaches a match arm's `=>` before a `,`, a `;`, an attribute or the end
+/// of the enclosing brackets. Brackets opened after `i`, strings, char literals and comments are
+/// skipped. A block in a guard (`n if { n == 0 } => …`) is followed by such a `=>`.
+fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
+    let b = src.as_bytes();
+    let mut nest = 0usize;
+    loop {
+        i = skip_trivia(b, i);
+        let Some(&c) = b.get(i) else {
+            return false;
+        };
+        match c {
+            b'(' | b'[' | b'{' => {
+                nest += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if nest == 0 {
+                    return false;
+                }
+                nest -= 1;
+                i += 1;
+            }
+            b',' | b';' | b'#' if nest == 0 => return false,
+            b'=' if nest == 0 && b.get(i + 1) == Some(&b'>') => return true,
+            b'"' => {
+                let mut line = 0;
+                i = quoted(b, i + 1, &mut line).1;
+            }
+            b'\'' => i = after_quote(src, i),
+            _ => i += 1,
+        }
+    }
 }
 
 /// The index after the char literal (`'x'`, `'\n'`, `'\u{…}'`) that starts at `i`, or after the quote
@@ -1374,6 +1419,17 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(guarded_arm), [(2, "konsole")]);
         let guard_comparison = "fn f(n: i8) -> &'static str { match n { #[cfg(test)] n if n < 0 => \"Konsole\", _ => \"Ghostty\" } }\n";
         assert_eq!(rust(guard_comparison), [(1, "ghostty")], "a `<` in a guard is a comparison");
+        let block_guard = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] n if { n == 0 } => \"Ghostty\", _ => \"Tilix\" } }\n";
+        assert_eq!(rust(block_guard), [(1, "tilix")], "a block in a guard does not end the arm");
+        let blocks_guard =
+            "fn f(n: u8) -> &'static str { match n { #[cfg(test)] n if { n > 0 } && matches! { n, 1 } => \"Ghostty\", _ => \"Tilix\" } }\n";
+        assert_eq!(rust(blocks_guard), [(1, "tilix")], "and neither do several");
+        let block_body = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] n if { n == 0 } => { \"Ghostty\" } _ => \"Tilix\" } }\n";
+        assert_eq!(rust(block_body), [(1, "tilix")], "an arm whose body is a block ends with that block");
+        let if_body = "fn f(k: bool) -> &'static str { match k { #[cfg(test)] true => if k { \"a\" } else { \"Ghostty\" } _ => \"Tilix\" } }\n";
+        assert_eq!(rust(if_body), [(1, "tilix")], "and so does one whose body is an `if` without a `,` after it");
+        let statement = "fn f(n: u8) -> u8 { #[cfg(test)] { let _ = \"Ghostty\"; } match n { _ => { let _ = \"Tilix\"; 0 } } }\n";
+        assert_eq!(rust(statement), [(1, "tilix")], "a `=>` inside a later block does not extend a test block");
         let arm_comparison = "fn f(n: i8) -> bool { match n { #[cfg(test)] 0 => n < 1, _ => \"Ghostty\".is_empty() } }\n";
         assert_eq!(rust(arm_comparison), [(1, "ghostty")], "and so is a `<` in the arm's expression");
         let cast_arm = "fn f(p: *const ()) -> bool { match p { #[cfg(test)] _ => p as *const Pair<u8, u16> == other(\"Konsole\"), _ => \"Ghostty\".is_empty() } }\n";
