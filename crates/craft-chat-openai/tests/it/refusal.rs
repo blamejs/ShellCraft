@@ -48,6 +48,45 @@ fn a_retry_after_date_is_measured_from_the_response_date() {
 }
 
 #[test]
+fn a_retry_after_date_is_read_in_each_rfc_2822_form_and_a_malformed_one_is_no_hint() {
+    let wait = |date: &str, when: &str| summary(&limit(classify(429, &[("date", date), ("retry-after", when)], RATE_LIMIT)));
+    let date = "Wed, 02 Dec 2026 10:00:00 GMT";
+    for (date, when) in [
+        (date, "Wed, 02 Dec 2026 10:00:30 +0000"),
+        (date, "Wed, 02 Dec 2026 05:00:30 -0500"),
+        (date, "Wed, 02 Dec 2026 05:00:30 EST"),
+        (date, "02 Dec 2026 10:00:30 UT"),
+        (date, "Wed, 2 Dec 2026 10:00:30 GMT"),
+        (date, "Wed, 02 Dec 2026 09:30:30 -0030"),
+        (date, "Thu, 03 Dec 2026 09:59:30 +2359"),
+        (date, "Tue, 01 Dec 2026 10:01:30 -2359"),
+        ("Wed, 02 Dec 2026 09:30:00 -0030", "Wed, 02 Dec 2026 10:00:30 GMT"),
+        ("Wed, 02 Dec 2026 11:00:00 +0100", "Wed, 02 Dec 2026 10:00:30 GMT"),
+    ] {
+        assert_eq!(wait(date, when), (LimitKind::Brief, Some(Duration::from_secs(30))), "{date:?} {when:?}");
+    }
+    for bad in [
+        "",
+        "soon",
+        "Wed, 02 Dec 2026 10:00:30",
+        "Thu, 02 Dec 2026 10:00:30 GMT",
+        "Wed, 31 Feb 2026 10:00:30 GMT",
+        "Wed, 02 Dec 2026 24:00:30 GMT",
+        "Wed, 02 Dec 2026 10:00:30 -2400",
+        "Wed, 02 Dec 2026 10:00:30 +2400",
+        "Wed, 02 Dec 2026 10:00:30 +2559",
+        "Wed, 02 Dec 2026 10:00:30 +9900",
+        "Wed, 02 Dec 99999 10:00:30 GMT",
+        "Wed, 02 Dec 2026 10:00:30 GMT and more",
+        "Wed, 02 D\u{e9}c 2026 10:00:30 GMT",
+        "2026-12-02T10:00:30Z",
+    ] {
+        assert_eq!(wait(date, bad), (LimitKind::Brief, Some(BRIEF_WITHOUT_RETRY_AFTER)), "retry-after {bad:?}");
+        assert_eq!(wait(bad, "Wed, 02 Dec 2026 10:00:30 GMT"), (LimitKind::Brief, Some(BRIEF_WITHOUT_RETRY_AFTER)), "date {bad:?}");
+    }
+}
+
+#[test]
 fn a_field_of_an_unexpected_type_leaves_the_others() {
     let body = r#"{"error":{"type":"invalid_request_error","code":400,"message":"bad value","param":["x"]}}"#;
     assert_eq!(classify(400, &[], body), CallError::Invalid { status: Some(400), message: "invalid_request_error: bad value".into() });

@@ -65,10 +65,14 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use chrono::DateTime;
 use craft_chat::{CallError, Fault, Limit, MeterId, Reading, ReadingSource, Refill, Reported, Response, ServerTime};
+use jiff::Timestamp;
+use jiff::fmt::rfc2822::DateTimeParser;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+
+/// Reads the RFC 2822 `date` and `Retry-After` headers.
+static RFC2822: DateTimeParser = DateTimeParser::new();
 
 /// How long an account is left alone after a quota refusal, or a 429 that gives no `Retry-After`
 /// and no sign that it is brief.
@@ -212,15 +216,16 @@ fn retry_after(response: &Response<'_>) -> Option<Duration> {
         }
         return Duration::try_from_secs_f64(seconds).ok();
     }
-    let at = DateTime::parse_from_rfc2822(hint).ok()?;
-    let sent = DateTime::parse_from_rfc2822(response.header("date")?.trim()).ok()?;
-    Some(at.signed_duration_since(sent).to_std().unwrap_or(Duration::ZERO))
+    let at = rfc2822(hint)?;
+    let sent = rfc2822(response.header("date")?.trim())?;
+    Some(Duration::try_from(at.duration_since(sent)).unwrap_or(Duration::ZERO))
 }
 
 /// The limit readings carried by a response's headers.
 pub fn readings(response: &Response<'_>) -> Vec<Reading> {
-    let Some(read_at) = response.header("date").and_then(|v| DateTime::parse_from_rfc2822(v.trim()).ok()) else { return Vec::new() };
-    let read_at = ServerTime::from_unix_millis(read_at.timestamp_millis());
+    let Some(read_at) = response.header("date").and_then(|v| rfc2822(v.trim())).and_then(server_time) else {
+        return Vec::new();
+    };
     let source = if (200..300).contains(&response.status) { ReadingSource::CallResponse } else { ReadingSource::LimitError };
     let number = |name: &str| response.header(name).and_then(|v| v.trim().parse::<u64>().ok());
     METERS
@@ -233,6 +238,17 @@ pub fn readings(response: &Response<'_>) -> Vec<Reading> {
             Reading::new(meter, Reported::Remaining { remaining, limit }, Refill::Continuous { full_in }, read_at, source).ok()
         })
         .collect()
+}
+
+/// `text` as an RFC 2822 date, or `None` when it does not parse or its offset is 24 hours or more.
+fn rfc2822(text: &str) -> Option<Timestamp> {
+    let date = RFC2822.parse_zoned_datetime(text).ok()?;
+    (date.offset().seconds().abs() < 24 * 60 * 60).then(|| date.timestamp())
+}
+
+/// `at` in whole milliseconds since the Unix epoch, rounded down.
+fn server_time(at: Timestamp) -> Option<ServerTime> {
+    i64::try_from(at.as_nanosecond().div_euclid(1_000_000)).ok().map(ServerTime::from_unix_millis)
 }
 
 /// A duration written as numbers, each followed by its unit (`h`, `m`, `s`, `ms`, `us`, `µs` or

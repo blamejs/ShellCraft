@@ -244,3 +244,93 @@ fn a_reset_before_the_date_counts_as_full_now() {
     let readings = support::wire().readings(&Response { status: 200, headers: &headers, body: &[] });
     assert_eq!(readings[0].refill(), Refill::Continuous { full_in: Some(Duration::ZERO) });
 }
+
+/// The readings of [`rate_headers`] with the header `name` set to `value`.
+fn readings_with(name: &str, value: &str) -> Vec<craft_chat::Reading> {
+    let headers: Vec<_> = rate_headers().into_iter().map(|(n, v)| if n == name { (n, value.to_owned()) } else { (n, v) }).collect();
+    support::wire().readings(&Response { status: 200, headers: &headers, body: &[] })
+}
+
+#[test]
+fn a_date_header_is_read_in_each_rfc_2822_form_and_a_malformed_one_gives_no_readings() {
+    let date = ServerTime::from_unix_millis(1_796_205_600_000);
+    for same in [
+        "Wed, 02 Dec 2026 10:00:00 +0000",
+        "Wed, 02 Dec 2026 05:00:00 -0500",
+        "Wed, 02 Dec 2026 09:30:00 -0030",
+        "Thu, 03 Dec 2026 09:59:00 +2359",
+        "Tue, 01 Dec 2026 10:01:00 -2359",
+        "Wed, 02 Dec 2026 05:00:00 EST",
+        "02 Dec 2026 10:00:00 UT",
+        "Wed, 2 Dec 2026 10:00:00 GMT",
+        "  Wed, 02 Dec 2026 10:00:00 GMT  ",
+    ] {
+        let readings = readings_with("date", same);
+        assert_eq!(readings.len(), 4, "{same:?}");
+        assert!(readings.iter().all(|r| r.read_at() == date), "{same:?}");
+    }
+    for bad in [
+        "",
+        "yesterday",
+        "Wed, 02 Dec 2026 10:00:00",
+        "Thu, 02 Dec 2026 10:00:00 GMT",
+        "Wed, 31 Feb 2026 10:00:00 GMT",
+        "Wed, 02 Dec 2026 24:00:00 GMT",
+        "Wed, 02 Dec 2026 10:00:00 -2400",
+        "Wed, 02 Dec 2026 10:00:00 +2400",
+        "Wed, 02 Dec 2026 10:00:00 +2559",
+        "Wed, 02 Dec 2026 10:00:00 +9900",
+        "Wed, 02 Dec 99999 10:00:00 GMT",
+        "Wed, 02 Dec 2026 10:00:00 GMT and more",
+        "Wed, 02 D\u{e9}c 2026 10:00:00 GMT",
+        "Wed,\u{0} 02 Dec 2026 10:00:00 GMT",
+        "2026-12-02T10:00:00Z",
+    ] {
+        assert!(readings_with("date", bad).is_empty(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_reset_is_read_in_each_rfc_3339_form_and_a_malformed_one_gives_no_refill_time() {
+    let reset = "anthropic-ratelimit-requests-reset";
+    let full_in = |value: &str| match readings_with(reset, value)[0].refill() {
+        Refill::Continuous { full_in } => full_in,
+        other => panic!("not a bucket: {other:?}"),
+    };
+    for (value, wait) in [
+        ("2026-12-02t10:00:01z", Duration::from_secs(1)),
+        ("2026-12-02 10:00:01Z", Duration::from_secs(1)),
+        ("2026-12-02T15:30:01+05:30", Duration::from_secs(1)),
+        ("2026-12-02T09:30:01-00:30", Duration::from_secs(1)),
+        ("2026-12-02T10:00:01.250999999Z", Duration::from_millis(1250)),
+        ("2026-12-02T10:00:01.250000000000000000001Z", Duration::from_millis(1250)),
+        ("2026-12-02T10:00:01.2509999999999-00:00", Duration::from_millis(1250)),
+        ("2026-12-02T10:00:00.0009Z", Duration::ZERO),
+    ] {
+        assert_eq!(full_in(value), Some(wait), "{value:?}");
+    }
+    for bad in [
+        "",
+        "soon",
+        "2026-12-02T10:00:01",
+        "2026-13-02T10:00:01Z",
+        "2026-02-30T10:00:01Z",
+        "2026-12-02T10:01Z",
+        "2026-12-02T10Z",
+        "20261202T100001Z",
+        "2026-12-2T10:00:01Z",
+        "2026-12-02T10:00:01+24:00",
+        "2026-12-02T10:00:01+05:60",
+        "2026-12-02T10:00:01+0530",
+        "2026-12-02T10:00:01+05",
+        "2026-12-02T10:00:01Z[UTC]",
+        "2026-12-02T10:00:01,5Z",
+        "2026-12-02T10:00:01.Z",
+        "2026-12-02T10:00:01Z and more",
+        "2026-12-02X10:00:01Z",
+        "2026-12-02\u{e9}10:00:01Z",
+        "Wed, 02 Dec 2026 10:00:01 GMT",
+    ] {
+        assert_eq!(full_in(bad), None, "{bad:?}");
+    }
+}
