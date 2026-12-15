@@ -128,7 +128,7 @@ pub enum Recorded {
     Older,
 }
 
-/// Why [`HeadBook::record`] refused a head. A refused head leaves the book as it was.
+/// Why [`HeadBook::record`] refused a head. The book never stores a refused head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadError {
     /// The head, or the log it is checked against, belongs to another vault than the book's.
@@ -209,12 +209,15 @@ pub struct HeadReport {
 pub struct HeadBook {
     vault: VaultId,
     heads: BTreeMap<DeviceId, SignedHead>,
+    /// A device's head of the same entry as its kept head that arrived stamped more than
+    /// [`FUTURE_SKEW_MS`] ahead while the kept head's time was within the allowed skew.
+    later: BTreeMap<DeviceId, SignedHead>,
 }
 
 impl HeadBook {
     /// An empty book for `vault`.
     pub fn new(vault: VaultId) -> Self {
-        Self { vault, heads: BTreeMap::new() }
+        Self { vault, heads: BTreeMap::new(), later: BTreeMap::new() }
     }
 
     /// The vault.
@@ -237,7 +240,9 @@ impl HeadBook {
     /// about the order. A head that names a later entry than the kept one replaces it. A head
     /// that names the same entry replaces it when its time is later, or when the kept head's time
     /// is more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, so a device that corrects a clock that
-    /// ran ahead can confirm views again.
+    /// ran ahead can confirm views again. The book keeps a head stamped that far ahead beside
+    /// a kept head of the same entry whose time is within the allowed skew. The head stamped
+    /// ahead counts once it is at most [`FUTURE_SKEW_MS`] ahead of this device's clock.
     pub fn record(&mut self, log: &Log, head: SignedHead, now_ms: u64) -> Result<Recorded, HeadError> {
         if head.vault != self.vault || log.vault() != self.vault {
             return Err(HeadError::WrongVault);
@@ -246,8 +251,14 @@ impl HeadBook {
         if !head.signed_by(key) {
             return Err(HeadError::BadSignature);
         }
-        if let Some(kept) = self.heads.get(&head.device) {
+        if let Some(kept) = self.heads.get_mut(&head.device) {
             let from_future = |h: &SignedHead| h.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS);
+            if self.later.get(&head.device).is_some_and(|later| !from_future(later) && later.time_ms > kept.time_ms)
+                && let Some(later) = self.later.remove(&head.device)
+            {
+                *kept = later;
+            }
+            let kept = &*kept;
             let order = head.position.sequence.cmp(&kept.position.sequence);
             let (lower, higher) = match order {
                 Ordering::Less => (&head, kept),
@@ -256,6 +267,10 @@ impl HeadBook {
             match order {
                 Ordering::Equal if head.position.hash != kept.position.hash => return Err(HeadError::Conflict(head.device)),
                 Ordering::Equal if head.time_ms <= kept.time_ms && !from_future(kept) => return Ok(Recorded::Older),
+                Ordering::Equal if from_future(&head) && !from_future(kept) => {
+                    self.later.insert(head.device, head);
+                    return Ok(Recorded::Older);
+                }
                 Ordering::Equal => {}
                 Ordering::Less | Ordering::Greater if lower.time_ms > higher.time_ms && !from_future(lower) => {
                     return Err(HeadError::WentBack(head.device));
@@ -263,6 +278,9 @@ impl HeadBook {
                 Ordering::Less => return Ok(Recorded::Older),
                 Ordering::Greater => {}
             }
+        }
+        if self.later.get(&head.device).is_some_and(|later| later.position != head.position || later.time_ms <= head.time_ms) {
+            self.later.remove(&head.device);
         }
         self.heads.insert(head.device, head);
         Ok(Recorded::Kept)
@@ -297,14 +315,16 @@ impl HeadBook {
             {
                 report.withheld_from.push(head.device);
             }
-            if head.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS) {
-                continue;
-            }
-            let age = now_ms.saturating_sub(head.time_ms);
-            newest = Some(newest.map_or(age, |n| n.min(age)));
             let matches = log.hash_at(position.sequence) == Some(position.hash);
-            if matches && age < max_age_ms && confirmed.is_none_or(|(_, a)| age < a) {
-                confirmed = Some((head.device, age));
+            for candidate in std::iter::once(head).chain(self.later.get(&head.device)) {
+                if candidate.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS) {
+                    continue;
+                }
+                let age = now_ms.saturating_sub(candidate.time_ms);
+                newest = Some(newest.map_or(age, |n| n.min(age)));
+                if matches && age < max_age_ms && confirmed.is_none_or(|(_, a)| age < a) {
+                    confirmed = Some((head.device, age));
+                }
             }
         }
         report.view = if !log.is_empty() && log.devices().all(|d| d == own) {

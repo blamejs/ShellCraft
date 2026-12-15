@@ -183,9 +183,10 @@ fn a_public_key_reads_back_and_a_malformed_one_is_refused() {
 #[test]
 fn debug_forms_show_no_secret_bytes() {
     let secret = SecretKey::from_seed(&[0xC3; KEY_LEN]);
+    // The assertions print nothing on failure, so a failing run does not write the key to the log.
     let shown = format!("{secret:?}");
-    assert!(shown.starts_with("SecretKey(Fingerprint("), "{shown}");
-    assert!(!shown.contains("195, 195"), "{shown}");
+    assert!(shown.starts_with("SecretKey(Fingerprint("));
+    assert!(!shown.contains("195, 195"));
     let w = wrap(&mut TestRng::new(1), secret.public_key(), &context(0), &KEY).unwrap();
     let shown = format!("{w:?}");
     assert!(!shown.contains("encapped") && !shown.contains("sealed"), "{shown}");

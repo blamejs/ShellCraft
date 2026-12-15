@@ -40,7 +40,10 @@ the heads of one vault, and refuses a head or a log of another. `HeadBook::recor
 checks a head against the device's key in the log and keeps the newest one from each device. A
 head that names a later entry replaces the kept one; a head that names the same entry replaces it
 when its time is later, or when the kept head's time is more than 5 minutes ahead of this device's
-clock, so a device whose clock ran ahead can confirm views again once it is corrected. When two
+clock, so a device whose clock ran ahead can confirm views again once it is corrected. The book
+stores a head stamped more than 5 minutes ahead beside a kept head of the same entry whose time
+is at most 5 minutes ahead, so a copy of an old head that arrives again does not undo a correction.
+The head stamped ahead counts once it is at most 5 minutes ahead of this device's clock. When two
 heads of one device name different entries, in whichever order they arrive, the one that names the
 earlier entry must not have the later time; otherwise the head that arrives second is refused as
 `WentBack`. The check is skipped when that later time is more than 5 minutes ahead of this

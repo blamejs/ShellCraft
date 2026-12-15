@@ -17,6 +17,10 @@ use craft_vault::{
 
 const ENTRIES: usize = 10_000;
 
+/// The most body bytes one size's pass holds in one collection of entries, so that the largest
+/// body size measures fewer entries instead of holding gigabytes.
+const PASS_BYTES: usize = 128 * 1024 * 1024;
+
 fn per_op(total: Duration, count: usize) -> String {
     format!("{:.2} µs", total.as_secs_f64() * 1e6 / count as f64)
 }
@@ -44,10 +48,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for size in [256usize, 4096, MAX_BODY] {
         let draft = EntryDraft::item(ItemId([7; 16]), 1, EntryHash([9; 32]), vec![0x5A; size], 0)?;
+        let count = ENTRIES.min(PASS_BYTES / size);
         let start = Instant::now();
-        let mut batch = Vec::with_capacity(ENTRIES);
+        let mut batch = Vec::with_capacity(count);
         let mut scratch = log.clone();
-        for i in 0..ENTRIES {
+        for i in 0..count {
             let (device, key) = &devices[i % devices.len()];
             let entry = sign_next(&scratch, *device, key, &draft);
             scratch.accept(&entry)?;
@@ -56,9 +61,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sign_and_accept = start.elapsed();
 
         let bytes: Vec<Vec<u8>> = batch.iter().map(Entry::to_bytes).collect();
+        drop(batch);
         let start = Instant::now();
         let decoded: Vec<Entry> = bytes.iter().map(|b| Entry::from_bytes(b)).collect::<Result<_, _>>()?;
         let decode = start.elapsed();
+        drop(bytes);
 
         let mut fresh = log.clone();
         let start = Instant::now();
@@ -68,10 +75,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let accept = start.elapsed();
         println!(
             "body {size} B: sign and accept {} per entry, decode {} per entry, accept (verify) {} per entry, {} entries",
-            per_op(sign_and_accept, ENTRIES),
-            per_op(decode, ENTRIES),
-            per_op(accept, ENTRIES),
-            ENTRIES
+            per_op(sign_and_accept, count),
+            per_op(decode, count),
+            per_op(accept, count),
+            count
         );
     }
 

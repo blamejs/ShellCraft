@@ -203,6 +203,48 @@ fn a_device_that_corrects_a_clock_that_ran_ahead_confirms_views_again() {
     assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Unconfirmed { newest_age_ms: None });
     assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW)), Ok(Recorded::Kept));
     assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    // The head stamped ahead, arriving again, does not undo the correction.
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
+    assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+}
+
+#[test]
+fn a_head_stamped_ahead_confirms_once_this_clock_catches_up() {
+    let (a, b, log, _) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let year = 365 * 24 * HOUR;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
+    assert_eq!(book.get(b.id).unwrap().time_ms(), NOW);
+    assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    let later = book.report(&log, a.id, None, NOW + year, FRESH_HEAD_MS);
+    assert_eq!(later.view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+}
+
+#[test]
+fn a_head_stamped_ahead_counts_for_rollback_once_this_clock_catches_up() {
+    let (_, b, mut log, mut entries) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let year = 365 * 24 * HOUR;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
+    let extra = sign_next(&log, &b, &item(9, b"later"));
+    append(&mut log, &mut entries, extra);
+    assert_eq!(book.record(&log, head_of(&b, &log, NOW + HOUR), NOW + year), Err(HeadError::WentBack(b.id)));
+}
+
+#[test]
+fn a_head_of_a_later_entry_replaces_both_heads() {
+    let (a, b, mut log, mut entries) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let year = 365 * 24 * HOUR;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
+    let extra = sign_next(&log, &b, &item(9, b"later"));
+    append(&mut log, &mut entries, extra);
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year + HOUR)), Ok(Recorded::Kept));
+    let later = book.report(&log, a.id, None, NOW + year, FRESH_HEAD_MS);
+    assert_eq!(later.view, ViewCheck::Unconfirmed { newest_age_ms: None });
 }
 
 #[test]
