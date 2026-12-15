@@ -110,6 +110,9 @@ check, and CI runs it on Linux, macOS and Windows.
 
 | Crate | Layer |
 |-------|-------|
+| `craft-chat` | L0 |
+| `craft-chat-anthropic` | L1 |
+| `craft-chat-openai` | L1 |
 | `craft-vt` | L0 |
 | `xtask` | tooling, outside the layers |
 
