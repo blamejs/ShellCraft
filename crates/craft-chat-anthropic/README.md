@@ -15,7 +15,9 @@ sends the bytes and reads the reply.
   the reply while the model still writes progress notes between tool calls. For any other model,
   Opus 5.5 and the Fable and Mythos models included, it fails before it is sent.
   `with_thinking_off_models` replaces that list.
-- `authorize`: the token as `Authorization: Bearer <token>`.
+- `authorize`: the token as `Authorization: Bearer <token>`, and the workspace set with
+  `with_workspace` as `anthropic-workspace-id`, which a Developer API key scoped to the
+  organization needs.
 - `decoder`: the streamed events as `craft_chat::Event`s. Text and tool call deltas are passed on
   as they arrive; `thinking` and `redacted_thinking` blocks are kept whole and sent back byte for
   byte in the next request. Unknown events, blocks and deltas are skipped.

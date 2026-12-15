@@ -103,6 +103,7 @@ pub struct AnthropicWire {
     default_max_output: u32,
     adaptive_thinking: Vec<String>,
     thinking_off: Vec<(String, ThinkingOff)>,
+    workspace: Option<String>,
 }
 
 impl AnthropicWire {
@@ -115,6 +116,7 @@ impl AnthropicWire {
             default_max_output: DEFAULT_MAX_OUTPUT,
             adaptive_thinking: ADAPTIVE_THINKING_MODELS.iter().map(|&model| model.to_owned()).collect(),
             thinking_off: THINKING_OFF_MODELS.iter().map(|&(model, off)| (model.to_owned(), off)).collect(),
+            workspace: None,
         }
     }
 
@@ -154,6 +156,15 @@ impl AnthropicWire {
         self
     }
 
+    /// The same format, sending `anthropic-workspace-id: <workspace>` with each credential. The
+    /// API requires the header with a Developer API key scoped to the organization, to name the
+    /// workspace the request runs in. Without it, no such header is sent.
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: impl Into<String>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
+    }
+
     /// The same format with another `max_tokens` for requests that set no output limit.
     #[must_use]
     pub fn with_default_max_output(mut self, max_output: u32) -> Self {
@@ -169,6 +180,11 @@ impl AnthropicWire {
     /// The `anthropic-version` header value.
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    /// The workspace sent as `anthropic-workspace-id`, when one was set.
+    pub fn workspace(&self) -> Option<&str> {
+        self.workspace.as_deref()
     }
 
     /// The `max_tokens` for requests that set no output limit.
@@ -200,9 +216,13 @@ impl WireFormat for AnthropicWire {
     }
 
     /// Sends the token as `Authorization: Bearer <token>`, which the API accepts for an access
-    /// token and for an API key.
+    /// token and for an API key, and the [`workspace`](Self::workspace) as
+    /// `anthropic-workspace-id` when one was set.
     fn authorize(&self, token: &Token, head: &mut Head) {
         head.headers.push(("authorization".into(), format!("Bearer {}", token.expose())));
+        if let Some(workspace) = &self.workspace {
+            head.headers.push(("anthropic-workspace-id".into(), workspace.clone()));
+        }
     }
 
     fn decoder(&self) -> Box<dyn StreamDecoder> {
