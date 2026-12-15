@@ -27,9 +27,8 @@ cargo xtask ci
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `licenses` step needs
 the network and cargo-deny: `cargo install cargo-deny --locked`. The `wasm` step needs the target:
-`rustup target add wasm32-unknown-unknown`. No crate builds for the web yet, so `ci` leaves the
-`wasm` step out and says so, and `cargo xtask wasm` on its own exits with an error that says the
-check did not run. `cargo xtask ci --report <file>` also writes the result
+`rustup target add wasm32-unknown-unknown`. The crates it checks are listed in `xtask/src/wasm.rs`.
+`cargo xtask ci --report <file>` also writes the result
 of each step to `<file>` as JSON.
 
 `cargo xtask version` prints the workspace version, and `cargo xtask version set <version>` changes
