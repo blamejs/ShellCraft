@@ -2168,13 +2168,14 @@ fn asserting_helpers_in(files: &[(String, String)], module_cfgs: &HashMap<String
         let m = mask(src);
         let regions = test_regions(path, &m, &tests_in(&m), module_test_only(path, module_cfgs));
         let depths = brace_depths(&m);
+        let exec = executed_helpers(&m, &regions);
         let mut nested = HashSet::new();
         let own: Vec<Def> = words(&m, b"fn", 0, m.len())
             .into_iter()
             .chain(words(&m, b"macro_rules", 0, m.len()))
             .filter(|&at| in_regions(&regions, at))
             .filter_map(|at| {
-                let def = definition(&m, at)?;
+                let def = definition(&m, &exec, at)?;
                 if depths[at] != 0 {
                     nested.insert(def.0.clone());
                 }
@@ -2380,19 +2381,23 @@ fn item_at(m: &[u8], at: usize) -> Option<(&[u8], bool, usize, usize)> {
     Some((&m[start..end], is_macro, open, matching(m, open)?))
 }
 
-/// The `fn` or `macro_rules!` at `at`.
-fn definition(m: &[u8], at: usize) -> Option<Def> {
+/// The `fn` or `macro_rules!` at `at`, with its checks and calls read from `exec`, the masked text
+/// without the closures and async blocks its body never runs ([`executed_helpers`]).
+fn definition(m: &[u8], exec: &[u8], at: usize) -> Option<Def> {
     let (name, is_macro, open, close) = item_at(m, at)?;
     let name = String::from_utf8_lossy(name).into_owned();
-    let called = calls(m, open, close)
+    let called = calls(exec, open, close)
         .into_iter()
         .filter(|(_, method)| !method)
         .map(|(n, _)| n)
         .chain(
-            passed_names(m, open, close).into_iter().filter(|(name, pos)| !shadows_helper(m, at, open, close, name.as_bytes(), *pos)).map(|(n, _)| n),
+            passed_names(exec, open, close)
+                .into_iter()
+                .filter(|(name, pos)| !shadows_helper(m, at, open, close, name.as_bytes(), *pos))
+                .map(|(n, _)| n),
         )
         .collect();
-    Some((if is_macro { format!("{name}!") } else { name }, checks_itself(m, open, close), called))
+    Some((if is_macro { format!("{name}!") } else { name }, checks_itself(exec, open, close), called))
 }
 
 // ---- The rules ----
@@ -2474,65 +2479,85 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
 /// (`let check = async { … }; drop(check);`), so its statement is replaced too.
 fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
     let mut out = m.to_vec();
-    let (local_drop, local_mem) = local_drop_bindings(m);
+    let drops = local_drop_bindings(m);
     for t in tests {
         for at in words(m, b"fn", t.open, t.close).into_iter().chain(words(m, b"macro_rules", t.open, t.close)) {
             if let Some((_, _, _, close)) = item_at(m, at).filter(|&(_, _, _, close)| close < t.close) {
                 blank(&mut out, at, close + 1);
             }
         }
-        // Only a `let` statement, not the pattern of an `if let` or `while let`.
-        let statements = words(m, b"let", t.open, t.close)
-            .into_iter()
-            .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')));
-        for at in statements {
-            let mut wild = skip_ws(m, at + 3);
-            if m[wild..].starts_with(b"mut") && m.get(wild + 3).is_some_and(u8::is_ascii_whitespace) {
-                wild = skip_ws(m, wild + 3);
-            }
-            let name_end = wild + m[wild..].iter().take_while(|&&c| is_ident(c)).count();
-            let eq = skip_ws(m, name_end);
-            if name_end == wild || m[wild].is_ascii_digit() || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
-                continue;
-            }
-            let mut value = skip_ws(m, eq + 1);
-            let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
-            if is_async {
-                value = skip_ws(m, value + 5);
-            }
-            if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
-                value = skip_ws(m, value + 4);
-            }
-            let end = statement_end(m, at);
-            // A closure (`|…|`, `async |…|`, `async move |…|`) is unrun unless a return type gives
-            // it a block body that is called right away (`async || -> () { … }().await`). An async
-            // block is unrun when it is the whole value; `async { … }.await` runs it.
-            let whole_block = |open: usize| m.get(open) == Some(&b'{') && matching(m, open).is_some_and(|close| skip_ws(m, close + 1) == end);
-            let unrun = if m.get(value) == Some(&b'|') {
-                let params_close = closure_params_end(&m[..end], value + 1);
-                match params_close.map(|p| skip_ws(m, p + 1)) {
-                    Some(body) if m[body..].starts_with(b"->") => closure_block(m, body + 2, end)
-                        .and_then(|open| matching(m, open))
-                        .is_none_or(|close| m.get(skip_ws(m, close + 1)) != Some(&b'(')),
-                    _ => true,
-                }
-            } else {
-                is_async && whole_block(value)
-            };
-            // A named one stays unrun when the test only drops it (`drop(check)`) or never uses it.
-            let name = &m[wild..name_end];
-            let dropped_unused = name == b"_"
-                || words(m, name, end + 1, t.close).into_iter().all(|use_at| {
-                    let before = m[..use_at].trim_ascii_end();
-                    let shadowed = |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call);
-                    m.get(skip_ws(m, use_at + name.len())) == Some(&b')') && std_drop_call(before, local_mem, shadowed)
-                });
-            if unrun && dropped_unused && end < t.close {
-                blank(&mut out, at, end + 1);
-            }
+        blank_unrun(m, &mut out, t, drops);
+    }
+    out
+}
+
+/// `m` with the unrun closures and async blocks of every function body in `regions` replaced by
+/// spaces, as [`executed`] replaces them in a test, so a helper's assertion in a closure it never
+/// calls does not make it an asserting helper.
+fn executed_helpers(m: &[u8], regions: &[(usize, usize)]) -> Vec<u8> {
+    let mut out = m.to_vec();
+    let drops = local_drop_bindings(m);
+    for at in words(m, b"fn", 0, m.len()).into_iter().filter(|&at| in_regions(regions, at)) {
+        if let Some((name, false, open, close)) = item_at(m, at) {
+            let t = TestFn { name: String::from_utf8_lossy(name).into_owned(), attr: at, fn_at: at, open, close };
+            blank_unrun(m, &mut out, &t, drops);
         }
     }
     out
+}
+
+/// Replaces in `out` each `let` statement of the body of `t` that binds a closure, async closure
+/// or async block that never runs ([`executed`]). `drops` is [`local_drop_bindings`] of `m`.
+fn blank_unrun(m: &[u8], out: &mut [u8], t: &TestFn, (local_drop, local_mem): (bool, bool)) {
+    // Only a `let` statement, not the pattern of an `if let` or `while let`.
+    let statements =
+        words(m, b"let", t.open, t.close).into_iter().filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')));
+    for at in statements {
+        let mut wild = skip_ws(m, at + 3);
+        if m[wild..].starts_with(b"mut") && m.get(wild + 3).is_some_and(u8::is_ascii_whitespace) {
+            wild = skip_ws(m, wild + 3);
+        }
+        let name_end = wild + m[wild..].iter().take_while(|&&c| is_ident(c)).count();
+        let eq = skip_ws(m, name_end);
+        if name_end == wild || m[wild].is_ascii_digit() || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
+            continue;
+        }
+        let mut value = skip_ws(m, eq + 1);
+        let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
+        if is_async {
+            value = skip_ws(m, value + 5);
+        }
+        if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
+            value = skip_ws(m, value + 4);
+        }
+        let end = statement_end(m, at);
+        // A closure (`|…|`, `async |…|`, `async move |…|`) is unrun unless a return type gives
+        // it a block body that is called right away (`async || -> () { … }().await`). An async
+        // block is unrun when it is the whole value; `async { … }.await` runs it.
+        let whole_block = |open: usize| m.get(open) == Some(&b'{') && matching(m, open).is_some_and(|close| skip_ws(m, close + 1) == end);
+        let unrun = if m.get(value) == Some(&b'|') {
+            let params_close = closure_params_end(&m[..end], value + 1);
+            match params_close.map(|p| skip_ws(m, p + 1)) {
+                Some(body) if m[body..].starts_with(b"->") => {
+                    closure_block(m, body + 2, end).and_then(|open| matching(m, open)).is_none_or(|close| m.get(skip_ws(m, close + 1)) != Some(&b'('))
+                }
+                _ => true,
+            }
+        } else {
+            is_async && whole_block(value)
+        };
+        // A named one stays unrun when the body only drops it (`drop(check)`) or never uses it.
+        let name = &m[wild..name_end];
+        let dropped_unused = name == b"_"
+            || words(m, name, end + 1, t.close).into_iter().all(|use_at| {
+                let before = m[..use_at].trim_ascii_end();
+                let shadowed = |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call);
+                m.get(skip_ws(m, use_at + name.len())) == Some(&b')') && std_drop_call(before, local_mem, shadowed)
+            });
+        if unrun && dropped_unused && end < t.close {
+            blank(out, at, end + 1);
+        }
+    }
 }
 
 /// Whether the masked file declares its own `fn drop` or imports another `drop`, which a bare
@@ -9778,6 +9803,30 @@ mod tests {
         assert_eq!(lint(&unsafe_async, "let _ = validate();"), [(5, "no-assertion")], "an async unsafe fn makes a future too");
         let own_drop = format!("fn drop<T>(_: T) {{}}\n{helper}");
         assert_eq!(lint(&own_drop, "drop(validate());"), [], "the file's own drop may poll it");
+    }
+
+    #[test]
+    fn a_helper_checks_only_in_the_code_its_body_runs() {
+        let lint = |body: &str| {
+            let src = format!(
+                "fn same(a: u8, b: u8) {{\n    assert_eq!(a, b);\n}}\nfn validate() {{\n    {body}\n}}\n#[test]\nfn t() {{\n    validate();\n}}\n"
+            );
+            let files = [("crates/x/src/tests.rs".to_owned(), src.clone())];
+            let ctx = Ctx { helpers: asserting_helpers(&files), ..ctx() };
+            hits_in("crates/x/src/tests.rs", &src, &ctx)
+        };
+        for unrun in [
+            "let _check = || assert_eq!(parse(\"invalid\"), Err(\"invalid\"));",
+            "let _ = || { assert!(ok()); };",
+            "let check = move || assert!(ok());\n    drop(check);",
+            "let _check = async { assert!(ok()); };",
+            "let _check = || same(1, 2);",
+        ] {
+            assert_eq!(lint(unrun), [(7 + unrun.lines().count(), "no-assertion")], "{unrun}");
+        }
+        for run in ["assert!(ok());", "let check = || assert!(ok());\n    check();", "let _checked = (|| assert!(ok()))();", "same(1, 2);"] {
+            assert_eq!(lint(run), [], "{run}");
+        }
     }
 
     #[test]
