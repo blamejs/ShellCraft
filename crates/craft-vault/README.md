@@ -216,12 +216,14 @@ with both, unless the stolen key is the enrolling device's own: key entries at s
 not next to another key entry are not tied to the chain, so the holder of that key can sign a
 device-add placed at such a sequence. The result is a `VerifiedCheckpoint`.
 
-`Checkpoint::verify_with_log` checks a checkpoint for a device that holds a log, against that log:
-the same checks of the key entries, current versions and writers from the log's first device, and
-every key entry before the log's length must be the entry the log holds at that sequence, as must
-the checkpoint's head when the log holds its sequence. A signature counts only when the log adds
-its device; one from a device that only the checkpoint adds is checked and not counted, and at
-least 2 must count.
+`Checkpoint::verify_with_log` checks a checkpoint for a device that holds a log. It checks the key
+entries, current versions and writers from the log's first device. Every key entry before the log's
+length must be the entry the log holds at that sequence. The checkpoint's head hash must match any
+hash the log holds or expects at that sequence. When the log has not reached the checkpoint's head,
+each current version's entry hash must also match any hash the log holds or expects at its
+sequence; a log that holds the head holds the same entries before it. A signature counts only when
+the log adds its device; one from a device that only the checkpoint adds is checked and not
+counted, and at least 2 must count.
 
 `Log::from_checkpoint` starts a log at a verified checkpoint's entry. It holds the hashes of the
 key entries and current item versions before that entry, so `check_wraps` and `open_item` can check

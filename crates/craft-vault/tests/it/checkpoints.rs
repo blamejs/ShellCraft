@@ -498,6 +498,19 @@ fn a_current_version_hash_that_conflicts_with_a_held_sequence_is_refused() {
 }
 
 #[test]
+fn a_device_that_holds_the_log_refuses_a_checkpoint_whose_current_version_it_holds_another_hash_for() {
+    let s = scene();
+    let e = &s.entries;
+    let x = item_bytes(0x0A, 0, &[(2, 2)], &[(2, 2, 5)]);
+    let cp = Checkpoint::from_bytes(&with_items(&e[11], &[&e[0], &e[1], &e[2], &e[3]], &[x])).unwrap();
+    let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
+    // The log holds a different hash at sequence 5.
+    assert_eq!(cp.verify_with_log(&replay(&s, &e[..7]), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 5 }));
+    // A log that has not reached 5 holds no hash there to compare.
+    assert!(cp.verify_with_log(&replay(&s, &e[..5]), &signatures).is_ok());
+}
+
+#[test]
 fn an_item_state_that_names_a_writer_outside_the_vault_is_refused() {
     let s = scene();
     let cp = s.checkpoint();

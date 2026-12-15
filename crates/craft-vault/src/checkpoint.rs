@@ -184,13 +184,15 @@ impl Checkpoint {
     ///
     /// The key entries, current versions and writers are checked as [`Self::verify`] checks them,
     /// from `log`'s first device, and more than [`MAX_DEVICES`] signatures are refused the same
-    /// way. Every key entry before `log`'s length must be the entry `log` holds at its sequence, and a
-    /// hash `log` holds at the checkpoint's sequence, or expects there because it has not reached
-    /// it, must be the checkpoint's hash. A signature
-    /// counts only when `log` adds its device and it verifies with that device's key; one from a
-    /// device that only the checkpoint's key entries add is checked with that key and not
-    /// counted. At least [`MIN_CHECKPOINT_SIGNERS`] signatures must count, so a device that a
-    /// checkpoint adds after `log`'s head cannot vouch for that checkpoint.
+    /// way. Every key entry before `log`'s length must be the entry `log` holds at its sequence.
+    /// The checkpoint's head hash must match any hash `log` holds or expects at that sequence.
+    /// When `log` has not reached the checkpoint's head, each current version's entry hash must
+    /// also match any hash `log` holds or expects at its sequence; a log that holds the head holds
+    /// the same entries before it. A signature counts only when `log` adds its device and it
+    /// verifies with that device's key; one from a device that only the checkpoint's key entries
+    /// add is checked with that key and not counted. At least [`MIN_CHECKPOINT_SIGNERS`]
+    /// signatures must count, so a device that a checkpoint adds after `log`'s head cannot vouch
+    /// for that checkpoint.
     pub fn verify_with_log(&self, log: &Log, signatures: &[CheckpointSignature]) -> Result<VerifiedCheckpoint, CheckpointError> {
         let (first_device, first_key) = log.first_device();
         let mut chain = self.key_chain(first_device, first_key, signatures)?;
@@ -215,9 +217,10 @@ impl Checkpoint {
         Ok(VerifiedCheckpoint { checkpoint: self.clone(), log: chain, signers })
     }
 
-    /// Checks the checkpoint against the entries `log` holds: every key entry before `log`'s
-    /// length must be the entry `log` holds at its sequence, and a hash `log` holds or expects at
-    /// the checkpoint's sequence must be the checkpoint's hash.
+    /// Checks the checkpoint against `log`. Every key entry before `log`'s length must be the entry
+    /// `log` holds at its sequence. The checkpoint's head hash must match any hash `log` holds or
+    /// expects at that sequence. Current versions are compared with the hashes `log` holds or
+    /// expects only while `log` has not reached the checkpoint's head.
     fn check_held(&self, log: &Log) -> Result<(), LogError> {
         for entry in &self.key_entries {
             let sequence = entry.header().sequence;
@@ -226,8 +229,16 @@ impl Checkpoint {
             }
         }
         let position = self.position;
+        if log.holds(position) {
+            return Ok(());
+        }
         if log.known_hash_at(position.sequence).is_some_and(|hash| hash != position.hash) {
             return Err(LogError::Fork { sequence: position.sequence });
+        }
+        for &(sequence, entry_hash, _) in self.items.values().flat_map(|state| state.current.values()) {
+            if log.known_hash_at(sequence).is_some_and(|hash| hash != entry_hash) {
+                return Err(LogError::Fork { sequence });
+            }
         }
         Ok(())
     }
@@ -462,15 +473,17 @@ impl VerifiedCheckpoint {
     }
 
     /// Checks that `log` may use the checkpoint, whichever way it was verified, to take tombstones
-    /// or start trackers: the key entries and head must match the entries `log` holds, as in
-    /// [`Checkpoint::verify_with_log`], and, unless `log` started from this checkpoint, at least
-    /// [`MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices `log`
-    /// adds, each with the key its signature verified with.
+    /// or start trackers. A log started from this checkpoint takes it without further checks.
+    /// Otherwise the key entries and head are checked as in [`Checkpoint::verify_with_log`].
+    /// Current versions are compared only while `log` has not reached the checkpoint's head.
+    /// A log that holds the head requires one hash lookup per key entry and one for the head.
+    /// At least [`MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices
+    /// `log` adds, each with the key its signature verified with.
     pub(crate) fn check_for(&self, log: &Log) -> Result<(), LogError> {
-        self.checkpoint.check_held(log)?;
         if log.origin().is_some() && log.origin() == self.log.origin() {
             return Ok(());
         }
+        self.checkpoint.check_held(log)?;
         let held = self.signers.iter().filter(|&(&device, key)| log.device_key(device) == Some(key)).count();
         if held < MIN_CHECKPOINT_SIGNERS {
             return Err(LogError::CheckpointSigners(held));

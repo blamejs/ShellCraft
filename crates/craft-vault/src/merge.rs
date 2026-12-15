@@ -47,10 +47,14 @@ pub struct Basis(BTreeSet<VersionId>);
 
 impl Basis {
     /// A basis naming `versions`. It refuses more than [`MAX_BASIS`] distinct versions.
+    /// It stops at the first distinct version past the limit.
     pub fn new(versions: impl IntoIterator<Item = VersionId>) -> Result<Self, MergeError> {
-        let set: BTreeSet<VersionId> = versions.into_iter().collect();
-        if set.len() > MAX_BASIS {
-            return Err(MergeError::TooManyReplaced(set.len()));
+        let mut set = BTreeSet::new();
+        for version in versions {
+            set.insert(version);
+            if set.len() > MAX_BASIS {
+                return Err(MergeError::TooManyReplaced(MAX_BASIS + 1));
+            }
         }
         Ok(Self(set))
     }
@@ -371,7 +375,8 @@ pub enum MergeError {
     /// The counter is more than one higher than every version applied before it, so its writer
     /// cannot have taken it from versions earlier in the log.
     CounterSkipsAhead,
-    /// A basis would name more than [`MAX_BASIS`] versions.
+    /// The basis exceeds [`MAX_BASIS`]. The count is the number of distinct versions seen when
+    /// the limit was passed. The basis names at least that many distinct versions.
     TooManyReplaced(usize),
     /// The next counter would pass `u64::MAX`.
     CounterExhausted,
@@ -394,7 +399,7 @@ impl fmt::Display for MergeError {
             Self::CounterNotIncreasing => f.write_str("the counter is not higher than the device's earlier version of the item"),
             Self::CounterNotAfterBasis => f.write_str("the counter is not higher than a version the entry replaces"),
             Self::CounterSkipsAhead => f.write_str("the counter is more than one past every earlier version of the item"),
-            Self::TooManyReplaced(n) => write!(f, "the basis names {n} versions, more than {MAX_BASIS} allowed"),
+            Self::TooManyReplaced(n) => write!(f, "the basis names at least {n} versions, more than {MAX_BASIS} allowed"),
             Self::CounterExhausted => f.write_str("the item's counter cannot go higher"),
             Self::CheckpointNotInLog => f.write_str("the log does not hold the checkpoint's head"),
             Self::CheckpointNotForLog(e) => write!(f, "the log does not take the checkpoint: {e}"),
