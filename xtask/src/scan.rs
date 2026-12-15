@@ -1026,6 +1026,13 @@ fn rust_text(src: &str) -> RustText {
                 let in_name = name_byte_before(b, i);
                 let start = i;
                 i += 1;
+                // A tuple index such as `0` can be the name of a field in a struct expression.
+                if !in_name && let Some(p) = pending.as_mut().filter(|p| p.field && depth == p.depth && nest == p.nest) {
+                    if p.named {
+                        p.field = false;
+                    }
+                    p.named = true;
+                }
                 if !in_name {
                     let hex = b.get(start..start + 2).is_some_and(|p| p.eq_ignore_ascii_case(b"0x"));
                     loop {
@@ -1387,15 +1394,20 @@ fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
     Some((inner, j))
 }
 
-/// Whether the code from `i` reaches a match arm's `=>` before a `,`, a `;`, an attribute or the end
-/// of the enclosing brackets. Brackets opened after `i`, strings, raw strings, char literals and
-/// comments are skipped. A block in a guard (`n if { n == 0 } => …`) is followed by such a `=>`. A
-/// `,` inside the generic arguments of a `::<…>` does not end the search; any other `<` is a
-/// comparison.
+/// Whether the code from `i`, just after a block, reaches a match arm's `=>` before a `,`, a `;`, an
+/// attribute or the end of the enclosing brackets. Brackets opened after `i`, strings, raw strings,
+/// char literals and comments are skipped. A block in a guard (`n if { n == 0 } => …`) is followed
+/// by such a `=>`. A `,` inside generic arguments does not end the search. A `<` opens generic
+/// arguments after `::`, where no operand comes before it (the qualified path
+/// `<S as T<u8, u16>>::OK`), and inside other generic arguments at their own bracket depth; any other
+/// `<` is a comparison or a shift.
 fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
     let b = src.as_bytes();
-    // The open brackets, and the open `<` of generic arguments that a `::<` started.
-    let (mut nest, mut angle) = (0usize, 0usize);
+    // The open brackets, and for each open `<` of generic arguments, innermost last, the bracket
+    // depth it opened at.
+    let (mut nest, mut angles) = (0usize, Vec::<usize>::new());
+    // Whether the last token ends an operand. The search starts after a block.
+    let mut operand = true;
     loop {
         i = skip_trivia(b, i);
         let Some(&c) = b.get(i) else {
@@ -1404,6 +1416,7 @@ fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
         match c {
             b'(' | b'[' | b'{' => {
                 nest += 1;
+                operand = false;
                 i += 1;
             }
             b')' | b']' | b'}' => {
@@ -1411,51 +1424,102 @@ fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
                     return false;
                 }
                 nest -= 1;
+                // A `<` left open inside the brackets closes with them.
+                angles.retain(|&level| level <= nest);
+                operand = true;
                 i += 1;
             }
-            b',' if nest == 0 && angle == 0 => return false,
+            b',' if nest == 0 && angles.is_empty() => return false,
             b';' | b'#' if nest == 0 => return false,
-            b'=' if nest == 0 && angle == 0 && b.get(i + 1) == Some(&b'>') => return true,
+            b'=' if nest == 0 && angles.is_empty() && b.get(i + 1) == Some(&b'>') => return true,
             b':' if b.get(i + 1) == Some(&b':') => {
                 i += 2;
+                operand = false;
                 let next = skip_trivia(b, i);
                 if b.get(next) == Some(&b'<') {
-                    angle += 1;
+                    angles.push(nest);
                     i = next + 1;
                 }
             }
-            b'<' if angle > 0 => {
-                angle += 1;
+            // Inside generic arguments, a `<` at their own depth opens nested ones. A `<` inside a
+            // block or parentheses in them, as in `::<{ 1 << 2 }>`, is an operator unless it starts
+            // a qualified path there.
+            b'<' if angles.last() == Some(&nest) || !operand => {
+                angles.push(nest);
                 i += 1;
             }
+            b'<' => {
+                // A comparison or a shift: `<`, `<=`, `<<` and `<<=`.
+                i += 1 + usize::from(matches!(b.get(i + 1), Some(b'<' | b'=')));
+                operand = false;
+            }
             // The `>` of `->` and `=>` closes nothing.
-            b'>' if angle > 0 && !matches!(i.checked_sub(1).and_then(|j| b.get(j)), Some(b'-' | b'=')) => {
-                angle -= 1;
+            b'>' if angles.last() == Some(&nest) && !matches!(i.checked_sub(1).and_then(|j| b.get(j)), Some(b'-' | b'=')) => {
+                angles.pop();
+                operand = true;
                 i += 1;
             }
             b'"' => {
                 let mut line = 0;
                 i = quoted(b, i + 1, &mut line).1;
+                operand = true;
             }
-            b'\'' => i = after_quote(src, i),
+            b'\'' => {
+                i = after_quote(src, i);
+                operand = true;
+            }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
                 while b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') {
                     i += 1;
                 }
-                // A raw string (`r"…"`, `r#"…"#`, `br"…"`, `cr"…"`) is skipped whole, and so is the `r#`
-                // of a raw identifier such as `r#type`, so the `#` does not read as an attribute.
+                // A raw string (`r"…"`, `r#"…"#`, `br"…"`, `cr"…"`) is skipped whole, and so is a raw
+                // identifier such as `r#type`, so the `#` does not read as an attribute.
                 let hashes = b.iter().skip(i).take_while(|&&h| h == b'#').count();
                 let word = b.get(start..i);
+                operand = true;
                 if word == Some(b"r") && hashes == 1 && name_byte_at(b, i + 1) && !b.get(i + 1).is_some_and(u8::is_ascii_digit) {
                     i += 1;
+                    while name_byte_at(b, i) {
+                        i += 1;
+                    }
                 } else if matches!(word, Some(b"r" | b"br" | b"cr")) && b.get(i + hashes) == Some(&b'"') {
                     let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
                     let body = i + hashes + 1;
                     i = (body..b.len()).find(|&j| b.get(j..).is_some_and(|rest| rest.starts_with(&close))).map_or(b.len(), |end| end + close.len());
+                } else {
+                    operand = !matches!(
+                        word,
+                        Some(
+                            b"as"
+                                | b"async"
+                                | b"break"
+                                | b"const"
+                                | b"dyn"
+                                | b"else"
+                                | b"for"
+                                | b"if"
+                                | b"impl"
+                                | b"in"
+                                | b"let"
+                                | b"loop"
+                                | b"match"
+                                | b"move"
+                                | b"mut"
+                                | b"return"
+                                | b"unsafe"
+                                | b"while"
+                                | b"yield"
+                        )
+                    );
                 }
             }
-            _ => i += 1,
+            _ => {
+                // A digit or a byte of a name that is not ASCII ends an operand, and so does a `?`
+                // after one.
+                operand = c.is_ascii_digit() || !c.is_ascii() || (c == b'?' && operand);
+                i += 1;
+            }
         }
     }
 }
@@ -1730,6 +1794,7 @@ const AFTER: &str = "cmux";
             "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => &{ true } == &\"Ghostty\".is_empty(), _ => \"Tilix\".is_empty() } }\n",
             "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => !{ false } && \"Ghostty\".is_empty(), _ => \"Tilix\".is_empty() } }\n",
             "fn f(n: u8) -> i32 { match n { #[cfg(test)] 0 => -{ 1 } - i32::from(\"Ghostty\".is_empty()), _ => i32::from(\"Tilix\".is_empty()) } }\n",
+            "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => -{ 1 } < i32::from(\"Ghostty\".is_empty()), _ => \"Tilix\".is_empty() } }\n",
             "fn f(n: u8) -> bool { match n { _ => \"Tilix\".is_empty(), #[cfg(test)] 0 => &{ true } == &\"Ghostty\".is_empty() } }\n",
         ] {
             assert_eq!(rust(src), [(1, "tilix")], "{src}");
@@ -1915,6 +1980,8 @@ const AFTER: &str = "cmux";
         ] {
             assert_eq!(rust(src), [(1, "ghostty")], "a field name that is not ASCII starts the initializer: {src}");
         }
+        let tuple_field = "fn f() -> S { S { #[cfg(test)] 1: { true } && \"Konsole\".is_empty(), 0: \"Ghostty\" } }\n";
+        assert_eq!(rust(tuple_field), [(1, "ghostty")], "a tuple index as a field name starts the initializer");
         let unicode_declared = "struct S { #[cfg(test)] π: HashMap<u8, [u8; \"Konsole\".len()]>, b: u8 }\nconst B: &str = \"Ghostty\";\n";
         assert_eq!(rust(unicode_declared), [(2, "ghostty")], "a declared field with such a name keeps its type");
         let last_block_field = "fn f() -> S { S { b: 1, #[cfg(test)] a: { 1 } + \"Konsole\".len() } }\nconst B: &str = \"Ghostty\";\n";
@@ -1950,11 +2017,18 @@ const AFTER: &str = "cmux";
             "fn f(s: S) -> &'static str { match s { #[cfg(test)] S { .. } if pred::<u8, u16>() => \"Ghostty\", _ => \"Tilix\" } }\n",
             "fn f(s: S) -> &'static str { match s { #[cfg(test)] S { .. } if pred:: <Vec<u8>, fn() -> u8>() => \"Ghostty\", _ => \"Tilix\" } }\n",
             "fn f(s: S, a: u8) -> &'static str { match s { #[cfg(test)] S { .. } if a < 3 && a > 1 => \"Ghostty\", _ => \"Tilix\" } }\n",
+            "fn f(s: S) -> &'static str { match s { #[cfg(test)] S { .. } if pred::<{ 1 << 2 }>() => \"Ghostty\", _ => \"Tilix\" } }\n",
         ] {
             assert_eq!(rust(src), [(1, "tilix")], "a `,` in a guard's generic arguments does not end the arm: {src}");
         }
         let comparison_comma = "fn f(s: S, a: u8) -> bool { match s { #[cfg(test)] S { .. } => a < 3, _ => \"Ghostty\".is_empty() } }\n";
         assert_eq!(rust(comparison_comma), [(1, "ghostty")], "a `<` that is a comparison opens no generic arguments");
+        for src in [
+            "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => { true } _ if \"Ghostty\".is_empty() && <S as T<u8>>::OK => true, _ => false } }\n",
+            "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => { true } _ if \"Ghostty\".is_empty() && <S as T<u8, u16>>::OK => true, _ => false } }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "ghostty")], "a `,` in a qualified path does not hide the next arm's guard: {src}");
+        }
         let block_body = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] n if { n == 0 } => { \"Ghostty\" } _ => \"Tilix\" } }\n";
         assert_eq!(rust(block_body), [(1, "tilix")], "an arm whose body is a block ends with that block");
         let if_body = "fn f(k: bool) -> &'static str { match k { #[cfg(test)] true => if k { \"a\" } else { \"Ghostty\" } _ => \"Tilix\" } }\n";
