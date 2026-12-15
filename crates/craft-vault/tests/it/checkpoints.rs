@@ -42,7 +42,7 @@ impl Scene {
     fn write(&mut self, item: ItemId, n: u8, counter: u64, replaces: &[(u8, u64)]) -> Entry {
         let key = ItemKey::generate(&mut self.rng);
         let basis = Basis::new(replaces.iter().map(|&(d, c)| id(d, c))).unwrap();
-        let context = ItemContext { vault: VAULT, item, counter, basis };
+        let context = ItemContext { vault: VAULT, item, writer: self.device(n).id, counter, basis };
         let body = seal_under_vault_key(&mut self.rng, &self.vault_key, &context, Class::Settings, 0, &key, &[n; 8]).unwrap();
         let entry = sign_next(&self.log, self.device(n), &EntryDraft::item(item, counter, EntryHash::ZERO, body, 0).unwrap());
         append(&mut self.log, &mut self.entries, entry.clone());
@@ -476,6 +476,15 @@ fn a_current_version_hash_that_conflicts_with_a_held_sequence_is_refused() {
     item[second_hash_at] = 1;
     assert_eq!(key_chain_error(&s, &with_items(&e[11], &keys, &[item])), CheckpointError::KeyChain(LogError::Fork { sequence: 5 }));
 
+    // A current version at 5 with another hash than the entry a log holds there, with the honest
+    // key entries and head: a log that holds 5 refuses it, and a log that has not reached 5 takes
+    // it.
+    let item = item_bytes(1, 0, &[(1, 1)], &[(1, 1, 5)]);
+    let wrong = Checkpoint::from_bytes(&with_items(&e[11], &keys, &[item])).unwrap();
+    let both = [wrong.sign(s.a.id, &s.a.key), wrong.sign(s.b.id, &s.b.key)];
+    assert_eq!(wrong.verify_with_log(&s.log, &both).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 5 }));
+    assert!(wrong.verify_with_log(&replay(&s, &e[..5]), &both).is_ok());
+
     // Y's current version is also the checkpoint's head at sequence 8.
     let log = replay(&s, &e[..9]);
     let mut y = ItemVersions::new(Y);
@@ -538,9 +547,11 @@ fn a_device_behind_a_delete_takes_tombstones_only_for_the_versions_the_checkpoin
     log.accept(&s.entries[11]).unwrap();
     assert_eq!(log.head(), s.log.head());
     // Past the delete, the trackers continue from the checkpoint, not from Y's removed basis.
+    let all = ItemVersions::all_from_checkpoint(&verified, &log).unwrap();
     for item in [X, Y, Z] {
         let tracker = ItemVersions::from_checkpoint(&verified, &log, item).unwrap();
         assert_eq!(tracker.current(), s.track(&s.log, item).current(), "{item:?}");
+        assert_eq!(all.iter().find(|t| t.item() == item), Some(&tracker), "{item:?}");
     }
 
     // A checkpoint of another vault, or of a log whose first device is another one.
@@ -691,6 +702,20 @@ fn after_a_tombstone_the_entry_at_the_checkpoints_sequence_must_have_its_hash() 
 }
 
 #[test]
+fn after_a_tombstone_every_entry_the_checkpoint_records_must_have_its_hash() {
+    let s = scene();
+    let cp = s.checkpoint();
+    let mut log = replay(&s, &s.entries[..7]);
+    let verified = cp.verify_with_log(&log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    assert_eq!(log.accept_tombstone(&s.entries[7].tombstone(), &verified), Ok(Accepted::Appended));
+    // The checkpoint records Y's current version at 8, between the tombstone and its head: a
+    // rival entry there is refused, and the recorded one is taken after it.
+    let rival = sign_next(&log, &s.a, &EntryDraft::delete(Z, 1, 0));
+    assert_eq!(log.accept(&rival), Err(LogError::Fork { sequence: 8 }));
+    assert_eq!(log.accept(&s.entries[8]), Ok(Accepted::Appended));
+}
+
+#[test]
 fn a_log_started_from_a_checkpoint_refuses_unrecorded_entries_before_it_and_compares_heads_after_it() {
     let s = scene();
     let cp = s.checkpoint();
@@ -735,6 +760,24 @@ fn a_tracker_starts_from_a_checkpoint_only_on_a_log_that_holds_its_head() {
     let mut t = tracker.clone();
     assert_eq!(t.apply(&s.log, &s.entries[6]), Err(MergeError::OutOfOrder));
     assert_eq!(t, tracker);
+}
+
+#[test]
+fn a_tracker_does_not_start_from_a_checkpoint_before_the_one_its_log_started_from() {
+    let s = scene();
+    let started = Log::from_checkpoint(&verified_by_a_and_b(&s, &s.checkpoint()).unwrap());
+    // An earlier checkpoint at 6, c's version of X, which the later checkpoint keeps as current, so
+    // the started log holds its hash but none of the entries between 6 and 11.
+    let early_log = replay(&s, &s.entries[..7]);
+    let mut x = ItemVersions::new(X);
+    for entry in &s.entries[4..7] {
+        x.apply(&early_log, entry).unwrap();
+    }
+    let early = Checkpoint::build(&early_log, &[x]).unwrap();
+    let early = early.verify_with_log(&early_log, &[early.sign(s.a.id, &s.a.key), early.sign(s.b.id, &s.b.key)]).unwrap();
+    assert!(started.holds(early.position()));
+    assert_eq!(ItemVersions::from_checkpoint(&early, &started, Y), Err(MergeError::CheckpointNotInLog));
+    assert_eq!(ItemVersions::all_from_checkpoint(&early, &started), Err(MergeError::CheckpointNotInLog));
 }
 
 #[test]

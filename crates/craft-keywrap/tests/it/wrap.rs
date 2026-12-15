@@ -4,7 +4,8 @@
 use std::convert::Infallible;
 
 use craft_keywrap::{
-    Context, DecodeError, Expected, HEADER_LEN, KEY_LEN, KeyError, PUBLIC_KEY_LEN, PublicKey, SecretKey, UnwrapError, WRAP_LEN, Wrap, unwrap, wrap,
+    Context, DecodeError, ENCAPPED_LEN, Expected, HEADER_LEN, KEY_LEN, KeyError, PUBLIC_KEY_LEN, PublicKey, SecretKey, UnwrapError, WRAP_LEN, Wrap,
+    unwrap, wrap,
 };
 use craft_testkit::hostile::{HammerConfig, hammer};
 use rand_core::{TryCryptoRng, TryRng};
@@ -90,7 +91,8 @@ fn two_wraps_of_one_key_share_no_encapsulation() {
     let two = wrap(&mut TestRng::new(2), secret.public_key(), &context(0), &KEY).unwrap();
     let (a, b) = (one.to_bytes(), two.to_bytes());
     assert_eq!(a[..HEADER_LEN], b[..HEADER_LEN]);
-    assert_ne!(a[HEADER_LEN..], b[HEADER_LEN..]);
+    let encapped = HEADER_LEN..HEADER_LEN + ENCAPPED_LEN;
+    assert_ne!(a[encapped.clone()], b[encapped]);
     assert_eq!(*unwrap(&secret, &two, &expected(0)).unwrap(), KEY);
 }
 
@@ -183,12 +185,13 @@ fn a_public_key_reads_back_and_a_malformed_one_is_refused() {
 #[test]
 fn debug_forms_show_no_secret_bytes() {
     let secret = SecretKey::from_seed(&[0xC3; KEY_LEN]);
+    // The messages leave the Debug forms out, so a failing run does not print a leaked secret.
     let shown = format!("{secret:?}");
-    assert!(shown.starts_with("SecretKey(Fingerprint("), "{shown}");
-    assert!(!shown.contains("195, 195"), "{shown}");
+    assert!(shown.starts_with("SecretKey(Fingerprint("), "the secret key's Debug form does not start with its fingerprint");
+    assert!(!shown.contains("195, 195"), "the secret key's Debug form shows its seed");
     let w = wrap(&mut TestRng::new(1), secret.public_key(), &context(0), &KEY).unwrap();
     let shown = format!("{w:?}");
-    assert!(!shown.contains("encapped") && !shown.contains("sealed"), "{shown}");
+    assert!(!shown.contains("encapped") && !shown.contains("sealed"), "the wrap's Debug form shows its sealed parts");
 }
 
 #[test]

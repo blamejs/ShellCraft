@@ -40,7 +40,7 @@ impl Vault {
     fn write(&mut self, item: ItemId, counter: u64, class: Class, text: &[u8]) -> (Entry, Vec<WrapRecord>) {
         let scope = Scope::ThisDevice(self.a.id);
         let key = ItemKey::generate(&mut self.rng);
-        let context = ItemContext { vault: self.log.vault(), item, counter, basis: Basis::default() };
+        let context = ItemContext { vault: self.log.vault(), item, writer: self.a.id, counter, basis: Basis::default() };
         let body = seal_wrapped(&mut self.rng, &context, class, 0, &scope, &key, text).unwrap();
         let writer = Writer { log: &self.log, device: self.a.id, signing_key: &self.a.key, epoch: 0 };
         let wraps = wrap_to_scope(&mut self.rng, &writer, item, 0, &scope, &key).unwrap();
@@ -221,7 +221,7 @@ fn a_version_that_loses_an_equal_counter_tie_opens_only_with_the_users_presence(
     let (winner, _) = v.write(ITEM, 1, Class::Secret(Access::Presence), b"winner");
     let scope = Scope::ThisDevice(b.id);
     let key = ItemKey::generate(&mut v.rng);
-    let context = ItemContext { vault: VAULT, item: ITEM, counter: 1, basis: Basis::default() };
+    let context = ItemContext { vault: VAULT, item: ITEM, writer: b.id, counter: 1, basis: Basis::default() };
     let body = seal_wrapped(&mut v.rng, &context, Class::Secret(Access::Grace(60_000)), 0, &scope, &key, b"loser").unwrap();
     let writer = Writer { log: &v.log, device: b.id, signing_key: &b.key, epoch: 0 };
     let wraps = wrap_to_scope(&mut v.rng, &writer, ITEM, 0, &scope, &key).unwrap();
@@ -268,7 +268,7 @@ fn settings_and_unattended_secrets_open_without_presence() {
 
     let vault_key = VaultKey::from_bytes(&[0x33; 32]);
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let context = ItemContext { vault: VAULT, item: OTHER, counter: 1, basis: Basis::default() };
+    let context = ItemContext { vault: VAULT, item: OTHER, writer: v.a.id, counter: 1, basis: Basis::default() };
     let body = seal_under_vault_key(&mut TestRng::new(2), &vault_key, &context, Class::Settings, 0, &key, b"theme = dark").unwrap();
     let settings = v.append(OTHER, 1, &[], body);
     let opener = Opener { vault_key: Some(&vault_key), ..v.opener() };
@@ -286,7 +286,7 @@ fn a_secret_whose_access_rule_is_changed_does_not_open() {
     let vault_key = VaultKey::from_bytes(&[0x44; 32]);
     let key = ItemKey::generate(&mut TestRng::new(1));
     let scope = Scope::ThisDevice(v.a.id);
-    let context = ItemContext { vault: VAULT, item: ITEM, counter: 1, basis: Basis::default() };
+    let context = ItemContext { vault: VAULT, item: ITEM, writer: v.a.id, counter: 1, basis: Basis::default() };
     let wrapped = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Presence), 0, &scope, &key, b"x").unwrap();
     let under_vault_key =
         seal_under_vault_key(&mut TestRng::new(3), &vault_key, &context, Class::Secret(Access::Grace(60_000)), 0, &key, b"x").unwrap();
@@ -306,7 +306,7 @@ fn a_secret_whose_access_rule_is_changed_does_not_open() {
 #[test]
 fn grace_periods_are_bounded_when_sealed_and_read() {
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let context = ItemContext { vault: VAULT, item: ITEM, counter: 1, basis: Basis::default() };
+    let context = ItemContext { vault: VAULT, item: ITEM, writer: Device::new(1).id, counter: 1, basis: Basis::default() };
     let seal = |access| seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(access), 0, &Scope::AllDevices, &key, b"x");
     assert_eq!(seal(Access::Grace(0)).unwrap_err(), ItemError::BadGrace(0));
     assert_eq!(seal(Access::Grace(MAX_GRACE_MS + 1)).unwrap_err(), ItemError::BadGrace(MAX_GRACE_MS + 1));

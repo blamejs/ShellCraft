@@ -43,6 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             log.accept(&sign_next(&log, *first, first_key, &EntryDraft::recovery_key(recovery.public_key(), 0)))?;
         }
     }
+    // The log with only the device adds and the recovery key, which the checkpoint workload starts
+    // from so that its trackers cover every item of the log.
+    let key_log = log.clone();
 
     for size in [256usize, 4096, MAX_BODY] {
         let draft = EntryDraft::item(ItemId([7; 16]), 1, EntryHash([9; 32]), vec![0x5A; size], 0)?;
@@ -57,10 +60,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let sign_and_accept = start.elapsed();
 
+        // Each stage drops the one before it, so at most two copies of the bodies are held at once.
         let bytes: Vec<Vec<u8>> = batch.iter().map(Entry::to_bytes).collect();
+        drop(batch);
         let start = Instant::now();
         let decoded: Vec<Entry> = bytes.iter().map(|b| Entry::from_bytes(b)).collect::<Result<_, _>>()?;
         let decode = start.elapsed();
+        drop(bytes);
 
         let mut fresh = log.clone();
         let start = Instant::now();
@@ -93,23 +99,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report = start.elapsed();
     println!("heads: record {} per head, report over 16 devices {} each", per_op(record, heads.len()), per_op(report, rounds));
 
+    let mut rng = ExampleRng(blake3::Hasher::new_derive_key("craft-vault throughput").finalize_xof());
+    let item = ItemId([5; 16]);
+    let context = ItemContext { vault, item, writer: *first, counter: 1, basis: Basis::default() };
+    let content = vec![0x5A; 4096];
+    let key = ItemKey::generate(&mut rng);
+    let vault_key = VaultKey::from_bytes(&[0x77; 32]);
+
+    // Drafts of an item under the vault key, whose header the outbox reads to tell that it needs
+    // no device wraps.
+    let unwrapped = ItemId([3; 16]);
+    let unwrapped_context = ItemContext { vault, item: unwrapped, writer: *first, counter: 1, basis: Basis::default() };
+    let unwrapped_body = seal_under_vault_key(&mut rng, &vault_key, &unwrapped_context, Class::Settings, 0, &key, &content)?;
     let mut outbox = Outbox::default();
     for _ in 0..64 {
-        outbox.push(EntryDraft::item(ItemId([3; 16]), 1, EntryHash::ZERO, vec![0; 4096], 0)?)?;
+        outbox.push(EntryDraft::item(unwrapped, 1, EntryHash::ZERO, unwrapped_body.clone(), 0)?)?;
     }
     let start = Instant::now();
     let rounds = 1_000;
     for _ in 0..rounds {
         std::hint::black_box(outbox.batch(&log, &WrapStore::new(), *first, first_key, BatchLimits::default())?);
     }
-    println!("outbox: one batch of 32 entries of 4 KiB {} each", per_op(start.elapsed(), rounds));
+    println!("outbox: one batch of 32 entries of 4 KiB under the vault key {} each", per_op(start.elapsed(), rounds));
 
-    let mut rng = ExampleRng(blake3::Hasher::new_derive_key("craft-vault throughput").finalize_xof());
-    let item = ItemId([5; 16]);
-    let context = ItemContext { vault, item, counter: 1, basis: Basis::default() };
-    let content = vec![0x5A; 4096];
-    let key = ItemKey::generate(&mut rng);
-    let vault_key = VaultKey::from_bytes(&[0x77; 32]);
     let rounds = 1_000;
     let start = Instant::now();
     for _ in 0..rounds {
@@ -155,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the period, each opening the version once.
     let secret = ItemId([8; 16]);
     let secret_key = ItemKey::generate(&mut rng);
-    let secret_context = ItemContext { vault, item: secret, counter: 1, basis: Basis::default() };
+    let secret_context = ItemContext { vault, item: secret, writer: *first, counter: 1, basis: Basis::default() };
     let secret_wraps =
         wrap_to_scope(&mut rng, &Writer { log: &log, device: *first, signing_key: first_key, epoch: 0 }, secret, 0, &Scope::AllDevices, &secret_key)?;
     let body = seal_wrapped(&mut rng, &secret_context, Class::Secret(Access::Grace(60_000)), 0, &Scope::AllDevices, &secret_key, &content)?;
@@ -233,7 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let item_key = ItemKey::generate(&mut rng);
     let mut seal_version =
         |scratch: &mut Log, device: &DeviceId, key: &SigningKey, counter: u64, basis: Basis| -> Result<Entry, Box<dyn std::error::Error>> {
-            let context = ItemContext { vault, item: merged, counter, basis };
+            let context = ItemContext { vault, item: merged, writer: *device, counter, basis };
             let body = seal_under_vault_key(&mut rng, &vault_key, &context, Class::Settings, 0, &item_key, &[0; 64])?;
             let entry = sign_next(&*scratch, *device, key, &EntryDraft::item(merged, counter, EntryHash::ZERO, body, 0)?);
             scratch.accept(&entry)?;
@@ -279,7 +291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A checkpoint of 1,000 items, each with one version from each of two devices in conflict,
     // after the 16 devices and the recovery key.
     let items = 1_000u32;
-    let mut scratch = log.clone();
+    let mut scratch = key_log;
     let mut trackers = Vec::with_capacity(items as usize);
     for i in 0..items {
         let mut id = [0u8; 16];
@@ -287,7 +299,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let item = ItemId(id);
         let mut tracker = ItemVersions::new(item);
         for (device, key) in &devices[..2] {
-            let context = ItemContext { vault, item, counter: 1, basis: Basis::default() };
+            let context = ItemContext { vault, item, writer: *device, counter: 1, basis: Basis::default() };
             let body = seal_under_vault_key(&mut rng, &vault_key, &context, Class::Settings, 0, &item_key, &[0; 64])?;
             let entry = sign_next(&scratch, *device, key, &EntryDraft::item(item, 1, EntryHash::ZERO, body, 0)?);
             scratch.accept(&entry)?;
@@ -331,12 +343,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::hint::black_box(ItemVersions::from_checkpoint(&verified, &started, tracker.item())?);
         }
     }
+    let start_from = start.elapsed();
+    // A device that replayed the log up to the checkpoint starts every tracker with one check.
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(ItemVersions::all_from_checkpoint(&verified, &scratch)?);
+    }
     println!(
-        "checkpoint of {items} items ({} B): build {}, decode {}, verify with 2 signatures {}, start the log and every tracker {} each",
+        "checkpoint of {items} items ({} B): build {}, decode {}, verify with 2 signatures {}, start the log and every tracker {} each, \
+         start every tracker on a replayed log {} each",
         bytes.len(),
         per_op(build, rounds),
         per_op(decode, rounds),
         per_op(verify, rounds),
+        per_op(start_from, rounds),
         per_op(start.elapsed(), rounds)
     );
     Ok(())

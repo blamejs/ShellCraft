@@ -49,8 +49,14 @@ fn writer<'a>(v: &'a Vault, d: &'a Device) -> Writer<'a> {
     Writer { log: &v.log, device: d.id, signing_key: &d.key, epoch: 0 }
 }
 
+/// The context of a version of `ITEM` that `a` writes with `counter`.
 fn context(counter: u64) -> ItemContext {
-    ItemContext { vault: VAULT, item: ITEM, counter, basis: Basis::default() }
+    context_by(1, counter)
+}
+
+/// The context of a version of `ITEM` that device `by` writes with `counter`.
+fn context_by(by: u8, counter: u64) -> ItemContext {
+    ItemContext { vault: VAULT, item: ITEM, writer: Device::new(by).id, counter, basis: Basis::default() }
 }
 
 /// Signs and appends an item entry by `by` with `body` and the hash of `wraps`.
@@ -88,7 +94,7 @@ fn an_item_under_the_vault_key_opens_with_the_vault_key_only() {
     let mut v = vault();
     let vault_key = VaultKey::from_bytes(&[0x77; 32]);
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let body = seal_under_vault_key(&mut TestRng::new(2), &vault_key, &context(1), Class::Settings, 0, &key, b"theme = dark").unwrap();
+    let body = seal_under_vault_key(&mut TestRng::new(2), &vault_key, &context_by(2, 1), Class::Settings, 0, &key, b"theme = dark").unwrap();
     let entry = write(&mut v, 2, 1, body, &[]);
 
     let with_key = Opener { log: &v.log, holder: Holder::Device(v.c.id, &v.c.wrap), vault_key: Some(&vault_key), min_epoch: 0 };
@@ -102,6 +108,11 @@ fn an_item_under_the_vault_key_opens_with_the_vault_key_only() {
     let other = VaultKey::from_bytes(&[0x78; 32]);
     let wrong = Opener { vault_key: Some(&other), ..with_key };
     assert_eq!(open_item(&wrong, &entry, &[]).unwrap_err(), ItemError::Open);
+
+    // The same body in c's entry with the same counter, as c's version of the item.
+    let copied = write(&mut v, 3, 1, entry.body().to_vec(), &[]);
+    let with_key = Opener { log: &v.log, holder: Holder::Device(v.c.id, &v.c.wrap), vault_key: Some(&vault_key), min_epoch: 0 };
+    assert_eq!(open_item(&with_key, &copied, &[]).unwrap_err(), ItemError::Open);
 }
 
 #[test]
@@ -470,7 +481,7 @@ fn a_device_outside_a_scope_cannot_set_a_recovery_key_to_receive_its_item_keys()
         assert_eq!(v.log.recovery_key(), Some(v.recovery.public_key()));
 
         let mut rng = TestRng::new(seed);
-        let body = seal_wrapped(&mut rng, &context(1), SECRET, generation, &scope, &key, b"token").unwrap();
+        let body = seal_wrapped(&mut rng, &context_by(by, 1), SECRET, generation, &scope, &key, b"token").unwrap();
         let wraps = wrap_to_scope(&mut rng, &writer(&v, &writing), ITEM, generation, &scope, &key).unwrap();
         let entry = write(&mut v, by, 1, body, &wraps);
         assert_eq!(open_item(&opener(&v.log, Holder::Recovery(&held)), &entry, &wraps).unwrap_err(), ItemError::Unwrap(UnwrapError::WrongKey));
@@ -497,7 +508,12 @@ fn scopes_and_bodies_are_bounded() {
     assert_eq!(seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::Devices(seventeen), &key, b"x").unwrap_err(), ItemError::ScopeTooLarge);
     // A secret's class takes 6 bytes: the class, its access rule and the grace period.
     let overhead = 2 + 6 + 1 + 4 + 2 + 1 + 24 + 16;
-    assert!(seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead]).is_ok());
+    let full = seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead]).unwrap();
+    assert!(read_item_header(&full).is_ok());
+    // The header reader refuses a longer body on its own, without the entry decoder's check.
+    let mut over = full;
+    over.push(0);
+    assert_eq!(read_item_header(&over), Err(DecodeError::BodyTooLarge(u32::try_from(MAX_BODY + 1).unwrap())));
     assert_eq!(
         seal_wrapped(&mut rng, &context(1), SECRET, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead + 1]).unwrap_err(),
         ItemError::BodyTooLarge(MAX_BODY + 1)

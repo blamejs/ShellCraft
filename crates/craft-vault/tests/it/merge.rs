@@ -71,7 +71,7 @@ fn append_body(v: &mut Vault, item: ItemId, n: u8, counter: u64, body: Vec<u8>, 
 /// as its basis, and appends it.
 fn write_item(v: &mut Vault, item: ItemId, n: u8, counter: u64, replaces: &[(u8, u64)]) -> Entry {
     let key = ItemKey::generate(&mut v.rng);
-    let context = ItemContext { vault: VAULT, item, counter, basis: basis(replaces) };
+    let context = ItemContext { vault: VAULT, item, writer: Device::new(n).id, counter, basis: basis(replaces) };
     let body = seal_under_vault_key(&mut v.rng, &v.vault_key, &context, Class::Settings, 0, &key, &[n; 8]).unwrap();
     append_body(v, item, n, counter, body, EntryHash::ZERO)
 }
@@ -161,7 +161,7 @@ fn a_device_that_cannot_open_a_version_keeps_the_same_current_versions() {
     // a narrows the item to itself and replaces both versions; c is left out.
     let narrow = Scope::Devices(BTreeSet::from([v.a.id]));
     let key = ItemKey::generate(&mut v.rng);
-    let context = ItemContext { vault: VAULT, item: ITEM, counter: 2, basis: basis(&[(1, 1), (2, 1)]) };
+    let context = ItemContext { vault: VAULT, item: ITEM, writer: v.a.id, counter: 2, basis: basis(&[(1, 1), (2, 1)]) };
     let body = seal_wrapped(&mut v.rng, &context, Class::Settings, 1, &narrow, &key, b"narrowed").unwrap();
     let writer = Writer { log: &v.log, device: v.a.id, signing_key: &v.a.key, epoch: 0 };
     let wraps = wrap_to_scope(&mut v.rng, &writer, ITEM, 1, &narrow, &key).unwrap();
@@ -264,7 +264,7 @@ fn the_basis_in_a_sealed_header_reads_back_and_refuses_other_forms() {
     let mut v = vault();
     let key = ItemKey::generate(&mut v.rng);
     let b = basis(&[(2, 7), (1, 9)]);
-    let context = ItemContext { vault: VAULT, item: ITEM, counter: 10, basis: b.clone() };
+    let context = ItemContext { vault: VAULT, item: ITEM, writer: v.a.id, counter: 10, basis: b.clone() };
     let body = seal_under_vault_key(&mut v.rng, &v.vault_key, &context, Class::Settings, 0, &key, b"content").unwrap();
     assert_eq!(read_item_header(&body).unwrap().basis, b);
 
@@ -301,7 +301,7 @@ fn the_basis_in_a_sealed_header_reads_back_and_refuses_other_forms() {
 fn a_changed_basis_does_not_open() {
     let mut v = vault();
     let key = ItemKey::generate(&mut v.rng);
-    let context = ItemContext { vault: VAULT, item: ITEM, counter: 2, basis: basis(&[(2, 1)]) };
+    let context = ItemContext { vault: VAULT, item: ITEM, writer: v.a.id, counter: 2, basis: basis(&[(2, 1)]) };
     let body = seal_under_vault_key(&mut v.rng, &v.vault_key, &context, Class::Settings, 0, &key, b"content").unwrap();
     // The last byte of the named version's counter, 1 made 0.
     let mut changed = body.clone();

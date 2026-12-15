@@ -16,7 +16,7 @@ fn sealed_items_and_wrap_records_survive_hostile_input() {
     let (mut log, mut entries) = new_log(&a);
     let scope = Scope::ThisDevice(a.id);
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 1, basis: Basis::default() };
+    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), writer: a.id, counter: 1, basis: Basis::default() };
     let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Unattended), 0, &scope, &key, b"sealed content").unwrap();
     let writer = Writer { log: &log, device: a.id, signing_key: &a.key, epoch: 0 };
     let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, context.item, 0, &scope, &key).unwrap();
@@ -90,7 +90,7 @@ fn drafts_survive_hostile_input() {
 #[test]
 fn item_headers_with_a_basis_survive_hostile_input() {
     let versions = (1..=3u8).map(|n| VersionId { device: DeviceId([n; 16]), counter: u64::from(n) });
-    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 4, basis: Basis::new(versions).unwrap() };
+    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), writer: DeviceId([4; 16]), counter: 4, basis: Basis::new(versions).unwrap() };
     let key = ItemKey::generate(&mut TestRng::new(1));
     let seed = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Presence), 0, &Scope::AllDevices, &key, b"content").unwrap();
     hammer(&HammerConfig::new("craft-vault item header basis", 2_000), &seed, |bytes| {
@@ -102,7 +102,7 @@ fn item_headers_with_a_basis_survive_hostile_input() {
 
 #[test]
 fn secret_access_rules_survive_hostile_input() {
-    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), counter: 1, basis: Basis::default() };
+    let context = ItemContext { vault: VAULT, item: ItemId([4; 16]), writer: DeviceId([1; 16]), counter: 1, basis: Basis::default() };
     let key = ItemKey::generate(&mut TestRng::new(1));
     let seed = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Grace(60_000)), 0, &Scope::AllDevices, &key, b"content").unwrap();
     hammer(&HammerConfig::new("craft-vault secret access", 2_000), &seed, |bytes| {
@@ -124,7 +124,7 @@ fn checkpoints_signatures_and_tombstones_survive_hostile_input() {
     append(&mut log, &mut entries, add);
     let item_id = ItemId([4; 16]);
     let key = ItemKey::generate(&mut TestRng::new(1));
-    let context = ItemContext { vault: VAULT, item: item_id, counter: 1, basis: Basis::default() };
+    let context = ItemContext { vault: VAULT, item: item_id, writer: b.id, counter: 1, basis: Basis::default() };
     let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Settings, 0, &Scope::AllDevices, &key, b"x").unwrap();
     let version = sign_next(&log, &b, &EntryDraft::item(item_id, 1, EntryHash([3; 32]), body, 0).unwrap());
     append(&mut log, &mut entries, version.clone());

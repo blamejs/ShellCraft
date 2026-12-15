@@ -22,7 +22,7 @@
 //!   whose wraps leave out a device the vault will hold before it, and [`Outbox::stale`] lists
 //!   those drafts so the caller can wrap them again.
 //! - Every item version is sealed with XChaCha20-Poly1305 under the item's own [`ItemKey`], with
-//!   the vault, the item, the Lamport counter, the class, the key generation, the [`Scope`] and the
+//!   the vault, the item, the writing device, its Lamport counter, the class, the key generation, the [`Scope`] and the
 //!   [`Basis`] as associated data. [`seal_under_vault_key`] seals the item key under a key derived from the
 //!   [`VaultKey`], for items whose scope is all enrolled devices. [`seal_wrapped`] and
 //!   [`wrap_to_scope`] wrap it instead to each device of the scope and to the recovery key, in

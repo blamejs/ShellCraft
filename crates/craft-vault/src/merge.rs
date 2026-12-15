@@ -205,17 +205,36 @@ impl ItemVersions {
     }
 
     /// The tracker of `item` as `checkpoint` holds it, for a log that holds the checkpoint's head:
-    /// a log started from the checkpoint, or one that has reached it. For a log that has reached
+    /// a log started from the checkpoint, or one that has reached it. A checkpoint before the
+    /// checkpoint the log started from is refused. For a log that has reached
     /// it, the checkpoint is checked against the log as [`Log::accept_tombstone`] checks it: every
     /// key entry must be the entry the log holds at its sequence, and at least
     /// [`crate::MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices
     /// the log adds, each with the key its signature verified with. An item the checkpoint does
     /// not hold starts with no version. The tracker applies only entries after the checkpoint.
+    /// [`Self::all_from_checkpoint`] starts the trackers of every item with one check.
     pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint, log: &Log, item: ItemId) -> Result<Self, MergeError> {
-        if checkpoint.vault() != log.vault() || !log.holds(checkpoint.position()) {
+        Self::check_checkpoint(checkpoint, log)?;
+        Ok(Self::from_state(checkpoint, item))
+    }
+
+    /// The trackers of every item `checkpoint` holds, in id order, with the checks of
+    /// [`Self::from_checkpoint`] made once for all of them.
+    pub fn all_from_checkpoint(checkpoint: &VerifiedCheckpoint, log: &Log) -> Result<Vec<Self>, MergeError> {
+        Self::check_checkpoint(checkpoint, log)?;
+        Ok(checkpoint.checkpoint().items().map(|item| Self::from_state(checkpoint, item)).collect())
+    }
+
+    fn check_checkpoint(checkpoint: &VerifiedCheckpoint, log: &Log) -> Result<(), MergeError> {
+        // A checkpoint before the log's start is refused even when the log keeps its head's hash
+        // as a current version's: the log holds no entries between the two to apply.
+        if checkpoint.vault() != log.vault() || checkpoint.position().sequence < log.start() || !log.holds(checkpoint.position()) {
             return Err(MergeError::CheckpointNotInLog);
         }
-        checkpoint.check_for(log).map_err(MergeError::CheckpointNotForLog)?;
+        checkpoint.check_for(log).map_err(MergeError::CheckpointNotForLog)
+    }
+
+    fn from_state(checkpoint: &VerifiedCheckpoint, item: ItemId) -> Self {
         let mut tracker = Self::new(item);
         if let Some(state) = checkpoint.item_state(item) {
             tracker.current = state.current.clone();
@@ -224,7 +243,7 @@ impl ItemVersions {
             tracker.deleted_below = state.deleted_below;
         }
         tracker.last_sequence = Some(checkpoint.position().sequence);
-        Ok(tracker)
+        tracker
     }
 
     /// What a checkpoint records of the tracker, or `None` when it has applied nothing.

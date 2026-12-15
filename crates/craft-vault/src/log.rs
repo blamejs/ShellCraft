@@ -1,7 +1,7 @@
 //! The verified log: a chain of signed entries that only grows, with the device keys its
 //! device-add entries carry and the recovery key its recovery-key entries set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use craft_keywrap::PublicKey as WrapPublicKey;
@@ -12,6 +12,9 @@ use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, Header, ItemId, Tombst
 
 /// The most devices a vault holds.
 pub const MAX_DEVICES: usize = 16;
+
+/// Each log caches at most this many checkpoint digests.
+const CHECKPOINT_CACHE_CAPACITY: usize = 64;
 
 /// A place in a log: an entry's sequence and its hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -173,6 +176,10 @@ pub struct Log {
     /// checkpoints given with tombstones, and the enrolling device's head for a log started from a
     /// checkpoint. The entry the log takes at each sequence must have that position's hash.
     expected: BTreeMap<u64, EntryHash>,
+    /// This cache holds up to `CHECKPOINT_CACHE_CAPACITY` digests of checkpoints checked with
+    /// tombstones. A later tombstone with a cached digest skips those checks. When the cache is
+    /// full, inserting a digest drops the oldest one.
+    bound: VecDeque<EntryHash>,
     /// For a log started from a checkpoint, the digest of that checkpoint.
     origin: Option<EntryHash>,
 }
@@ -200,6 +207,7 @@ impl Log {
             before_start: BTreeMap::new(),
             key_entries: Vec::new(),
             expected: BTreeMap::new(),
+            bound: VecDeque::new(),
             origin: None,
         }
     }
@@ -428,26 +436,39 @@ impl Log {
     /// signatures counted must be devices this log adds, each with the key its signature verified
     /// with. [`crate::ItemVersions::from_checkpoint`] applies the same check. The version must be
     /// before the checkpoint and below the delete bound the checkpoint holds for its item. The log
-    /// then expects to reach the checkpoint's head: the entry it takes at the
-    /// checkpoint's sequence must have the checkpoint's hash, and a log already past it must hold
-    /// that hash there. The log keeps this for every checkpoint it is given, also with a tombstone
-    /// it already holds.
+    /// then expects every entry the checkpoint records (its key entries, its items' current
+    /// versions and its head) that the log has not reached: the entry it takes at each of those
+    /// sequences must have the checkpoint's hash for it, and a log already past one must hold that
+    /// hash there. A checkpoint that records another hash at a sequence than the log holds or
+    /// already expects there is refused. The log keeps this
+    /// for every checkpoint it is given, also with a tombstone it already holds.
     pub fn accept_tombstone(&mut self, tombstone: &Tombstone, checkpoint: &VerifiedCheckpoint) -> Result<Accepted, LogError> {
         let header = tombstone.header();
-        let position = checkpoint.position();
         if checkpoint.vault() != self.vault || checkpoint.log().first_device() != self.first_device() {
             return Err(LogError::OtherCheckpoint);
         }
-        checkpoint.check_for(self)?;
+        // A checkpoint this log has bound was checked against it then, and every entry the log took
+        // since had to match it, so only the tombstone itself is checked again.
+        let digest = checkpoint.digest();
+        let bound = digest.is_some_and(|d| self.bound.contains(&d));
+        if !bound {
+            checkpoint.check_for(self)?;
+        }
         if header.kind != EntryKind::Item {
             return Err(LogError::NotRemovable);
         }
         if !checkpoint.deleted(header.item, header.sequence) {
             return Err(LogError::NotDeleted);
         }
-        let held = self.hash_at(position.sequence).or_else(|| self.expected.get(&position.sequence).copied());
-        if held.is_some_and(|hash| hash != position.hash) {
-            return Err(LogError::Fork { sequence: position.sequence });
+        // Every entry the checkpoint records, not only its head, must agree with what the log
+        // holds or already expects, and with the tombstone at its own sequence.
+        if !bound {
+            for known in checkpoint.checkpoint().known_positions() {
+                let held = self.hash_at(known.sequence).or_else(|| self.expected.get(&known.sequence).copied());
+                if held.is_some_and(|hash| hash != known.hash) || (known.sequence == header.sequence && known.hash != tombstone.hash()) {
+                    return Err(LogError::Fork { sequence: known.sequence });
+                }
+            }
         }
         let held = self.check_place(header, tombstone.hash())?;
         if held.is_none() {
@@ -459,9 +480,19 @@ impl Log {
                 return Err(LogError::BadSignature);
             }
         }
-        // Every checkpoint a tombstone is taken with binds the log, including one given with a
-        // tombstone the log already holds.
-        self.expect(position);
+        // Every checkpoint a tombstone is taken with binds the log at each entry it records, including
+        // one given with a tombstone the log already holds.
+        if !bound {
+            for known in checkpoint.checkpoint().known_positions() {
+                self.expect(known);
+            }
+            if let Some(d) = digest {
+                if self.bound.len() == CHECKPOINT_CACHE_CAPACITY {
+                    self.bound.pop_front();
+                }
+                self.bound.push_back(d);
+            }
+        }
         if let Some(held) = held {
             return Ok(held);
         }
