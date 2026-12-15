@@ -5,8 +5,9 @@ that every machine shares except for a few lines of its own. The crate composes 
 writes, reads it back, refuses to write over an edit made outside the program, and holds the
 three-way diff and the choices for a conflict.
 
-Every function except those of `RealFs` runs on the caller's thread, starts no thread, takes no
-lock and does no I/O.
+Every function except those of `RealFs` and `write_checked` runs on the caller's thread, starts no
+thread, takes no lock and does no I/O. `write_checked` reads and writes through the
+`ManagedFileFs` it is given, so with `RealFs` it does file I/O and can block on the file system.
 
 ## Scopes
 
@@ -135,8 +136,9 @@ core, so call it on a thread that is allowed to wait.
 ## Tests and fuzzing
 
 The tests are one binary, `tests/it`. `tests/it/diff3.rs` is the three-way diff test set, and
-`tests/it/hostile.rs` runs every parser on damaged input with `craft-testkit`. `fuzz/` has two
-`cargo fuzz` targets: `markers` (reading files back in both comment syntaxes) and `merge`.
+`tests/it/hostile.rs` runs every parser on damaged input with `craft-testkit`. `fuzz/` has three
+`cargo fuzz` targets: `markers` (reading files back in both comment syntaxes), `merge`, and `hash`
+(`ContentHash::parse_hex`).
 
 ## License
 

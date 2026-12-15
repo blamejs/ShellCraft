@@ -1,5 +1,7 @@
 //! Text files assembled from a shared base and per-device sections, written so that an edit made
-//! outside the program is never overwritten without the user's choice.
+//! outside the program is not overwritten without the user's choice, except for a write by another
+//! program that lands between the last check and the replacement (see [`write_checked`]).
+//! Programs that write the same file at the same time must coordinate to rule that out.
 //!
 //! A managed file has a [`Scope`]: each device writes its own text, every device writes the same
 //! text, or every device writes a shared base followed by its own section between markers. The
@@ -12,12 +14,16 @@
 //!   [`local_edit`] tells whether an outside edit touched only the device's section.
 //! - [`write_checked`] reads the file again before every write and writes only when its
 //!   [`ContentHash`] is that of the last write, through a [`ManagedFileFs`]. [`RealFs`] replaces
-//!   files atomically through `craft-atomic`.
+//!   files atomically through `craft-atomic`. A write by another program that lands between the
+//!   last check and the replacement is overwritten, and the next write's check finds a change
+//!   made after it.
 //! - [`assess`] compares the file and the item with the last written text, and a [`Conflict`]
 //!   offers its three-way line diff ([`diff3`]), a merge draft ([`merge`]) and the four
 //!   [`Choice`]s: keep mine, take theirs, merge, and keep both as machine sections.
 //!
-//! Every function except [`RealFs`]'s runs on the caller's thread and does no I/O. Composition,
+//! Every function except [`RealFs`]'s and [`write_checked`] runs on the caller's thread and does
+//! no I/O. [`write_checked`] reads and writes through the [`ManagedFileFs`] it is given, so with
+//! [`RealFs`] it does file I/O and can block on the file system. Composition,
 //! reading a file back and hashing take time linear in the file. [`diff3`] uses the Myers
 //! algorithm, whose time grows with the product of the text's length and the number of changed
 //! lines, so its texts are capped at [`MAX_DIFF_LINES`] lines each.

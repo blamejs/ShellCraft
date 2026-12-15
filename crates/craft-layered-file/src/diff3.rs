@@ -60,7 +60,8 @@ struct Lines<'a> {
 
 impl<'a> Lines<'a> {
     fn new(text: &'a str) -> Result<Self, DiffError> {
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        // One line past the limit is enough to refuse the text, so a long text is not split whole.
+        let lines: Vec<&str> = text.split_inclusive('\n').take(MAX_DIFF_LINES + 1).collect();
         if lines.len() > MAX_DIFF_LINES {
             return Err(DiffError::TooManyLines);
         }
