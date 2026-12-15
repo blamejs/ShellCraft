@@ -23,6 +23,19 @@ fn damaged_paths_fail_cleanly() {
 }
 
 #[test]
+fn damaged_method_names_fail_cleanly() {
+    for method in [Method::Get, Method::Put, Method::Post] {
+        let name = method.as_str();
+        hammer(&HammerConfig::new(name, 2_000), name.as_bytes(), |bytes| {
+            let Ok(name) = std::str::from_utf8(bytes) else { return };
+            if let Some(method) = Method::parse(name) {
+                assert_eq!(method.as_str(), name);
+            }
+        });
+    }
+}
+
+#[test]
 fn damaged_headers_fail_cleanly() {
     let key = SigningKey::from_bytes(&[7; 32]);
     let route = every_route().remove(0);
