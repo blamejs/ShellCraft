@@ -119,6 +119,20 @@ fn feed(events: &[&str]) -> Result<Vec<Event>, CallError> {
     Ok(out)
 }
 
+#[test]
+fn the_reasoning_count_is_read_and_kept_when_a_later_count_leaves_it_out() {
+    let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}"#;
+    let reported = 70;
+    let delta = format!(
+        r#"{{"type":"message_delta","delta":{{"stop_reason":null}},"usage":{{"output_tokens":90,"output_tokens_details":{{"thinking_tokens":{reported}}}}}}}"#
+    );
+    let later = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":95}}"#;
+    let events = feed(&[start, &delta]).unwrap();
+    assert_eq!(last_usage(&events).reasoning, reported, "the reasoning count differs from the reported count");
+    let events = feed(&[start, &delta, later]).unwrap();
+    assert_eq!(last_usage(&events).reasoning, reported, "a count without details reset the reasoning count");
+}
+
 const TEXT_START: &str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
 
 #[test]
@@ -196,6 +210,19 @@ fn a_reasoning_block_over_the_limit_fails() {
     );
     assert_eq!(feed(&[start, big.as_str()]).map(|_| ()), Ok(()), "half the limit is refused");
     assert_eq!(feed(&[start, big.as_str(), big.as_str()]), Err(CallError::Transport(Fault::Malformed)));
+}
+
+#[test]
+fn a_reasoning_block_whose_json_text_is_over_the_limit_fails() {
+    // Each control character is one byte of text and six bytes (`\u0001`) of JSON text.
+    let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#;
+    let escaped = format!(
+        r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"{}"}}}}"#,
+        "\\u0001".repeat(MAX_REASONING / 6 + 1)
+    );
+    let stop = r#"{"type":"content_block_stop","index":0}"#;
+    assert_eq!(feed(&[start, escaped.as_str()]).map(|_| ()), Ok(()), "the text alone is over the limit");
+    assert_eq!(feed(&[start, escaped.as_str(), stop]), Err(CallError::Transport(Fault::Malformed)));
 }
 
 fn text_start(index: usize) -> String {

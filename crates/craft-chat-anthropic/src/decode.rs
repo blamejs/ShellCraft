@@ -9,7 +9,7 @@
 //! | `content_block_start` | [`Event::Text`] for initial text, [`Event::ToolCallStart`] for a `tool_use` block |
 //! | `content_block_delta` | [`Event::Text`] for `text_delta`, [`Event::ToolArguments`] for `input_json_delta`; `thinking_delta` and `signature_delta` are kept |
 //! | `content_block_stop` | [`Event::ToolCallEnd`] for a tool call, after [`Event::ToolArguments`] with the block's starting `input` when no delta carried JSON; [`Event::Opaque`] for a `thinking` or `redacted_thinking` block |
-//! | `message_delta` | [`Event::Usage`] with the cumulative counts; the stop reason is kept |
+//! | `message_delta` | [`Event::Usage`] with the cumulative counts, `output_tokens_details.thinking_tokens` as the reasoning count; the stop reason is kept |
 //! | `message_stop` | [`Event::Stop`] |
 //! | `ping` | nothing |
 //! | `error` | the call's error |
@@ -166,6 +166,10 @@ impl AnthropicDecoder {
             Block::Thinking { thinking, signature } => {
                 let data =
                     serde_json::to_vec(&ThinkingOut { kind: "thinking", thinking: &thinking, signature: &signature }).map_err(|_| MALFORMED)?;
+                // Escapes make the JSON text longer than the strings the deltas were checked by.
+                if data.len() > MAX_REASONING {
+                    return Err(MALFORMED);
+                }
                 out.push(Event::Opaque(Opaque::new(self.provider.clone(), "", data)));
             }
             Block::Redacted(raw) => {
@@ -185,6 +189,7 @@ impl AnthropicDecoder {
         set(&mut self.usage.cache_write, usage.cache_creation_input_tokens);
         set(&mut self.usage.cache_read, usage.cache_read_input_tokens);
         set(&mut self.usage.output, usage.output_tokens);
+        set(&mut self.usage.reasoning, usage.output_tokens_details.as_ref().and_then(|details| details.thinking_tokens));
         Event::Usage(self.usage)
     }
 }
@@ -288,6 +293,13 @@ struct WireUsage {
     cache_creation_input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    output_tokens_details: Option<OutputTokensDetails>,
+}
+
+/// The part of `output_tokens` spent on reasoning.
+#[derive(Deserialize)]
+struct OutputTokensDetails {
+    thinking_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]

@@ -7,8 +7,14 @@
 //! - `system` as text blocks, when the request has any.
 //! - `messages`, each with its `role` and its parts as content blocks: `text`; `image` and
 //!   `document` with a `base64` source for inline bytes or a `file` source for an uploaded file
-//!   (https://platform.claude.com/docs/en/build-with-claude/files); `tool_use` with the
-//!   arguments as its `input` object; `tool_result`; and reasoning blocks.
+//!   (https://platform.claude.com/docs/en/build-with-claude/files), except an inline `text/plain`
+//!   document, which gets a `text` source holding its text (the API takes a `base64` document
+//!   only as PDF); `tool_use` with the arguments as its `input` object; `tool_result`; and
+//!   reasoning blocks. An inline `text/plain` document fails with [`CallError::Invalid`] when its
+//!   media type has a malformed parameter or an empty parameter value, when its bytes are not
+//!   UTF-8, when it declares a charset other than UTF-8 or US-ASCII, or when it declares US-ASCII
+//!   and holds other bytes. Media type parameters use the syntax in
+//!   [RFC 9110, Section 5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6).
 //! - `tools`, each with its JSON schema as `input_schema`, when the request has any.
 //! - `thinking: {"type": "adaptive"}`, when the model is one of the wire format's adaptive
 //!   thinking models ([`crate::ADAPTIVE_THINKING_MODELS`] by default). On those models thinking
@@ -55,6 +61,9 @@ const CACHE_CONTROL: &[u8] = br#","cache_control":{"type":"ephemeral"}"#;
 
 /// The first API version that refuses a `document` block placed directly in an assistant message.
 const DOCUMENTS_ONLY_FROM_USER: &str = "2026-10-21";
+
+/// The media type of a document sent inline as text rather than as base64.
+const PLAIN_TEXT: &str = "text/plain";
 
 pub(crate) fn encode(wire: &AnthropicWire, request: &Request, body: &mut Vec<u8>) -> Result<Head, CallError> {
     body.extend_from_slice(br#"{"model":"#);
@@ -234,6 +243,12 @@ fn file(file: &FileRef, body: &mut Vec<u8>) -> Result<(), CallError> {
             body.extend_from_slice(br#"{"type":"file","file_id":"#);
             string(body, id)?;
         }
+        FileSource::Inline(bytes) if file.kind == FileKind::Document && is_plain_text(&file.media_type) => {
+            validate_text_charset(&file.media_type, bytes)?;
+            let text = std::str::from_utf8(bytes).map_err(|_| invalid("an inline text document is not UTF-8"))?;
+            body.extend_from_slice(br#"{"type":"text","media_type":"text/plain","data":"#);
+            string(body, text)?;
+        }
         FileSource::Inline(bytes) => {
             body.extend_from_slice(br#"{"type":"base64","media_type":"#);
             string(body, &file.media_type)?;
@@ -250,6 +265,106 @@ fn file(file: &FileRef, body: &mut Vec<u8>) -> Result<(), CallError> {
     }
     body.push(b'}');
     Ok(())
+}
+
+/// Whether `media_type` is `text/plain`, with or without parameters such as a charset.
+fn is_plain_text(media_type: &str) -> bool {
+    media_type_parts(media_type).next().unwrap_or_default().trim_matches([' ', '\t']).eq_ignore_ascii_case(PLAIN_TEXT)
+}
+
+/// The parts of `media_type` between the semicolons outside quoted strings: the type, then each
+/// parameter.
+fn media_type_parts(media_type: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    media_type.split(move |ch| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        match ch {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => return true,
+            _ => {}
+        }
+        false
+    })
+}
+
+/// Checks whether `text` is a nonempty token under RFC 9110, Section 5.6.2.
+fn is_token(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// Checks whether `value` is a token or a nonempty quoted string with valid escapes.
+fn is_parameter_value(value: &str) -> bool {
+    let Some(quoted) = value.strip_prefix('"').and_then(|value| value.strip_suffix('"')) else {
+        return is_token(value);
+    };
+    if quoted.is_empty() {
+        return false;
+    }
+    let mut bytes = quoted.bytes();
+    while let Some(byte) = bytes.next() {
+        let valid = match byte {
+            b'\\' => matches!(bytes.next(), Some(b'\t' | b' '..=b'~' | 0x80..=0xff)),
+            b'\t' | b' '..=b'!' | b'#'..=b'[' | b']'..=b'~' | 0x80..=0xff => true,
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks the media type parameters of an inline text document and validates every declared
+/// charset. UTF-8 is accepted, and US-ASCII is accepted when `bytes` are ASCII.
+fn validate_text_charset(media_type: &str, bytes: &[u8]) -> Result<(), CallError> {
+    let malformed = || invalid("an inline text document's media type has a malformed parameter");
+    let mut requires_ascii = false;
+    for parameter in media_type_parts(media_type).skip(1) {
+        let parameter = parameter.trim_matches([' ', '\t']);
+        if parameter.is_empty() {
+            continue;
+        }
+        let (name, value) = parameter.split_once('=').ok_or_else(malformed)?;
+        if !is_token(name) || !is_parameter_value(value) {
+            return Err(malformed());
+        }
+        if !name.eq_ignore_ascii_case("charset") {
+            continue;
+        }
+        if charset_matches(value, "us-ascii") {
+            requires_ascii = true;
+        } else if !charset_matches(value, "utf-8") && !charset_matches(value, "utf8") {
+            return Err(invalid("an inline text document declares an unsupported charset"));
+        }
+    }
+    if requires_ascii && !bytes.is_ascii() {
+        return Err(invalid("an inline text document declares US-ASCII but contains non-ASCII bytes"));
+    }
+    Ok(())
+}
+
+/// Whether a parameter `value`, a token or a quoted string with `\` escapes, names `charset`,
+/// compared without case.
+fn charset_matches(value: &str, charset: &str) -> bool {
+    let Some(quoted) = value.strip_prefix('"').and_then(|value| value.strip_suffix('"')) else {
+        return value.eq_ignore_ascii_case(charset);
+    };
+    let mut bytes = quoted.bytes();
+    for expected in charset.bytes() {
+        let actual = match bytes.next() {
+            Some(b'\\') => bytes.next(),
+            byte => byte,
+        };
+        if !actual.is_some_and(|byte| byte.eq_ignore_ascii_case(&expected)) {
+            return false;
+        }
+    }
+    bytes.next().is_none()
 }
 
 fn tool(tool: &ToolDef, body: &mut Vec<u8>) -> Result<(), CallError> {

@@ -11,7 +11,10 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let Some((&[high, low], rest)) = data.split_first_chunk::<2>() else { return };
     let status = 100 + u16::from_be_bytes([high, low]) % 500;
-    let (values, body) = rest.split_at(rest.iter().position(|&b| b == 0).unwrap_or(rest.len()));
+    let (values, body) = match rest.iter().position(|&b| b == 0) {
+        Some(at) => (rest.get(..at).unwrap_or_default(), rest.get(at + 1..).unwrap_or_default()),
+        None => (rest, &[][..]),
+    };
     let values = String::from_utf8_lossy(values);
     let mut values = values.split('\n');
     let mut next = || values.next().unwrap_or_default().to_owned();
