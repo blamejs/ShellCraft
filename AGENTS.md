@@ -99,8 +99,8 @@ the maintainer.
   with a UTF-16 byte order mark, and the `Cargo.lock` files that Cargo writes are not read, and any
   other file larger than 8 MiB fails the check. The names are `NAMES` in `xtask/src/scan.rs`.
 - A format identifier that the code must match, such as another app's settings key or file
-  extension, stays in a Rust source as a string literal on one line, the only string literal on
-  that line, with a comment on the line that holds `brand-ok`. In a text file other than a manifest
+  extension, stays in a Rust source as a string literal on one line, the only literal of any kind
+  on that line, with a comment on the line that holds `brand-ok`. In a text file other than a manifest
   or Markdown, a line that holds `brand-ok` is not checked.
 
 ### Layers

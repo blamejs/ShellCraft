@@ -17,7 +17,7 @@
 //!   file larger than [`MAX_TEXT_BYTES`] is an error.
 //!
 //! A format identifier that the code matches may keep such a name in a Rust source: a string literal
-//! on one line, the only string literal on that line, with a comment on the line that holds [`MARKER`]. In a
+//! on one line, the only literal of any kind on that line, with a comment on the line that holds [`MARKER`]. In a
 //! text file other than a manifest or Markdown, a line that holds [`MARKER`] is not checked.
 //!
 //! Both checks run on one thread. Each runs `git ls-files` once and reads each listed file at most
@@ -432,14 +432,19 @@ fn manifest_value_hits(value: &toml_edit::Value, text: &str, newlines: &[usize],
 }
 
 /// `(first line, name, text)` for each name in a string literal or a doc comment of the Rust source
-/// `src` outside test code. A string literal on one line, the only string literal on that line, is passed
-/// over when a comment on the line holds [`MARKER`].
+/// `src` outside test code. A string literal on one line, the only literal of any kind on that line, is
+/// passed over when a comment on the line holds [`MARKER`].
 fn rust_hits(src: &str) -> Vec<(usize, &'static str, String)> {
     let text = rust_text(src);
     let mut per_line: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-    // A string literal in test code still shares its line with the others.
-    let spans =
-        text.literals.iter().filter(|literal| literal.string).map(|literal| (literal.first, literal.last)).chain(text.test_strings.iter().copied());
+    // A literal in test code still shares its line with the others.
+    let spans = text
+        .literals
+        .iter()
+        .filter(|literal| literal.string)
+        .map(|literal| (literal.first, literal.last))
+        .chain(text.test_strings.iter().copied())
+        .chain(text.others.iter().map(|&line| (line, line)));
     for (first, last) in spans {
         for line in first..=last {
             *per_line.entry(line).or_default() += 1;
@@ -465,6 +470,9 @@ struct RustText {
     marked: BTreeSet<usize>,
     /// The first and last lines, from 1, of the string literals in test code.
     test_strings: Vec<(usize, usize)>,
+    /// The line, from 1, of each other literal (a number, a char or byte, `true` or `false`), in
+    /// test code and outside it.
+    others: Vec<usize>,
 }
 
 /// A string literal or a doc comment: its first and last lines, from 1, and its text. A string
@@ -499,6 +507,14 @@ struct Pending {
     cast_type: bool,
     /// The scan has seen a `=>` at the item's level.
     arrow: bool,
+    /// The scan is reading the condition of an `if` or `while`, the iterator of a `for` or the
+    /// scrutinee of a `match`: a block that does not follow an operand belongs to it.
+    cond: bool,
+    /// The scan is reading the pattern of a `for` before its `in`, or of a `let` in a condition
+    /// before its `=`: every block belongs to it.
+    pattern: bool,
+    /// The scan is inside a closure's parameter list, between its `|` and `|`.
+    closure: bool,
 }
 
 /// The string literals and doc comments of the Rust source `src` outside items under
@@ -510,9 +526,12 @@ struct Pending {
 /// at the `}`, `)` or `]` that closes the list holding it. A block followed by `else` continues the
 /// item through its `else if` and `else` blocks. A block in a match arm's guard continues the arm
 /// to its `=>` and through the arm's expression. A block inside the item's own `<…>`, `(…)` or `[…]`
-/// does not end it. A `,` at that level ends the item outside any `<` it opened and
-/// outside a `where` clause. In a match guard, in an arm's expression after `=>` and in a statement
-/// that starts with `while`, `match`, `for`, `loop` or `return`, a `<` outside open angle brackets
+/// does not end it. Neither does a block in the condition of an `if` or `while`, the iterator of a
+/// `for` or the scrutinee of a `match` when the block does not follow an operand or a `..`, nor a
+/// block in a `for` pattern or in the pattern of a `let` in a condition. A `,` at that level ends
+/// the item outside any `<` it opened, outside a `where` clause and outside a closure's parameter
+/// list, which a `|` that does not follow an operand opens. In a match guard, in an arm's
+/// expression after `=>` and in a statement that starts with `while`, `match`, `for`, `loop` or `return`, a `<` outside open angle brackets
 /// that follows an operand is a comparison or part of a shift operator, except that the first `<`
 /// in a cast type opens generic arguments or a qualified path. A name, a literal (including a float
 /// with a trailing dot) or a closing bracket ends an operand, and a postfix `?` preserves that
@@ -654,6 +673,10 @@ fn rust_text(src: &str) -> RustText {
             b'\'' => {
                 let quote = i;
                 i = after_quote(src, quote);
+                if i > quote + 1 {
+                    // A char or byte literal.
+                    out.others.push(line);
+                }
                 if i == quote + 1 && pending.is_some_and(|p| !p.settled && depth == p.depth && nest == p.nest) {
                     let start = if b.get(i..i + 2) == Some(b"r#".as_slice()) { i + 2 } else { i };
                     let label_end = start + b.iter().skip(start).take_while(|&&x| x.is_ascii_alphanumeric() || x == b'_' || !x.is_ascii()).count();
@@ -680,6 +703,9 @@ fn rust_text(src: &str) -> RustText {
                         expr: false,
                         cast_type: false,
                         arrow: false,
+                        cond: false,
+                        pattern: false,
+                        closure: false,
                     });
                 }
                 // The doc comments and attribute strings above belong to the test item.
@@ -705,8 +731,15 @@ fn rust_text(src: &str) -> RustText {
             b'{' => {
                 // A `const`, `static` or `let` keeps its exclusion through the blocks of its
                 // initializer, up to its `;`. A block inside the item's `<…>`, `(…)` or `[…]`, such as
-                // a const expression in its generics or a parameter type, does not end the item.
-                let inner = pending.is_some_and(|p| depth > p.depth || nest > p.nest || p.angle > 0);
+                // a const expression in its generics or a parameter type, does not end the item. Nor
+                // does a block in a pattern, or a block in a condition that does not follow an operand
+                // or a `..`, as in `if { … } { … }` or `for x in { … } { … }`.
+                let inner = pending.is_some_and(|p| {
+                    depth > p.depth
+                        || nest > p.nest
+                        || p.angle > 0
+                        || (depth == p.depth && nest == p.nest && (p.pattern || (p.cond && !previous_operand && previous_token != Some(b'.'))))
+                });
                 if !inner && !pending.is_some_and(|p| p.semi) {
                     if let Some(p) = pending.filter(|_| test_depth.is_none()) {
                         test_depth = Some(depth);
@@ -739,6 +772,9 @@ fn rust_text(src: &str) -> RustText {
                             expr: true,
                             cast_type: false,
                             arrow: test_arrow,
+                            cond: false,
+                            pattern: false,
+                            closure: false,
                         });
                     }
                 }
@@ -757,10 +793,11 @@ fn rust_text(src: &str) -> RustText {
                 i += 1;
             }
             b',' => {
-                // A `,` at the item's level ends it outside any `<` it opened and outside a
-                // `where` clause. This includes a generic parameter with a default. A `semi` item
-                // continues through commas after its assignment `=`.
-                if pending.is_some_and(|p| depth == p.depth && nest == p.nest && p.angle == 0 && !p.in_where && !(p.semi && p.assigned)) {
+                // A `,` at the item's level ends it outside any `<` it opened, outside a `where`
+                // clause and outside a closure's parameter list. This includes a generic parameter
+                // with a default. A `semi` item continues through commas after its assignment `=`.
+                if pending.is_some_and(|p| depth == p.depth && nest == p.nest && p.angle == 0 && !p.in_where && !p.closure && !(p.semi && p.assigned))
+                {
                     pending = None;
                 }
                 i += 1;
@@ -772,6 +809,7 @@ fn rust_text(src: &str) -> RustText {
                     && let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest)
                 {
                     p.assigned = true;
+                    p.pattern = false;
                 }
                 if b.get(i + 1) == Some(&b'>')
                     && let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest)
@@ -780,6 +818,10 @@ fn rust_text(src: &str) -> RustText {
                     p.generic = false;
                     p.settled = true;
                     p.arrow = true;
+                    p.cond = false;
+                    p.pattern = false;
+                    // A `|` before a pattern did not open a closure.
+                    p.closure = false;
                 }
                 i += 1;
             }
@@ -819,6 +861,19 @@ fn rust_text(src: &str) -> RustText {
                 }
                 i += 1;
             }
+            b'|' => {
+                // At the item's level, a `|` that does not follow an operand opens a closure's
+                // parameter list and the next `|` closes it. A `||` is an operator or a closure with
+                // no parameters.
+                let double = b.get(i + 1) == Some(&b'|');
+                match pending.as_mut().filter(|p| depth == p.depth && nest == p.nest && p.angle == 0) {
+                    Some(p) if p.closure => p.closure = false,
+                    Some(_) if double => i += 1,
+                    Some(p) if !previous_operand => p.closure = true,
+                    _ => {}
+                }
+                i += 1;
+            }
             b'(' | b'[' => {
                 nest += 1;
                 i += 1;
@@ -832,6 +887,31 @@ fn rust_text(src: &str) -> RustText {
                     in_attr = None;
                 }
                 i += 1;
+            }
+            c if c.is_ascii_digit() => {
+                // A number: digits, letters and `_`, one `.` before a digit, and a sign after the
+                // exponent of a decimal number. A digit after a name's non-ASCII byte is part of the
+                // name.
+                let in_name = i.checked_sub(1).and_then(|j| b.get(j)).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_' || !x.is_ascii());
+                let start = i;
+                i += 1;
+                if !in_name {
+                    let hex = b.get(start..start + 2).is_some_and(|p| p.eq_ignore_ascii_case(b"0x"));
+                    loop {
+                        let spelled = b.get(start..i).unwrap_or_default();
+                        match b.get(i) {
+                            Some(x) if x.is_ascii_alphanumeric() || *x == b'_' => i += 1,
+                            Some(b'.') if b.get(i + 1).is_some_and(u8::is_ascii_digit) && !spelled.contains(&b'.') => i += 1,
+                            Some(b'+' | b'-')
+                                if !hex && matches!(spelled.last(), Some(b'e' | b'E')) && b.get(i + 1).is_some_and(u8::is_ascii_digit) =>
+                            {
+                                i += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    out.others.push(line);
+                }
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
@@ -847,8 +927,25 @@ fn rust_text(src: &str) -> RustText {
                 operand = raw
                     || !matches!(
                         word,
-                        Some(b"as" | b"break" | b"else" | b"for" | b"if" | b"in" | b"let" | b"match" | b"return" | b"while" | b"yield")
+                        Some(
+                            b"as"
+                                | b"async"
+                                | b"break"
+                                | b"else"
+                                | b"for"
+                                | b"if"
+                                | b"in"
+                                | b"let"
+                                | b"match"
+                                | b"move"
+                                | b"return"
+                                | b"while"
+                                | b"yield"
+                        )
                     );
+                if !raw && matches!(word, Some(b"true" | b"false")) {
+                    out.others.push(line);
+                }
                 if let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest) {
                     match word {
                         Some(b"as") if !raw && p.expr && p.angle == 0 => p.cast_type = true,
@@ -857,6 +954,7 @@ fn rust_text(src: &str) -> RustText {
                             p.expr = true;
                             p.generic = false;
                             p.settled = true;
+                            p.cond = true;
                         }
                         // A statement that starts with one of these is an expression.
                         Some(word @ (b"while" | b"match" | b"for" | b"loop" | b"return"))
@@ -865,7 +963,11 @@ fn rust_text(src: &str) -> RustText {
                             p.expr = true;
                             p.generic = false;
                             p.settled = true;
+                            p.cond = matches!(word, b"while" | b"match" | b"for");
+                            p.pattern = word == b"for";
                         }
+                        Some(b"in") if !raw && p.pattern => p.pattern = false,
+                        Some(b"let") if !raw && p.cond => p.pattern = true,
                         _ if p.cast_type
                             && (raw || !matches!(word, Some(b"const" | b"mut" | b"dyn" | b"impl")))
                             && !(word == Some(b"r") && b.get(i) == Some(&b'#'))
@@ -1338,7 +1440,7 @@ const AFTER: &str = "cmux";
         assert_eq!(rust("#[cfg(tests)]\nconst A: &str = \"Ghostty\";\n"), [(2, "ghostty")], "only the `test` flag marks test code");
         let in_macro = "m!(#![cfg(test)]);\nconst A: &str = \"Ghostty\";\n";
         assert_eq!(rust(in_macro), [(2, "ghostty")], "an inner test attribute inside a macro call does not cover the file");
-        let marked = "const V: [u8; 1] = [#[cfg(test /* brand-ok */)] 0, 1]; const N: &str = \"iTerm2\";\n";
+        let marked = "#[cfg(test /* brand-ok */)] fn g() {} const N: &str = \"iTerm2\";\n";
         assert!(rust(marked).is_empty(), "a comment inside the attribute can hold the marker");
         let shared = "const V: [&str; 2] = [#[cfg(test)] \"a\", \"iTerm2\"]; // brand-ok\n";
         assert_eq!(rust(shared), [(1, "iterm2")], "a string in test code counts toward the literals on its line");
@@ -1377,6 +1479,47 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(arm), [(1, "tilix")], "a test arm ends at its `,`, after its `else`");
         let after = "#[cfg(test)]\nfn g() {}\nfn h(x: bool) -> &'static str { if x { \"\" } else { \"Konsole\" } }\n";
         assert_eq!(rust(after), [(3, "konsole")], "an `else` after the item is not part of it");
+    }
+
+    #[test]
+    fn a_block_in_a_test_condition_does_not_end_the_statement() {
+        for src in [
+            "fn f() { #[cfg(test)] if { true } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] if { let enabled = true; enabled } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f(a: bool) { #[cfg(test)] if a && { a } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] if { true } { } else { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] while { false } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] for x in { [1u8] } { let _ = (\"Ghostty\", x); } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] match { 1 } { _ => { let _ = \"Ghostty\"; } } let _ = \"Tilix\"; }\n",
+            "fn f(s: S) { #[cfg(test)] if let S { a } = s { let _ = (\"Ghostty\", a); } let _ = \"Tilix\"; }\n",
+            "fn f(v: Vec<S>) { #[cfg(test)] for S { a } in v { let _ = (\"Ghostty\", a); } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] for _ in 0.. { let _ = \"Ghostty\"; break; } let _ = \"Tilix\"; }\n",
+            "fn f(n: u8) { #[cfg(test)] if 'a: { break 'a n > 0 } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "tilix")], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_comma_in_a_test_closure_parameter_list_does_not_end_the_arm() {
+        let closure = "fn f(n: u8) -> fn(u8, u8) -> &'static str { match n { #[cfg(test)] 0 => |_, _| \"Ghostty\", _ => |_, _| \"ordinary\" } }\n\
+                       const B: &str = \"Tilix\";\n";
+        assert_eq!(rust(closure), [(2, "tilix")]);
+        let moved = "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => g(move |a: u8, b: u8| a > b) && \"Ghostty\".is_empty(), _ => \"Tilix\".is_empty() } }\n";
+        assert_eq!(rust(moved), [(1, "tilix")], "{moved}");
+        let bare_move =
+            "fn g() -> impl Fn(u8, u8) -> &'static str { match 0 { #[cfg(test)] 0 => move |_, _| \"Ghostty\", _ => |_, _| \"Tilix\" } }\n";
+        assert_eq!(rust(bare_move), [(1, "tilix")], "{bare_move}");
+        let bit_or = "fn f(a: u8, b: u8) -> u8 { match a { #[cfg(test)] 0 => a | b, _ => g(\"Ghostty\") } }\n";
+        assert_eq!(rust(bit_or), [(1, "ghostty")], "a `|` after an operand is an operator");
+        let logical_or = "fn f(a: bool, b: bool) -> bool { match a { #[cfg(test)] true => a || b, _ => g(\"Ghostty\") } }\n";
+        assert_eq!(rust(logical_or), [(1, "ghostty")], "and so is `||`");
+        let empty = "fn f(a: u8) -> fn() -> u8 { match a { #[cfg(test)] 0 => || 0, _ => g(\"Ghostty\") } }\n";
+        assert_eq!(rust(empty), [(1, "ghostty")], "a closure with no parameters ends the arm at its `,`");
+        let or_pattern = "fn f(a: u8) -> &'static str { match a { #[cfg(test)] | 0 | 1 => \"x\", _ => \"Ghostty\" } }\n";
+        assert_eq!(rust(or_pattern), [(1, "ghostty")], "a leading `|` in a pattern does not hide the next arm");
+        let single = "fn f(a: u8) -> &'static str { match a { #[cfg(test)] | 0 => \"x\", _ => \"Ghostty\" } }\n";
+        assert_eq!(rust(single), [(1, "ghostty")], "nor does one before a single pattern");
     }
 
     #[test]
@@ -1529,6 +1672,18 @@ const AFTER: &str = "cmux";
         let doc_beside = "/** Settings domain. */ const DOMAIN: &str = \"Ghostty\"; // brand-ok\n\
                           /** Tilix */ const X: &str = \"a\"; // brand-ok\n";
         assert_eq!(rust(doc_beside), [(2, "tilix")], "a doc comment does not count as a string literal, and the marker does not cover it");
+        for shared in [
+            "const A: (&str, u8) = (\"Ghostty\", 1); // brand-ok\n",
+            "const A: (&str, f64) = (\"Ghostty\", 1.5e-3); // brand-ok\n",
+            "const A: (&str, char) = (\"Ghostty\", 'x'); // brand-ok\n",
+            "const A: (&str, u8) = (\"Ghostty\", b'x'); // brand-ok\n",
+            "const A: (&str, bool) = (\"Ghostty\", true); // brand-ok\n",
+            "const A: &str = \"Ghostty\"; #[cfg(test)] const N: u8 = 0; // brand-ok\n",
+        ] {
+            assert_eq!(rust(shared), [(1, "ghostty")], "any other literal on the line voids the marker: {shared}");
+        }
+        let names = "const A2: &'static str = \"Ghostty\"; // brand-ok\nstatic S_1: &str = r#\"Tilix\"#; // brand-ok\n";
+        assert!(rust(names).is_empty(), "a name with digits and a lifetime are not literals");
     }
 
     fn lines(kind: Kind, text: &str) -> Vec<(usize, &'static str)> {
