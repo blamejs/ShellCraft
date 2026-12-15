@@ -2473,7 +2473,8 @@ fn item_at(m: &[u8], at: usize) -> Option<(&[u8], bool, usize, usize)> {
 /// The `fn` or `macro_rules!` at `at`, with its checks and calls read from `exec`, the masked text
 /// without the closures and async blocks its body never runs ([`executed_helpers`]). A call of one
 /// of `async_fns` whose future is never polled ([`unpolled_call`]) does not run that function.
-/// `drops` is [`local_drop_bindings`] of `m`.
+/// `drops` is [`local_drop_bindings`] of `m`. A bare call of a name that a parameter or a local
+/// binding in scope shadows reaches that binding, as in a test ([`shadows_helper`]).
 fn definition(m: &[u8], exec: &[u8], at: usize, async_fns: Option<&HashSet<String>>, drops: (bool, bool, bool)) -> Option<Def> {
     let (name, is_macro, open, close) = item_at(m, at)?;
     let name = String::from_utf8_lossy(name).into_owned();
@@ -2481,6 +2482,12 @@ fn definition(m: &[u8], exec: &[u8], at: usize, async_fns: Option<&HashSet<Strin
     let called = calls_at(exec, open, close)
         .into_iter()
         .filter(|(at, n, method)| !method && !(async_fns.is_some_and(|names| names.contains(n)) && unpolled_call(exec, &body, *at, n, drops)))
+        .filter(|(call, n, _)| {
+            n.ends_with('!')
+                || is_helper_call(n, false, &HashSet::new())
+                || exec[..*call].trim_ascii_end().ends_with(b"::")
+                || !shadows_helper(m, at, open, close, n.as_bytes(), *call)
+        })
         .map(|(_, n, _)| n)
         .chain(
             passed_names(exec, open, close)
@@ -13630,6 +13637,22 @@ mod tests {
         assert_eq!(hits_in("crates/x/tests/it/own.rs", &after, &near_files(&after)), [], "a call before the binding");
         let named = "fn check_result() { assert!(f()); }\n#[test]\nfn t() {\n    let check = check_result;\n    check();\n}\n";
         assert_eq!(hits_in("crates/x/tests/it/own.rs", named, &near_files(named)), [], "a name that says it checks");
+    }
+
+    #[test]
+    fn a_local_binding_in_a_helper_shadows_the_helper_it_calls() {
+        let src =
+            "fn same() {\n    assert!(f());\n}\nfn validate() {\n    let same = || ();\n    same();\n}\n#[test]\nfn t() {\n    validate();\n}\n";
+        let ctx = |src: &str| Ctx { helpers: asserting_helpers(&[("crates/x/src/tests.rs".to_owned(), src.to_owned())]), ..Ctx::default() };
+        assert_eq!(hits_in("crates/x/src/tests.rs", src, &ctx(src)), [(9, "no-assertion")]);
+        let before = src.replace("    let same = || ();\n    same();", "    same();\n    let same = || ();");
+        assert_eq!(hits_in("crates/x/src/tests.rs", &before, &ctx(&before)), [], "a call before the binding");
+        let path = src.replace("    same();", "    self::same();");
+        assert_eq!(hits_in("crates/x/src/tests.rs", &path, &ctx(&path)), [], "a call with a path");
+        let param = src
+            .replace("fn validate() {\n    let same = || ();", "fn validate(same: fn()) {\n    let _ = 0;")
+            .replace("validate();", "validate(noop);");
+        assert_eq!(hits_in("crates/x/src/tests.rs", &param, &ctx(&param)), [(9, "no-assertion")], "a parameter");
     }
 
     /// A test that passes the asserting `body` to `keeping`, and its helpers.
