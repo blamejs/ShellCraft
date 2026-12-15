@@ -36,8 +36,8 @@ Values that are this crate's own: `max_tokens` of 16,384 for a request without a
 60 seconds as the longest `retry-after` of a brief limit, 10 minutes before an account is tried
 again after a 429 without `retry-after` or a spend limit, and a file id holding a digit or a
 capital letter after `file_`. The Files API page gives the file limit as 500 MB; this crate reads
-it as 500,000,000 bytes. A decoded reply holds at most 64 open content blocks and 16 MiB per
-reasoning block.
+it as 500,000,000 bytes. A decoded reply holds at most 64 open content blocks and 16 MiB of
+JSON text, escapes included, per reasoning block.
 
 It holds no `unsafe` and builds for `wasm32-unknown-unknown`.
 

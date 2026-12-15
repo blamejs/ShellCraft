@@ -188,9 +188,35 @@ fn a_thinking_block_that_starts_over_the_limit_fails() {
             "s".repeat(signature)
         )
     };
-    assert_eq!(feed(&[start(MAX_REASONING - 8, 8).as_str()]).map(|_| ()), Ok(()), "a block at the limit is refused");
-    assert_eq!(feed(&[start(MAX_REASONING - 8, 9).as_str()]), Err(CallError::Transport(Fault::Malformed)), "the signature is not counted");
-    assert_eq!(feed(&[start(MAX_REASONING + 1, 0).as_str()]), Err(CallError::Transport(Fault::Malformed)));
+    let frame = r#"{"type":"thinking","thinking":"","signature":""}"#.len();
+    let room = MAX_REASONING - frame;
+    assert_eq!(feed(&[start(room - 8, 8).as_str()]).map(|_| ()), Ok(()), "a block at the limit is refused");
+    assert_eq!(feed(&[start(room - 8, 9).as_str()]), Err(CallError::Transport(Fault::Malformed)), "the signature is not counted");
+    assert_eq!(feed(&[start(room + 1, 0).as_str()]), Err(CallError::Transport(Fault::Malformed)), "the frame is not counted");
+}
+
+#[test]
+fn a_thinking_block_is_measured_by_its_json_text() {
+    let frame = r#"{"type":"thinking","thinking":"","signature":""}"#.len();
+    let start = |thinking: &str| {
+        format!(r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"thinking","thinking":"{thinking}","signature":""}}}}"#)
+    };
+    let stop = r#"{"type":"content_block_stop","index":0}"#;
+    // U+0001 is one byte of the block's text and six bytes of its JSON text.
+    let controls = "\\u0001".repeat((MAX_REASONING - frame) / 6);
+    let fill = "x".repeat((MAX_REASONING - frame) % 6);
+    let at_limit = start(&format!("{controls}{fill}"));
+    let events = feed(&[at_limit.as_str(), stop]).unwrap();
+    assert_eq!(opaque(&events).first().map(|o| o.data().len()), Some(MAX_REASONING), "the kept block's JSON text is not at the limit");
+    let over = start(&format!("{controls}{fill}x"));
+    assert_eq!(feed(&[over.as_str()]), Err(CallError::Transport(Fault::Malformed)), "a block whose JSON text is over the limit is kept");
+
+    let empty = start("");
+    let delta = format!(
+        r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"{}"}}}}"#,
+        "\\u0001".repeat(MAX_REASONING / 6 + 1)
+    );
+    assert_eq!(feed(&[empty.as_str(), delta.as_str()]), Err(CallError::Transport(Fault::Malformed)), "escaped deltas are not counted");
 }
 
 #[test]
