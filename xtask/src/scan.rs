@@ -517,6 +517,12 @@ struct Pending {
     closure: bool,
     /// The item is a type alias, whose `=` is followed by a type.
     alias: bool,
+    /// The item may be a field of a struct expression: it starts after a `{` or `,` directly inside
+    /// a brace that is not a struct, union or variant body, outside a `where` clause, and no `:` or
+    /// second name has followed its first name yet.
+    field: bool,
+    /// The scan has read the item's first name.
+    named: bool,
 }
 
 /// The string literals and doc comments of the Rust source `src` outside items under
@@ -535,15 +541,18 @@ struct Pending {
 /// the item outside any `<` it opened, outside a `where` clause and outside a closure's parameter
 /// list, which a `|` that does not follow an operand opens. In a match guard, in an arm's
 /// expression after `=>`, after the `=` of a declaration or an enum discriminant outside any `<` the
-/// item opened, and in a statement that starts with `while`, `match`, `for`, `loop` or `return`, a `<` outside open angle brackets
-/// that follows an operand is a comparison or part of a shift operator, except that the first `<`
+/// item opened, after the `:` of a field in a struct expression, and in a statement that starts
+/// with `while`, `match`, `for`, `loop` or `return`, a `<` outside open angle brackets that follows
+/// an operand is a comparison or part of a shift operator, except that the first `<`
 /// in a cast type opens generic arguments or a qualified path. A name, a literal (including a float
 /// with a trailing dot) or a closing bracket ends an operand, and a postfix `?` preserves that
 /// state. The scan ignores comments between tokens. A label can precede a `while`, `for` or `loop`
 /// statement or a block. A `<` after a keyword such as `if` opens a qualified path. A `for` followed
 /// by `<` is a lifetime binder in a type and does not start a statement. A `const`, `static` or `let`
 /// declaration keeps going through initializer blocks and through commas after its assignment `=`.
-/// A `const fn` or an inline `const { … }` ends at its block.
+/// A `const fn` or an inline `const { … }` ends at its block. A brace after `struct` or `union`, a
+/// brace after `enum`, and a brace after a name directly inside an `enum` body open a body of field or
+/// variant declarations; any other brace may hold the fields of a struct expression.
 ///
 /// The scan recognizes a `const` generic parameter when `<` or `,` is the last token outside
 /// comments before `#[cfg(test)]` and `const` is the first word after the attribute. The
@@ -569,6 +578,12 @@ fn rust_text(src: &str) -> RustText {
     let (mut line_doc, mut inner_doc) = (None::<usize>, None::<usize>);
     // Whether the last token outside comments ends an operand, and the first byte of that token.
     let (mut previous_operand, mut previous_token) = (false, None::<u8>);
+    // The open brackets, innermost last: `(`, `[`, `{`, or `d` for a struct, union or variant body
+    // and `e` for an enum body.
+    let mut open = Vec::<u8>::new();
+    // The depth, the `nest` and whether it is an `enum`, of a `struct`, `union` or `enum` whose body
+    // has not opened yet, and whether a `where` clause has started and its `{` or `;` has not come.
+    let (mut declaration, mut where_open) = (None::<(usize, usize, bool)>, false);
     while let Some(&c) = b.get(i) {
         let skip = test_depth.is_some() || pending.is_some();
         let starts_comment = c == b'/' && matches!(b.get(i + 1), Some(b'/' | b'*'));
@@ -697,6 +712,7 @@ fn rust_text(src: &str) -> RustText {
             b'#' if in_attr.is_none() && matches!(test_attribute(b, i), Some((false, _))) => {
                 if pending.is_none() {
                     let generic = matches!(previous_token, Some(b'<' | b','));
+                    let field = matches!(previous_token, Some(b'{' | b',')) && open.last() == Some(&b'{') && !where_open;
                     pending = Some(Pending {
                         depth,
                         nest,
@@ -713,6 +729,8 @@ fn rust_text(src: &str) -> RustText {
                         pattern: false,
                         closure: false,
                         alias: false,
+                        field,
+                        named: false,
                     });
                 }
                 // The doc comments and attribute strings above belong to the test item.
@@ -757,10 +775,33 @@ fn rust_text(src: &str) -> RustText {
                     }
                     pending = None;
                 }
+                let kind = match declaration.take() {
+                    Some((d, n, is_enum)) if d == depth && n == nest => {
+                        if is_enum {
+                            b'e'
+                        } else {
+                            b'd'
+                        }
+                    }
+                    other => {
+                        declaration = other;
+                        if open.last() == Some(&b'e')
+                            && previous_operand
+                            && previous_token.is_some_and(|t| t.is_ascii_alphanumeric() || t == b'_' || !t.is_ascii())
+                        {
+                            b'd'
+                        } else {
+                            b'{'
+                        }
+                    }
+                };
+                open.push(kind);
+                where_open = false;
                 depth += 1;
                 i += 1;
             }
             b'}' => {
+                open.pop();
                 depth = depth.saturating_sub(1);
                 if test_depth == Some(depth) {
                     test_depth = None;
@@ -792,6 +833,8 @@ fn rust_text(src: &str) -> RustText {
                             pattern: false,
                             closure: false,
                             alias: false,
+                            field: false,
+                            named: false,
                         });
                     }
                 }
@@ -807,6 +850,11 @@ fn rust_text(src: &str) -> RustText {
                 if pending.is_some_and(|p| depth <= p.depth && nest <= p.nest) {
                     pending = None;
                 }
+                // A unit or tuple struct opens no body.
+                if declaration.is_some_and(|(d, n, _)| depth <= d && nest <= n) {
+                    declaration = None;
+                }
+                where_open = false;
                 i += 1;
             }
             b',' => {
@@ -845,6 +893,18 @@ fn rust_text(src: &str) -> RustText {
                     p.pattern = false;
                     // A `|` before a pattern did not open a closure.
                     p.closure = false;
+                }
+                i += 1;
+            }
+            b':' if b.get(i + 1) == Some(&b':') => i += 2,
+            b':' => {
+                // The `:` after the first name of a field in a struct expression starts its
+                // initializer, an expression.
+                if let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest) {
+                    if p.field && p.named && p.angle == 0 {
+                        p.expr = true;
+                    }
+                    p.field = false;
                 }
                 i += 1;
             }
@@ -905,10 +965,12 @@ fn rust_text(src: &str) -> RustText {
                 i += 1;
             }
             b'(' | b'[' => {
+                open.push(c);
                 nest += 1;
                 i += 1;
             }
             b')' | b']' => {
+                open.pop();
                 nest = nest.saturating_sub(1);
                 if pending.is_some_and(|p| nest < p.nest) {
                     pending = None;
@@ -978,7 +1040,25 @@ fn rust_text(src: &str) -> RustText {
                 if !raw && matches!(word, Some(b"true" | b"false")) {
                     out.others.push(line);
                 }
+                if !raw && matches!(word, Some(b"where")) {
+                    where_open = true;
+                }
+                // `union` is a keyword only before a name.
+                if !raw
+                    && (matches!(word, Some(b"struct" | b"enum"))
+                        || (word == Some(b"union")
+                            && b.get(skip_trivia(b, i)).is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_' || !x.is_ascii())))
+                {
+                    declaration = Some((depth, nest, word == Some(b"enum")));
+                }
                 if let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest) {
+                    // The `r` of a raw identifier is not a name of its own.
+                    if p.field && !(word == Some(b"r") && b.get(i) == Some(&b'#')) {
+                        if p.named {
+                            p.field = false;
+                        }
+                        p.named = true;
+                    }
                     match word {
                         Some(b"as") if !raw && p.expr && p.angle == 0 => p.cast_type = true,
                         Some(b"where") if !raw => p.in_where = true,
@@ -1690,6 +1770,14 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(shifted_discriminant), [(1, "ghostty")], "a shift in a test variant's discriminant opens no angle brackets");
         let compared_discriminant = "enum E { #[cfg(test)] A = (1 < 2) as isize + X < Y, #[doc = \"Ghostty\"] B = 3 }\n";
         assert_eq!(rust(compared_discriminant), [(1, "ghostty")], "and neither does a comparison");
+        let compared_field = "fn f(n: u8) -> S { S { #[cfg(test)] a: n < 3, b: \"Ghostty\" } }\n";
+        assert_eq!(rust(compared_field), [(1, "ghostty")], "a `<` in a test field's initializer is a comparison");
+        let generic_initializer = "fn f() -> S { S { #[cfg(test)] a: g::<u8, u8>(\"Konsole\"), b: \"Ghostty\" } }\n";
+        assert_eq!(rust(generic_initializer), [(1, "ghostty")], "a `::<` in a test field's initializer opens generic arguments");
+        let declared_field = "struct S { #[cfg(test)] a: HashMap<u8, [u8; \"Konsole\".len()]>, b: u8 }\nconst B: &str = \"Ghostty\";\n";
+        assert_eq!(rust(declared_field), [(2, "ghostty")], "a `<` in a test field's type opens generic arguments");
+        let variant_field = "enum E { V { #[cfg(test)] a: HashMap<u8, [u8; \"Konsole\".len()]>, b: u8 } }\nconst B: &str = \"Ghostty\";\n";
+        assert_eq!(rust(variant_field), [(2, "ghostty")], "and so does one in a test field of a variant");
         let alias = "#[cfg(test)]\ntype A = HashMap<u8, [u8; \"Konsole\".len()]>;\nconst B: &str = \"Ghostty\";\n";
         assert_eq!(rust(alias), [(3, "ghostty")], "a `<` in a test type alias opens generic arguments");
         let bound = "#[cfg(test)]\nfn f() -> impl Iterator<Item = u8> + Into<HashMap<u8, u8>> { \"Konsole\" }\nconst B: &str = \"Ghostty\";\n";
