@@ -4,7 +4,8 @@
 //! - Each row of the allowlist in AGENTS.md › `unsafe` names a module of a `shellcraft` crate's
 //!   library as `<crate>::<module path>`. The module is a file module, declared
 //!   `#[allow(unsafe_code)] mod <name>;` in its parent module's file, and the declaration has no
-//!   visibility.
+//!   visibility. Each module on its path is declared `mod <name>;` at the top level of its own
+//!   parent module's file, from the library root down.
 //! - A member that holds a listed module sets its own lints: [`EXCEPTION_LINTS`], and every other
 //!   workspace lint at the workspace's level. Every other member uses the workspace lints.
 //! - No Rust file that Git tracks or would add uses `unsafe` code outside a listed module: the
@@ -34,6 +35,9 @@ use craft_xtask::runner::StepLog;
 use toml_edit::{Document, Item};
 
 use crate::{layers, workspace};
+
+/// The heading of the section of AGENTS.md that holds the allowlist.
+const SECTION_HEADING: &str = "### `unsafe`";
 
 /// The header row of the allowlist in AGENTS.md › `unsafe`.
 const TABLE_HEADER: &str = "| Module | Why |";
@@ -92,9 +96,45 @@ impl fmt::Display for Listed {
     }
 }
 
-/// The allowlist in AGENTS.md › `unsafe`: each row's crate and module. The table may be empty.
+/// The level and text of an ATX heading on a trimmed Markdown line.
+fn atx_heading(line: &str) -> Option<(usize, &str)> {
+    let rest = line.trim_start_matches('#');
+    let level = line.len() - rest.len();
+    if !(1..=6).contains(&level) || !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    let text = rest.trim();
+    let before_closing = text.trim_end_matches('#');
+    let text = if before_closing.is_empty() || before_closing.ends_with([' ', '\t']) { before_closing.trim_end() } else { text };
+    Some((level, text))
+}
+
+/// The allowlist in AGENTS.md › `unsafe`: each row's crate and module, from the first table with
+/// [`TABLE_HEADER`] in the section headed [`SECTION_HEADING`], outside fenced code blocks. The table
+/// may be empty.
 pub fn parse_table(agents: &str) -> Result<Vec<Listed>, String> {
-    let mut lines = agents.lines().map(str::trim);
+    // The open fence's character and length. A fence closes on a line of only the same character,
+    // at least as many times.
+    let mut fence: Option<(char, usize)> = None;
+    let mut all = agents.lines().map(str::trim).map(move |l| {
+        let run = |c: char| l.chars().take_while(|&x| x == c).count();
+        match fence {
+            Some((c, len)) => {
+                if run(c) >= len && l.chars().all(|x| x == c) {
+                    fence = None;
+                }
+                ""
+            }
+            None => {
+                fence = ['`', '~'].into_iter().map(|c| (c, run(c))).find(|&(c, n)| n >= 3 && (c == '~' || !l[n..].contains('`')));
+                if fence.is_some() { "" } else { l }
+            }
+        }
+    });
+    if !all.any(|l| atx_heading(l) == Some((3, "`unsafe`"))) {
+        return Err(format!("AGENTS.md has no section headed `` {SECTION_HEADING} ``"));
+    }
+    let mut lines = all.take_while(|l| !matches!(atx_heading(l), Some((1..=3, _))));
     if !lines.any(|l| l == TABLE_HEADER) {
         return Err(format!("AGENTS.md has no `unsafe` table with the header `{TABLE_HEADER}`"));
     }
@@ -245,9 +285,14 @@ impl Token<'_> {
     }
 }
 
-/// Whether `c` starts an identifier.
+/// Whether `c` starts an identifier: `_` or an `XID_Start` character, as in Rust.
 fn starts_word(c: char) -> bool {
-    c == '_' || c.is_alphabetic()
+    c == '_' || unicode_ident::is_xid_start(c)
+}
+
+/// Whether `c` continues an identifier: an `XID_Continue` character, as in Rust.
+fn continues_word(c: char) -> bool {
+    unicode_ident::is_xid_continue(c)
 }
 
 /// Reads Rust source as [`Token`]s, skipping whitespace and comments. A clone reads ahead without
@@ -274,7 +319,7 @@ impl<'s> Lexer<'s> {
 
     /// The end of the identifier that starts at `at`.
     fn word_end(&self, at: usize) -> usize {
-        self.src.get(at..).map_or(at, |rest| at + rest.find(|c: char| c != '_' && !c.is_alphanumeric()).unwrap_or(rest.len()))
+        self.src.get(at..).map_or(at, |rest| at + rest.find(|c: char| !continues_word(c)).unwrap_or(rest.len()))
     }
 
     /// Moves to `end`, counting the line breaks on the way.
@@ -516,6 +561,9 @@ pub struct Scan<'s> {
     pub includes: Vec<usize>,
     /// The lines of the `path` attributes, `#[path = "..."]` and `#[cfg_attr(..., path = "...")]`.
     pub paths: Vec<usize>,
+    /// The names of the file modules declared at the top level of the file, `mod <name>;` with any
+    /// attributes and visibility.
+    pub modules: Vec<&'s str>,
 }
 
 /// An attribute that relaxes one of [`GUARD_LINTS`].
@@ -547,6 +595,8 @@ fn scan_tokens(source: &str) -> Scan<'_> {
     let mut out = Scan::default();
     let mut lexer = Lexer::new(source);
     let mut depth = 0usize;
+    // The depth of `(` and `[` groups outside attributes, such as a macro's arguments.
+    let mut groups = 0usize;
     let mut prev: Option<Token<'_>> = None;
     let mut prev2: Option<Token<'_>> = None;
     // The item of the last run of outer attributes that was read ahead: where the item starts, and
@@ -588,6 +638,17 @@ fn scan_tokens(source: &str) -> Scan<'_> {
             (Kind::Punct, "{") => depth += 1,
             (Kind::Punct, "}") => depth = depth.saturating_sub(1),
             (Kind::Word, "pub") if !lexer.clone().next().is_some_and(|n| n.is_punct("(")) => out.public_items.push(t.line),
+            (Kind::Punct, "(" | "[") => groups += 1,
+            (Kind::Punct, ")" | "]") => groups = groups.saturating_sub(1),
+            (Kind::Word, "mod") if depth == 0 && groups == 0 => {
+                let mut ahead = lexer.clone();
+                if let (Some(name), Some(end)) = (ahead.next(), ahead.next())
+                    && name.is_name()
+                    && end.is_punct(";")
+                {
+                    out.modules.push(name.text);
+                }
+            }
             (Kind::Word, "unsafe") | (Kind::Word | Kind::RawWord, "global_asm") => out.uses.push((t.line, t.text)),
             // `* const {` multiplies by an inline const block.
             (Kind::Word, "const") if prev.is_some_and(|p| p.is_punct("*")) && lexer.clone().next().is_some_and(|n| n.is_punct("{")) => {}
@@ -907,6 +968,9 @@ struct Module<'a> {
     base: String,
     /// The files of its parent module, one of which declares it.
     parents: Vec<String>,
+    /// The modules on its path from the library root, outermost first: each one's name, the files
+    /// of its own parent module, one of which declares it with `mod <name>;`, and whether one does.
+    ancestors: Vec<(String, Vec<String>, bool)>,
     has_file: bool,
     declared: bool,
 }
@@ -963,6 +1027,14 @@ pub fn check(workspace_manifest: &str, listed: &[Listed], members: &[Member], so
                 md.listed.name(),
                 md.parents.join(" or ")
             ));
+        } else {
+            for (name, parents, _) in md.ancestors.iter().filter(|(_, _, declared)| !declared) {
+                problems.push(format!(
+                    "AGENTS.md › `unsafe` lists `{}`, but no `mod {name};` in {} declares its parent module `{name}`",
+                    md.listed,
+                    parents.join(" or ")
+                ));
+            }
         }
     }
     problems
@@ -989,14 +1061,19 @@ fn modules<'a>(listed: &'a [Listed], members: &[Member], problems: &mut Vec<Stri
         // A crate root's modules are in its own folder, as a `mod.rs` file's are.
         let dir = lib.rsplit_once('/').map_or("", |(dir, _)| dir);
         let base = join(dir, &l.path.join("/"));
-        let parents = match l.path.split_last() {
-            Some((_, parent)) if !parent.is_empty() => {
-                let parent = join(dir, &parent.join("/"));
-                vec![format!("{parent}.rs"), format!("{parent}/mod.rs")]
+        // The files of the module at `path`, or the library root for the empty path.
+        let files_of = |path: &[String]| {
+            if path.is_empty() {
+                vec![lib.clone()]
+            } else {
+                let base = join(dir, &path.join("/"));
+                vec![format!("{base}.rs"), format!("{base}/mod.rs")]
             }
-            _ => vec![lib.clone()],
         };
-        out.push(Module { listed: l, base, parents, has_file: false, declared: false });
+        let outer = l.path.split_last().map_or(&[][..], |(_, outer)| outer);
+        let parents = files_of(outer);
+        let ancestors = outer.iter().enumerate().map(|(i, name)| (name.clone(), files_of(&outer[..i]), false)).collect();
+        out.push(Module { listed: l, base, parents, ancestors, has_file: false, declared: false });
     }
     out
 }
@@ -1070,6 +1147,13 @@ fn check_source(s: &Source, members: &[Member], modules: &mut [Module<'_>], prob
         }
     }
     let scan = scan(&s.text);
+    for md in modules.iter_mut().filter(|md| owner == Some(md.listed.krate.as_str())) {
+        for (name, parents, declared) in &mut md.ancestors {
+            if scan.modules.contains(&name.as_str()) && parents.iter().any(|p| p == path) {
+                *declared = true;
+            }
+        }
+    }
     if !inside {
         for (line, word) in &scan.uses {
             problems.push(format!("{path}:{line}: `{word}` outside the modules listed in AGENTS.md › `unsafe`"));
@@ -1188,10 +1272,21 @@ enum Contents {
     Missing,
 }
 
-/// Reads the listed file `f` under `root`, up to [`MAX_SOURCE_BYTES`].
+/// Reads the listed file `f` under `root`, up to [`MAX_SOURCE_BYTES`]. A symbolic link, or a file
+/// below a folder that is one, is a problem and is not followed.
 fn read_source(root: &Path, f: &layers::GitFile) -> Result<Contents, String> {
-    let path = root.join(&f.path);
-    let meta = match std::fs::metadata(&path) {
+    let relative = Path::new(&f.path);
+    let path = root.join(relative);
+    let link_problem = || Contents::Problem(format!("{}: a symbolic link or below one, which the unsafe check does not follow", f.path));
+    // From the workspace root outward, so no probe goes through a link.
+    let mut sofar = std::path::PathBuf::new();
+    if relative.parent().into_iter().flat_map(Path::components).any(|part| {
+        sofar.push(part);
+        std::fs::symlink_metadata(root.join(&sofar)).is_ok_and(|m| m.is_symlink())
+    }) {
+        return Ok(link_problem());
+    }
+    let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && f.sparse => {
             return Err(format!("{} is not checked out (sparse checkout), so the unsafe check cannot read it", path.display()));
@@ -1200,6 +1295,9 @@ fn read_source(root: &Path, f: &layers::GitFile) -> Result<Contents, String> {
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(Contents::Missing),
         Err(e) => return Err(format!("read {}: {e}", path.display())),
     };
+    if f.link || meta.is_symlink() {
+        return Ok(link_problem());
+    }
     if !meta.is_file() {
         return Ok(Contents::Missing);
     }
@@ -1521,6 +1619,14 @@ unsafe {}
         assert_eq!(s.paths, [1, 3, 9, 11]);
     }
 
+    #[test]
+    fn reads_identifiers_by_their_unicode_properties() {
+        // A combining mark (U+0301) continues an identifier, and `℘` (U+2118) starts one, so neither
+        // identifier holds the keyword `unsafe`. A raw `r#unsafe` is not the keyword either.
+        let source = "fn cafe\u{301}unsafe() {}\nfn \u{2118}unsafe() {}\nfn f() { let r#unsafe = 1; unsafe {} }\n";
+        assert_eq!(use_lines(source), [3]);
+    }
+
     const TABLE: &str = "### `unsafe`\n\n| Module | Why |\n|--------|-----|\n\
                          | `shellcraft-platform::macos::secure_input` | secure keyboard entry has no safe wrapper |\n\
                          | `shellcraft-platform::windows::pcp` | key storage |\n\n### Next\n";
@@ -1533,7 +1639,42 @@ unsafe {}
             ["shellcraft-platform::macos::secure_input", "shellcraft-platform::windows::pcp"]
         );
         assert_eq!(listed[0].name(), "secure_input");
-        assert!(parse_table("| Module | Why |\n|--------|-----|\n\nText\n").unwrap().is_empty());
+        assert!(parse_table("### `unsafe`\n\n| Module | Why |\n|--------|-----|\n\nText\n").unwrap().is_empty());
+        // A table with the same header in another section is not the allowlist.
+        let other = "### Hot-path modules\n\n| Module | Why |\n|--------|-----|\n| `shellcraft-engine::grid` | hot |\n\n";
+        assert!(parse_table(&format!("{other}### `unsafe`\n\n| Module | Why |\n|--------|-----|\n\n### Next\n")).unwrap().is_empty());
+        assert!(
+            parse_table(&format!("{other}### `unsafe`\n\nNo table.\n\n### Next\n| Module | Why |\n|--------|-----|\n"))
+                .unwrap_err()
+                .contains("no `unsafe` table")
+        );
+        assert!(parse_table(other).unwrap_err().contains("no section headed"));
+        for heading in ["###\t`unsafe`", "### `unsafe` ###", "###\t `unsafe`\t##"] {
+            assert_eq!(parse_table(&TABLE.replacen("### `unsafe`", heading, 1)).unwrap(), listed, "{heading:?}");
+        }
+        for heading in ["## `unsafe`", "#### `unsafe`", "###`unsafe`", "### `unsafe`###", "### `unsafe` ## text"] {
+            assert!(parse_table(&TABLE.replacen("### `unsafe`", heading, 1)).unwrap_err().contains("no section headed"), "{heading:?}");
+        }
+        for heading in ["#", "##\tNext", "### ###"] {
+            let later_table = format!("### `unsafe`\n\n{heading}\n| Module | Why |\n|--------|-----|\n");
+            assert!(parse_table(&later_table).unwrap_err().contains("no `unsafe` table"), "{heading:?}");
+        }
+        for line in ["#### Next", "##### Next", "###### Next", "####### Next", "###Next"] {
+            let table = TABLE.replacen("### `unsafe`\n", &format!("### `unsafe`\n{line}\n"), 1);
+            assert_eq!(parse_table(&table).unwrap(), listed, "{line:?}");
+        }
+        // A heading in a fenced example is not the section.
+        let fenced = "```md\n### `unsafe`\n\nNo table.\n```\n\n### `unsafe`\n\n| Module | Why |\n|--------|-----|\n| `shellcraft-a::b` | c |\n";
+        assert_eq!(parse_table(fenced).unwrap().len(), 1);
+        // A fence closes only on its own character, at least as many times.
+        let nested = format!("~~~~`md`\n```\n{TABLE}```\n~~~\n~~~~\n\n### `unsafe`\n\n| Module | Why |\n|--------|-----|\n");
+        assert!(parse_table(&nested).unwrap().is_empty());
+        let before_separator = TABLE.replace("|--------|-----|", "```md\n```\n|--------|-----|");
+        assert!(parse_table(&before_separator).unwrap_err().contains("no separator row"));
+        let before_row = TABLE.replace("| `shellcraft-platform::windows::pcp`", "~~~md\n~~~\n| `shellcraft-platform::windows::pcp`");
+        assert_eq!(parse_table(&before_row).unwrap(), listed[..1]);
+        let inline = format!("```code``` text\n\n{TABLE}");
+        assert_eq!(parse_table(&inline).unwrap(), listed);
     }
 
     #[test]
@@ -1604,7 +1745,10 @@ unsafe {}
 
     #[test]
     fn a_listed_module_with_its_declaration_and_lints_passes() {
-        let (listed, members, sources) = platform();
+        let (listed, members, mut sources) = platform();
+        assert_eq!(check(WORKSPACE, &listed, &members, &sources), Vec::<String>::new());
+        // A parent module declared behind `cfg` counts, whatever the host.
+        sources[0].text = "/// macOS only.\n#[cfg(target_os = \"macos\")]\npub(crate) mod macos;\n".into();
         assert_eq!(check(WORKSPACE, &listed, &members, &sources), Vec::<String>::new());
     }
 
@@ -1672,6 +1816,25 @@ unsafe {}
                 "macos.rs:3: a `path` attribute in a crate that holds",
             ),
             (LIB, "pub mod macos;\n", "pub mod macos;\npub fn f() { unsafe {} }\n", "lib.rs:2: `unsafe` outside the modules"),
+            (LIB, "pub mod macos;\n", "", "but no `mod macos;` in crates/shellcraft-platform/src/lib.rs declares its parent module"),
+            (
+                LIB,
+                "pub mod macos;\n",
+                "pub mod macos {}\n",
+                "but no `mod macos;` in crates/shellcraft-platform/src/lib.rs declares its parent module",
+            ),
+            (
+                LIB,
+                "pub mod macos;\n",
+                "fn f() {\n    mod macos;\n}\n",
+                "but no `mod macos;` in crates/shellcraft-platform/src/lib.rs declares its parent module",
+            ),
+            (
+                LIB,
+                "pub mod macos;\n",
+                "skip!(mod macos;);\nskip![mod macos;];\n",
+                "but no `mod macos;` in crates/shellcraft-platform/src/lib.rs declares its parent module",
+            ),
             (
                 SECURE_INPUT,
                 "pub(super) fn",
@@ -1840,6 +2003,21 @@ unsafe {}
         }
     }
 
+    #[test]
+    fn checks_whether_an_index_symlink_is_present() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let dir = TempDir(std::env::temp_dir().join(format!("xtask-unsafe-link-{}-{nanos}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let mut file = layers::GitFile { path: "linked.rs".into(), link: true, tracked: true, sparse: false, submodule: false };
+        let path = dir.0.join(&file.path);
+        std::fs::write(&path, "target.rs").unwrap();
+        assert!(matches!(read_source(&dir.0, &file).unwrap(), Contents::Problem(problem) if problem.contains("a symbolic link")));
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(read_source(&dir.0, &file).unwrap(), Contents::Missing));
+        file.sparse = true;
+        assert!(matches!(read_source(&dir.0, &file), Err(problem) if problem.contains("sparse checkout")));
+    }
+
     /// Runs the whole check on a small Git repository with a workspace that Cargo reads: a crate that
     /// holds the listed module `shellcraft-platform::macos::secure_input` and follows every rule, a
     /// crate with `unsafe` behind `cfg(windows)` and in a file that Git ignores, a crate whose source
@@ -1863,7 +2041,10 @@ unsafe {}
              [workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
              [workspace.lints.rust]\nunsafe_code = \"forbid\"\n\n[workspace.lints.clippy]\nunwrap_used = \"deny\"\n",
         );
-        write("AGENTS.md", "| Module | Why |\n|--------|-----|\n| `shellcraft-platform::macos::secure_input` | secure keyboard entry |\n");
+        write(
+            "AGENTS.md",
+            "### `unsafe`\n\n| Module | Why |\n|--------|-----|\n| `shellcraft-platform::macos::secure_input` | secure keyboard entry |\n",
+        );
         write(".gitignore", "ignored.rs\ncrates/hidden/src/\n");
         write(
             "crates/platform/Cargo.toml",
@@ -1905,9 +2086,14 @@ unsafe {}
         git(&["add", "crates/gone/src/root.rs", "crates/other/src/old.rs"]);
         std::fs::remove_file(root.join("crates/gone/src/root.rs")).unwrap();
         std::fs::remove_file(root.join("crates/other/src/old.rs")).unwrap();
+        // A symbolic link to a file outside the crate is reported, not followed.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../../no-excludes", root.join("crates/other/src/linked.rs")).unwrap();
         let (files, problems) = check_workspace(&root).unwrap();
         drop(dir);
         assert_eq!(files, 4, "{problems:#?}");
+        let links = problems.iter().filter(|p| p.starts_with("crates/other/src/linked.rs: a symbolic link")).count();
+        assert_eq!(links, usize::from(cfg!(unix)), "{problems:#?}");
         assert_eq!(problems.iter().filter(|p| p.starts_with(".cargo/config.toml: `--cap-lints` in `build.rustflags`")).count(), 1, "{problems:#?}");
         assert_eq!(problems.iter().filter(|p| p.starts_with("crates/other/src/lib.rs:3: `unsafe` outside")).count(), 1, "{problems:#?}");
         assert_eq!(
@@ -1916,6 +2102,6 @@ unsafe {}
             "{problems:#?}"
         );
         assert_eq!(problems.iter().filter(|p| p.starts_with("crates/gone/src/root.rs: a target's root file")).count(), 1, "{problems:#?}");
-        assert_eq!(problems.len(), 4, "{problems:#?}");
+        assert_eq!(problems.len(), 4 + links, "{problems:#?}");
     }
 }

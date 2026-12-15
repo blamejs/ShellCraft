@@ -206,7 +206,9 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 Each row names a module of a `shellcraft` crate's library as `<crate>::<module path>`, such as
 `shellcraft-platform::macos::secure_input`. A `craft-<name>` crate holds no `unsafe` and has no
 row. The listed module is a file module, declared `#[allow(unsafe_code)] mod <name>;` in its parent
-module's file, and the declaration has no visibility (neither `pub` nor `pub(...)`). The crate that
+module's file, and the declaration has no visibility (neither `pub` nor `pub(...)`). Each module on
+its path is declared `mod <name>;` at the top level of its own parent module's file, from the
+library root down; a `cfg` attribute on such a declaration is allowed. The crate that
 holds it does not use the workspace lints: its `[lints.rust]` sets `unsafe_code = "deny"` and
 `unsafe_op_in_unsafe_fn` to `"deny"` or `"forbid"`, its `[lints.clippy]` sets
 `undocumented_unsafe_blocks` to `"deny"` or `"forbid"`, which requires the `// SAFETY:` comment on
@@ -247,11 +249,13 @@ tests for `unsafe` code. It fails when:
   with `macro_rules!`; in a crate that holds one, a file outside it writes a raw pointer or calls
   `include!`, or any file has a `path` attribute;
 - a row names a module that is not in a `shellcraft` crate's library or has no file, or whose
-  declaration is missing, has a visibility or uses another lint level;
+  declaration is missing, has a visibility or uses another lint level, or a module on its path has
+  no `mod <name>;` declaration in its parent module's file;
 - a `rustflags` or `rustdocflags` value in a Cargo configuration file holds `-A`, `-W`, `--allow`,
   `--warn`, `--force-warn` or `--cap-lints`;
 - a target's root file is not among the files Git tracks or would add or is missing from the working
-  tree, or a file it reads is larger than 8 MiB or is not UTF-8.
+  tree, or a Rust file or Cargo configuration file it reads is larger than 8 MiB, is not UTF-8, or
+  is a symbolic link or below one.
 
 ### Performance
 

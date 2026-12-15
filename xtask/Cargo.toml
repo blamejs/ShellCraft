@@ -13,6 +13,7 @@ craft-xtask.workspace = true
 craft-atomic.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
+unicode-ident.workspace = true
 
 [lints]
 workspace = true
