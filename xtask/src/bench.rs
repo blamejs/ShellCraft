@@ -15,7 +15,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
@@ -113,16 +113,20 @@ fn run_sets(root: &Path, args: &[OsString], end_to_end: &[Bench], platform: &[Pl
     }
     let set = select(&options, std::env::consts::OS, end_to_end, platform);
     let out = match &options.out {
-        Some(dir) => out_dir(root, dir),
+        Some(dir) => out_dir(root, dir)?,
         None => target_directory(&metadata)?.join("bench"),
     };
     run_set(root, &options, &set, &out, || runner::cargo(root))
 }
 
 /// The folder `--out <dir>` names: `dir` itself when it is absolute, otherwise `dir` in the
-/// workspace, whichever folder the xtask was started from.
-fn out_dir(root: &Path, dir: &Path) -> PathBuf {
-    root.join(dir)
+/// workspace, whichever folder the xtask was started from. A Windows path that names only a drive
+/// (`C:results`) or only a root (`\results`) is an error.
+fn out_dir(root: &Path, dir: &Path) -> Result<PathBuf, String> {
+    if !dir.is_absolute() && matches!(dir.components().next(), Some(Component::Prefix(_) | Component::RootDir)) {
+        return Err(format!("bench: `--out {}` needs a folder relative to the workspace or a full absolute path", dir.display()));
+    }
+    Ok(root.join(dir))
 }
 
 /// Builds and runs each benchmark of `set` in turn, writes `<out>/report.json`, and fails when a
@@ -130,6 +134,8 @@ fn out_dir(root: &Path, dir: &Path) -> PathBuf {
 /// Each benchmark is built first, with `--no-run`; its time is that of the second `cargo bench`
 /// command, which checks that the build is current and runs the benchmark.
 fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, cargo: impl Fn() -> Command) -> Result<(), String> {
+    let commit = commit(root);
+    let host = host(std::env::var(HOST_LABEL).ok());
     std::fs::create_dir_all(out).map_err(|e| format!("bench: {}: {e}", out.display()))?;
     let name = set_name(options);
     if set.is_empty() {
@@ -162,7 +168,7 @@ fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, cargo: imp
             Err(Failure { message, started: false }) => Run { bench: *bench, passed: false, seconds: None, output: None, error: Some(message) },
         });
     }
-    let report = report(options, &host(std::env::var(HOST_LABEL).ok()), &commit(root), &runs);
+    let report = report(options, &host, &commit, &runs);
     let path = out.join("report.json");
     let text = serde_json::to_string_pretty(&report).map_err(|e| format!("bench: {e}"))?;
     std::fs::write(&path, format!("{text}\n")).map_err(|e| format!("bench: {}: {e}", path.display()))?;
