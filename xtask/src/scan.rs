@@ -523,6 +523,9 @@ struct Pending {
     field: bool,
     /// The scan has read the item's first name.
     named: bool,
+    /// The item is a field of a struct expression and the scan is reading its initializer, which
+    /// ends only at a `,` at its level or at the `}` that closes the struct expression.
+    init: bool,
 }
 
 /// The string literals and doc comments of the Rust source `src` outside items under
@@ -550,9 +553,11 @@ struct Pending {
 /// statement or a block. A `<` after a keyword such as `if` opens a qualified path. A `for` followed
 /// by `<` is a lifetime binder in a type and does not start a statement. A `const`, `static` or `let`
 /// declaration keeps going through initializer blocks and through commas after its assignment `=`.
-/// A `const fn` or an inline `const { … }` ends at its block. A brace after `struct` or `union`, a
-/// brace after `enum`, and a brace after a name directly inside an `enum` body open a body of field or
-/// variant declarations; any other brace may hold the fields of a struct expression.
+/// A field of a struct expression keeps going through the blocks of its initializer after its `:`,
+/// up to a `,` at its level or the `}` that closes the struct expression. A `const fn` or an inline
+/// `const { … }` ends at its block. A brace after `struct` or `union`, a brace after `enum`, and a
+/// brace after a name directly inside an `enum` body open a body of field or variant declarations;
+/// any other brace may hold the fields of a struct expression.
 ///
 /// The scan recognizes a `const` generic parameter when `<` or `,` is the last token outside
 /// comments before `#[cfg(test)]` and `const` is the first word after the attribute. The
@@ -731,6 +736,7 @@ fn rust_text(src: &str) -> RustText {
                         alias: false,
                         field,
                         named: false,
+                        init: false,
                     });
                 }
                 // The doc comments and attribute strings above belong to the test item.
@@ -755,11 +761,12 @@ fn rust_text(src: &str) -> RustText {
             }
             b'{' => {
                 // A `const`, `static` or `let` keeps its exclusion through the blocks of its
-                // initializer, up to its `;`. A block inside the item's `<…>`, `(…)` or `[…]`, such as
-                // a const expression in its generics or a parameter type, does not end the item. Nor
-                // does a block in a pattern, a block in a closure's parameter list, or a block in a
-                // condition that does not follow an operand or a `..`, as in `if { … } { … }`,
-                // `for x in { … } { … }` or `for x in unsafe { … } { … }`.
+                // initializer, up to its `;`, and a field of a struct expression through the blocks of
+                // its initializer, up to its `,` or the closing `}`. A block inside the item's `<…>`,
+                // `(…)` or `[…]`, such as a const expression in its generics or a parameter type, does
+                // not end the item. Nor does a block in a pattern, a block in a closure's parameter
+                // list, or a block in a condition that does not follow an operand or a `..`, as in
+                // `if { … } { … }`, `for x in { … } { … }` or `for x in unsafe { … } { … }`.
                 let inner = pending.is_some_and(|p| {
                     depth > p.depth
                         || nest > p.nest
@@ -768,7 +775,7 @@ fn rust_text(src: &str) -> RustText {
                             && nest == p.nest
                             && (p.pattern || p.closure || (p.cond && !previous_operand && previous_token != Some(b'.'))))
                 });
-                if !inner && !pending.is_some_and(|p| p.semi) {
+                if !inner && !pending.is_some_and(|p| p.semi || p.init) {
                     if let Some(p) = pending.filter(|_| test_depth.is_none()) {
                         test_depth = Some(depth);
                         test_arrow = p.arrow;
@@ -835,6 +842,7 @@ fn rust_text(src: &str) -> RustText {
                             alias: false,
                             field: false,
                             named: false,
+                            init: false,
                         });
                     }
                 }
@@ -903,6 +911,7 @@ fn rust_text(src: &str) -> RustText {
                 if let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest) {
                     if p.field && p.named && p.angle == 0 {
                         p.expr = true;
+                        p.init = true;
                     }
                     p.field = false;
                 }
@@ -1772,6 +1781,12 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(compared_discriminant), [(1, "ghostty")], "and neither does a comparison");
         let compared_field = "fn f(n: u8) -> S { S { #[cfg(test)] a: n < 3, b: \"Ghostty\" } }\n";
         assert_eq!(rust(compared_field), [(1, "ghostty")], "a `<` in a test field's initializer is a comparison");
+        let block_field = "fn f() -> S { S { #[cfg(test)] a: { true } && \"Konsole\".is_empty(), b: \"Ghostty\" } }\n";
+        assert_eq!(rust(block_field), [(1, "ghostty")], "a test field's initializer goes on after a block in it");
+        let last_block_field = "fn f() -> S { S { b: 1, #[cfg(test)] a: { 1 } + \"Konsole\".len() } }\nconst B: &str = \"Ghostty\";\n";
+        assert_eq!(rust(last_block_field), [(2, "ghostty")], "and ends at the brace that closes the struct expression");
+        let comma_block_field = "fn f() -> S { S { #[cfg(test)] a: if c { g(1, \"Konsole\") } else { 2 }, b: \"Ghostty\" } }\n";
+        assert_eq!(rust(comma_block_field), [(1, "ghostty")], "a `,` inside a block of the initializer does not end the field");
         let generic_initializer = "fn f() -> S { S { #[cfg(test)] a: g::<u8, u8>(\"Konsole\"), b: \"Ghostty\" } }\n";
         assert_eq!(rust(generic_initializer), [(1, "ghostty")], "a `::<` in a test field's initializer opens generic arguments");
         let declared_field = "struct S { #[cfg(test)] a: HashMap<u8, [u8; \"Konsole\".len()]>, b: u8 }\nconst B: &str = \"Ghostty\";\n";
