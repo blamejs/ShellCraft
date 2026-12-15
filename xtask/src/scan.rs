@@ -282,7 +282,8 @@ pub struct Hit {
 
 impl fmt::Display for Hit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let context = self.context.replace(['\n', '\r'], " ");
+        // A control character, such as a line break or an escape sequence's ESC, prints as a space.
+        let context: String = self.context.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let context = match context.char_indices().nth(100) {
             Some((end, _)) => format!("{}…", context.get(..end).unwrap_or_default()),
             None => context,
@@ -434,8 +435,10 @@ fn manifest_value_hits(value: &toml_edit::Value, text: &str, newlines: &[usize],
 fn rust_hits(src: &str) -> Vec<(usize, &'static str, String)> {
     let text = rust_text(src);
     let mut per_line: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-    for literal in &text.literals {
-        for line in literal.first..=literal.last {
+    // A string literal in test code still shares its line with the others.
+    let spans = text.literals.iter().map(|literal| (literal.first, literal.last)).chain(text.test_strings.iter().copied());
+    for (first, last) in spans {
+        for line in first..=last {
             *per_line.entry(line).or_default() += 1;
         }
     }
@@ -457,11 +460,12 @@ struct RustText {
     literals: Vec<Literal>,
     /// The lines, from 1, of the comments that hold [`MARKER`].
     marked: BTreeSet<usize>,
+    /// The first and last lines, from 1, of the string literals in test code.
+    test_strings: Vec<(usize, usize)>,
 }
 
 /// A string literal or a doc comment: its first and last lines, from 1, and its text. A string
-/// literal's text reads each escape but `\"`, `\\`, `\'` and a line continuation as a space, and a
-/// line continuation as nothing.
+/// literal's text decodes its escapes as [`quoted`] does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Literal {
     first: usize,
@@ -611,26 +615,36 @@ fn rust_text(src: &str) -> RustText {
                     } else {
                         out.literals.push(literal);
                     }
+                } else {
+                    out.test_strings.push((first, line));
                 }
             }
             b'\'' => i = after_quote(src, i),
-            b'#' if in_attr.is_none() && depth == 0 && b.get(i..).is_some_and(|rest| rest.starts_with(b"#![cfg(test)]")) => {
+            b'#' if in_attr.is_none() && depth == 0 && nest == 0 && matches!(test_attribute(b, i), Some((true, _))) => {
                 return RustText::default();
             }
-            b'#' if in_attr.is_none() && b.get(i..).is_some_and(|rest| rest.starts_with(b"#[cfg(test)]")) => {
+            b'#' if in_attr.is_none() && matches!(test_attribute(b, i), Some((false, _))) => {
                 if pending.is_none() {
                     let generic = matches!(previous_code_byte(b, i), Some(b'<' | b','));
                     pending = Some(Pending { depth, nest, angle: 0, in_where: false, generic, semi: false, settled: false, assigned: false });
                 }
                 // The doc comments and attribute strings above belong to the test item.
-                docs.clear();
-                i += b"#[cfg(test)]".len();
+                out.test_strings.extend(docs.drain(..).filter(|literal| literal.string).map(|literal| (literal.first, literal.last)));
+                let end = test_attribute(b, i).map_or(i + 1, |(_, end)| end);
+                // A comment inside the attribute can hold the marker for its line.
+                for (n, part) in src.get(i..end).unwrap_or_default().split('\n').enumerate() {
+                    if part.contains(MARKER) {
+                        out.marked.insert(line + n);
+                    }
+                }
+                line += b.get(i..end).unwrap_or_default().iter().filter(|&&x| x == b'\n').count();
+                i = end;
             }
-            b'#' if b.get(i + 1) == Some(&b'[') || b.get(i + 1..i + 3) == Some(b"![") => {
+            b'#' if attribute_start(b, i).is_some() => {
                 // Another attribute: the doc comments above wait for the item after it.
                 if in_attr.is_none() {
                     in_attr = Some(nest);
-                    inner_attr = b.get(i + 1) == Some(&b'!');
+                    inner_attr = attribute_start(b, i) == Some(true);
                 }
                 i += 1;
             }
@@ -760,6 +774,8 @@ fn rust_text(src: &str) -> RustText {
                         } else {
                             out.literals.push(literal);
                         }
+                    } else {
+                        out.test_strings.push((first, line));
                     }
                 }
             }
@@ -772,10 +788,10 @@ fn rust_text(src: &str) -> RustText {
     out
 }
 
-/// Reads a `"…"` literal whose text starts at `i`: the text, with each escape but `\"`, `\\`, `\'`
-/// and a line continuation read as a space and a line continuation read as nothing, and the index
-/// after the closing quote. `line` counts the line breaks it
-/// holds.
+/// Reads a `"…"` literal whose text starts at `i`: the text, and the index after the closing quote.
+/// The text decodes `\"`, `\\`, `\'`, `\n`, `\r`, `\t`, `\xHH` and `\u{…}`, and bytes that are not
+/// UTF-8 read as U+FFFD. A line continuation adds nothing, and any other escape reads as a space.
+/// `line` counts the line breaks the literal holds.
 fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
     let mut text = Vec::new();
     while let Some(&c) = b.get(i) {
@@ -784,6 +800,42 @@ fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
             b'\\' => {
                 match b.get(i + 1) {
                     Some(&e @ (b'"' | b'\\' | b'\'')) => text.push(e),
+                    Some(b'n') => text.push(b'\n'),
+                    Some(b'r') => text.push(b'\r'),
+                    Some(b't') => text.push(b'\t'),
+                    Some(b'x') => {
+                        // `\xHH`: a byte above 0x7F comes from a byte or C string and is kept, so the
+                        // bytes of a UTF-8 sequence decode together.
+                        let value = b.get(i + 2..i + 4).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+                        match value {
+                            Some(v) => {
+                                text.push(v);
+                                i += 2;
+                            }
+                            None => text.push(b' '),
+                        }
+                    }
+                    Some(b'u') if b.get(i + 2) == Some(&b'{') => {
+                        // `\u{…}`: one to six hex digits, with any number of underscores after the
+                        // first.
+                        let spelled = b.iter().skip(i + 3).take_while(|&&x| x.is_ascii_hexdigit() || x == b'_').count();
+                        let close = Some(i + 3 + spelled).filter(|&end| b.get(end) == Some(&b'}'));
+                        let value = close
+                            .and_then(|end| b.get(i + 3..end))
+                            .filter(|spelling| spelling.first().is_some_and(u8::is_ascii_hexdigit))
+                            .map(|spelling| spelling.iter().filter(|&&d| d != b'_').copied().collect::<Vec<u8>>())
+                            .filter(|digits| digits.len() <= 6)
+                            .and_then(|digits| String::from_utf8(digits).ok())
+                            .and_then(|digits| u32::from_str_radix(&digits, 16).ok())
+                            .and_then(char::from_u32);
+                        match (value, close) {
+                            (Some(c), Some(end)) => {
+                                text.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                                i = end - 1;
+                            }
+                            _ => text.push(b' '),
+                        }
+                    }
                     Some(b'\n') => {
                         // A line continuation adds no character and skips the white space that starts
                         // the next line.
@@ -808,9 +860,17 @@ fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
 }
 
 /// The first byte at or after `i` that is not white space or in a comment.
-fn next_code_byte(b: &[u8], mut i: usize) -> Option<u8> {
+fn next_code_byte(b: &[u8], i: usize) -> Option<u8> {
+    b.get(skip_trivia(b, i)).copied()
+}
+
+/// The index of the first byte at or after `i` that is not white space or in a comment, or the
+/// length of `b`.
+fn skip_trivia(b: &[u8], mut i: usize) -> usize {
     loop {
-        let rest = b.get(i..)?;
+        let Some(rest) = b.get(i..) else {
+            return b.len();
+        };
         if rest.first().is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         } else if rest.starts_with(b"//") {
@@ -833,9 +893,44 @@ fn next_code_byte(b: &[u8], mut i: usize) -> Option<u8> {
                 }
             }
         } else {
-            return rest.first().copied();
+            return i;
         }
     }
+}
+
+/// When the `#` at `i` starts an attribute, with any white space and comments before its `[`:
+/// whether it is an inner attribute (`#![…]`).
+fn attribute_start(b: &[u8], i: usize) -> Option<bool> {
+    let j = skip_trivia(b, i + 1);
+    match b.get(j) {
+        Some(b'[') => Some(false),
+        Some(b'!') if b.get(skip_trivia(b, j + 1)) == Some(&b'[') => Some(true),
+        _ => None,
+    }
+}
+
+/// When the `#` at `i` starts `#[cfg(test)]` or `#![cfg(test)]`, with any white space and comments
+/// between its tokens: whether it is the inner form, and the index after its `]`.
+fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
+    let mut j = skip_trivia(b, i + 1);
+    let inner = b.get(j) == Some(&b'!');
+    if inner {
+        j = skip_trivia(b, j + 1);
+    }
+    let tokens: [&[u8]; 6] = [b"[", b"cfg", b"(", b"test", b")", b"]"];
+    for (n, token) in tokens.iter().enumerate() {
+        if !b.get(j..)?.starts_with(token) {
+            return None;
+        }
+        j += token.len();
+        if token.first().is_some_and(u8::is_ascii_alphabetic) && b.get(j).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') {
+            return None;
+        }
+        if n + 1 < tokens.len() {
+            j = skip_trivia(b, j);
+        }
+    }
+    Some((inner, j))
 }
 
 /// The last byte before `i` that is not ASCII white space.
@@ -1020,6 +1115,35 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(inner), [(1, "ghostty")], "an inner attribute belongs to the module that holds it");
         let nested = "#[doc = concat!(\"Ghostty\", stringify!(#[cfg(test)]))]\nstruct A;\n";
         assert_eq!(rust(nested), [(1, "ghostty")]);
+    }
+
+    #[test]
+    fn a_test_attribute_may_hold_comments_and_white_space() {
+        let outer = "#[cfg(test /* fixtures only */)]\nconst A: &str = \"Ghostty\";\n# [ cfg ( // note\n test ) ]\nfn f() -> &'static str { \"Konsole\" }\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(outer), [(6, "tilix")]);
+        assert!(rust("#![cfg(/* only */ test)]\nconst A: &str = \"Ghostty\";\n").is_empty(), "and so may an inner one");
+        assert_eq!(rust("#[cfg(tests)]\nconst A: &str = \"Ghostty\";\n"), [(2, "ghostty")], "only the `test` flag marks test code");
+        let in_macro = "m!(#![cfg(test)]);\nconst A: &str = \"Ghostty\";\n";
+        assert_eq!(rust(in_macro), [(2, "ghostty")], "an inner test attribute inside a macro call does not cover the file");
+        let marked = "const V: [u8; 1] = [#[cfg(test /* brand-ok */)] 0, 1]; const N: &str = \"iTerm2\";\n";
+        assert!(rust(marked).is_empty(), "a comment inside the attribute can hold the marker");
+        let shared = "const V: [&str; 2] = [#[cfg(test)] \"a\", \"iTerm2\"]; // brand-ok\n";
+        assert_eq!(rust(shared), [(1, "iterm2")], "a string in test code counts toward the literals on its line");
+    }
+
+    #[test]
+    fn a_rust_string_reads_its_numeric_escapes() {
+        assert_eq!(rust("const A: &str = \"Windows\\x20Terminal\";\n"), [(1, "windows terminal")]);
+        assert!(rust("const A: &str = \"Ghostty\\u{41}\";\n").is_empty(), "the escape is a letter that continues the word");
+        assert_eq!(rust("const A: &str = \"Gh\\u{6F}stty\";\n"), [(1, "ghostty")]);
+        assert_eq!(rust("const A: &str = \"Wez\\u{5_4}erm\";\n"), [(1, "wezterm")], "a Unicode escape may hold underscores");
+        assert_eq!(rust("const A: &str = \"x\\ttabby\\n\";\n"), [(1, "tabby")]);
+        assert_eq!(rust("const A: &str = \"Gh\\u{6________________F}stty\";\n"), [(1, "ghostty")]);
+        assert!(rust("const A: &CStr = c\"Windows\\xC3\\xA9Terminal\";\n").is_empty(), "escaped UTF-8 bytes decode together");
+        assert!(rust("const A: &[u8] = b\"Windows\\xFFTerminal\";\n").is_empty(), "a byte that is not UTF-8 is not white space");
+        let styled = scan("a.rs", Kind::Rust, "const A: &str = \"\\x1b[1m Ghostty\";\n");
+        let shown: Vec<String> = styled.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["a.rs:1: `ghostty` in \" [1m Ghostty\""], "a control character prints as a space");
     }
 
     #[test]
