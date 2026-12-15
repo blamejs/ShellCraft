@@ -85,11 +85,20 @@ impl OpenAiDecoder {
         if self.open.iter().any(|(i, _)| *i == index) || self.open.len() >= MAX_OPEN_ITEMS {
             return Err(MALFORMED);
         }
-        let wire: WireItem<'_> = serde_json::from_str(item.get()).map_err(|_| MALFORMED)?;
-        let item = match wire.kind.as_ref() {
+        let wire: AddedItem<'_> = serde_json::from_str(object(item)?).map_err(|_| MALFORMED)?;
+        let kind = wire.kind.as_ref();
+        let (id, name) = if KNOWN_ITEMS.contains(&kind) {
+            item_string(wire.arguments)?;
+            item_string(wire.role)?;
+            item_string(wire.phase)?;
+            (item_string(wire.call_id)?, item_string(wire.name)?)
+        } else {
+            (None, None)
+        };
+        let item = match kind {
             "message" => Item::Message,
             "function_call" => {
-                let (Some(id), Some(name)) = (wire.call_id, wire.name) else { return Err(MALFORMED) };
+                let (Some(id), Some(name)) = (id, name) else { return Err(MALFORMED) };
                 out.push(Event::ToolCallStart { index, id: id.into_owned(), name: name.into_owned() });
                 self.called = true;
                 Item::Call { streamed: false }
@@ -104,10 +113,13 @@ impl OpenAiDecoder {
     fn done(&mut self, index: u32, raw: &RawValue, out: &mut Vec<Event>) -> Result<(), CallError> {
         let at = self.open.iter().position(|(i, _)| *i == index).ok_or(MALFORMED)?;
         let (_, item) = self.open.swap_remove(at);
+        let text = object(raw)?;
         if item == Item::Skipped {
-            return Ok(());
+            // An item opened as a type this decoder does not know cannot end as one it knows.
+            let skipped: AddedItem<'_> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
+            return if KNOWN_ITEMS.contains(&skipped.kind.as_ref()) { Err(MALFORMED) } else { Ok(()) };
         }
-        let wire: WireItem<'_> = serde_json::from_str(raw.get()).map_err(|_| MALFORMED)?;
+        let wire: WireItem<'_> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
         match (item, wire.kind.as_ref()) {
             // A message with a phase is kept, so the next request can send the phase back.
             (Item::Message, "message") if wire.phase.is_some() && wire.role.as_deref() == Some("assistant") => self.keep(raw, out)?,
@@ -150,6 +162,16 @@ impl OpenAiDecoder {
 }
 
 const MALFORMED: CallError = CallError::Transport(Fault::Malformed);
+
+/// The output item types this decoder reads. Items of any other type are skipped.
+const KNOWN_ITEMS: [&str; 3] = ["message", "function_call", "reasoning"];
+
+/// The JSON text of an output item, which must be an object. The structs the item is read into
+/// would also read a JSON array.
+fn object(item: &RawValue) -> Result<&str, CallError> {
+    let text = item.get();
+    if text.trim_start().starts_with('{') { Ok(text) } else { Err(MALFORMED) }
+}
 
 impl StreamDecoder for OpenAiDecoder {
     fn decode(&mut self, event: &SseEvent, out: &mut Vec<Event>) -> Result<(), CallError> {
@@ -249,13 +271,37 @@ struct Frame<'a> {
 }
 
 #[derive(Deserialize)]
-struct WireItem<'a> {
+struct AddedItem<'a> {
     #[serde(rename = "type", borrow)]
     kind: Cow<'a, str>,
     #[serde(borrow)]
-    call_id: Option<Cow<'a, str>>,
+    call_id: Option<&'a RawValue>,
     #[serde(borrow)]
-    name: Option<Cow<'a, str>>,
+    name: Option<&'a RawValue>,
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow)]
+    role: Option<&'a RawValue>,
+    #[serde(borrow)]
+    phase: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ItemString<'a>(#[serde(borrow)] Cow<'a, str>);
+
+fn item_string(field: Option<&RawValue>) -> Result<Option<Cow<'_, str>>, CallError> {
+    field.map(|raw| serde_json::from_str::<ItemString<'_>>(raw.get()).map(|value| value.0).map_err(|_| MALFORMED)).transpose()
+}
+
+#[derive(Deserialize)]
+struct WireItem<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    // Read only to check that a known item's `call_id` and `name` are strings.
+    #[serde(rename = "call_id", borrow)]
+    _call_id: Option<Cow<'a, str>>,
+    #[serde(rename = "name", borrow)]
+    _name: Option<Cow<'a, str>>,
     #[serde(borrow)]
     arguments: Option<Cow<'a, str>>,
     #[serde(borrow)]

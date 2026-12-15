@@ -1,6 +1,8 @@
 //! The encoded request body against the Responses API reference.
 
-use craft_chat::{CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Opaque, Part, Request, SystemBlock, ToolDef, WireFormat as _};
+use craft_chat::{
+    CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Opaque, Part, Request, SystemBlock, Thinking, ToolDef, WireFormat as _,
+};
 use craft_chat_openai::encode::MAX_TOOL_OUTPUT;
 use craft_chat_openai::{RESPONSES_PATH, TOOL_NAMESPACE};
 use serde_json::{Value, json};
@@ -110,7 +112,7 @@ fn tools_are_grouped_in_one_namespace_unless_the_route_takes_them_at_the_top() {
     assert_eq!(body["tools"][0]["type"], "namespace");
     assert_eq!(
         body["tools"][0]["tools"][1],
-        json!({"type":"function","name":"list-dir","description":"reads a file","parameters":{"type":"object","properties":{}}})
+        json!({"type":"function","name":"list-dir","description":"reads a file","parameters":{"type":"object","properties":{}},"strict":false})
     );
 
     let top = body_with(&support::wire().without_tool_namespace(), &request);
@@ -118,6 +120,42 @@ fn tools_are_grouped_in_one_namespace_unless_the_route_takes_them_at_the_top() {
     assert_eq!(top["tools"][0]["type"], "function");
     let calls = body_with(&support::wire().without_tool_namespace(), &support::request(vec![assistant(vec![call("c", "{}")])]));
     assert!(calls["input"][0].get("namespace").is_none(), "a call names a namespace the tools are not in");
+}
+
+#[test]
+fn every_tool_is_sent_non_strict_so_its_optional_parameters_stay_optional() {
+    let schema = r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}"#;
+    let mut request = request(Vec::new());
+    request.tools = vec![tool("read_file", schema), tool("list-dir", r#"{"type":"object"}"#)];
+    let grouped = body(&request);
+    let top = body_with(&support::wire().without_tool_namespace(), &request);
+    for function in grouped["tools"][0]["tools"].as_array().unwrap().iter().chain(top["tools"].as_array().unwrap()) {
+        assert_eq!(function["strict"], json!(false), "{function}");
+    }
+    assert_eq!(top["tools"][0]["parameters"], serde_json::from_str::<Value>(schema).unwrap(), "the schema is sent as the caller wrote it");
+}
+
+#[test]
+fn every_tool_is_sent_strict_when_the_wire_opts_in() {
+    let schema = r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#;
+    let mut request = request(Vec::new());
+    request.tools = vec![tool("read_file", schema), tool("list-dir", schema)];
+    let wire = support::wire();
+    assert!(!wire.strict_tools());
+    let wire = wire.with_strict_tools();
+    assert!(wire.strict_tools());
+
+    let grouped = body_with(&wire, &request);
+    let top = body_with(&wire.without_tool_namespace(), &request);
+    assert_eq!(grouped["tools"][0]["type"], "namespace");
+    for functions in [&grouped["tools"][0]["tools"], &top["tools"]] {
+        let functions = functions.as_array().unwrap();
+        assert_eq!(functions.len(), request.tools.len());
+        for function in functions {
+            assert_eq!(function["type"], "function");
+            assert_eq!(function["strict"], json!(true), "{function}");
+        }
+    }
 }
 
 #[test]
@@ -255,6 +293,86 @@ fn effort_and_the_output_limit_are_sent_as_the_route_allows() {
     assert!(body.get("max_output_tokens").is_none(), "a plan sign-in refuses max_output_tokens");
     let limited = body_with(&support::wire().with_output_limit(), &request);
     assert_eq!(limited["max_output_tokens"], 4096);
+}
+
+/// The model pages that list `none` among the supported efforts, by model id, dated snapshot and
+/// the `gpt-5.6` alias of GPT-5.6 Sol.
+#[test]
+fn thinking_off_sends_effort_none_in_place_of_the_effort() {
+    let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
+    request.options.thinking = Thinking::Off;
+    for effort in [None, Some(Effort::Low), Some(Effort::Medium), Some(Effort::High)] {
+        request.options.effort = effort;
+        for model in [
+            "gpt-6.1-terra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.6",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-5.5",
+            "gpt-5.5-2026-04-23",
+            "gpt-5.4",
+            "gpt-5.4-2026-03-05",
+            "gpt-5.4-mini",
+            "gpt-5.4-mini-2026-03-17",
+            "gpt-5.4-nano",
+            "gpt-5.4-nano-2026-03-17",
+            "gpt-5.2",
+            "gpt-5.2-2025-12-11",
+            "gpt-5.1",
+            "gpt-5.1-2025-11-13",
+        ] {
+            request.model = model.into();
+            assert_eq!(body(&request)["reasoning"], json!({"effort":"none"}), "{model} with {effort:?} is not sent none");
+        }
+    }
+    request.options.thinking = Thinking::Default;
+    request.options.effort = None;
+    assert!(body(&request).get("reasoning").is_none(), "the default sends a reasoning field");
+}
+
+/// GPT-6.2 Astra and Sol reject `none`, GPT-6.1 Sol and GPT-6 Astra do not support it, GPT-5.5 Pro,
+/// GPT-5.4 Pro and GPT-5.2 Pro start at `medium`, GPT-5 pro supports only `high`, GPT-5.3-Codex
+/// starts at `low` and GPT-5 starts at `minimal`.
+#[test]
+fn thinking_off_fails_before_sending_for_a_model_that_cannot_turn_it_off() {
+    let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
+    request.options.thinking = Thinking::Off;
+    for model in [
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-5.5-pro",
+        "gpt-5.4-pro",
+        "gpt-5.2-pro",
+        "gpt-5-pro",
+        "gpt-5.3-codex",
+        "gpt-5",
+        "model-a",
+    ] {
+        request.model = model.into();
+        let mut body = Vec::new();
+        let error = support::wire().encode(&request, &mut body).unwrap_err();
+        assert!(matches!(&error, CallError::Invalid { status: None, message } if message.contains(model)), "{model}: {error:?}");
+        assert!(body.is_empty(), "{model}: the conversation is written before the call fails");
+    }
+}
+
+#[test]
+fn the_callers_thinking_off_models_replace_the_default() {
+    let mut request = request(vec![user(vec![Part::Text("hi".into())])]);
+    request.options.thinking = Thinking::Off;
+    let wire = support::wire().with_thinking_off_models(["my-luna-deployment"]);
+    assert_eq!(wire.thinking_off_models(), ["my-luna-deployment"]);
+    request.model = "my-luna-deployment".into();
+    assert_eq!(body_with(&wire, &request)["reasoning"], json!({"effort":"none"}));
+    request.model = "gpt-6-luna".into();
+    assert!(wire.encode(&request, &mut Vec::new()).is_err(), "a model left off the caller's list is still turned off");
+    let none = support::wire().with_thinking_off_models(Vec::<String>::new());
+    assert!(none.encode(&request, &mut Vec::new()).is_err(), "an empty list still turns reasoning off");
 }
 
 #[test]

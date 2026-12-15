@@ -39,10 +39,17 @@
 //!   Parts keep their order, so a message whose text, tool calls and results alternate becomes
 //!   several items in the same order. Empty text parts and empty system blocks are left out.
 //! - `tools`, each a `function` with its JSON schema as `parameters`, grouped in one `namespace`
-//!   unless the wire format was made with [`OpenAiWire::without_tool_namespace`]
+//!   unless the wire format was made with [`OpenAiWire::without_tool_namespace`]. The encoder
+//!   sends `strict: false` by default to preserve optional parameters. Use
+//!   [`OpenAiWire::with_strict_tools`] to send `strict: true` for every function when all schemas
+//!   meet the API's strict schema requirements
 //!   (https://developers.openai.com/api/docs/guides/function-calling). A tool or namespace name
 //!   must be 1 to 128 ASCII letters, digits, `_` or `-`.
-//! - `reasoning.effort`, when the request sets an effort.
+//! - `reasoning.effort`, when the request sets an effort. A request with [`Thinking::Off`] sends
+//!   `none` in its place, the value that turns reasoning off
+//!   (https://developers.openai.com/api/docs/guides/reasoning), to the models of
+//!   [`OpenAiWire::thinking_off_models`] ([`crate::THINKING_OFF_MODELS`] by default). For any other
+//!   model it fails with [`CallError::Invalid`] before anything is written.
 //! - `prompt_cache_key`, the request's session key, when it is not empty.
 //!
 //! A cache breakpoint becomes `prompt_cache_breakpoint: {"mode": "explicit"}` on the last part
@@ -62,7 +69,9 @@ use std::io::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use craft_chat::{CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Head, Message, Opaque, Part, Request, Role, SystemBlock, ToolDef};
+use craft_chat::{
+    CacheHint, CallError, Effort, FileKind, FileRef, FileSource, Head, Message, Opaque, Part, Request, Role, SystemBlock, Thinking, ToolDef,
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -77,6 +86,17 @@ pub const MAX_TOOL_OUTPUT: usize = 10_485_760;
 pub const MAX_NAME: usize = 128;
 
 pub(crate) fn encode(wire: &OpenAiWire, request: &Request, body: &mut Vec<u8>) -> Result<Head, CallError> {
+    // Checked first, so that a model whose reasoning cannot be turned off fails before the
+    // conversation is written.
+    let reasoning: &[u8] = match (request.options.thinking, request.options.effort) {
+        (Thinking::Off, _) if wire.thinking_off.contains(&request.model) => br#","reasoning":{"effort":"none"}"#,
+        (Thinking::Off, _) => return Err(invalid(&format!("reasoning cannot be turned off for the model {:?}", request.model))),
+        (Thinking::Default, None) => b"",
+        (Thinking::Default, Some(Effort::Low)) => br#","reasoning":{"effort":"low"}"#,
+        (Thinking::Default, Some(Effort::Medium)) => br#","reasoning":{"effort":"medium"}"#,
+        (Thinking::Default, Some(Effort::High)) => br#","reasoning":{"effort":"high"}"#,
+    };
+
     body.extend_from_slice(br#"{"model":"#);
     string(body, &request.model)?;
     body.extend_from_slice(br#","store":false,"stream":true,"include":["reasoning.encrypted_content"]"#);
@@ -101,21 +121,15 @@ pub(crate) fn encode(wire: &OpenAiWire, request: &Request, body: &mut Vec<u8>) -
             body.extend_from_slice(br#","description":"#);
             string(body, description)?;
             body.extend_from_slice(br#","tools":["#);
-            tools(&request.tools, body)?;
+            tools(&request.tools, wire.strict_tools(), body)?;
             body.extend_from_slice(b"]}");
         } else {
-            tools(&request.tools, body)?;
+            tools(&request.tools, wire.strict_tools(), body)?;
         }
         body.push(b']');
     }
 
-    if let Some(effort) = request.options.effort {
-        body.extend_from_slice(match effort {
-            Effort::Low => br#","reasoning":{"effort":"low"}"#,
-            Effort::Medium => br#","reasoning":{"effort":"medium"}"#,
-            Effort::High => br#","reasoning":{"effort":"high"}"#,
-        });
-    }
+    body.extend_from_slice(reasoning);
     if !request.session.as_str().is_empty() {
         body.extend_from_slice(br#","prompt_cache_key":"#);
         string(body, request.session.as_str())?;
@@ -404,7 +418,8 @@ fn media_type_ok(media_type: &str) -> bool {
     media_type.split_once('/').is_some_and(|(kind, subtype)| name(kind) && name(subtype))
 }
 
-fn tools(tools: &[ToolDef], body: &mut Vec<u8>) -> Result<(), CallError> {
+fn tools(tools: &[ToolDef], strict: bool, body: &mut Vec<u8>) -> Result<(), CallError> {
+    let strict_field: &[u8] = if strict { br#","strict":true}"# } else { br#","strict":false}"# };
     for (i, tool) in tools.iter().enumerate() {
         if i > 0 {
             body.push(b',');
@@ -417,7 +432,7 @@ fn tools(tools: &[ToolDef], body: &mut Vec<u8>) -> Result<(), CallError> {
         string(body, &tool.description)?;
         body.extend_from_slice(br#","parameters":"#);
         body.extend_from_slice(schema.as_bytes());
-        body.push(b'}');
+        body.extend_from_slice(strict_field);
     }
     Ok(())
 }

@@ -187,6 +187,22 @@ fn unknown_events_and_items_are_skipped() {
 }
 
 #[test]
+fn an_unknown_item_is_skipped_whatever_its_other_fields_hold() {
+    // A `tool_search_call` item carries its `arguments` as an object, and `name`, `role` and
+    // `phase` hold values that are not strings, unlike the fields of a function call or message.
+    let item = r#"{"id":"ts_1","type":"tool_search_call","status":"completed","arguments":{"query":"files"},"name":7,"role":["x"],"phase":{}}"#;
+    let stream = [
+        frame(&format!(r#"{{"type":"response.output_item.added","output_index":0,"item":{item}}}"#)),
+        frame(&format!(r#"{{"type":"response.output_item.done","output_index":0,"item":{item}}}"#)),
+        frame(r#"{"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":1}}}"#),
+    ]
+    .concat();
+    let (events, error) = support::decode(&stream);
+    assert_eq!(error, None);
+    assert_eq!(events.last(), Some(&Event::Stop(StopReason::EndTurn)));
+}
+
+#[test]
 fn events_that_break_the_item_rules_fail() {
     let added = |index: u32, kind: &str| {
         frame(&format!(r#"{{"type":"response.output_item.added","output_index":{index},"item":{{"type":"{kind}","call_id":"c","name":"n"}}}}"#))
@@ -206,6 +222,42 @@ fn events_that_break_the_item_rules_fail() {
         ("a function call without its id", frame(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call"}}"#)),
         ("a completed reply with an item open", [added(0, "message"), completed].concat()),
         ("an event that is not JSON", frame("not json")),
+        (
+            "an added message whose role is not a string",
+            [
+                frame(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":7}}"#),
+                done(0, "message"),
+                frame(r#"{"type":"response.completed","response":{}}"#),
+            ]
+            .concat(),
+        ),
+        (
+            "a done function call whose name is not a string",
+            [
+                added(0, "function_call"),
+                frame(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":7}}"#),
+                frame(r#"{"type":"response.completed","response":{}}"#),
+            ]
+            .concat(),
+        ),
+        (
+            "a done function call for an unknown added item",
+            [
+                frame(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"tool_search_call","arguments":{}}}"#),
+                frame(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"n"}}"#),
+                frame(r#"{"type":"response.completed","response":{}}"#),
+            ]
+            .concat(),
+        ),
+        (
+            "an added item that is not an object",
+            [
+                frame(r#"{"type":"response.output_item.added","output_index":0,"item":["message"]}"#),
+                done(0, "message"),
+                frame(r#"{"type":"response.completed","response":{}}"#),
+            ]
+            .concat(),
+        ),
     ];
     for (what, stream) in cases {
         assert_eq!(support::decode(&stream).1, Some(MALFORMED), "{what}");
