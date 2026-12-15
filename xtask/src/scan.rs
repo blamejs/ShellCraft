@@ -568,9 +568,11 @@ fn rust_text(src: &str) -> RustText {
     while let Some(&c) = b.get(i) {
         let skip = test_depth.is_some() || pending.is_some();
         let starts_comment = c == b'/' && matches!(b.get(i + 1), Some(b'/' | b'*'));
-        // Outside strings and comments, a byte that is not ASCII is part of a name.
-        let mut operand = c.is_ascii_alphanumeric() || !c.is_ascii() || matches!(c, b'_' | b')' | b']' | b'}' | b'"' | b'\'');
-        if !docs.is_empty() && in_attr.is_none() && !c.is_ascii_whitespace() && !starts_comment && c != b'#' {
+        let space = c.is_ascii_whitespace() || other_space(b, i) > 0;
+        // Outside strings and comments, a byte that is not ASCII is part of a name unless it starts
+        // white space.
+        let mut operand = c.is_ascii_alphanumeric() || (!c.is_ascii() && !space) || matches!(c, b'_' | b')' | b']' | b'}' | b'"' | b'\'');
+        if !docs.is_empty() && in_attr.is_none() && !space && !starts_comment && c != b'#' {
             out.literals.append(&mut docs);
         }
         if let Some(p) = pending.as_mut().filter(|p| p.cast_type && depth == p.depth && nest == p.nest)
@@ -757,8 +759,7 @@ fn rust_text(src: &str) -> RustText {
                     // A test `if` keeps its exclusion through its `else if` and `else` blocks, and a
                     // test match arm through the rest of a guard that holds a block.
                     let next = skip_trivia(b, i + 1);
-                    let is_else = b.get(next..).is_some_and(|rest| rest.starts_with(b"else"))
-                        && !b.get(next + 4).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_' || !x.is_ascii());
+                    let is_else = b.get(next..).is_some_and(|rest| rest.starts_with(b"else")) && !name_byte_at(b, next + 4);
                     if is_else || (!test_arrow && reaches_arm_arrow(src, i + 1)) {
                         pending = Some(Pending {
                             depth,
@@ -831,7 +832,7 @@ fn rust_text(src: &str) -> RustText {
             }
             b'.' => {
                 operand = i.checked_sub(1).and_then(|j| b.get(j)).is_some_and(u8::is_ascii_digit)
-                    && !b.get(i + 1).is_some_and(|x| matches!(x, b'.' | b'_') || x.is_ascii_alphabetic() || !x.is_ascii());
+                    && !(matches!(b.get(i + 1), Some(b'.')) || (name_byte_at(b, i + 1) && !b.get(i + 1).is_some_and(u8::is_ascii_digit)));
                 i += 1;
             }
             b'<' => {
@@ -848,8 +849,15 @@ fn rust_text(src: &str) -> RustText {
             }
             b'>' => {
                 // At the item's level, a `>` outside `->` and `=>` closes an open `<` if there is
-                // one. With no open `<`, it ends only a generic parameter.
+                // one. With no open `<`, it ends only a generic parameter. After a `->`, a `<` in the
+                // return type opens generic arguments, as after `as`.
                 let arrow = i > 0 && matches!(b.get(i - 1), Some(b'-' | b'='));
+                if i > 0
+                    && b.get(i - 1) == Some(&b'-')
+                    && let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest && p.angle == 0)
+                {
+                    p.cast_type = true;
+                }
                 if let Some(p) = pending.as_mut().filter(|p| !arrow && depth == p.depth && nest == p.nest) {
                     if p.angle == 0 && p.generic {
                         pending = None;
@@ -892,7 +900,7 @@ fn rust_text(src: &str) -> RustText {
                 // A number: digits, letters and `_`, one `.` before a digit, and a sign after the
                 // exponent of a decimal number. A digit after a name's non-ASCII byte is part of the
                 // name.
-                let in_name = i.checked_sub(1).and_then(|j| b.get(j)).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_' || !x.is_ascii());
+                let in_name = name_byte_before(b, i);
                 let start = i;
                 i += 1;
                 if !in_name {
@@ -919,10 +927,9 @@ fn rust_text(src: &str) -> RustText {
                     i += 1;
                 }
                 // Treat raw identifiers such as `r#if` and `r#where` as names. A word next to a
-                // non-ASCII byte is part of a name such as `πif` or `ifπ`.
-                let raw = (start >= 2 && b.get(start - 2..start) == Some(b"r#".as_slice()))
-                    || start.checked_sub(1).and_then(|j| b.get(j)).is_some_and(|x| !x.is_ascii())
-                    || b.get(i).is_some_and(|x| !x.is_ascii());
+                // non-ASCII byte is part of a name such as `πif` or `ifπ`, unless that byte starts white
+                // space such as U+200E.
+                let raw = (start >= 2 && b.get(start - 2..start) == Some(b"r#".as_slice())) || name_byte_before(b, start) || name_byte_at(b, i);
                 let word = b.get(start..i);
                 operand = raw
                     || !matches!(
@@ -936,6 +943,7 @@ fn rust_text(src: &str) -> RustText {
                                 | b"if"
                                 | b"in"
                                 | b"let"
+                                | b"loop"
                                 | b"match"
                                 | b"move"
                                 | b"return"
@@ -971,7 +979,7 @@ fn rust_text(src: &str) -> RustText {
                         _ if p.cast_type
                             && (raw || !matches!(word, Some(b"const" | b"mut" | b"dyn" | b"impl")))
                             && !(word == Some(b"r") && b.get(i) == Some(&b'#'))
-                            && !b.get(i).is_some_and(|x| !x.is_ascii()) =>
+                            && !name_byte_at(b, i) =>
                         {
                             let next = b.get(skip_trivia(b, i)..).unwrap_or_default();
                             p.cast_type = next.starts_with(b"<") || next.starts_with(b"::");
@@ -1016,9 +1024,10 @@ fn rust_text(src: &str) -> RustText {
                     }
                 }
             }
+            _ if space => i += other_space(b, i).max(1),
             _ => i += 1,
         }
-        if !starts_comment && !c.is_ascii_whitespace() {
+        if !starts_comment && !space {
             previous_operand = operand;
             previous_token = Some(c);
         }
@@ -1103,6 +1112,30 @@ fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
     (String::from_utf8_lossy(&text).into_owned(), (i + 1).min(b.len()))
 }
 
+/// The white space characters Rust accepts that `u8::is_ascii_whitespace` does not: U+000B, U+0085,
+/// U+200E, U+200F, U+2028 and U+2029.
+const OTHER_SPACES: [&[u8]; 6] =
+    [b"\x0B", "\u{85}".as_bytes(), "\u{200E}".as_bytes(), "\u{200F}".as_bytes(), "\u{2028}".as_bytes(), "\u{2029}".as_bytes()];
+
+/// The length of the character at `i` when it is one of `OTHER_SPACES`, or 0.
+fn other_space(b: &[u8], i: usize) -> usize {
+    let rest = b.get(i..).unwrap_or_default();
+    OTHER_SPACES.iter().find(|space| rest.starts_with(space)).map_or(0, |space| space.len())
+}
+
+/// Whether the byte at `i` is part of a name: an ASCII letter, digit or `_`, or a non-ASCII byte
+/// that does not start white space.
+fn name_byte_at(b: &[u8], i: usize) -> bool {
+    b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_' || (!x.is_ascii() && other_space(b, i) == 0))
+}
+
+/// Whether the byte before `i` is part of a name, as `name_byte_at` reads it.
+fn name_byte_before(b: &[u8], i: usize) -> bool {
+    let before = b.get(..i).unwrap_or_default();
+    before.last().is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_' || !x.is_ascii())
+        && !OTHER_SPACES.iter().any(|space| before.ends_with(space))
+}
+
 /// The first byte at or after `i` that is not white space or in a comment.
 fn next_code_byte(b: &[u8], i: usize) -> Option<u8> {
     b.get(skip_trivia(b, i)).copied()
@@ -1117,6 +1150,8 @@ fn skip_trivia(b: &[u8], mut i: usize) -> usize {
         };
         if rest.first().is_some_and(u8::is_ascii_whitespace) {
             i += 1;
+        } else if other_space(b, i) > 0 {
+            i += other_space(b, i);
         } else if rest.starts_with(b"//") {
             i = b.iter().skip(i).position(|&x| x == b'\n').map_or(b.len(), |n| i + n);
         } else if rest.starts_with(b"/*") {
@@ -1479,6 +1514,8 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(arm), [(1, "tilix")], "a test arm ends at its `,`, after its `else`");
         let after = "#[cfg(test)]\nfn g() {}\nfn h(x: bool) -> &'static str { if x { \"\" } else { \"Konsole\" } }\n";
         assert_eq!(rust(after), [(3, "konsole")], "an `else` after the item is not part of it");
+        let spaced = "fn f() { #[cfg(test)] if true { }\u{2028}else { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n";
+        assert_eq!(rust(spaced), [(1, "tilix")], "Unicode whitespace before `else` keeps the `if` together");
     }
 
     #[test]
@@ -1495,6 +1532,8 @@ const AFTER: &str = "cmux";
             "fn f(v: Vec<S>) { #[cfg(test)] for S { a } in v { let _ = (\"Ghostty\", a); } let _ = \"Tilix\"; }\n",
             "fn f() { #[cfg(test)] for _ in 0.. { let _ = \"Ghostty\"; break; } let _ = \"Tilix\"; }\n",
             "fn f(n: u8) { #[cfg(test)] if 'a: { break 'a n > 0 } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] for _ in loop { break [1]; } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f() { #[cfg(test)] if loop { break true } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
         ] {
             assert_eq!(rust(src), [(1, "tilix")], "{src}");
         }
@@ -1510,6 +1549,10 @@ const AFTER: &str = "cmux";
         let bare_move =
             "fn g() -> impl Fn(u8, u8) -> &'static str { match 0 { #[cfg(test)] 0 => move |_, _| \"Ghostty\", _ => |_, _| \"Tilix\" } }\n";
         assert_eq!(rust(bare_move), [(1, "tilix")], "{bare_move}");
+        let returned = "fn f(n: u8) -> fn(u8, u8) -> Result<&'static str, ()> { match n { #[cfg(test)] 0 => |_, _| -> Result<&'static str, ()> { Ok(\"Ghostty\") }, _ => |_, _| Ok(\"Konsole\") } }\n";
+        assert_eq!(rust(returned), [(1, "konsole")], "a `,` in a closure's return type does not end the arm");
+        let spaced = "fn f(n: u8) -> fn(u8, u8) -> u8 { match n { #[cfg(test)] 0 =>\u{200E}|_, _| g(\"Ghostty\"), _ => |_, _| g(\"Konsole\") } }\n";
+        assert_eq!(rust(spaced), [(1, "konsole")], "Unicode whitespace before a closure is not an operand");
         let bit_or = "fn f(a: u8, b: u8) -> u8 { match a { #[cfg(test)] 0 => a | b, _ => g(\"Ghostty\") } }\n";
         assert_eq!(rust(bit_or), [(1, "ghostty")], "a `|` after an operand is an operator");
         let logical_or = "fn f(a: bool, b: bool) -> bool { match a { #[cfg(test)] true => a || b, _ => g(\"Ghostty\") } }\n";
@@ -1679,6 +1722,10 @@ const AFTER: &str = "cmux";
             "const A: (&str, u8) = (\"Ghostty\", b'x'); // brand-ok\n",
             "const A: (&str, bool) = (\"Ghostty\", true); // brand-ok\n",
             "const A: &str = \"Ghostty\"; #[cfg(test)] const N: u8 = 0; // brand-ok\n",
+            "const A: (&str, u8) = (\"Ghostty\", \u{200E}1); // brand-ok\n",
+            "const A: (&str, u8) = (\"Ghostty\",\u{85}1); // brand-ok\n",
+            "const A: (&str, bool) = (\"Ghostty\", \u{200F}true); // brand-ok\n",
+            "const A: (bool, &str) = (true\u{2029}, \"Ghostty\"); // brand-ok\n",
         ] {
             assert_eq!(rust(shared), [(1, "ghostty")], "any other literal on the line voids the marker: {shared}");
         }
