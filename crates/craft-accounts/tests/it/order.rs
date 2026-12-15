@@ -121,6 +121,15 @@ fn balanced_gives_each_of_64_accounts_one_new_conversation_before_any_gets_a_sec
 }
 
 #[test]
+fn balanced_puts_an_account_never_given_before_one_given_at_the_earliest_time() {
+    let clock = Clock::new();
+    let (list, mut states) = accounts(2);
+    states.get_mut(&list[0]).unwrap().device.given_at(Timestamp::from_unix_millis(i64::MIN));
+    let result = order(Binding::Balanced(&list), None, &[], clock.now, |a| states.get(a)).unwrap();
+    assert_eq!(ids(&result), [&list[1], &list[0]].map(Clone::clone));
+}
+
+#[test]
 fn of_64_accounts_only_those_on_and_signed_in_here_are_ordered_and_the_limited_follow_by_reset() {
     let clock = Clock::new();
     let week = meter("week");

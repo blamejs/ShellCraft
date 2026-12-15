@@ -65,8 +65,9 @@ pub struct Pick<'a> {
 }
 
 /// Where an account sorts: the group (sticky, available, limited), then the time that orders
-/// the group, then the position in the binding's list.
-type Key = (u8, i64, usize);
+/// the group, then the position in the binding's list. A time of `None` sorts before every
+/// time, so an account never given to a conversation comes before one given at any time.
+type Key = (u8, Option<i64>, usize);
 
 const STICKY: u8 = 0;
 const AVAILABLE: u8 = 1;
@@ -171,10 +172,10 @@ pub fn order<'a, 's>(
         }
         let limit = account_state.synced.limit(meters, now);
         let key = match limit {
-            Some(limit) => (LIMITED, limit.until.unix_millis(), index),
-            None if sticky == Some(account) => (STICKY, 0, index),
-            None if balanced => (AVAILABLE, account_state.device.last_given().map_or(i64::MIN, Timestamp::unix_millis), index),
-            None => (AVAILABLE, 0, index),
+            Some(limit) => (LIMITED, Some(limit.until.unix_millis()), index),
+            None if sticky == Some(account) => (STICKY, None, index),
+            None if balanced => (AVAILABLE, account_state.device.last_given().map(Timestamp::unix_millis), index),
+            None => (AVAILABLE, None, index),
         };
         entries.push(Entry { key, pick: Pick { account, limit } });
     }
@@ -206,5 +207,5 @@ fn one<'a, 's>(
     }
     let limit = account_state.synced.limit(meters, now);
     let group = if limit.is_some() { LIMITED } else { AVAILABLE };
-    Ok(Order { entries: vec![Entry { key: (group, 0, 0), pick: Pick { account, limit } }] })
+    Ok(Order { entries: vec![Entry { key: (group, None, 0), pick: Pick { account, limit } }] })
 }
