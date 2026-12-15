@@ -490,6 +490,10 @@ struct Pending {
     semi: bool,
     settled: bool,
     assigned: bool,
+    /// The item is in a match guard, an arm's expression, or an expression statement.
+    expr: bool,
+    /// The scan has seen `as` and is reading the type before its first `<`.
+    cast_type: bool,
 }
 
 /// The string literals and doc comments of the Rust source `src` outside items under
@@ -498,15 +502,23 @@ struct Pending {
 /// attributes.
 ///
 /// The item under `#[cfg(test)]` usually ends at its first `{ … }` block, at a `;` at its level, or
-/// at the `}`, `)` or `]` that closes the list holding it. A `,` at that level ends the item outside
-/// any `<` it opened and outside a `where` clause. A `const`, `static` or `let` declaration keeps
-/// going through initializer blocks and through commas after its assignment `=`. A `const fn` or
-/// an inline `const { … }` ends at its block.
+/// at the `}`, `)` or `]` that closes the list holding it. A block inside the item's own `<…>`,
+/// `(…)` or `[…]` does not end it. A `,` at that level ends the item outside any `<` it opened and
+/// outside a `where` clause. In a match guard, in an arm's expression after `=>` and in a statement
+/// that starts with `while`, `match`, `for`, `loop` or `return`, a `<` outside open angle brackets
+/// that follows an operand is a comparison or part of a shift operator, except that the first `<`
+/// in a cast type opens generic arguments or a qualified path. A name, a literal (including a float
+/// with a trailing dot) or a closing bracket ends an operand, and a postfix `?` preserves that
+/// state. The scan ignores comments between tokens. A label can precede a `while`, `for` or `loop`
+/// statement or a block. A `<` after a keyword such as `if` opens a qualified path. A `for` followed
+/// by `<` is a lifetime binder in a type and does not start a statement. A `const`, `static` or `let`
+/// declaration keeps going through initializer blocks and through commas after its assignment `=`.
+/// A `const fn` or an inline `const { … }` ends at its block.
 ///
-/// The scan recognizes a `const` generic parameter when `<` or `,` is the last non-whitespace byte
-/// before `#[cfg(test)]` and `const` is the first word after the attribute. The parameter, including
-/// one with a default, also ends at a `>` at its level when it has no open `<` of its own and the
-/// `>` is outside `->` and `=>`.
+/// The scan recognizes a `const` generic parameter when `<` or `,` is the last token outside
+/// comments before `#[cfg(test)]` and `const` is the first word after the attribute. The
+/// parameter, including one with a default, also ends at a `>` at its level when it has no open `<`
+/// of its own and the `>` is outside `->` and `=>`.
 ///
 /// An outer doc comment (`///`, `/** … */`) and a string in an outer attribute belong to the item
 /// after them. The scan reads them only when that item is outside `#[cfg(test)]`. Consecutive `///`
@@ -523,11 +535,22 @@ fn rust_text(src: &str) -> RustText {
     // The line of the last `///` comment in `docs`, while it is the last one there, and of the last
     // `//!` comment.
     let (mut line_doc, mut inner_doc) = (None::<usize>, None::<usize>);
+    // Whether the last token outside comments ends an operand, and the first byte of that token.
+    let (mut previous_operand, mut previous_token) = (false, None::<u8>);
     while let Some(&c) = b.get(i) {
         let skip = test_depth.is_some() || pending.is_some();
         let starts_comment = c == b'/' && matches!(b.get(i + 1), Some(b'/' | b'*'));
+        // Outside strings and comments, a byte that is not ASCII is part of a name.
+        let mut operand = c.is_ascii_alphanumeric() || !c.is_ascii() || matches!(c, b'_' | b')' | b']' | b'}' | b'"' | b'\'');
         if !docs.is_empty() && in_attr.is_none() && !c.is_ascii_whitespace() && !starts_comment && c != b'#' {
             out.literals.append(&mut docs);
+        }
+        if let Some(p) = pending.as_mut().filter(|p| p.cast_type && depth == p.depth && nest == p.nest)
+            && (matches!(c, b',' | b';' | b')' | b']' | b'}' | b'{' | b'=' | b'+' | b'%' | b'|' | b'^' | b'!' | b'?' | b'.')
+                || (c == b'/' && !starts_comment)
+                || (c == b'-' && b.get(i + 1) != Some(&b'>')))
+        {
+            p.cast_type = false;
         }
         match c {
             b'\n' => {
@@ -619,14 +642,35 @@ fn rust_text(src: &str) -> RustText {
                     out.test_strings.push((first, line));
                 }
             }
-            b'\'' => i = after_quote(src, i),
+            b'\'' => {
+                let quote = i;
+                i = after_quote(src, quote);
+                if i == quote + 1 && pending.is_some_and(|p| !p.settled && depth == p.depth && nest == p.nest) {
+                    let start = if b.get(i..i + 2) == Some(b"r#".as_slice()) { i + 2 } else { i };
+                    let label_end = start + b.iter().skip(start).take_while(|&&x| x.is_ascii_alphanumeric() || x == b'_' || !x.is_ascii()).count();
+                    if label_end > start && next_code_byte(b, label_end) == Some(b':') {
+                        i = label_end;
+                    }
+                }
+            }
             b'#' if in_attr.is_none() && depth == 0 && nest == 0 && matches!(test_attribute(b, i), Some((true, _))) => {
                 return RustText::default();
             }
             b'#' if in_attr.is_none() && matches!(test_attribute(b, i), Some((false, _))) => {
                 if pending.is_none() {
-                    let generic = matches!(previous_code_byte(b, i), Some(b'<' | b','));
-                    pending = Some(Pending { depth, nest, angle: 0, in_where: false, generic, semi: false, settled: false, assigned: false });
+                    let generic = matches!(previous_token, Some(b'<' | b','));
+                    pending = Some(Pending {
+                        depth,
+                        nest,
+                        angle: 0,
+                        in_where: false,
+                        generic,
+                        semi: false,
+                        settled: false,
+                        assigned: false,
+                        expr: false,
+                        cast_type: false,
+                    });
                 }
                 // The doc comments and attribute strings above belong to the test item.
                 out.test_strings.extend(docs.drain(..).filter(|literal| literal.string).map(|literal| (literal.first, literal.last)));
@@ -650,8 +694,10 @@ fn rust_text(src: &str) -> RustText {
             }
             b'{' => {
                 // A `const`, `static` or `let` keeps its exclusion through the blocks of its
-                // initializer, up to its `;`.
-                if !pending.is_some_and(|p| p.semi) {
+                // initializer, up to its `;`. A block inside the item's `<…>`, `(…)` or `[…]`, such as
+                // a const expression in its generics or a parameter type, does not end the item.
+                let inner = pending.is_some_and(|p| depth > p.depth || nest > p.nest || p.angle > 0);
+                if !inner && !pending.is_some_and(|p| p.semi) {
                     if pending.is_some() && test_depth.is_none() {
                         test_depth = Some(depth);
                     }
@@ -696,11 +742,33 @@ fn rust_text(src: &str) -> RustText {
                 {
                     p.assigned = true;
                 }
+                if b.get(i + 1) == Some(&b'>')
+                    && let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest)
+                {
+                    p.expr = true;
+                    p.generic = false;
+                    p.settled = true;
+                }
+                i += 1;
+            }
+            b'?' => {
+                operand = previous_operand;
+                i += 1;
+            }
+            b'.' => {
+                operand = i.checked_sub(1).and_then(|j| b.get(j)).is_some_and(u8::is_ascii_digit)
+                    && !b.get(i + 1).is_some_and(|x| matches!(x, b'.' | b'_') || x.is_ascii_alphabetic() || !x.is_ascii());
                 i += 1;
             }
             b'<' => {
                 if let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest) {
-                    p.angle += 1;
+                    let next = b.get(i + 1);
+                    if p.expr && p.angle == 0 && previous_operand && (!p.cast_type || next == Some(&b'=')) {
+                        i += usize::from(next == Some(&b'<'));
+                    } else {
+                        p.angle += 1;
+                    }
+                    p.cast_type = false;
                 }
                 i += 1;
             }
@@ -712,6 +780,8 @@ fn rust_text(src: &str) -> RustText {
                     if p.angle == 0 && p.generic {
                         pending = None;
                     } else {
+                        p.cast_type = false;
+                        operand = p.angle == 1;
                         p.angle = p.angle.saturating_sub(1);
                     }
                 }
@@ -736,9 +806,42 @@ fn rust_text(src: &str) -> RustText {
                 while b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') {
                     i += 1;
                 }
+                // Treat raw identifiers such as `r#if` and `r#where` as names. A word next to a
+                // non-ASCII byte is part of a name such as `πif` or `ifπ`.
+                let raw = (start >= 2 && b.get(start - 2..start) == Some(b"r#".as_slice()))
+                    || start.checked_sub(1).and_then(|j| b.get(j)).is_some_and(|x| !x.is_ascii())
+                    || b.get(i).is_some_and(|x| !x.is_ascii());
+                let word = b.get(start..i);
+                operand = raw
+                    || !matches!(
+                        word,
+                        Some(b"as" | b"break" | b"else" | b"for" | b"if" | b"in" | b"let" | b"match" | b"return" | b"while" | b"yield")
+                    );
                 if let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest) {
-                    match b.get(start..i) {
-                        Some(b"where") => p.in_where = true,
+                    match word {
+                        Some(b"as") if !raw && p.expr && p.angle == 0 => p.cast_type = true,
+                        Some(b"where") if !raw => p.in_where = true,
+                        Some(b"if") if !raw => {
+                            p.expr = true;
+                            p.generic = false;
+                            p.settled = true;
+                        }
+                        // A statement that starts with one of these is an expression.
+                        Some(word @ (b"while" | b"match" | b"for" | b"loop" | b"return"))
+                            if !raw && !p.settled && (word != b"for" || next_code_byte(b, i) != Some(b'<')) =>
+                        {
+                            p.expr = true;
+                            p.generic = false;
+                            p.settled = true;
+                        }
+                        _ if p.cast_type
+                            && (raw || !matches!(word, Some(b"const" | b"mut" | b"dyn" | b"impl")))
+                            && !(word == Some(b"r") && b.get(i) == Some(&b'#'))
+                            && !b.get(i).is_some_and(|x| !x.is_ascii()) =>
+                        {
+                            let next = b.get(skip_trivia(b, i)..).unwrap_or_default();
+                            p.cast_type = next.starts_with(b"<") || next.starts_with(b"::");
+                        }
                         _ if p.settled => {}
                         // An inline `const { … }` block ends at its block.
                         Some(b"const") if next_code_byte(b, i) == Some(b'{') => p.settled = true,
@@ -758,7 +861,7 @@ fn rust_text(src: &str) -> RustText {
                 // Raw strings: `r"…"`, `r#"…"#`, `br"…"` and `cr"…"`. `b"…"` and `c"…"` read as plain
                 // strings on the next pass.
                 let hashes = b.iter().skip(i).take_while(|&&h| h == b'#').count();
-                if matches!(b.get(start..i), Some(b"r" | b"br" | b"cr")) && b.get(i + hashes) == Some(&b'"') {
+                if matches!(word, Some(b"r" | b"br" | b"cr")) && b.get(i + hashes) == Some(&b'"') {
                     let first = line;
                     let body = i + hashes + 1;
                     let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
@@ -780,6 +883,10 @@ fn rust_text(src: &str) -> RustText {
                 }
             }
             _ => i += 1,
+        }
+        if !starts_comment && !c.is_ascii_whitespace() {
+            previous_operand = operand;
+            previous_token = Some(c);
         }
     }
     out.literals.append(&mut docs);
@@ -931,11 +1038,6 @@ fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
         }
     }
     Some((inner, j))
-}
-
-/// The last byte before `i` that is not ASCII white space.
-fn previous_code_byte(b: &[u8], i: usize) -> Option<u8> {
-    b.get(..i)?.iter().rev().copied().find(|byte| !byte.is_ascii_whitespace())
 }
 
 /// The index after the char literal (`'x'`, `'\n'`, `'\u{…}'`) that starts at `i`, or after the quote
@@ -1172,6 +1274,10 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(generic_comma), [(1, "ghostty")]);
         let generic_close = "struct T<#[cfg(test)] const N: usize = 0> { a: u8 }\nconst C: &str = \"Konsole\";\n";
         assert_eq!(rust(generic_close), [(2, "konsole")]);
+        let generic_block = "#[cfg(test)]\nstruct S<const N: usize = { 1 + 1 }> { #[doc = \"Ghostty\"] a: [u8; N] }\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(generic_block), [(3, "tilix")], "a block in the item's generics does not end it");
+        let parameter_block = "#[cfg(test)]\nfn g(a: [u8; { 2 }]) -> &'static str { \"Ghostty\" }\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(parameter_block), [(3, "tilix")], "and neither does a block in a parameter type");
     }
 
     #[test]
@@ -1190,6 +1296,60 @@ const AFTER: &str = "cmux";
         let guarded_arm = "fn f(k: u8) -> &'static str { match k { 0 => \"a\", #[cfg(test)] n if n > 0 => \"Ghostty\", _ => \"b\" } }\n\
                            const X: &str = \"Konsole\";\n";
         assert_eq!(rust(guarded_arm), [(2, "konsole")]);
+        let guard_comparison = "fn f(n: i8) -> &'static str { match n { #[cfg(test)] n if n < 0 => \"Konsole\", _ => \"Ghostty\" } }\n";
+        assert_eq!(rust(guard_comparison), [(1, "ghostty")], "a `<` in a guard is a comparison");
+        let arm_comparison = "fn f(n: i8) -> bool { match n { #[cfg(test)] 0 => n < 1, _ => \"Ghostty\".is_empty() } }\n";
+        assert_eq!(rust(arm_comparison), [(1, "ghostty")], "and so is a `<` in the arm's expression");
+        let cast_arm = "fn f(p: *const ()) -> bool { match p { #[cfg(test)] _ => p as *const Pair<u8, u16> == other(\"Konsole\"), _ => \"Ghostty\".is_empty() } }\n";
+        assert_eq!(rust(cast_arm), [(1, "ghostty")], "a cast type can have comma-separated generic arguments");
+        let cast_loop = "fn f(x: u16, y: u8) { #[cfg(test)] while x as u8 * y < 3 { break; } let _ = \"Ghostty\"; }\n";
+        assert_eq!(rust(cast_loop), [(1, "ghostty")], "a `<` after multiplication following a cast is a comparison");
+        let numeric_arm = "fn f(n: i8) { match n { 0 => \"\", #[cfg(test)] 1 => 3 > n && n < 3 && \"Ghostty\".is_empty(), _ => \"Tilix\" } }\n";
+        assert_eq!(rust(numeric_arm), [(1, "tilix")], "a `>` in an arm after a numeric pattern does not end the arm");
+        let turbofish = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] n if g::<u8, u8>(n) => \"Konsole\", _ => \"Ghostty\" } }\n";
+        assert_eq!(rust(turbofish), [(1, "ghostty")], "a `::<` in a guard opens generic arguments");
+        let nested = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => g::<Vec<u8>, u8>(\"Konsole\"), _ => \"Ghostty\" } }\n";
+        assert_eq!(rust(nested), [(1, "ghostty")], "and a `<` inside them opens nested ones");
+        let literal_guard = "fn f(n: u8) -> &'static str { match n { 0 => \"a\", #[cfg(test)] 1 if n > 0 => \"Konsole\", _ => \"Ghostty\" } }\n";
+        assert_eq!(rust(literal_guard), [(1, "ghostty")], "a guard after a literal pattern is not a generic parameter");
+        let raw_if = "#[cfg(test)]\nfn r#if<T, U>() -> &'static str { \"Konsole\" }\nconst A: &str = \"Ghostty\";\n";
+        assert_eq!(rust(raw_if), [(3, "ghostty")], "a raw identifier `r#if` does not start a guard");
+        let raw_where = "fn f() -> S { S { #[cfg(test)] r#where: 1, b: \"Ghostty\" } }\n";
+        assert_eq!(rust(raw_where), [(1, "ghostty")], "and `r#where` does not start a `where` clause");
+        let spaced = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => g:: <u8, u8>(\"Konsole\"), _ => \"Ghostty\" } }\n";
+        assert_eq!(rust(spaced), [(1, "ghostty")], "a `::` and white space before `<` open generic arguments");
+        let qualified = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => <S as T<u8, u8>>::g(\"Konsole\"), _ => \"Ghostty\" } }\n";
+        assert_eq!(rust(qualified), [(1, "ghostty")], "so does a `<` that starts a qualified path");
+        let qualified_guard =
+            "fn f(n: u8) -> &'static str { match n { #[cfg(test)] n if <S as T<u8, u8>>::f(\"Ghostty\") => \"\", _ => \"Tilix\" } }\n";
+        assert_eq!(rust(qualified_guard), [(1, "tilix")], "a qualified path can start a guard");
+        let nested_qualified = "fn f(n: u8) -> &str { match n { #[cfg(test)] 0 => <<S as T>::A as U<u8, u8>>::f(\"Konsole\"), _ => \"Ghostty\" } }";
+        assert_eq!(rust(nested_qualified), [(1, "ghostty")], "a nested qualified path can start with two adjacent angle brackets");
+        let ranked_field = "struct S(#[cfg(test)] for<'a, 'b> fn(&'a str, &'b str) -> [u8; \"Ghostty\".len()], [u8; \"Tilix\".len()]);\n";
+        assert_eq!(rust(ranked_field), [(1, "tilix")], "a lifetime binder can start a tuple field type");
+        let unicode_if = "#[cfg(test)]\nfn πif<T, U>() -> &'static str { \"Konsole\" }\nconst A: &str = \"Ghostty\";\n";
+        assert_eq!(rust(unicode_if), [(3, "ghostty")], "an `if` at the end of a longer name is not the keyword");
+        let unicode_if_prefix = "#[cfg(test)]\nfn ifπ<T, U>() -> &'static str { \"Konsole\" }\nconst A: &str = \"Ghostty\";\n";
+        assert_eq!(rust(unicode_if_prefix), [(3, "ghostty")], "an `if` at the start of a longer name is not the keyword");
+        let loop_statement = "fn f(n: u8) { #[cfg(test)] while n < 3 { let _ = \"Konsole\"; } let _ = \"Ghostty\"; }\n";
+        assert_eq!(rust(loop_statement), [(1, "ghostty")], "a `<` in a test loop's condition is a comparison");
+        let float_condition = "fn f(n: f64) { #[cfg(test)] while n + 1. < 2. { break; } let _ = \"Ghostty\"; }\n";
+        assert_eq!(rust(float_condition), [(1, "ghostty")], "a float with a trailing dot ends an operand");
+        let try_condition = "fn f() { #[cfg(test)] while next()? < 3 { let _ = \"Konsole\"; } let _ = \"Ghostty\"; }\n";
+        assert_eq!(rust(try_condition), [(1, "ghostty")], "a `<` after a postfix `?` is a comparison");
+        let labeled_loop = "fn f(n: u8) { #[cfg(test)] 'outer: while n < 3 { let _ = \"Konsole\"; break 'outer; } let _ = \"Ghostty\"; }\n";
+        assert_eq!(rust(labeled_loop), [(1, "ghostty")], "a label before a test loop leaves its condition an expression");
+        let commented_comparison =
+            "fn f(r#if: u8) { #[cfg(test)] while r#if /* limit /* nested */ */ // upper bound?\n < 3 { break; } let _ = \"Ghostty\"; }\n";
+        assert_eq!(rust(commented_comparison), [(2, "ghostty")], "comments after a raw identifier do not change the comparison");
+        let shift_condition = "fn f(n: u8) { #[cfg(test)] while n << 1 != 0 { break; } let _ = \"Ghostty\"; }\n";
+        assert_eq!(rust(shift_condition), [(1, "ghostty")], "a left shift in a test loop's condition opens no angle brackets");
+        let shift_assignment = "fn f(mut n: u8) { match n { #[cfg(test)] 0 => n <<= 1, _ => drop(\"Ghostty\") } }\n";
+        assert_eq!(rust(shift_assignment), [(1, "ghostty")], "a shift assignment in an arm leaves the next arm visible");
+        let unicode_operand = "fn f(π: u8) { #[cfg(test)] while π < 3 { break; } let _ = \"Ghostty\"; }\n";
+        assert_eq!(rust(unicode_operand), [(1, "ghostty")], "a `<` after a non-ASCII name is a comparison");
+        let commented_parameter = "struct S</* c */ #[cfg(test)] const N: usize = 1> { a: u8 }\nconst C: &str = \"Ghostty\";\n";
+        assert_eq!(rust(commented_parameter), [(2, "ghostty")], "a comment before a test generic parameter does not hide it");
         let generic = "#[cfg(test)]\nfn f<A, B>() -> Vec<(A, B)> { \"Ghostty\".into() }\n#[cfg(test)]\nstruct M { m: HashMap<u8, u8> }\n";
         assert!(rust(generic).is_empty(), "a `,` between `<` and `>` does not end the item");
         let bounds = "#[cfg(test)]\nfn h<T, U>() where T: Clone, U: Copy, { let _ = \"Ghostty\"; }\nconst A: &str = \"Konsole\";\n";
