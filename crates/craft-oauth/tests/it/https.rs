@@ -347,8 +347,8 @@ async fn a_tunnel_to_an_ipv6_endpoint_names_the_address_in_brackets() {
 #[tokio::test]
 async fn a_refused_tunnel_carries_nothing_and_the_error_no_credentials() {
     let (listener, proxy_port) = relay().await;
-    let password = "proxy pass: 7";
-    let proxy_setting = Proxy::new("127.0.0.1", proxy_port).unwrap().with_basic_auth("user", password).unwrap();
+    let password = random_password();
+    let proxy_setting = Proxy::new("127.0.0.1", proxy_port).unwrap().with_basic_auth("user", &password).unwrap();
     let client = pki().client().with_proxy(proxy_setting);
     let answer = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\n\r\n";
 
@@ -362,8 +362,17 @@ async fn a_refused_tunnel_carries_nothing_and_the_error_no_credentials() {
     let header = format!("Proxy-Authorization: Basic {encoded}");
     assert!(proxied.head.lines().any(|line| line == header), "{}", proxied.head);
     for text in [format!("{error}"), format!("{error:?}")] {
-        assert!(!text.contains(password) && !text.contains(&encoded), "{text}");
+        assert!(!text.contains(&password) && !text.contains(&encoded), "{text}");
     }
+}
+
+/// A proxy password made for one test from random bytes, so no fixed credential is in the source.
+/// It holds a space and a colon, which `send` must pass through unchanged.
+fn random_password() -> String {
+    let mut bytes = [0_u8; 18];
+    getrandom::fill(&mut bytes).unwrap();
+    let (left, right) = bytes.split_at(9);
+    format!("{} :{}", STANDARD.encode(left), STANDARD.encode(right))
 }
 
 #[tokio::test]
