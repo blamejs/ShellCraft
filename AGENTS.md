@@ -267,7 +267,7 @@ earlier versions.
 
 A name that has the shape of a format tag but is not one, such as a thread name or a file name
 prefix, goes on a line with a `// format-tag-ok` line comment; the tag scan does not read string
-literals that start on such a line.
+literals that start on such a line. The tag scan decodes escapes in cooked string literals.
 
 The fixture and tag scans leave out `xtask` and the `craft-<name>` crates, the folders of other
 packages, Cargo's output folders, symbolic links, and names that start with a dot. The step finds a

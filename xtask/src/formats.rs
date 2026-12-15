@@ -14,7 +14,7 @@
 //! - No string literal in a `.rs` file holds a format tag (`shellcraft-`, a format name and a dash,
 //!   then a version or nothing), except tags of the registry's rows, with a version from 1 to the
 //!   row's current one or none, in `shellcraft-formats` itself. A literal that starts on a line
-//!   with a `// format-tag-ok` line comment is not read.
+//!   with a `// format-tag-ok` line comment is not read. The scan decodes escapes in cooked literals.
 //!
 //! `xtask` and the `craft-<name>` crates are left out of the fixture and tag scans. The scans read
 //! the folder of each member and the folders below it, except other packages' folders (those with
@@ -118,7 +118,7 @@ pub fn check(root: &Path, formats: &[Format], members: &[Member], output_dirs: &
         }
     }
     for member in members.iter().filter(|m| m.name != XTASK && !is_craft_crate(&m.name)) {
-        report.problems.extend(stray_fixture_problems(root, member, formats)?);
+        report.problems.extend(stray_fixture_problems(root, member, formats, output_dirs)?);
         let files = source_files(&member.dir, output_dirs)?;
         report.crates += 1;
         report.files += files.len();
@@ -187,16 +187,21 @@ pub fn registry_problems(formats: &[Format], members: &[&str]) -> Vec<String> {
 
 /// The fixture rules for `format`, whose owner's folder is `owner_dir`: its `tests/fixtures/<name>/`
 /// holds a `v<N>/` folder with a file in it for each version from 1 to the current one, and nothing
-/// else except names that start with a dot. A file counts only outside the folders of other packages
-/// and the folders in `output_dirs`, Cargo's output folders.
+/// else except names that start with a dot. Required folders and files count only outside the
+/// folders of other packages and the folders in `output_dirs`, Cargo's output folders.
 fn fixture_problems(root: &Path, format: &Format, owner_dir: &Path, output_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
     let (name, current) = (format.name, format.current);
     let dir = owner_dir.join(FIXTURES).join(name);
     let rule = format!("each version from 1 to {current} has a folder there");
-    match kind(&dir)? {
-        Kind::Folder => {}
-        Kind::Missing => return Ok(vec![format!("`{name}`: {} is missing; {rule}", shown(root, &dir))]),
-        Kind::File | Kind::Other => return Ok(vec![format!("`{name}`: {} is not a folder; {rule}", shown(root, &dir))]),
+    for path in [&owner_dir.join("tests"), &owner_dir.join(FIXTURES), &dir] {
+        match kind(path)? {
+            Kind::Folder if !is_scanned(path, output_dirs)? => {
+                return Ok(vec![format!("`{name}`: {} is inside another package or Cargo's output folders; {rule}", shown(root, path))]);
+            }
+            Kind::Folder => {}
+            Kind::Missing => return Ok(vec![format!("`{name}`: {} is missing; {rule}", shown(root, &dir))]),
+            Kind::File | Kind::Other => return Ok(vec![format!("`{name}`: {} is not a folder; {rule}", shown(root, path))]),
+        }
     }
     let mut problems = Vec::new();
     let mut present = Vec::new();
@@ -205,6 +210,9 @@ fn fixture_problems(root: &Path, format: &Format, owner_dir: &Path, output_dirs:
             continue;
         }
         match (version_folder(&entry), kind(&path)?) {
+            (Some(n), Kind::Folder) if n <= current && !is_scanned(&path, output_dirs)? => {
+                problems.push(format!("`{name}`: {} is inside another package or Cargo's output folders; {rule}", shown(root, &path)));
+            }
             (Some(n), Kind::Folder) if n <= current => {
                 present.push(n);
                 if !holds_file(&path, output_dirs)? {
@@ -229,20 +237,27 @@ fn fixture_problems(root: &Path, format: &Format, owner_dir: &Path, output_dirs:
 }
 
 /// The folders `tests/fixtures/<name>/` of `member` that hold a `v<N>/` folder, where `<name>` is
-/// not a format that `member` owns.
-fn stray_fixture_problems(root: &Path, member: &Member, formats: &[Format]) -> Result<Vec<String>, String> {
+/// not a format that `member` owns. The scan skips folders of other packages and Cargo's output
+/// folders in `output_dirs`.
+fn stray_fixture_problems(root: &Path, member: &Member, formats: &[Format], output_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
     let dir = member.dir.join(FIXTURES);
-    if kind(&dir)? != Kind::Folder {
-        return Ok(Vec::new());
+    for path in [&member.dir.join("tests"), &dir] {
+        if kind(path)? != Kind::Folder || !is_scanned(path, output_dirs)? {
+            return Ok(Vec::new());
+        }
     }
     let mut problems = Vec::new();
     for (name, path) in entries(&dir)? {
-        if name.starts_with('.') || kind(&path)? != Kind::Folder || formats.iter().any(|f| f.name == name && f.owner == member.name) {
+        if name.starts_with('.')
+            || kind(&path)? != Kind::Folder
+            || !is_scanned(&path, output_dirs)?
+            || formats.iter().any(|f| f.name == name && f.owner == member.name)
+        {
             continue;
         }
         let mut versions = false;
         for (entry, inner) in entries(&path)? {
-            if version_folder(&entry).is_some() && kind(&inner)? == Kind::Folder {
+            if version_folder(&entry).is_some() && kind(&inner)? == Kind::Folder && is_scanned(&inner, output_dirs)? {
                 versions = true;
                 break;
             }
@@ -262,7 +277,7 @@ fn stray_fixture_problems(root: &Path, member: &Member, formats: &[Format]) -> R
     Ok(problems)
 }
 
-/// The format tags in the string literals of the `.rs` file `file`. Outside the registry crate
+/// The format tags in the string literal values of the `.rs` file `file`. Outside the registry crate
 /// (`registry` false) every tag is a problem; inside it, a tag whose prefix is not a row's or whose
 /// version is not from 1 to the row's current one. A literal that starts on a line with a line
 /// comment holding [`ALLOW`] is not read.
@@ -275,11 +290,12 @@ fn tag_problems(root: &Path, file: &Path, formats: &[Format], registry: bool, ma
     let text = String::from_utf8_lossy(&bytes);
     let (literals, allowed) = scan(&text);
     let mut problems = Vec::new();
-    for (line, literal) in literals {
+    for Literal { line, text, raw } in literals {
         if allowed.contains(&line) {
             continue;
         }
-        for tag in tags(literal) {
+        let decoded = if !raw && text.contains('\\') { decode_cooked(text) } else { None };
+        for tag in tags(decoded.as_deref().unwrap_or(text)) {
             let prefix = tag.trim_end_matches(|c: char| c.is_ascii_digit());
             let version = tag.get(prefix.len()..).unwrap_or_default();
             let row = formats.iter().find(|f| matches!(f.marker, Marker::Tag(p) if p == prefix));
@@ -305,12 +321,20 @@ fn tag_problems(root: &Path, file: &Path, formats: &[Format], registry: bool, ma
 /// lifetimes are skipped. An unclosed literal runs to the end of `text`.
 #[cfg(test)]
 fn string_literals(text: &str) -> Vec<(usize, &str)> {
-    scan(text).0
+    scan(text).0.into_iter().map(|literal| (literal.line, literal.text)).collect()
 }
 
-/// The string literals in the Rust source `text`, read as `string_literals` describes, and the
-/// lines, from 1, that hold a line comment with [`ALLOW`] in it.
-fn scan(text: &str) -> (Vec<(usize, &str)>, Vec<usize>) {
+/// A string literal's starting line, text as written between the quotes, and whether it is raw.
+struct Literal<'a> {
+    line: usize,
+    text: &'a str,
+    raw: bool,
+}
+
+/// The string literals in the Rust source `text` and the lines that hold a line comment with
+/// [`ALLOW`] in it. Lines start at 1. The scan skips comments, character literals and lifetimes.
+/// An unclosed literal runs to the end of `text`.
+fn scan(text: &str) -> (Vec<Literal<'_>>, Vec<usize>) {
     let b = text.as_bytes();
     let at = |i: usize| b.get(i).copied();
     let mut out = Vec::new();
@@ -357,7 +381,7 @@ fn scan(text: &str) -> (Vec<(usize, &str)>, Vec<usize>) {
             }
             b'"' => {
                 let (end, lines) = quoted_end(b, i + 1);
-                out.push((line, text.get(i + 1..end).unwrap_or_default()));
+                out.push(Literal { line, text: text.get(i + 1..end).unwrap_or_default(), raw: false });
                 line += lines;
                 i = end + 1;
             }
@@ -370,7 +394,7 @@ fn scan(text: &str) -> (Vec<(usize, &str)>, Vec<usize>) {
                 match (b.get(start..i).unwrap_or_default(), at(i)) {
                     (b"b" | b"c", Some(b'"')) => {
                         let (end, lines) = quoted_end(b, i + 1);
-                        out.push((line, text.get(i + 1..end).unwrap_or_default()));
+                        out.push(Literal { line, text: text.get(i + 1..end).unwrap_or_default(), raw: false });
                         line += lines;
                         i = end + 1;
                     }
@@ -380,7 +404,7 @@ fn scan(text: &str) -> (Vec<(usize, &str)>, Vec<usize>) {
                         if at(i + hashes) == Some(b'"') {
                             let start = i + hashes + 1;
                             let (end, lines) = raw_end(b, start, hashes);
-                            out.push((line, text.get(start..end).unwrap_or_default()));
+                            out.push(Literal { line, text: text.get(start..end).unwrap_or_default(), raw: true });
                             line += lines;
                             i = end + 1 + hashes;
                         }
@@ -392,6 +416,62 @@ fn scan(text: &str) -> (Vec<(usize, &str)>, Vec<usize>) {
         }
     }
     (out, allowed)
+}
+
+/// The value of a cooked string literal, or `None` if an escape cannot be decoded.
+fn decode_cooked(text: &str) -> Option<String> {
+    let mut value = String::with_capacity(text.len());
+    let mut remaining = text;
+    while let Some((before, escaped)) = remaining.split_once('\\') {
+        value.push_str(before);
+        let (escape, rest) = escaped.split_at_checked(1)?;
+        remaining = rest;
+        let c = match escape {
+            "n" => '\n',
+            "r" => '\r',
+            "t" => '\t',
+            "\\" => '\\',
+            "0" => '\0',
+            "'" => '\'',
+            "\"" => '"',
+            "x" => {
+                let (digits, after) = rest.split_at_checked(2)?;
+                if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                remaining = after;
+                char::from(u8::from_str_radix(digits, 16).ok()?)
+            }
+            "u" => {
+                let (digits, after) = rest.strip_prefix('{')?.split_once('}')?;
+                remaining = after;
+                unicode_escape(digits)?
+            }
+            "\n" | "\r" if escaped.starts_with('\n') || rest.starts_with('\n') => {
+                remaining = rest.trim_start_matches([' ', '\t', '\n', '\r']);
+                continue;
+            }
+            _ => return None,
+        };
+        value.push(c);
+    }
+    value.push_str(remaining);
+    Some(value)
+}
+
+/// The Unicode scalar written as one to six hexadecimal digits, with underscores after digits.
+fn unicode_escape(digits: &str) -> Option<char> {
+    if digits.is_empty() || digits.starts_with('_') {
+        return None;
+    }
+    let mut scalar = 0;
+    for (i, digit) in digits.chars().filter(|&c| c != '_').enumerate() {
+        if i >= 6 {
+            return None;
+        }
+        scalar = scalar * 16 + digit.to_digit(16)?;
+    }
+    char::from_u32(scalar)
 }
 
 /// The end of a string literal whose text starts at `start`, after its opening quote: the index of
@@ -804,6 +884,29 @@ mod tests {
     }
 
     #[test]
+    fn excluded_folders_do_not_satisfy_fixture_requirements() {
+        let dir = temp_dir("excluded-fixtures");
+        let owner = dir.join("crates/engine");
+        let format = Format { name: "usage", owner: "shellcraft-engine", marker: Marker::UserVersion, current: 1 };
+        write(&owner.join("tests/fixtures/usage/v1/usage.db"), "1");
+        for folder in ["tests", "tests/fixtures", "tests/fixtures/usage", "tests/fixtures/usage/v1"] {
+            let excluded = owner.join(folder);
+            let manifest = excluded.join("Cargo.toml");
+            write(&manifest, "");
+            let package = fixture_problems(&dir, &format, &owner, &[]).unwrap();
+            std::fs::remove_file(&manifest).unwrap();
+            let output = fixture_problems(&dir, &format, &owner, &[excluded]).unwrap();
+            for problems in [package, output] {
+                let message = format!("crates/engine/{folder} is inside another package or Cargo's output folders");
+                assert!(problems.iter().any(|p| p.contains(&message) && p.contains("each version from 1 to 1")), "{problems:?}");
+                if folder.ends_with("/v1") {
+                    assert!(problems.iter().any(|p| p.contains("has no v1 folder")), "{problems:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_folder_named_cargo_toml_does_not_make_a_package() {
         let dir = temp_dir("cargo-toml-folder");
         write(&dir.join("src/gen/Cargo.toml/keep.txt"), "");
@@ -833,7 +936,7 @@ mod tests {
         write(&fixtures.join("unknown/v1/data.bin"), "");
         write(&fixtures.join("inputs/sample.txt"), "");
         write(&fixtures.join("inputs/v1"), "a file, not a version folder");
-        let problems = stray_fixture_problems(&dir, &member, ROWS).unwrap();
+        let problems = stray_fixture_problems(&dir, &member, ROWS, &[]).unwrap();
         assert_eq!(
             problems,
             [
@@ -841,6 +944,25 @@ mod tests {
                 "`shellcraft-store`: crates/store/tests/fixtures/unknown holds fixtures of `unknown`, which has no row in the shellcraft-formats registry",
             ]
         );
+    }
+
+    #[test]
+    fn stray_fixture_scan_skips_excluded_folders() {
+        let dir = temp_dir("excluded-stray-fixtures");
+        let member = Member { name: "shellcraft-store".into(), dir: dir.join("crates/store") };
+        write(&member.dir.join("tests/fixtures/helper/v1/input"), "");
+        let members = std::slice::from_ref(&member);
+        assert_eq!(check(&dir, &[], members, &[]).unwrap().problems.len(), 1);
+        for folder in ["tests", "tests/fixtures", "tests/fixtures/helper", "tests/fixtures/helper/v1"] {
+            let excluded = member.dir.join(folder);
+            let manifest = excluded.join("Cargo.toml");
+            write(&manifest, "");
+            let package = check(&dir, &[], members, &[]).unwrap();
+            std::fs::remove_file(&manifest).unwrap();
+            let output = check(&dir, &[], members, &[excluded]).unwrap();
+            assert!(package.problems.is_empty(), "{folder}: {package:?}");
+            assert!(output.problems.is_empty(), "{folder}: {output:?}");
+        }
     }
 
     #[test]
@@ -929,6 +1051,38 @@ mod tests {
         let under = tag_problems(&dir, &file, &[], false, 1024).unwrap();
         assert_eq!(over, ["src/lib.rs: 24 bytes, more than the 8 bytes the format tag scan reads"]);
         assert_eq!(under, Vec::<String>::new());
+    }
+
+    #[test]
+    fn scans_cooked_string_values_for_format_tags() {
+        let dir = temp_dir("escaped-tags");
+        let file = dir.join("src/lib.rs");
+        let source = [
+            r#"let _ = "\nshellcraft-state-1";"#,
+            r#"let _ = b"\x73hellcraft-state-\x32";"#,
+            r#"let _ = c"shellcr\u{0061_}ft-state-1";"#,
+            "let _ = \"shell\\\r\n\t \n  craft-state-2\";",
+            r##"let _ = r"\nshellcraft-state-1"; let _ = br#"\x73hellcraft-state-1"#; let _ = cr"\u{73}hellcraft-state-1";"##,
+            r#"let _ = "\nshellcraft-state-1"; // format-tag-ok"#,
+            r#"let _ = "shellcraft-state-1\r\tshellcraft-state-2\\\0shellcraft-state-1\'\"shellcraft-state-2";"#,
+        ]
+        .join("\n");
+        write(&file, &source);
+        let problems = tag_problems(&dir, &file, ROWS, false, MAX_SOURCE_BYTES).unwrap();
+        let locations: Vec<_> = problems.iter().map(|p| p.split(';').next().unwrap()).collect();
+        assert_eq!(
+            locations,
+            [
+                "src/lib.rs:1 holds the format tag `shellcraft-state-1`",
+                "src/lib.rs:2 holds the format tag `shellcraft-state-2`",
+                "src/lib.rs:3 holds the format tag `shellcraft-state-1`",
+                "src/lib.rs:4 holds the format tag `shellcraft-state-2`",
+                "src/lib.rs:9 holds the format tag `shellcraft-state-1`",
+                "src/lib.rs:9 holds the format tag `shellcraft-state-2`",
+                "src/lib.rs:9 holds the format tag `shellcraft-state-1`",
+                "src/lib.rs:9 holds the format tag `shellcraft-state-2`",
+            ]
+        );
     }
 
     #[test]
