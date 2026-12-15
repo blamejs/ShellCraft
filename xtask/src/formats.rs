@@ -105,6 +105,7 @@ pub fn members(metadata: &[u8]) -> Result<(PathBuf, Vec<Member>), String> {
 /// `output_dirs` are Cargo's output folders. Paths in the problems are relative to `root` when they
 /// are inside it.
 pub fn check(root: &Path, formats: &[Format], members: &[Member], output_dirs: &[PathBuf]) -> Result<Report, String> {
+    let output_dirs = &with_resolved(output_dirs);
     let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
     let mut report = Report { problems: registry_problems(formats, &names), ..Report::default() };
     // A row whose name or version breaks the rules, or that repeats a name, has no fixtures to check.
@@ -200,7 +201,7 @@ fn fixture_problems(root: &Path, format: &Format, owner_dir: &Path, output_dirs:
             }
             Kind::Folder => {}
             Kind::Missing => return Ok(vec![format!("`{name}`: {} is missing; {rule}", shown(root, &dir))]),
-            Kind::File | Kind::Other => return Ok(vec![format!("`{name}`: {} is not a folder; {rule}", shown(root, path))]),
+            Kind::File | Kind::Link | Kind::Other => return Ok(vec![format!("`{name}`: {} is not a folder; {rule}", shown(root, path))]),
         }
     }
     let mut problems = Vec::new();
@@ -332,15 +333,16 @@ struct Literal<'a> {
 }
 
 /// The string literals in the Rust source `text` and the lines that hold a line comment with
-/// [`ALLOW`] in it. Lines start at 1. The scan skips comments, character literals and lifetimes.
-/// An unclosed literal runs to the end of `text`.
+/// [`ALLOW`] in it as a whole word. Lines start at 1. The scan skips a byte order mark and a shebang
+/// line at the start, comments, character literals, lifetimes and whitespace. An unclosed literal
+/// runs to the end of `text`.
 fn scan(text: &str) -> (Vec<Literal<'_>>, Vec<usize>) {
     let b = text.as_bytes();
     let at = |i: usize| b.get(i).copied();
     let mut out = Vec::new();
     let mut allowed = Vec::new();
     let mut line = 1;
-    let mut i = 0;
+    let mut i = shebang_end(text);
     while let Some(c) = at(i) {
         match c {
             b'\n' => {
@@ -352,10 +354,11 @@ fn scan(text: &str) -> (Vec<Literal<'_>>, Vec<usize>) {
                 while at(i).is_some_and(|c| c != b'\n') {
                     i += 1;
                 }
-                if text.get(start..i).is_some_and(|comment| comment.contains(ALLOW)) {
+                if text.get(start..i).is_some_and(marks_allowed) {
                     allowed.push(line);
                 }
             }
+            c if !c.is_ascii() && unicode_space_len(b, i) > 0 => i += unicode_space_len(b, i),
             b'/' if at(i + 1) == Some(b'*') => {
                 let mut depth = 0usize;
                 while let Some(c) = at(i) {
@@ -388,7 +391,7 @@ fn scan(text: &str) -> (Vec<Literal<'_>>, Vec<usize>) {
             b'\'' => i = after_quote(b, i),
             c if c == b'_' || c.is_ascii_alphabetic() || !c.is_ascii() => {
                 let start = i;
-                while at(i).is_some_and(|c| c == b'_' || c.is_ascii_alphanumeric() || !c.is_ascii()) {
+                while at(i).is_some_and(|c| c == b'_' || c.is_ascii_alphanumeric() || !c.is_ascii()) && unicode_space_len(b, i) == 0 {
                     i += 1;
                 }
                 match (b.get(start..i).unwrap_or_default(), at(i)) {
@@ -416,6 +419,85 @@ fn scan(text: &str) -> (Vec<Literal<'_>>, Vec<usize>) {
         }
     }
     (out, allowed)
+}
+
+/// Where the Rust compiler starts reading the source `text`: after a byte order mark, and after a
+/// shebang line (`#!` at the start that is not followed, past whitespace and comments, by the `[` of
+/// an inner attribute), at the line break that ends it (<https://doc.rust-lang.org/reference/input-format.html>).
+fn shebang_end(text: &str) -> usize {
+    let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let rest = text.get(bom..).unwrap_or_default();
+    match rest.strip_prefix("#!") {
+        Some(after) if !after_trivia(after).starts_with('[') => bom + rest.find('\n').unwrap_or(rest.len()),
+        _ => bom,
+    }
+}
+
+/// `text` after the whitespace and the comments at its start. Doc comments (`///`, `//!`, `/**`,
+/// `/*!`) are tokens and end the skip, as in the compiler's shebang rule.
+fn after_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches(is_rust_whitespace);
+        let doc = (text.starts_with("///") && !text.starts_with("////"))
+            || text.starts_with("//!")
+            || (text.starts_with("/**") && !text.starts_with("/***") && !text.starts_with("/**/"))
+            || text.starts_with("/*!");
+        if doc {
+            return text;
+        }
+        if text.starts_with("//") {
+            text = text.find('\n').map_or("", |n| text.get(n..).unwrap_or_default());
+        } else if text.starts_with("/*") {
+            let b = text.as_bytes();
+            let (mut i, mut depth) = (0, 0usize);
+            while i < b.len() {
+                match (b.get(i), b.get(i + 1)) {
+                    (Some(b'/'), Some(b'*')) => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    (Some(b'*'), Some(b'/')) => {
+                        depth = depth.saturating_sub(1);
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            text = text.get(i.min(b.len())..).unwrap_or_default();
+        } else {
+            return text;
+        }
+    }
+}
+
+/// Whether `c` is whitespace in Rust source (`Pattern_White_Space`,
+/// <https://doc.rust-lang.org/reference/whitespace.html>).
+fn is_rust_whitespace(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}')
+}
+
+/// The length in bytes of the non-ASCII Rust whitespace character at `i` in `b` (U+0085, U+200E,
+/// U+200F, U+2028 or U+2029), or 0 when another byte is there.
+fn unicode_space_len(b: &[u8], i: usize) -> usize {
+    match b.get(i..).unwrap_or_default() {
+        [0xC2, 0x85, ..] => 2,
+        [0xE2, 0x80, 0x8E | 0x8F | 0xA8 | 0xA9, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// Whether the line comment `comment` holds [`ALLOW`] as a whole word: not joined to a letter, a
+/// digit, `-` or `_` on either side.
+fn marks_allowed(comment: &str) -> bool {
+    let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    comment.match_indices(ALLOW).any(|(at, _)| {
+        let before = comment.get(..at).and_then(|s| s.chars().next_back());
+        let after = comment.get(at + ALLOW.len()..).and_then(|s| s.chars().next());
+        !joins(before) && !joins(after)
+    })
 }
 
 /// The value of a cooked string literal, or `None` if an escape cannot be decoded.
@@ -602,7 +684,8 @@ enum Kind {
     Missing,
     Folder,
     File,
-    /// A symbolic link or a special file.
+    Link,
+    /// A special file, such as a FIFO or a socket.
     Other,
 }
 
@@ -610,6 +693,7 @@ fn kind(path: &Path) -> Result<Kind, String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(Kind::Folder),
         Ok(meta) if meta.is_file() => Ok(Kind::File),
+        Ok(meta) if meta.is_symlink() => Ok(Kind::Link),
         Ok(_) => Ok(Kind::Other),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kind::Missing),
         Err(e) => Err(format!("read {}: {e}", path.display())),
@@ -640,18 +724,33 @@ fn holds_file(dir: &Path, output_dirs: &[PathBuf]) -> Result<bool, String> {
             match kind(&path)? {
                 Kind::File => return Ok(true),
                 Kind::Folder if is_scanned(&path, output_dirs)? => stack.push(path),
-                Kind::Folder | Kind::Missing | Kind::Other => {}
+                Kind::Folder | Kind::Missing | Kind::Link | Kind::Other => {}
             }
         }
     }
     Ok(false)
 }
 
-/// Whether the scans read the folder `dir`: it is not one of `output_dirs` and holds no `Cargo.toml`
-/// file or symbolic link, which would make it the folder of another package. A folder named
+/// Whether the scans read the folder `dir`: it is not one of `output_dirs`, compared as written and,
+/// when its symbolic links can be resolved, as resolved, and holds no `Cargo.toml` file or symbolic
+/// link, which would make it the folder of another package. A folder or a special file named
 /// `Cargo.toml` does not.
 fn is_scanned(dir: &Path, output_dirs: &[PathBuf]) -> Result<bool, String> {
-    Ok(!output_dirs.iter().any(|d| d == dir) && matches!(kind(&dir.join("Cargo.toml"))?, Kind::Missing | Kind::Folder))
+    if output_dirs.iter().any(|d| d == dir) {
+        return Ok(false);
+    }
+    if !output_dirs.is_empty() && std::fs::canonicalize(dir).is_ok_and(|resolved| output_dirs.contains(&resolved)) {
+        return Ok(false);
+    }
+    Ok(!matches!(kind(&dir.join("Cargo.toml"))?, Kind::File | Kind::Link))
+}
+
+/// `output_dirs` as written, followed by each one with its symbolic links resolved, so that
+/// [`is_scanned`] matches an output folder by either spelling. An output folder that does not exist
+/// yet has no resolved form.
+fn with_resolved(output_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let resolved = output_dirs.iter().filter_map(|d| std::fs::canonicalize(d).ok());
+    output_dirs.iter().cloned().chain(resolved).collect()
 }
 
 /// The `.rs` files in `dir` and the folders below it, except the folders of other packages (those
@@ -760,6 +859,45 @@ mod tests {
                 (10, "unclosed"),
             ]
         );
+    }
+
+    #[test]
+    fn skips_a_shebang_line_but_not_an_inner_attribute() {
+        let shebang = "#!/usr/bin/env run\"x\nconst TAG: &str = \"shellcraft-state-1\";";
+        assert_eq!(string_literals(shebang), [(2, "shellcraft-state-1")]);
+        assert_eq!(string_literals(&format!("\u{feff}{shebang}")), [(2, "shellcraft-state-1")]);
+        assert_eq!(string_literals("#!\n\"after an empty shebang\""), [(2, "after an empty shebang")]);
+        assert_eq!(string_literals("#![allow(dead_code)] const A: &str = \"one\";"), [(1, "one")]);
+        assert_eq!(string_literals("#! /* a\n */ // b\n [allow(x)] const A: &str = \"two\";"), [(3, "two")]);
+        assert_eq!(string_literals("#! /** doc */ [x] \"three\""), Vec::<(usize, &str)>::new(), "a doc comment ends the skip");
+    }
+
+    #[test]
+    fn unicode_whitespace_separates_tokens() {
+        for space in ["\u{85}", "\u{200e}", "\u{200f}", "\u{2028}", "\u{2029}"] {
+            let source = format!("let _ = {space}r#\"x \" shellcraft-state-1\"#;");
+            assert_eq!(string_literals(&source), [(1, "x \" shellcraft-state-1")], "{space:?}");
+            let source = format!("let x{space}r#\"y \" z\"#;");
+            assert_eq!(string_literals(&source), [(1, "y \" z")], "{space:?}");
+        }
+    }
+
+    #[test]
+    fn the_allow_marker_is_a_whole_word() {
+        let dir = temp_dir("allow-word");
+        let file = dir.join("src/lib.rs");
+        let source = [
+            r#"let _ = "shellcraft-state-1"; // format-tag-ok"#,
+            r#"let _ = "shellcraft-state-1"; //format-tag-ok: a thread name"#,
+            r#"let _ = "shellcraft-state-1"; // format-tag-okay"#,
+            r#"let _ = "shellcraft-state-1"; // not-format-tag-ok"#,
+            r#"let _ = "shellcraft-state-1"; // format-tag-ok_x"#,
+        ]
+        .join("\n");
+        write(&file, &source);
+        let problems = tag_problems(&dir, &file, &[], false, MAX_SOURCE_BYTES).unwrap();
+        let lines: Vec<_> = problems.iter().map(|p| p.split(' ').next().unwrap()).collect();
+        assert_eq!(lines, ["src/lib.rs:3", "src/lib.rs:4", "src/lib.rs:5"]);
     }
 
     #[test]
@@ -925,6 +1063,32 @@ mod tests {
         write(&dir.join("src/lib.rs"), "");
         std::os::unix::fs::symlink(dir.join("shared/Cargo.toml"), dir.join("fuzz/Cargo.toml")).unwrap();
         assert_eq!(source_files(&dir, &[]).unwrap(), [dir.join("src/lib.rs")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_special_file_named_cargo_toml_does_not_make_a_package() {
+        let dir = temp_dir("special-manifest");
+        write(&dir.join("src/gen/tags.rs"), "");
+        let fifo = std::process::Command::new("mkfifo").arg(dir.join("src/gen/Cargo.toml")).status().unwrap();
+        assert!(fifo.success(), "mkfifo: {fifo}");
+        assert_eq!(source_files(&dir, &[]).unwrap(), [dir.join("src/gen/tags.rs")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_folder_named_through_a_link_is_left_out() {
+        let dir = temp_dir("linked-output");
+        write(&dir.join("src/lib.rs"), "");
+        write(&dir.join("build-out/debug/gen.rs"), "");
+        std::os::unix::fs::symlink(dir.join("build-out"), dir.join("alias")).unwrap();
+        assert_eq!(source_files(&dir, &with_resolved(&[dir.join("alias")])).unwrap(), [dir.join("src/lib.rs")]);
+        let missing = source_files(&dir, &with_resolved(&[dir.join("missing")])).unwrap();
+        assert_eq!(missing.len(), 2, "an output folder that does not exist leaves nothing out");
+        let member = Member { name: "shellcraft-engine".into(), dir: dir.to_path_buf() };
+        write(&dir.join("build-out/debug/tags.rs"), "const A: &str = \"shellcraft-state-1\";\n");
+        let report = check(&dir, &[], std::slice::from_ref(&member), &[dir.join("alias")]).unwrap();
+        assert_eq!((report.files, report.problems.len()), (1, 0), "{report:?}");
     }
 
     #[test]
