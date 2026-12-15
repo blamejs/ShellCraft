@@ -6470,7 +6470,7 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
     let mut reads_local = false;
     let mut i = 0;
     while i < b.len() {
-        if fixture_operator_runs(op, i, pos, local) {
+        if fixture_operator_runs(op, i, pos, local) || index_runs(op, i, pos, local) {
             return None;
         }
         if !ident(b[i]) || b[i].is_ascii_digit() || (i > 0 && ident(b[i - 1])) {
@@ -6570,6 +6570,174 @@ fn fixture_operator_runs(op: &str, at: usize, pos: usize, local: &dyn Fn(&str, u
         }
     }
     holds_user_value(&op[from..end], pos, local)
+}
+
+/// Whether the `[` at `at` indexes a user value (`input[0]`, `Table([5, 6])[0]`, `items[0][1]` when
+/// `items[0]` is one), which runs that type's own `Index` implementation. Indexing an array or a
+/// vector reads the fixture, whatever its elements are, and so does indexing an associated
+/// constant (`Table::VALUES[0]`).
+fn index_runs(op: &str, at: usize, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> bool {
+    let b = op.as_bytes();
+    let ident = |c: u8| is_ident(c) || c >= 0x80;
+    let indexes = b[at] == b'[' && at.checked_sub(1).is_some_and(|p| ident(b[p]) || matches!(b[p], b')' | b']' | b'}'));
+    if !indexes {
+        return false;
+    }
+    let mut start = receiver_start(b, at);
+    while op[..start].ends_with('>')
+        && let Some((generics, _)) = op[..start].rmatch_indices("::<").find(|&(generics, _)| skip_turbofish(b, generics) == start)
+    {
+        start = receiver_start(b, generics);
+    }
+    let Some((value, value_at)) = indexed_value(&op[start..at], pos, local) else { return false };
+    let path = value.strip_prefix("::").unwrap_or(&value);
+    let constant = path.rsplit_once("::").is_some_and(|(prefix, last)| {
+        if !screaming_or_camel(last) || last.chars().any(char::is_lowercase) || !last.bytes().all(ident) {
+            return false;
+        }
+        let mut rest = prefix.as_bytes();
+        loop {
+            let end = rest.iter().take_while(|&&c| ident(c)).count();
+            if end == 0 || rest[0].is_ascii_digit() {
+                return false;
+            }
+            rest = &rest[skip_turbofish(rest, end)..];
+            if rest.is_empty() {
+                return true;
+            }
+            let Some(next) = rest.strip_prefix(b"::") else { return false };
+            rest = next;
+        }
+    });
+    !constant && user_value(path, value_at, local)
+}
+
+/// The expression a whitespace-free receiver stands for and the position where its names resolve.
+/// Follows local initializers, fields, boxed values, and known subscripts into array and vector literals.
+fn indexed_value(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> Option<(String, usize)> {
+    let expr = expr.trim_start_matches(['&', '*']);
+    let inner = without_grouping(expr);
+    if inner != expr {
+        return indexed_value(inner, pos, local);
+    }
+    let b = expr.as_bytes();
+    if let Some(open) = expr.find('(')
+        && matches!(&expr[..open], "Box::new" | "std::boxed::Box::new" | "::std::boxed::Box::new")
+        && matching(b, open) == Some(b.len() - 1)
+    {
+        let arg = &expr[open + 1..b.len() - 1];
+        return indexed_value(arg.strip_suffix(',').unwrap_or(arg), pos, local);
+    }
+    if let Some(receiver) = expr.strip_suffix(".as_slice()").or_else(|| expr.strip_suffix(".as_ref()")) {
+        let (container, at) = indexed_value(receiver, pos, local)?;
+        fixture_elements(&container)?;
+        return Some((container, at));
+    }
+    if b.last() == Some(&b']') {
+        let mut depth = 0usize;
+        let open = b.iter().rposition(|&ch| {
+            match ch {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        if b[open] != b'[' {
+            return None;
+        }
+        if open > 0 && (is_ident(b[open - 1]) || b[open - 1] >= 0x80 || matches!(b[open - 1], b')' | b']' | b'}')) {
+            let (container, at) = indexed_value(&expr[..open], pos, local)?;
+            let items = fixture_elements(&container)?;
+            let subscript = without_grouping(&expr[open + 1..b.len() - 1]);
+            if subscript == ".." {
+                return Some((container, at));
+            }
+            let repeat = top_level_at(items, ";").first().copied();
+            let args = split_args(items.as_bytes(), 0, repeat.unwrap_or(items.len()));
+            let len = match repeat {
+                Some(semi) => subscript_integer(&items[semi + 1..], at, local)?,
+                None => args.len(),
+            };
+            if let Some(&dots) = top_level_at(subscript, "..").first() {
+                let bound = |expr: &str| subscript_integer(expr, pos, local);
+                let start = if dots == 0 { 0 } else { bound(&subscript[..dots])? };
+                let end = match &subscript[dots + 2..] {
+                    "" => len,
+                    tail => match tail.strip_prefix('=') {
+                        Some(inclusive) => bound(inclusive)?.checked_add(1)?,
+                        None => bound(tail)?,
+                    },
+                };
+                if start > end || end > len {
+                    return None;
+                }
+                let slice = match repeat {
+                    Some(semi) => format!("[{};{}]", &items[..semi], end - start),
+                    None if start == end => "[]".to_owned(),
+                    None => format!("[{}]", &items[args[start].0..args[end - 1].1]),
+                };
+                return Some((slice, at));
+            }
+            let index = subscript_integer(subscript, pos, local)?;
+            if index >= len {
+                return None;
+            }
+            let &(from, to) = args.get(if repeat.is_some() { 0 } else { index })?;
+            return indexed_value(&items[from..to], at, local);
+        }
+    }
+    if let Some((base, field)) = last_field(expr) {
+        let (base, base_at) = indexed_value(base, pos, local)?;
+        let (value, at) = field_value(&base, field, base_at, local)?;
+        return indexed_value(&value, at, local);
+    }
+    if plain_local(expr) {
+        if let Some((_, init, at)) = local(expr, pos) {
+            return indexed_value(&init, at, local);
+        }
+        if b[0].is_ascii_lowercase() || b[0] == b'_' {
+            return None;
+        }
+    }
+    Some((expr.to_owned(), pos))
+}
+
+/// Removes parentheses around a single expression. Keeps tuple literals and `()`.
+fn without_grouping(mut expr: &str) -> &str {
+    while expr.starts_with('(') && matching(expr.as_bytes(), 0) == Some(expr.len() - 1) {
+        let close = expr.len() - 1;
+        if !matches!(split_args(expr.as_bytes(), 1, close).as_slice(), [(1, end)] if *end == close) {
+            break;
+        }
+        expr = &expr[1..close];
+    }
+    expr
+}
+
+/// The contents of an array or `vec!` literal that spans the receiver expression.
+fn fixture_elements(expr: &str) -> Option<&str> {
+    let path = expr.strip_prefix("::").unwrap_or(expr);
+    let group = ["vec!", "std::vec!", "alloc::vec!"]
+        .into_iter()
+        .find_map(|name| path.strip_prefix(name))
+        .or_else(|| expr.starts_with('[').then_some(expr))?;
+    let b = group.as_bytes();
+    if matches!(b.first(), Some(b'[' | b'(' | b'{')) && matching(b, 0) == Some(b.len() - 1) {
+        return Some(&group[1..b.len() - 1]);
+    }
+    None
+}
+
+/// The integer written in a subscript or in the reaching initializer of a local used there,
+/// following aliases (`let j = i;`).
+fn subscript_integer(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> Option<usize> {
+    let expr = without_grouping(expr);
+    if plain_local(expr) {
+        let (_, init, at) = local(expr, pos)?;
+        return subscript_integer(&init, at, local);
+    }
+    int_literal(expr)
 }
 
 /// Where the receiver of the method call whose `.` is at `dot` starts in a whitespace-free operand:
@@ -6699,28 +6867,34 @@ fn last_field(expr: &str) -> Option<(&str, &str)> {
     (n > 0 && expr.as_bytes()[dot] == b'.' && dot > 0 && expr.as_bytes()[dot - 1] != b'.').then(|| (&expr[..dot], &expr[dot + 1..]))
 }
 
-/// The expression a struct literal or tuple constructor gives `field` when `base` (a local, a field
-/// read or the literal itself) is one: `5` for `input.n` after `let input = Input { n: 5 };`.
+/// The expression a struct or tuple gives `field` when `base` is a local, a field read, or a literal.
+/// For example, `input.n` resolves to `5` after `let input = Input { n: 5 };`.
 /// Local aliases resolve at their own binding positions. The expression comes with the position
 /// where its names are resolved.
 fn field_value(base: &str, field: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> Option<(String, usize)> {
-    let base = base.trim_start_matches(['&', '*']);
+    let base = without_grouping(base.trim_start_matches(['&', '*']));
     let (value, at) = if let Some((b, f)) = last_field(base) {
         field_value(b, f, pos, local)?
-    } else if plain_local(base) && base.as_bytes()[0].is_ascii_lowercase() {
+    } else if plain_local(base) && matches!(base.as_bytes()[0], b'a'..=b'z' | b'_') {
         let (_, init, at) = local(base, pos)?;
         return field_value(&init, field, at, local);
     } else {
         (base.to_owned(), pos)
     };
+    let value = without_grouping(&value);
     let v = value.as_bytes();
-    let open = v.iter().take_while(|&&c| is_ident(c) || c == b':').count();
-    if open == 0 || !matches!(v.get(open), Some(b'{' | b'(')) || matching(v, open) != Some(v.len() - 1) {
+    let mut open = v.iter().take_while(|&&c| is_ident(c) || c == b':').count();
+    if v.get(open) == Some(&b'<') && v[..open].ends_with(b"::") {
+        open = skip_turbofish(v, open - 2);
+    }
+    let tuple = v.get(open) == Some(&b'(');
+    let named_struct = open > 0 && v.get(open) == Some(&b'{');
+    if !(tuple || named_struct) || matching(v, open) != Some(v.len() - 1) {
         return None;
     }
     let args = split_args(v, open + 1, v.len() - 1);
     let text = |&(a, b): &(usize, usize)| value[a..b].to_owned();
-    if v[open] == b'(' {
+    if tuple {
         return args.get(field.parse::<usize>().ok()?).map(|arg| (text(arg), at));
     }
     args.iter()
@@ -12438,6 +12612,86 @@ mod tests {
         assert_eq!(only("fixture-only", nested), [], "a chained index into a user-value array");
         let nested_primitive = nested.replace("Amount(2), Amount(3)", "2, 3");
         assert_eq!(only("fixture-only", &nested_primitive), [(2, "fixture-only")], "a chained index into a primitive array");
+    }
+
+    #[test]
+    fn indexing_a_user_value_can_run_its_index_implementation() {
+        for expr in ["input[0]", "&input[1]", "wrap.0[0]", "items[0][1]", "input[0] + 1"] {
+            let src = format!(
+                "#[test]\nfn t() {{\n    let input = Table([5, 6]);\n    let wrap = Row(input);\n    let items = [Table([5, 6])];\n    assert_eq!({expr}, 6);\n}}\n"
+            );
+            assert_eq!(only("fixture-only", &src), [], "{expr}");
+        }
+        let field = "#[test]\nfn t() {\n    let rows = [Row(Table([5, 6]))];\n    assert_eq!(rows[0].0[1], 6);\n}\n";
+        assert_eq!(only("fixture-only", field), [], "a field of an indexed element");
+        let tuple_field = field.replace("Row(Table([5, 6]))", "(Table([5, 6]), 0)");
+        assert_eq!(only("fixture-only", &tuple_field), [], "a tuple field of an indexed element");
+        let single_field = field.replace("Row(Table([5, 6]))", "(Table([5, 6]),)");
+        assert_eq!(only("fixture-only", &single_field), [], "a field of a one-element tuple");
+        let generic_field = "#[test]\nfn t() {\n    let row = Row::<Table>(Table([5, 6]));\n    assert_eq!(row.0[0], 5);\n}\n";
+        assert_eq!(only("fixture-only", generic_field), [], "a field of a generic tuple struct");
+        let grouped_field = "#[test]\nfn t() {\n    let wrap = Row((Other([5, 6])));\n    assert_eq!(wrap.0.0.len(), 2);\n}\n";
+        assert_eq!(only("fixture-only", grouped_field), [(2, "fixture-only")], "a field of a parenthesized constructor");
+        let slice = "#[test]\nfn t() {\n    let xs = [Table([5, 6])];\n    assert_eq!(xs[..][0].0, [5, 6]);\n}\n";
+        assert_eq!(only("fixture-only", slice), [(2, "fixture-only")], "a range keeps the container");
+        let named_slice =
+            "const RANGE: Range<usize> = 0..1;\n#[test]\nfn t() {\n    let rows = [Table([5, 6])];\n    assert_eq!(rows[RANGE][0].0, [5, 6]);\n}\n";
+        assert_eq!(only("fixture-only", named_slice), [(3, "fixture-only")], "a named range leaves the selected value unknown");
+        let local_index = "#[test]\nfn t() {\n    let _i = 0;\n    let _rows = [DEFAULT, Table([5, 6])];\n    let _i = 0x1usize;\n    assert_eq!(_rows[_i][1], 6);\n}\n";
+        assert_eq!(only("fixture-only", local_index), [], "the subscript uses the reaching integer binding");
+        let alias_index =
+            "#[test]\nfn t() {\n    let i = 1;\n    let j = i;\n    let rows = [DEFAULT, Table([5, 6])];\n    assert_eq!(rows[j][1], 6);\n}\n";
+        assert_eq!(only("fixture-only", alias_index), [], "the subscript follows a local alias");
+        let underscore_field = "#[test]\nfn t() {\n    let _wrap = Row(Table([5, 6]));\n    assert_eq!(_wrap.0[1], 6);\n}\n";
+        assert_eq!(only("fixture-only", underscore_field), [], "a field of an underscore-prefixed local");
+        let underscore_operator = "#[test]\nfn t() {\n    let _wrap = Row(Amount(2));\n    assert_eq!(_wrap.0 + _wrap.0, Amount(4));\n}\n";
+        assert_eq!(only("fixture-only", underscore_operator), [], "an operator on a field of an underscore-prefixed local");
+        for expr in [
+            "Table([5, 6])[0]",
+            "::my_crate::Table([5, 6])[0]",
+            "Box::new(Table([5, 6]))[0]",
+            "std::boxed::Box::new(Table([5, 6]))[0]",
+            "::std::boxed::Box::new(Table([5, 6]))[0]",
+            "Table([Limits::FIRST, Limits::SECOND])[0]",
+            "Table::<u8>([5, 6])[0]",
+            "([Table([5, 6])])[0][1]",
+            "[DEFAULT, Table([5, 6])][1][0]",
+            "[DEFAULT, Table([5, 6])][1..][0][1]",
+            "vec![Table([5, 6]); 2][1][1]",
+            "vec!(Table([5, 6]))[0][1]",
+            "std::vec![Table([5, 6])][0][1]",
+            "alloc::vec![Table([5, 6])][0][1]",
+            "vec![Table([5, 6])].as_slice()[0][1]",
+        ] {
+            let src = format!("#[test]\nfn t() {{\n    assert_eq!({expr}, 6);\n}}\n");
+            assert_eq!(only("constant-echo", &src), [], "{expr}");
+        }
+        for expr in [
+            "Table::VALUES[0]",
+            "Table::<u8>::VALUES[0]",
+            "a::Table::<u8, i32>::VALUES[0]",
+            "[Amount(2)][0]",
+            "[[Amount(2)]][0][0]",
+            "Box::new([5, 6])[0]",
+        ] {
+            let src = format!("#[test]\nfn t() {{\n    assert_eq!({expr}, EXPECTED);\n}}\n");
+            assert_eq!(only("constant-echo", &src), [(2, "constant-echo")], "{expr}");
+        }
+        for (init, expr) in [
+            ("[5, 6]", "xs[0]"),
+            ("vec![5, 6]", "xs[1]"),
+            ("[[5, 6]]", "xs[0][1]"),
+            ("[Amount(2)]", "xs[0]"),
+            ("[[Amount(2)]]", "xs[0][0]"),
+            ("vec![[Amount(2)]; 2]", "xs[1][0]"),
+        ] {
+            let src = format!("#[test]\nfn t() {{\n    let xs = {init};\n    assert_eq!({expr}, EXPECTED);\n}}\n");
+            assert_eq!(only("fixture-only", &src), [(2, "fixture-only")], "{init} {expr}");
+        }
+        for expr in ["[Table([5,6])][1][0]", "[Table([5,6]);1][1][0]", "[Table([5,6])][offset()][0]", "[Table([5,6])][offset][0]"] {
+            let subscript = expr.rfind('[').unwrap();
+            assert!(!index_runs(expr, subscript, 0, &|_, _| None), "{expr}");
+        }
     }
 
     #[test]
