@@ -526,8 +526,9 @@ struct Pending {
     field: bool,
     /// The scan has read the item's first name.
     named: bool,
-    /// The item is a field of a struct expression and the scan is reading its initializer, which
-    /// ends only at a `,` at its level or at the `}` that closes the struct expression.
+    /// The item is a field of a struct expression or an enum variant, and the scan is reading its
+    /// initializer or discriminant, which ends only at a `,` at its level or at the `}` that closes
+    /// the struct expression or the enum body.
     init: bool,
 }
 
@@ -559,7 +560,9 @@ struct Pending {
 /// by `<` is a lifetime binder in a type and does not start a statement. A `const`, `static` or `let`
 /// declaration keeps going through initializer blocks and through commas after its assignment `=`.
 /// A field of a struct expression keeps going through the blocks of its initializer after its `:`,
-/// up to a `,` at its level or the `}` that closes the struct expression. A `const fn` or an inline
+/// up to a `,` at its level or the `}` that closes the struct expression. An enum variant keeps going
+/// through the blocks of its discriminant after its `=`, up to a `,` at its level or the `}` that
+/// closes the enum body. A `const fn` or an inline
 /// `const { … }` ends at its block. A brace after `struct` or `union`, a brace after `enum`, and a
 /// brace after a name directly inside an `enum` body open a body of field or variant declarations;
 /// any other brace may hold the fields of a struct expression.
@@ -909,6 +912,11 @@ fn rust_text(src: &str) -> RustText {
                     // and of a generic parameter's default.
                     if p.angle == 0 && !p.generic && !p.alias {
                         p.expr = true;
+                        // An enum discriminant goes on through the blocks in it, up to its `,` or the
+                        // `}` that closes the enum body.
+                        if open.last() == Some(&b'e') {
+                            p.init = true;
+                        }
                     }
                 }
                 if b.get(i + 1) == Some(&b'>')
@@ -1886,6 +1894,15 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(shifted_discriminant), [(1, "ghostty")], "a shift in a test variant's discriminant opens no angle brackets");
         let compared_discriminant = "enum E { #[cfg(test)] A = (1 < 2) as isize + X < Y, #[doc = \"Ghostty\"] B = 3 }\n";
         assert_eq!(rust(compared_discriminant), [(1, "ghostty")], "and neither does a comparison");
+        for src in [
+            "enum E { #[cfg(test)] A = { 1 } + \"Konsole\".len() as isize, #[doc = \"Ghostty\"] B = 9 }\n",
+            "enum E { #[cfg(test)] A = { 1 } + \"Konsole\".len() as isize }\nconst X: &str = \"Ghostty\";\n",
+            "enum E { #[cfg(test)] A(u8) = { 1 } * { \"Konsole\".len() as isize }, #[doc = \"Ghostty\"] B = 9 }\n",
+        ] {
+            assert_eq!(rust(src), [(src.lines().count(), "ghostty")], "a test variant's discriminant goes on after a block in it: {src}");
+        }
+        let struct_variant = "enum E { #[cfg(test)] A { a: u8 }, #[doc = \"Ghostty\"] B }\n";
+        assert_eq!(rust(struct_variant), [(1, "ghostty")], "a test struct variant still ends at its body");
         let compared_field = "fn f(n: u8) -> S { S { #[cfg(test)] a: n < 3, b: \"Ghostty\" } }\n";
         assert_eq!(rust(compared_field), [(1, "ghostty")], "a `<` in a test field's initializer is a comparison");
         let block_field = "fn f() -> S { S { #[cfg(test)] a: { true } && \"Konsole\".is_empty(), b: \"Ghostty\" } }\n";
