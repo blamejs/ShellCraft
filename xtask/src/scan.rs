@@ -510,6 +510,9 @@ struct Pending {
     /// The scan is reading the condition of an `if` or `while`, the iterator of a `for` or the
     /// scrutinee of a `match`: a block that does not follow an operand belongs to it.
     cond: bool,
+    /// The `if`, `match` and `while` expressions inside the condition, iterator or scrutinee whose
+    /// body has not opened yet. A block that follows an operand opens the body of the innermost one.
+    nested: usize,
     /// The scan is reading the pattern of a `for` before its `in`, or of a `let` in a condition
     /// before its `=`: every block belongs to it.
     pattern: bool,
@@ -541,8 +544,8 @@ struct Pending {
 /// expression, a block followed by an operator continues the arm to its `,` or to the `}` that closes
 /// the match, unless the code after the block reaches the next arm's `=>` first. A block
 /// inside the item's own `<…>`, `(…)` or `[…]` does not end it. Neither does a block in the condition of an `if` or `while`, the iterator of a
-/// `for` or the scrutinee of a `match` when the block does not follow an operand or a `..`, nor a
-/// block in a `for` pattern or in the pattern of a `let` in a condition. A `,` at that level ends
+/// `for` or the scrutinee of a `match` when the block does not follow an operand or a `..`, nor the
+/// blocks of an `if`, `match` or `while` expression inside that condition, nor a block in a `for` pattern or in the pattern of a `let` in a condition. A `,` at that level ends
 /// the item outside any `<` it opened, outside a `where` clause and outside a closure's parameter
 /// list, which a `|` that does not follow an operand opens. In a match guard, in an arm's
 /// expression after `=>`, after the `=` of a declaration or an enum discriminant outside any `<` the
@@ -733,6 +736,7 @@ fn rust_text(src: &str) -> RustText {
                         cast_type: false,
                         arrow: false,
                         cond: false,
+                        nested: 0,
                         pattern: false,
                         closure: false,
                         alias: false,
@@ -768,15 +772,24 @@ fn rust_text(src: &str) -> RustText {
                 // `(…)` or `[…]`, such as a const expression in its generics or a parameter type, does
                 // not end the item. Nor does a block in a pattern, a block in a closure's parameter
                 // list, or a block in a condition that does not follow an operand or a `..`, as in
-                // `if { … } { … }`, `for x in { … } { … }` or `for x in unsafe { … } { … }`.
-                let inner = pending.is_some_and(|p| {
-                    depth > p.depth
-                        || nest > p.nest
-                        || p.angle > 0
-                        || (depth == p.depth
-                            && nest == p.nest
-                            && (p.pattern || p.closure || (p.cond && !previous_operand && previous_token != Some(b'.'))))
-                });
+                // `if { … } { … }`, `for x in { … } { … }` or `for x in unsafe { … } { … }`. A block
+                // that follows an operand in a condition opens the body of an `if`, `match` or `while`
+                // inside it, as in `for x in match y { … } { … }`, while one has no body yet.
+                let nested_body = (previous_operand || previous_token == Some(b'.'))
+                    && pending
+                        .as_mut()
+                        .filter(|p| depth == p.depth && nest == p.nest && p.angle == 0 && p.cond && p.nested > 0 && !p.pattern && !p.closure)
+                        .map(|p| p.nested -= 1)
+                        .is_some();
+                let inner = nested_body
+                    || pending.is_some_and(|p| {
+                        depth > p.depth
+                            || nest > p.nest
+                            || p.angle > 0
+                            || (depth == p.depth
+                                && nest == p.nest
+                                && (p.pattern || p.closure || (p.cond && !previous_operand && previous_token != Some(b'.'))))
+                    });
                 if !inner && !pending.is_some_and(|p| p.semi || p.init) {
                     if let Some(p) = pending.filter(|_| test_depth.is_none()) {
                         test_depth = Some(depth);
@@ -844,6 +857,7 @@ fn rust_text(src: &str) -> RustText {
                             cast_type: false,
                             arrow: test_arrow,
                             cond: false,
+                            nested: 0,
                             pattern: false,
                             closure: false,
                             alias: false,
@@ -905,6 +919,7 @@ fn rust_text(src: &str) -> RustText {
                     p.settled = true;
                     p.arrow = true;
                     p.cond = false;
+                    p.nested = 0;
                     p.pattern = false;
                     // A `|` before a pattern did not open a closure.
                     p.closure = false;
@@ -1080,6 +1095,10 @@ fn rust_text(src: &str) -> RustText {
                         Some(b"as") if !raw && p.expr && p.angle == 0 => p.cast_type = true,
                         Some(b"where") if !raw => p.in_where = true,
                         Some(b"if") if !raw => {
+                            // An `if` inside a condition is an expression whose body opens later.
+                            if p.cond && !p.pattern {
+                                p.nested += 1;
+                            }
                             p.expr = true;
                             p.generic = false;
                             p.settled = true;
@@ -1097,6 +1116,7 @@ fn rust_text(src: &str) -> RustText {
                         }
                         Some(b"in") if !raw && p.pattern => p.pattern = false,
                         Some(b"let") if !raw && p.cond => p.pattern = true,
+                        Some(b"match" | b"while") if !raw && p.cond && !p.pattern => p.nested += 1,
                         _ if p.cast_type
                             && (raw || !matches!(word, Some(b"const" | b"mut" | b"dyn" | b"impl")))
                             && !(word == Some(b"r") && b.get(i) == Some(&b'#'))
@@ -1749,6 +1769,21 @@ const AFTER: &str = "cmux";
         }
         let closure = "fn f() { #[cfg(test)] if let | g = |a: u8, b: u8| { a > b } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n";
         assert_eq!(rust(closure), [(1, "tilix")], "a closure after the `=` still holds its parameters");
+    }
+
+    #[test]
+    fn a_match_or_if_in_a_test_condition_does_not_end_the_statement() {
+        for src in [
+            "fn f() { #[cfg(test)] for _ in match Some([1]) { Some(v) => v, None => [0] } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f(a: bool) { #[cfg(test)] for _ in if a { [1] } else { [0] } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f(a: bool, b: bool) { #[cfg(test)] for _ in if a { [1] } else if b { [2] } else { [0] } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f(n: u8) { #[cfg(test)] if match n { 0 => true, _ => false } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f(n: u8) { #[cfg(test)] match match n { 0 => 1, _ => 2 } { _ => { let _ = \"Ghostty\"; } } let _ = \"Tilix\"; }\n",
+            "fn f(n: u8) { #[cfg(test)] while match { n } { 0 => false, _ => false } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+            "fn f(n: Option<u8>) { #[cfg(test)] if let Some(_) = match n { m => m } { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "tilix")], "{src}");
+        }
     }
 
     #[test]
