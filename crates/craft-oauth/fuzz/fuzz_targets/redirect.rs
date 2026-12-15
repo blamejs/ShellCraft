@@ -5,9 +5,13 @@ use std::sync::LazyLock;
 use craft_oauth::{AuthorizationFlow, Endpoints, parse_callback};
 use libfuzzer_sys::fuzz_target;
 
-static FLOW: LazyLock<Option<AuthorizationFlow>> = LazyLock::new(|| {
+static FLOW: LazyLock<Option<(AuthorizationFlow, String)>> = LazyLock::new(|| {
     let endpoints = Endpoints::new("https://auth.example/authorize", "https://auth.example/token", "fuzz", &["a"], &[]).ok()?;
-    AuthorizationFlow::new(endpoints, "http://127.0.0.1:5000/callback").ok()
+    let flow = AuthorizationFlow::new(endpoints, "http://127.0.0.1:5000/callback").ok()?;
+    let url = flow.authorization_url();
+    let (_, query) = url.split_once('?')?;
+    let (_, state) = form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "state")?;
+    Some((flow, state.into_owned()))
 });
 
 fn printable(value: &str) -> bool {
@@ -22,8 +26,11 @@ fuzz_target!(|data: &[u8]| {
     {
         assert!(printable(code.as_str()));
     }
-    let (Some(flow), Ok(text)) = (FLOW.as_ref(), std::str::from_utf8(data)) else { return };
-    if let Ok(code) = flow.check_pasted(text) {
-        assert!(printable(code.expose_secret()));
+    let (Some((flow, state)), Ok(text)) = (FLOW.as_ref(), std::str::from_utf8(data)) else { return };
+    let with_state = format!("{text}#{state}");
+    for input in [text, with_state.as_str()] {
+        if let Ok(code) = flow.check_pasted(input) {
+            assert!(printable(code.expose_secret()));
+        }
     }
 });

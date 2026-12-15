@@ -43,10 +43,13 @@ fn the_authorization_url_keeps_a_query_the_endpoint_already_has() {
 fn a_pasted_code_may_hold_query_characters() {
     let flow = AuthorizationFlow::new(endpoints(), PASTE_PAGE).unwrap();
     let state = param(&flow.authorization_url(), "state").unwrap();
-    for code in ["abc?def", "abc&def", "abc=def", "a#b", "abc def"] {
+    for code in ["abc?def", "abc&def", "abc=def", "a#b", "abc def", "code=abc", "abc&code=def", "error=abc"] {
         let pasted = flow.check_pasted(&format!("{code}#{state}"));
-        assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).ok().as_deref(), Some(code));
+        assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).ok().as_deref(), Some(code), "{code}");
     }
+    // A query with a fragment and its own `state` is still read as a query.
+    let pasted = flow.check_pasted(&format!("code=abc&state={state}#_=_"));
+    assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).ok().as_deref(), Some("abc"));
 }
 
 #[test]
@@ -92,6 +95,9 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
     let cases = [
         ("abc123".to_owned(), Error::MissingState),
         ("code=abc123".to_owned(), Error::MissingState),
+        ("code=abc123#".to_owned(), Error::MissingState),
+        ("code=abc123#_=_".to_owned(), Error::MissingState),
+        (format!("code=abc123#{other}"), Error::MissingState),
         (format!("abc123#{other}"), Error::StateMismatch),
         (format!("abc123#{}", &state[..42]), Error::StateMismatch),
         (format!("{PASTE_PAGE}?code=abc123&state={other}"), Error::StateMismatch),
@@ -100,6 +106,7 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
         (format!("{PASTE_PAGE}?state={state}"), Error::MissingCode),
         (format!("{PASTE_PAGE}?code=a&code=b&state={state}"), Error::Malformed),
         (format!("{PASTE_PAGE}?code=a&state={state}&state={state}"), Error::Malformed),
+        (format!("code=a&code=b#{state}"), Error::Malformed),
         (format!("ab\u{7}c#{state}"), Error::Malformed),
         (format!("abc\tdef#{state}"), Error::Malformed),
         (format!("abc\u{7f}def#{state}"), Error::Malformed),
@@ -126,8 +133,9 @@ fn error_code(code: &str) -> craft_oauth::ErrorCode {
 #[test]
 fn provider_data_outside_the_rules_is_refused() {
     let invalid = |field| Err(Error::Invalid(field));
-    let cases: [(&str, &str, &str, &[&str], &[(&str, &str)], Result<(), Error>); 17] = [
+    let cases: [(&str, &str, &str, &[&str], &[(&str, &str)], Result<(), Error>); 18] = [
         ("https://auth.example/a?scope=x", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
+        ("https://auth.example/a?%73tat%65=x", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
         ("https://auth.example/a?tenant=a", TOKEN, CLIENT, &[], &[("tenant", "b")], invalid(Field::ExtraParam)),
         ("http://auth.example/a", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
         ("https://auth.example/a#f", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),

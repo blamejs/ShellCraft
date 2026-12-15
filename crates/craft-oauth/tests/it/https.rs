@@ -370,7 +370,7 @@ async fn a_refused_tunnel_carries_nothing_and_the_error_no_credentials() {
 async fn a_broken_proxy_answer_fails_before_the_request_is_sent() {
     let mut long = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
     long.resize(MAX_PROXY_HEAD + 1, b'a');
-    let answers: [&[u8]; 5] = [b"", b"HTTP/1.1 200 OK\r\n", b"SSH-2.0-OpenSSH_9.9\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\nearly", &long];
+    let answers: [&[u8]; 4] = [b"", b"HTTP/1.1 200 OK\r\n", b"SSH-2.0-OpenSSH_9.9\r\n\r\n", &long];
     for answer in answers {
         let (listener, proxy_port) = relay().await;
         let client = pki().client().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
@@ -380,6 +380,53 @@ async fn a_broken_proxy_answer_fails_before_the_request_is_sent() {
         assert_eq!(tokens.err(), Some(Error::ProxyHttp), "{shown:?}");
         assert!(proxied.after.is_empty(), "the client sent {} bytes after {shown:?}", proxied.after.len());
     }
+}
+
+#[tokio::test]
+async fn bytes_after_the_proxy_answer_never_carry_the_token_request() {
+    // TCP may deliver `early` in the same read as the answer, which the client refuses, or in a
+    // later one, which the TLS handshake fails on. Either way no HTTP request goes through.
+    let (listener, proxy_port) = relay().await;
+    let client = pki().client().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
+    let request = request(443);
+    let answer = b"HTTP/1.1 200 OK\r\n\r\nearly".to_vec();
+    let (tokens, proxied) = tokio::join!(client.send(&request, std::future::pending()), proxy(listener, answer, None, None));
+    let error = tokens.err();
+    assert!(matches!(error, Some(Error::ProxyHttp | Error::Tls)), "{error:?}");
+    assert!(only_tls_handshake_records(&proxied.after), "the client sent {:?}", String::from_utf8_lossy(&proxied.after));
+}
+
+/// Whether `bytes` are whole TLS records of the handshake (content type 22) or alert (21) protocol,
+/// which a client that fails its handshake may send, and nothing else.
+fn only_tls_handshake_records(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let [21 | 22, _, _, high, low, payload @ ..] = bytes else {
+            return false;
+        };
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        let Some(rest) = payload.get(length..) else {
+            return false;
+        };
+        bytes = rest;
+    }
+    true
+}
+
+#[tokio::test]
+async fn a_tunnel_opens_after_an_interim_1xx_answer() {
+    let pki = pki_for("provider.test");
+    let (endpoint, port) = relay().await;
+    let (listener, proxy_port) = relay().await;
+    let body = br#"{"access_token":"at-2","token_type":"Bearer"}"#;
+    let served = tokio::spawn(serve(endpoint, pki.acceptor.clone(), reply("200 OK", "", body), None));
+    let answer = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 Connection established\r\n\r\n".to_vec();
+    let proxied = tokio::spawn(proxy(listener, answer, Some(port), None));
+    let client = TokenClient::trusting(&["provider.test"], &[pki.ca.as_ref()]).unwrap().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
+
+    let tokens = client.send(&request_to("provider.test", port), std::future::pending()).await;
+    assert_eq!(tokens.unwrap().access().expose_secret(), "at-2");
+    proxied.await.unwrap();
+    served.await.unwrap().unwrap();
 }
 
 #[tokio::test]

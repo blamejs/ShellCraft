@@ -105,17 +105,19 @@ pub fn parse_callback(head: &[u8], path: &str) -> Result<Option<Callback>, Error
     parse_query(query).map(Some)
 }
 
-/// Reads what the user pasted, recognized in this order:
+/// Reads what the user pasted for the flow whose `state` is `state`, recognized in this order:
 ///
 /// 1. A URL (`http://` or `https://`): the `code`, `state` and `error` parameters of its query.
 /// 2. A query string: input that starts with `code=`, `state=` or `error=`, or holds one of them
-///    after a `&`.
+///    after a `&`, unless the text after its last `#` is `state` and the query before its first
+///    `#` is well formed and has no `state`. A repeated `code`, `state` or `error` is refused.
 /// 3. A code and its `state` joined by `#`, split at the last `#`, so the code may hold any
-///    character RFC 6749 allows, spaces, `?`, `&` and `=` included.
+///    character RFC 6749 allows, spaces, `?`, `&` and `=` included, and may look like a query
+///    (`code=abc#<state>`).
 /// 4. A code alone, which [`Callback::accept`] refuses for want of a `state`.
 ///
 /// Surrounding whitespace is removed. Remaining control characters and non-ASCII are refused.
-pub(crate) fn parse_pasted(input: &str) -> Result<Callback, Error> {
+pub(crate) fn parse_pasted(input: &str, state: &State) -> Result<Callback, Error> {
     if input.len() > MAX_PASTE_LEN {
         return Err(Error::Malformed);
     }
@@ -132,7 +134,13 @@ pub(crate) fn parse_pasted(input: &str) -> Result<Callback, Error> {
     }
     let names = ["code=", "state=", "error="];
     if names.iter().any(|name| input.starts_with(name) || input.contains(&format!("&{name}"))) {
-        return parse_query(before_fragment(input));
+        let query = parse_query(before_fragment(input));
+        // Input that ends in `#` and the flow's `state`, after a query part that is well formed and
+        // carries no `state`, is a code and its `state`, so a code such as `code=abc` keeps it.
+        let flow_state_after = input.rsplit_once('#').is_some_and(|(_, given)| state.matches(given));
+        if !flow_state_after || !matches!(&query, Ok(callback) if callback.state.is_none()) {
+            return query;
+        }
     }
     if let Some((code, state)) = input.rsplit_once('#') {
         return Ok(Callback { code: Some(hidden(code)), state: Some(hidden(state)), error: None });

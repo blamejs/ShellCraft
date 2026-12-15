@@ -71,7 +71,7 @@ impl AuthorizationFlow {
     /// `state` is refused. Inner spaces are preserved; control characters and non-ASCII remaining
     /// after trimming are refused.
     pub fn check_pasted(&self, input: &str) -> Result<AuthorizationCode, Error> {
-        parse_pasted(input)?.accept(&self.state)
+        parse_pasted(input, &self.state)?.accept(&self.state)
     }
 
     /// Checks a redirect against this flow's `state` and returns its code.

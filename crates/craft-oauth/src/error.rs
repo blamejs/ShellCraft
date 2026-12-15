@@ -106,8 +106,8 @@ pub enum Error {
     /// The connection to the proxy could not be made, or it broke while the tunnel request was
     /// sent. Nothing was sent to the token endpoint.
     ProxyConnect,
-    /// The proxy refused to open a tunnel to the token endpoint, with this HTTP status, such as 407
-    /// when it asks for credentials. Nothing was sent to the token endpoint.
+    /// The proxy refused to open a tunnel to the token endpoint, with this final HTTP status, such
+    /// as 407 when it asks for credentials. Nothing was sent to the token endpoint.
     ProxyRefused(u16),
     /// The proxy's answer to the tunnel request is not usable: the connection closed early, the
     /// answer is not HTTP, its head is longer than [`crate::MAX_PROXY_HEAD`], or more bytes

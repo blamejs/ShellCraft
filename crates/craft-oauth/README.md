@@ -71,12 +71,14 @@ characters, and a user name without a colon. Through a proxy, `send`:
   ([RFC 7617](https://www.rfc-editor.org/rfc/rfc7617)). The connection to the proxy is not
   encrypted, so the proxy and the network to it see the credentials and the endpoint's host and
   port;
-- reads the proxy's answer head, at most 8 KiB (`MAX_PROXY_HEAD`), and runs TLS with the token
+- reads the proxy's answer head, at most 8 KiB (`MAX_PROXY_HEAD`) counting any interim 1xx heads
+  before it, which it skips ([RFC 9110 section 15.2](https://www.rfc-editor.org/rfc/rfc9110#section-15.2)),
+  and runs TLS with the token
   endpoint through the tunnel, checking the endpoint's certificate and name as without a proxy, so
   the proxy does not see the request or the answer;
 - fails with `Error::ProxyConnect` when the proxy cannot be reached or the connection breaks while
   the `CONNECT` request is sent, `Error::ProxyRefused` with the status when the proxy answers with
-  a status that is not 2xx (407 when it asks for credentials), and `Error::ProxyHttp` when the
+  a final status that is not 2xx (407 when it asks for credentials, or 101), and `Error::ProxyHttp` when the
   answer is not HTTP, is longer than 8 KiB, ends early, or arrives in the same read as more bytes.
   In each case nothing is sent through the connection after the `CONNECT` request. Bytes the proxy
   sends after its answer go to the TLS handshake, which fails with `Error::Tls` before the token

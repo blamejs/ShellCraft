@@ -12,28 +12,69 @@ pub const MAX_PROXY_HEAD: usize = 8 * 1024;
 
 /// Reads a proxy's answer to a `CONNECT` request from the bytes read so far.
 ///
-/// Returns `Ok(None)` while the head is not complete, and `Ok(Some(length))` once it is and its
-/// status is a success (2xx), where `length` is the length of the head up to and including the
-/// empty line that ends it. A head with another status fails with [`Error::ProxyRefused`]. A head
-/// that is not an HTTP/1.0 or HTTP/1.1 status line followed by header lines, or that does not end
-/// within [`MAX_PROXY_HEAD`] bytes, fails with [`Error::ProxyHttp`].
+/// Interim heads with a 1xx status other than 101 come before the final head and are skipped
+/// ([RFC 9110 section 15.2](https://www.rfc-editor.org/rfc/rfc9110#section-15.2)). Returns
+/// `Ok(None)` while the final head is not complete, and `Ok(Some(length))` once it is and its
+/// status is a success (2xx), where `length` is the length of the interim heads and the final head
+/// up to and including the empty line that ends it. A final head with another status, 101
+/// included, fails with [`Error::ProxyRefused`]. A head that is not an HTTP/1.0 or HTTP/1.1 status
+/// line followed by header lines, or a final head that does not end within [`MAX_PROXY_HEAD`]
+/// bytes of the start of the answer, fails with [`Error::ProxyHttp`].
 pub fn parse_connect_reply(data: &[u8]) -> Result<Option<usize>, Error> {
+    let mut start = 0;
+    parse_connect_reply_from(data, &mut start)
+}
+
+/// [`parse_connect_reply`] from `start`, the end of the interim heads already read, which it moves
+/// past each interim head it reads.
+fn parse_connect_reply_from(data: &[u8], start: &mut usize) -> Result<Option<usize>, Error> {
     let window = data.get(..MAX_PROXY_HEAD).unwrap_or(data);
-    let Some(end) = window.windows(4).position(|four| four == b"\r\n\r\n") else {
-        return if data.len() >= MAX_PROXY_HEAD { Err(Error::ProxyHttp) } else { Ok(None) };
-    };
-    let head = window.get(..end).and_then(|head| std::str::from_utf8(head).ok()).ok_or(Error::ProxyHttp)?;
+    loop {
+        let rest = window.get(*start..).unwrap_or_default();
+        let Some(end) = rest.windows(4).position(|four| four == b"\r\n\r\n") else {
+            return if data.len() >= MAX_PROXY_HEAD { Err(Error::ProxyHttp) } else { Ok(None) };
+        };
+        let status = head_status(rest.get(..end).ok_or(Error::ProxyHttp)?)?;
+        *start += end + 4;
+        match status {
+            200..=299 => return Ok(Some(*start)),
+            100 | 102..=199 => {}
+            _ => return Err(Error::ProxyRefused(status)),
+        }
+    }
+}
+
+/// The status of one answer head, without the empty line that ends it.
+fn head_status(head: &[u8]) -> Result<u16, Error> {
+    let head = std::str::from_utf8(head).map_err(|_| Error::ProxyHttp)?;
     if head.bytes().any(|byte| byte != b'\r' && byte != b'\n' && byte != b'\t' && !(0x20..0x7f).contains(&byte)) {
         return Err(Error::ProxyHttp);
     }
-    // Lines end with CRLF; a bare CR or LF, or a header line without a colon, is not HTTP.
+    // Lines end with CRLF; a bare CR or LF, or a header line without a field name and a colon, is
+    // not HTTP. A line that starts with a space or tab continues the field line before it (RFC 9112
+    // section 5.2).
     let mut lines = head.split("\r\n");
     let status_line = lines.next().ok_or(Error::ProxyHttp)?;
-    if status_line.contains(['\r', '\n']) || !lines.all(|line| line.contains(':') && !line.contains(['\r', '\n'])) {
+    if status_line.contains(['\r', '\n']) {
         return Err(Error::ProxyHttp);
     }
-    let status = status(status_line.as_bytes()).ok_or(Error::ProxyHttp)?;
-    if (200..300).contains(&status) { Ok(Some(end + 4)) } else { Err(Error::ProxyRefused(status)) }
+    for (index, line) in lines.enumerate() {
+        let usable = if line.starts_with([' ', '\t']) { index > 0 && !line.contains(['\r', '\n']) } else { valid_header_line(line) };
+        if !usable {
+            return Err(Error::ProxyHttp);
+        }
+    }
+    status(status_line.as_bytes()).ok_or(Error::ProxyHttp)
+}
+
+/// Whether `line` is a field name, an RFC 9110 token, followed at once by a colon and a value
+/// ([RFC 9112 section 5.1](https://www.rfc-editor.org/rfc/rfc9112#section-5.1)).
+fn valid_header_line(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(name, value)| {
+        !name.is_empty()
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            && !value.contains(['\r', '\n'])
+    })
 }
 
 /// The status of `HTTP/1.0 200 ...` or `HTTP/1.1 200 ...`: three digits from 100 to 599, followed
@@ -54,11 +95,11 @@ mod client {
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use zeroize::Zeroizing;
 
-    use super::{MAX_PROXY_HEAD, parse_connect_reply};
+    use super::{MAX_PROXY_HEAD, parse_connect_reply_from};
     use crate::endpoints::split_authority;
     use crate::error::{Error, Field};
 
@@ -127,8 +168,8 @@ mod client {
         /// Connects to the proxy and opens a tunnel to `host` and `port`, the token endpoint.
         ///
         /// Fails with [`Error::ProxyConnect`] when the proxy cannot be reached or the connection
-        /// breaks while the request is sent, [`Error::ProxyRefused`] when it answers with a status
-        /// that is not a success, and [`Error::ProxyHttp`] when its answer is not usable or more
+        /// breaks while the request is sent, [`Error::ProxyRefused`] when it answers with a final
+        /// status that is not a success, and [`Error::ProxyHttp`] when its answer is not usable or more
         /// bytes arrive in the same read as its answer. Bytes that arrive later go to the TLS
         /// handshake, which fails on them. Nothing else is sent through a tunnel that failed.
         pub(crate) async fn tunnel(&self, host: &str, port: u16) -> Result<TcpStream, Error> {
@@ -137,22 +178,8 @@ mod client {
             // costs latency.
             let _ = tcp.set_nodelay(true);
             tcp.write_all(&self.request(host, port)).await.map_err(|_| Error::ProxyConnect)?;
-
-            let mut head = vec![0u8; MAX_PROXY_HEAD];
-            let mut filled = 0;
-            loop {
-                let free = head.get_mut(filled..).ok_or(Error::ProxyHttp)?;
-                let read = tcp.read(free).await.map_err(|_| Error::ProxyHttp)?;
-                if read == 0 {
-                    return Err(Error::ProxyHttp);
-                }
-                filled += read;
-                match parse_connect_reply(head.get(..filled).ok_or(Error::ProxyHttp)?)? {
-                    Some(length) if length == filled => return Ok(tcp),
-                    Some(_) => return Err(Error::ProxyHttp),
-                    None => {}
-                }
-            }
+            read_answer(&mut tcp).await?;
+            Ok(tcp)
         }
 
         /// The `CONNECT` request for `host` and `port`, in memory that is cleared when dropped.
@@ -177,6 +204,64 @@ mod client {
                 request.extend_from_slice(part);
             }
             request
+        }
+    }
+
+    /// Reads the proxy's answer to `CONNECT` from `stream`, as [`Proxy::tunnel`] describes.
+    pub(crate) async fn read_answer<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(), Error> {
+        let mut head = vec![0u8; MAX_PROXY_HEAD];
+        let mut filled = 0;
+        let mut start = 0;
+        loop {
+            let free = head.get_mut(filled..).ok_or(Error::ProxyHttp)?;
+            let read = stream.read(free).await.map_err(|_| Error::ProxyHttp)?;
+            if read == 0 {
+                return Err(Error::ProxyHttp);
+            }
+            filled += read;
+            match parse_connect_reply_from(head.get(..filled).ok_or(Error::ProxyHttp)?, &mut start)? {
+                Some(length) if length == filled => return Ok(()),
+                Some(_) => return Err(Error::ProxyHttp),
+                None => {}
+            }
+        }
+    }
+
+    // A TCP socket can split an answer across reads at any byte, so the rule on bytes in the same
+    // read as the answer is tested here with a stream that holds the whole answer before the read.
+    #[cfg(test)]
+    mod tests {
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        use super::read_answer;
+        use crate::error::Error;
+
+        async fn answer(bytes: &[u8]) -> Result<(), Error> {
+            let (mut client, mut proxy) = duplex(64 * 1024);
+            proxy.write_all(bytes).await.unwrap();
+            drop(proxy);
+            read_answer(&mut client).await
+        }
+
+        #[tokio::test]
+        async fn bytes_in_the_same_read_as_the_answer_are_refused() {
+            assert_eq!(answer(b"HTTP/1.1 200 OK\r\n\r\n").await, Ok(()));
+            assert_eq!(answer(b"HTTP/1.1 200 OK\r\n\r\nearly").await, Err(Error::ProxyHttp));
+            assert_eq!(answer(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n").await, Ok(()));
+            assert_eq!(answer(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nearly").await, Err(Error::ProxyHttp));
+            assert_eq!(answer(b"HTTP/1.1 100 Continue\r\n\r\n").await, Err(Error::ProxyHttp));
+        }
+
+        #[tokio::test]
+        async fn the_reader_waits_past_an_interim_answer_for_the_final_one() {
+            let (mut client, mut proxy) = duplex(64 * 1024);
+            proxy.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+            let mut reading = std::pin::pin!(read_answer(&mut client));
+            // One poll reads the interim head and waits for more.
+            let first = std::future::poll_fn(|cx| std::task::Poll::Ready(reading.as_mut().poll(cx))).await;
+            assert!(first.is_pending(), "the reader stopped at an interim answer: {first:?}");
+            proxy.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+            assert_eq!(reading.await, Ok(()));
         }
     }
 }
