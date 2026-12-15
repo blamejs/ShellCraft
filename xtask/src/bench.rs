@@ -88,25 +88,30 @@ struct Run {
 
 /// `cargo xtask bench [--quick] [--platform] [--out <dir>]`.
 pub fn run(root: &Path, args: &[OsString]) -> Result<(), String> {
+    run_sets(root, args, END_TO_END, PLATFORM)
+}
+
+/// `run` with the end-to-end set `end_to_end` and the platform set `platform`.
+fn run_sets(root: &Path, args: &[OsString], end_to_end: &[Bench], platform: &[PlatformBench]) -> Result<(), String> {
     let options = parse(args)?;
     if options.help {
         print!("{USAGE}");
         return Ok(());
     }
-    let duplicates = duplicate_rows(END_TO_END, PLATFORM);
+    let duplicates = duplicate_rows(end_to_end, platform);
     if !duplicates.is_empty() {
         return Err(format!("bench: these benchmarks are listed more than once in xtask/src/bench.rs: {}", duplicates.join(", ")));
     }
     let metadata = no_deps_metadata(root)?;
     let targets = bench_targets(&metadata)?;
-    let missing = missing_targets(END_TO_END, PLATFORM, &targets);
+    let missing = missing_targets(end_to_end, platform, &targets);
     if !missing.is_empty() {
         return Err(format!(
             "bench: these benchmarks are listed in xtask/src/bench.rs but are not bench targets in the workspace: {}",
             missing.join(", ")
         ));
     }
-    let set = select(&options, std::env::consts::OS, END_TO_END, PLATFORM);
+    let set = select(&options, std::env::consts::OS, end_to_end, platform);
     let out = match &options.out {
         Some(dir) => out_dir(root, dir),
         None => target_directory(&metadata)?.join("bench"),
@@ -473,12 +478,28 @@ mod tests {
         }
     }
 
+    /// The command is run on a workspace that is not the folder the test runs in. A relative
+    /// `--out` folder is in that workspace, and an absolute one is used as given.
     #[test]
-    fn a_relative_out_folder_is_in_the_workspace() {
-        let root = std::env::temp_dir().join("w");
-        assert_eq!(out_dir(&root, Path::new("target/bench")), root.join("target").join("bench"));
-        let absolute = std::env::temp_dir().join("elsewhere");
-        assert_eq!(out_dir(&root, &absolute), absolute);
+    fn the_command_writes_its_report_to_the_out_folder_in_the_workspace() {
+        let root = temp_dir("out");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        let absolute = temp_dir("out-elsewhere");
+        let folder = root.file_name().unwrap().to_os_string();
+        let relative = run_sets(&root, &[OsString::from("--out"), folder.clone()], &[], &[]);
+        let given = run_sets(&root, &[OsString::from("--out"), absolute.clone().into_os_string()], &[], &[]);
+        let in_workspace = root.join(&folder).join("report.json").is_file();
+        let in_cwd = std::env::current_dir().unwrap().join(&folder).join("report.json").is_file();
+        let at_absolute = absolute.join("report.json").is_file();
+        std::fs::remove_dir_all(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&absolute);
+        relative.unwrap();
+        given.unwrap();
+        assert!(in_workspace && !in_cwd);
+        assert!(at_absolute);
     }
 
     #[test]
