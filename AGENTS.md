@@ -226,8 +226,10 @@ other code. Rustdoc compiles the code blocks of doc comments as doc tests withou
 so the check reads every doc comment line as Rust code, in code blocks or not, outside inline code
 spans whose text holds no quote or slash. It does not read doc tests in `#[doc = ...]` attributes or
 in files that `include_str!` brings in, files that `#[path]` or `include!` names when they do not
-end in `.rs`, or Cargo configuration and `RUSTFLAGS` outside the repository; the crate lints still
-cover the code in those files. It fails when:
+end in `.rs`, or Cargo configuration and `RUSTFLAGS` outside the repository. The crate lints still
+cover the code that `#[path]` or `include!` brings in. They do not cover doc tests in
+`#[doc = ...]` attributes or in files that `include_str!` brings in, so nothing checks those doc
+tests for `unsafe` code. It fails when:
 
 - `[workspace.lints.rust]` does not set `unsafe_code = "forbid"`;
 - a crate that holds no listed module does not use the workspace lints (`[lints] workspace = true`),
@@ -248,8 +250,8 @@ cover the code in those files. It fails when:
   declaration is missing, has a visibility or uses another lint level;
 - a `rustflags` or `rustdocflags` value in a Cargo configuration file holds `-A`, `-W`, `--allow`,
   `--warn`, `--force-warn` or `--cap-lints`;
-- a target's root file is not among the files Git tracks or would add, or a file it reads is larger
-  than 8 MiB or is not UTF-8.
+- a target's root file is not among the files Git tracks or would add or is missing from the working
+  tree, or a file it reads is larger than 8 MiB or is not UTF-8.
 
 ### Performance
 

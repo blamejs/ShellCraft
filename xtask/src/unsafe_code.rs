@@ -589,6 +589,8 @@ fn scan_tokens(source: &str) -> Scan<'_> {
             (Kind::Punct, "}") => depth = depth.saturating_sub(1),
             (Kind::Word, "pub") if !lexer.clone().next().is_some_and(|n| n.is_punct("(")) => out.public_items.push(t.line),
             (Kind::Word, "unsafe") | (Kind::Word | Kind::RawWord, "global_asm") => out.uses.push((t.line, t.text)),
+            // `* const {` multiplies by an inline const block.
+            (Kind::Word, "const") if prev.is_some_and(|p| p.is_punct("*")) && lexer.clone().next().is_some_and(|n| n.is_punct("{")) => {}
             (Kind::Word, "const" | "mut") if prev.is_some_and(|p| p.is_punct("*")) => out.raw_pointers.push(t.line),
             (Kind::Word, "const" | "mut") if prev.is_some_and(|p| p.is_word("raw")) && prev2.is_some_and(|p| p.is_punct("&")) => {
                 out.raw_pointers.push(t.line);
@@ -1249,6 +1251,9 @@ fn check_workspace(root: &Path) -> Result<(usize, Vec<String>), String> {
             Contents::Text(text) if config => configs.push(Source { path: f.path.clone(), text }),
             Contents::Text(text) => sources.push(Source { path: f.path.clone(), text }),
             Contents::Problem(problem) => unread.push(problem),
+            Contents::Missing if roots.contains(f.path.as_str()) => {
+                unread.push(format!("{}: a target's root file that is not in the working tree, so the unsafe check cannot read it", f.path));
+            }
             Contents::Missing => {}
         }
     }
@@ -1375,7 +1380,8 @@ unsafe {}
     fn finds_raw_pointer_types() {
         let s = scan(
             "fn f(p: *const u8, q: *mut Vec<*const u8>) {\n    let r = p as *const ();\n    \
-             let x = *q; let y = a * b; let z = &mut x; const C: u8 = 1; let w = *const_value;\n}\n",
+             let x = *q; let y = a * b; let z = &mut x; const C: u8 = 1; let w = *const_value;\n    \
+             let v = 2 * const { 3 }; let u = n *const {\n 4\n };\n}\n",
         );
         assert_eq!(s.raw_pointers, [1, 2]);
         let s = scan(
@@ -1837,7 +1843,8 @@ unsafe {}
     /// Runs the whole check on a small Git repository with a workspace that Cargo reads: a crate that
     /// holds the listed module `shellcraft-platform::macos::secure_input` and follows every rule, a
     /// crate with `unsafe` behind `cfg(windows)` and in a file that Git ignores, a crate whose source
-    /// folder Git ignores, and a Cargo configuration that lowers lint levels.
+    /// folder Git ignores, a crate whose tracked root file is deleted from the working tree, a deleted
+    /// tracked file that no target names, and a Cargo configuration that lowers lint levels.
     #[test]
     fn checks_a_real_workspace() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
@@ -1852,7 +1859,7 @@ unsafe {}
         let inherited = "version.workspace = true\nedition.workspace = true\n";
         write(
             "Cargo.toml",
-            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/platform\", \"crates/other\", \"crates/hidden\"]\n\n\
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/platform\", \"crates/other\", \"crates/hidden\", \"crates/gone\"]\n\n\
              [workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
              [workspace.lints.rust]\nunsafe_code = \"forbid\"\n\n[workspace.lints.clippy]\nunwrap_used = \"deny\"\n",
         );
@@ -1880,6 +1887,9 @@ unsafe {}
         write("crates/other/src/ignored.rs", "fn f() { unsafe {} }\n");
         write("crates/hidden/Cargo.toml", &plain("shellcraft-hidden"));
         write("crates/hidden/src/lib.rs", "");
+        write("crates/gone/Cargo.toml", &format!("{}\n[lib]\npath = \"src/root.rs\"\n", plain("shellcraft-gone")));
+        write("crates/gone/src/root.rs", "");
+        write("crates/other/src/old.rs", "");
         write(".cargo/config.toml", "[build]\nrustflags = [\"--cap-lints\", \"allow\"]\n");
         let git = |args: &[&str]| {
             let mut c = std::process::Command::new("git");
@@ -1891,6 +1901,10 @@ unsafe {}
         // Only the ignore rules the fixture writes, not the caller's global ones.
         write("no-excludes", "");
         git(&["config", "--local", "core.excludesFile", &root.join("no-excludes").to_string_lossy()]);
+        // Tracked files deleted from the working tree: a target's root file and a file no target names.
+        git(&["add", "crates/gone/src/root.rs", "crates/other/src/old.rs"]);
+        std::fs::remove_file(root.join("crates/gone/src/root.rs")).unwrap();
+        std::fs::remove_file(root.join("crates/other/src/old.rs")).unwrap();
         let (files, problems) = check_workspace(&root).unwrap();
         drop(dir);
         assert_eq!(files, 4, "{problems:#?}");
@@ -1901,6 +1915,7 @@ unsafe {}
             1,
             "{problems:#?}"
         );
-        assert_eq!(problems.len(), 3, "{problems:#?}");
+        assert_eq!(problems.iter().filter(|p| p.starts_with("crates/gone/src/root.rs: a target's root file")).count(), 1, "{problems:#?}");
+        assert_eq!(problems.len(), 4, "{problems:#?}");
     }
 }
