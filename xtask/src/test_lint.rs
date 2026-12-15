@@ -965,7 +965,8 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
         let start = line.trim_start().strip_prefix("- ").unwrap_or(line.trim_start()).trim_start();
         let mapping =
             start.split_once(':').filter(|(name, rest)| env_assignment_name(name) && (rest.is_empty() || rest.starts_with(char::is_whitespace)));
-        let shell = workflow_scalar(start).unwrap_or_else(|| line.to_owned());
+        let run = start.strip_prefix("run:").filter(|value| value.starts_with(char::is_whitespace));
+        let shell = workflow_scalar(start).unwrap_or_else(|| run.unwrap_or(line).to_owned());
         let code = shell_code(&shell);
         let line = code.as_str();
         let assignments = line.match_indices('=').filter_map(move |(at, _)| {
@@ -1035,19 +1036,240 @@ fn workflow_scalar(line: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether the text at `from` is an argument of `echo` or `printf` in its shell command, on a line
-/// that does not write to `$GITHUB_ENV`.
+/// Whether `echo` or `printf` prints the text at `from` without writing it to `$GITHUB_ENV`.
+/// Checks the command's pipeline and the redirections and pipelines of enclosing groups.
 fn printed(line: &str, from: usize) -> bool {
-    // A line break ends the command unless a backslash continues it.
-    let head = &line[..from];
-    let cut = head
-        .char_indices()
-        .rev()
-        .find(|&(i, c)| matches!(c, ';' | '&' | '|') || (c == '\n' && !head[..i].ends_with('\\')))
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let command = &head.as_bytes()[cut..];
-    let prints = ["echo", "printf"].iter().any(|w| !words(command, w.as_bytes(), 0, command.len()).is_empty());
-    prints && !line.contains("GITHUB_ENV")
+    let breaks = command_breaks(line);
+    let (mut cut, mut enclosing) = (0, Vec::new());
+    for &(i, token) in breaks.iter().take_while(|&&(i, _)| i < from) {
+        // A loop keyword is listed as `do`; the command after it starts after the keyword itself.
+        let next = i + shell_word_end(&line[i..]).max(token.len());
+        match token {
+            "(" | "{" | "if" | "case" | "do" => enclosing.push((token, i, cut)),
+            "&" if !shell_list_ampersand(line, i) => continue,
+            _ if enclosing.last().is_some_and(|&(open, _, _)| Some(open) == shell_group_opener(token)) => {
+                if let Some(("(", open, before)) = enclosing.pop()
+                    && line[..open].ends_with(['$', '<', '>'])
+                {
+                    cut = before;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        cut = next;
+    }
+    // `echo` or `printf` as an unquoted word of the command: its name, through a path or a
+    // wrapper (`/bin/echo`, `command -p echo`, `env -u X printf`, `time echo`), not a quoted value.
+    let command = unquoted(&line[cut..from]);
+    if ["echo", "printf"].iter().all(|w| words(&command, w.as_bytes(), 0, command.len()).is_empty()) {
+        return false;
+    }
+    // The pipeline goes on through a single `|` (`echo … | tee -a "$GITHUB_ENV"`), a line break
+    // after a `|` or `|&` (blank lines between them included), a redirection's `&` (`2>&1`, `&>`,
+    // `|&`) and every separator inside a group that opens after `from`. When the command ends, the
+    // rest of the group that holds `from` is skipped and the group's own redirections and pipeline
+    // are read. A close with no open in `line` ends a group that an earlier line of a `run: |` block
+    // opened.
+    let ends = |i: usize, token| match token {
+        "|" => line[..i].ends_with('|') || line[i + 1..].starts_with('|'),
+        "&" => shell_list_ampersand(line, i),
+        "\n" => {
+            let before = line[..i].trim_end_matches([' ', '\t', '\n']);
+            !(before.ends_with('|') || before.ends_with("|&"))
+        }
+        _ => true,
+    };
+    let (mut start, mut inner, mut skipping) = (cut, Vec::new(), false);
+    for &(i, token) in breaks.iter().filter(|&&(i, _)| i >= from) {
+        match token {
+            "(" | "{" | "if" | "case" | "do" => inner.push(token),
+            ")" | "}" | "fi" | "esac" | "done" => {
+                let open = shell_group_opener(token);
+                if inner.last().copied() == open {
+                    inner.pop();
+                } else if inner.is_empty() && enclosing.last().is_none_or(|&(group, _, _)| Some(group) == open) {
+                    enclosing.pop();
+                    if skipping {
+                        skipping = false;
+                        start = i;
+                    }
+                }
+            }
+            _ if !inner.is_empty() || skipping || !ends(i, token) => {}
+            _ => {
+                if writes_env(&line[start..i], line) {
+                    return false;
+                }
+                skipping = true;
+            }
+        }
+    }
+    skipping || !writes_env(&line[start..], line)
+}
+
+/// The opening delimiter that matches this group close.
+fn shell_group_opener(close: &str) -> Option<&'static str> {
+    match close {
+        ")" => Some("("),
+        "}" => Some("{"),
+        "fi" => Some("if"),
+        "esac" => Some("case"),
+        "done" => Some("do"),
+        _ => None,
+    }
+}
+
+/// Whether the ampersand at `at` separates commands.
+fn shell_list_ampersand(script: &str, at: usize) -> bool {
+    !(script[..at].ends_with(['>', '<', '|']) || script[at + 1..].starts_with('>'))
+}
+
+/// The bytes of a shell command with the text inside quotes replaced by spaces, at the same offsets.
+/// A quoted `echo` or `printf` (`"echo" …`) is a command name and stays.
+fn unquoted(command: &str) -> Vec<u8> {
+    let (mut out, mut quote, mut escaped) = (command.as_bytes().to_vec(), None, false);
+    let mut opened = 0;
+    for (i, c) in command.char_indices() {
+        let inside = quote.is_some();
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+            if matches!(&command[opened + 1..i], "echo" | "printf") && !command[..opened].ends_with('=') {
+                out[opened + 1..i].copy_from_slice(&command.as_bytes()[opened + 1..i]);
+            }
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+            opened = i;
+        }
+        if inside && quote.is_some() {
+            out[i..i + c.len_utf8()].fill(b' ');
+        }
+    }
+    out
+}
+
+/// Whether the shell text `region` writes to `$GITHUB_ENV`: it names the file, or it redirects to a
+/// descriptor that `script` opens on it (`exec 3>>"$GITHUB_ENV"` and then `>&3`).
+fn writes_env(region: &str, script: &str) -> bool {
+    region.contains("GITHUB_ENV")
+        || region.match_indices(">&").any(|(at, _)| {
+            let fd = &region[at + 2..at + 2 + region[at + 2..].bytes().take_while(u8::is_ascii_digit).count()];
+            !fd.is_empty()
+                && script.match_indices(&format!("{fd}>")).any(|(p, _)| {
+                    let own = !script[..p].ends_with(|c: char| c.is_ascii_digit() || c == '&');
+                    let target = script[p..].split(['\n', ';']).next().unwrap_or_default();
+                    own && target.contains("GITHUB_ENV")
+                })
+        })
+}
+
+/// Whether the word introduces another command.
+fn shell_command_prefix(word: &str) -> bool {
+    matches!(word, "!" | "then" | "else" | "elif" | "while" | "until")
+}
+
+/// The end of the first shell word, including its quoted or escaped characters.
+fn shell_word_end(script: &str) -> usize {
+    let (mut quote, mut escaped) = (None, false);
+    for (i, c) in script.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            match c {
+                '\'' | '"' => quote = Some(c),
+                c if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>') => return i,
+                _ => {}
+            }
+        }
+    }
+    script.len()
+}
+
+/// The part of a shell case command that is read next.
+#[derive(PartialEq, Eq)]
+enum ShellCase {
+    Value,
+    In,
+    Pattern,
+    Body,
+}
+
+/// The offsets and text of shell command separators and group delimiters.
+/// Recognizes reserved words only in command position.
+fn command_breaks(script: &str) -> Vec<(usize, &str)> {
+    let (mut out, mut at, mut command_start) = (Vec::new(), 0, true);
+    let mut cases = Vec::new();
+    while let Some(c) = script[at..].chars().next() {
+        let start = at;
+        at += c.len_utf8();
+        match c {
+            '\\' if script[at..].starts_with('\n') => at += 1,
+            '(' | '|' if cases.last() == Some(&ShellCase::Pattern) => {}
+            ')' if cases.last() == Some(&ShellCase::Pattern) => {
+                cases.pop();
+                cases.push(ShellCase::Body);
+                out.push((start, ")"));
+                command_start = true;
+            }
+            ';' if cases.last() == Some(&ShellCase::Body) && script[at..].starts_with([';', '&']) => {
+                cases.pop();
+                cases.push(ShellCase::Pattern);
+                out.push((start, ";"));
+                at += if script[at..].starts_with(";&") { 2 } else { 1 };
+                command_start = true;
+            }
+            ';' | '|' | '\n' | '(' | ')' => {
+                out.push((start, &script[start..at]));
+                command_start = true;
+            }
+            '&' => {
+                out.push((start, &script[start..at]));
+                command_start |= shell_list_ampersand(script, start);
+            }
+            '<' | '>' => command_start = false,
+            c if c.is_whitespace() => {}
+            _ => {
+                at = start + shell_word_end(&script[start..]);
+                let word = &script[start..at];
+                match cases.last_mut() {
+                    Some(state @ ShellCase::Value) => *state = ShellCase::In,
+                    Some(state @ ShellCase::In) if word == "in" => {
+                        *state = ShellCase::Pattern;
+                        command_start = true;
+                    }
+                    Some(ShellCase::Pattern) if word != "esac" => {}
+                    Some(ShellCase::Pattern) | Some(ShellCase::Body) if word == "esac" && command_start => {
+                        cases.pop();
+                        out.push((start, word));
+                        command_start = false;
+                    }
+                    _ if command_start => {
+                        // A loop opens at its keyword, so its condition (`while echo …; do`) is
+                        // inside the group that `done` closes.
+                        if matches!(word, "while" | "until" | "for" | "select") {
+                            out.push((start, "do"));
+                        } else if matches!(word, "{" | "}" | "if" | "fi" | "case" | "done") {
+                            out.push((start, word));
+                        }
+                        if word == "case" {
+                            cases.push(ShellCase::Value);
+                        }
+                        command_start = matches!(word, "{" | "if" | "do") || shell_command_prefix(word);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 fn env_assignment_name(name: &str) -> bool {
@@ -1072,7 +1294,8 @@ fn open_quote(line: &str, at: usize) -> Option<usize> {
     quote.map(|(_, i)| i)
 }
 
-/// Removes comment text outside quotes from a workflow line.
+/// Removes comment text outside quotes from a workflow line. A comment starts with a `#` at the
+/// start of the line or after a space or tab; a `#` inside a word (`build#1`) is text.
 fn workflow_code(line: &str) -> &str {
     let (mut quote, mut escaped) = (None, false);
     for (at, c) in line.char_indices() {
@@ -1085,7 +1308,7 @@ fn workflow_code(line: &str) -> &str {
         } else if quote.is_none() {
             match c {
                 '\'' | '"' => quote = Some(c),
-                '#' => return &line[..at],
+                '#' if at == 0 || line[..at].ends_with([' ', '\t']) => return &line[..at],
                 _ => {}
             }
         }
@@ -1094,22 +1317,31 @@ fn workflow_code(line: &str) -> &str {
 }
 
 /// Removes comment text outside quotes from a shell script that can hold several lines (a decoded
-/// `run` value): each comment ends at its line break, and quotes stay open across line breaks.
+/// `run` value): each comment ends at its line break, and quotes stay open across line breaks. A
+/// comment starts with a `#` that begins a word; a `#` inside a word (`build#1`) is text.
 fn shell_code(script: &str) -> String {
     let (mut out, mut quote, mut escaped, mut comment) = (String::with_capacity(script.len()), None, false, false);
+    // Whether the next character starts a word: after the start, a blank or a metacharacter. A
+    // backslash and line break are removed, so the word state before them carries on.
+    let (mut word_start, mut before_escape) = (true, false);
     for c in script.chars() {
+        let starts_word = std::mem::replace(&mut word_start, false);
         if comment {
             comment = c != '\n';
+            word_start = !comment;
         } else if escaped {
             escaped = false;
+            word_start = c == '\n' && before_escape;
         } else if c == '\\' && quote != Some('\'') {
             escaped = true;
+            before_escape = starts_word;
         } else if quote == Some(c) {
             quote = None;
         } else if quote.is_none() {
             match c {
                 '\'' | '"' => quote = Some(c),
-                '#' => comment = true,
+                '#' if starts_word => comment = true,
+                c if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>') => word_start = true,
                 _ => {}
             }
         }
@@ -1894,8 +2126,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
 
 /// `m` with each `fn` and `macro_rules!` declared inside a test's body replaced by spaces, from
 /// its keyword to its closing brace. A call to one stays, so it can still count as a helper call.
-/// A closure or async block bound to `_` (`let _ = async { … };`) is dropped unrun, so its
-/// statement is replaced too.
+/// A closure, async closure or async block bound to `_` (`let _ = async { … };`) is dropped unrun,
+/// so its statement is replaced too.
 fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
     let mut out = m.to_vec();
     for t in tests {
@@ -1927,11 +2159,20 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
                 value = skip_ws(m, value + 4);
             }
             let end = statement_end(m, at);
-            // The block alone is the value; `async { … }.await` runs it.
-            let unrun = if is_async {
-                m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == end)
+            // A closure (`|…|`, `async |…|`, `async move |…|`) is unrun unless a return type gives
+            // it a block body that is called right away (`async || -> () { … }().await`). An async
+            // block is unrun when it is the whole value; `async { … }.await` runs it.
+            let whole_block = |open: usize| m.get(open) == Some(&b'{') && matching(m, open).is_some_and(|close| skip_ws(m, close + 1) == end);
+            let unrun = if m.get(value) == Some(&b'|') {
+                let params_close = closure_params_end(&m[..end], value + 1);
+                match params_close.map(|p| skip_ws(m, p + 1)) {
+                    Some(body) if m[body..].starts_with(b"->") => closure_block(m, body + 2, end)
+                        .and_then(|open| matching(m, open))
+                        .is_none_or(|close| m.get(skip_ws(m, close + 1)) != Some(&b'(')),
+                    _ => true,
+                }
             } else {
-                m.get(value) == Some(&b'|')
+                is_async && whole_block(value)
             };
             if unrun && end < t.close {
                 blank(&mut out, at, end + 1);
@@ -1939,6 +2180,37 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The closing pipe of a closure parameter list, outside brackets in its patterns and types.
+fn closure_params_end(m: &[u8], mut at: usize) -> Option<usize> {
+    while let Some(&c) = m.get(at) {
+        match c {
+            b'|' => return Some(at),
+            b'(' | b'[' | b'{' => at = matching(m, at)?,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The `{` of a closure's block body after its return type, which starts at `from`: the first `{`
+/// outside the type's generic arguments (`-> Array<{ 1 }> { … }`) and brackets, before `end`.
+fn closure_block(m: &[u8], from: usize, end: usize) -> Option<usize> {
+    let (mut angle, mut i) = (0usize, from);
+    while i < end.min(m.len()) {
+        match m[i] {
+            b'<' => angle += 1,
+            b'>' if m[i - 1] != b'-' => angle = angle.saturating_sub(1),
+            b'(' | b'[' => i = matching(m, i)?,
+            b'{' if angle == 0 => return Some(i),
+            b'{' => i = matching(m, i)?,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// `(line, rule)` of each exemption comment that names a rule and a reason.
@@ -2053,13 +2325,8 @@ fn bound_at(body: &[u8], name: &[u8], pos: usize) -> bool {
         }
         statement_end(body, at) < pos && pos < block_close(body, at)
     });
-    let loops = words(body, b"for", 0, pos).into_iter().any(|at| {
-        let Some((open, close)) = block_after(body, at + 3) else { return false };
-        let Some(&in_at) = words(body, b"in", at + 3, open).first() else { return false };
-        open < pos && pos < close && !words(body, name, at + 3, in_at).is_empty()
-    });
     let name = String::from_utf8_lossy(name);
-    lets || loops || arm_binding(body, &name, pos).is_some() || closure_binding(body, &name, pos).is_some()
+    lets || for_binding(body, &name, pos).is_some() || arm_binding(body, &name, pos).is_some() || closure_binding(body, &name, pos).is_some()
 }
 
 /// Whether the `let` pattern in `body[start..end]` binds `name`: not in its type annotation
@@ -2109,14 +2376,16 @@ fn enclosing_open(m: &[u8], at: usize) -> Option<usize> {
 /// where its value is kept: not in a statement of its own (`(body,);`), a `let _` or `let _name`
 /// binding, or a `drop` or `forget` call.
 fn passed_names(m: &[u8], open: usize, close: usize) -> Vec<(String, usize)> {
+    // Identifiers may hold non-ASCII letters (`vérifier`); their UTF-8 bytes are all 0x80 or above.
+    let ident = |c: u8| is_ident(c) || c >= 0x80;
     let mut names = Vec::new();
     let mut at = open + 1;
     while at < close {
-        if !is_ident(m[at]) || (at > 0 && (is_ident(m[at - 1]) || m[at - 1] == b'.')) {
+        if !ident(m[at]) || (at > 0 && (ident(m[at - 1]) || m[at - 1] == b'.')) {
             at += 1;
             continue;
         }
-        let end = at + m[at..close].iter().take_while(|&&c| is_ident(c)).count();
+        let end = at + m[at..close].iter().take_while(|&&c| ident(c)).count();
         let before = m[..at].trim_ascii_end().last().copied();
         let after = m.get(skip_ws(m, end)).copied();
         if matches!(before, Some(b'(' | b'[' | b',')) && matches!(after, Some(b')' | b']' | b',')) && value_kept(m, open, at) {
@@ -4576,6 +4845,11 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
     const ADDING: &[&str] = &["push", "push_back", "push_front", "insert", "extend"];
     let mut_ref = binds_mut_ref(body, name);
     words(body, name, from, body.len()).into_iter().any(|p| {
+        // A field (`other.xs`) or a path segment (`m::xs`) of the same name is not the local.
+        let lead = body[..p].trim_ascii_end();
+        if (lead.ends_with(b".") && !lead.ends_with(b"..")) || lead.ends_with(b"::") {
+            return false;
+        }
         let after = &body[skip_ws(body, p + name.len())..];
         let before = body[from..p].trim_ascii_end();
         let borrowed = before.strip_suffix(b"mut").is_some_and(|b| b.trim_ascii_end().ends_with(b"&"));
@@ -4890,35 +5164,50 @@ fn exit_status_only(v: &View) -> Option<Hit> {
     strip_stream_configuration(&mut body);
     let reads =
         ["stdout", "stderr", "fs::read", "read_to_string", "from_slice", "from_str", "contains("].iter().any(|w| contains(&body, w.as_bytes()));
-    let status_only = |a: &MacroCall| {
-        a.args.iter().take(guard_arg_count(&a.name)).any(|&(from, to)| {
-            let c = norm(&v.file.m[from..to]);
-            let c = unparenthesized(&c);
-            let mut start = 0;
-            top_level_at(c, "||").into_iter().chain([c.len()]).any(|end| {
-                if end < start {
-                    return false;
-                }
-                let alternative = c.get(start..end);
-                start = end.saturating_add(2);
-                alternative.is_some_and(|alternative| {
-                    let mut start = 0;
-                    top_level_at(alternative, "&&").into_iter().chain([alternative.len()]).all(|end| {
-                        if end < start {
-                            return true;
-                        }
-                        let operand = alternative.get(start..end);
-                        start = end.saturating_add(2);
-                        operand.is_some_and(|operand| operand.contains(".success()") || operand.contains(".code()"))
-                    })
-                })
-            })
-        })
-    };
+    let status_only = |a: &MacroCall| a.args.iter().take(guard_arg_count(&a.name)).any(|&(from, to)| checks_status_only(&norm(&v.file.m[from..to])));
     if !runs || reads || v.asserts.is_empty() || !v.asserts.iter().all(status_only) || v.delegates {
         return None;
     }
     Some(v.whole(Rule::ExitStatusOnly, "runs a process and checks only its exit status".into()))
+}
+
+/// Whether a whitespace-free condition passes on an exit status alone: one of its `||` alternatives
+/// has only status checks (`.success()`, `.code()`) as its `&&` operands. A parenthesized operand
+/// is read the same way (`a.success() && (a.code() == Some(0) && path.exists())` also reads a file),
+/// down to 64 levels of nesting; a condition nested deeper counts as reading more than the status.
+fn checks_status_only(condition: &str) -> bool {
+    checks_status_only_within(condition, 64)
+}
+
+fn checks_status_only_within(condition: &str, depth: usize) -> bool {
+    let Some(depth) = depth.checked_sub(1) else { return false };
+    let c = unparenthesized(condition);
+    let mut start = 0;
+    top_level_at(c, "||").into_iter().chain([c.len()]).any(|end| {
+        if end < start {
+            return false;
+        }
+        let alternative = c.get(start..end);
+        start = end.saturating_add(2);
+        alternative.is_some_and(|alternative| {
+            let mut start = 0;
+            top_level_at(alternative, "&&").into_iter().chain([alternative.len()]).all(|end| {
+                if end < start {
+                    return true;
+                }
+                let operand = alternative.get(start..end);
+                start = end.saturating_add(2);
+                operand.is_some_and(|operand| {
+                    let inner = unparenthesized(operand);
+                    if inner.len() < operand.len() {
+                        checks_status_only_within(inner, depth)
+                    } else {
+                        operand.contains(".success()") || operand.contains(".code()")
+                    }
+                })
+            })
+        })
+    })
 }
 
 /// Blanks the names of builder calls that set a process's streams (`.stdout(…)`, whatever the
@@ -6375,9 +6664,17 @@ fn holds_user_value(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Optio
     let b = expr.as_bytes();
     let Some(open) = b.iter().position(|c| matches!(c, b'(' | b'[' | b'{')) else { return user_value(expr, pos, local) };
     let Some(close) = matching(b, open) else { return false };
-    // An element indexed out of a local (`xs[0]`) is a user value when the local's value holds one.
-    if b[open] == b'[' && close + 1 == b.len() && plain_local(&expr[..open]) && b[0].is_ascii_lowercase() {
-        return holds_user_value(&expr[..open], pos, local);
+    // An element indexed out of a local (`xs[0]`, `rows[0][1]`) is a user value when the local's
+    // value holds one.
+    if b[open] == b'[' && plain_local(&expr[..open]) && b[0].is_ascii_lowercase() {
+        let mut last = close;
+        while b.get(last + 1) == Some(&b'[') {
+            let Some(next) = matching(b, last + 1) else { break };
+            last = next;
+        }
+        if last + 1 == b.len() {
+            return holds_user_value(&expr[..open], pos, local);
+        }
     }
     // Only a whole container exposes its elements, not the result of a method such as `len`.
     if close + 1 != b.len() || expr[..open].bytes().any(|c| !is_ident(c) && !matches!(c, b':' | b'!')) {
@@ -8576,6 +8873,10 @@ mod tests {
             "let _ = async move { assert_eq!(f(), 1); };",
             "let _ = || assert_eq!(f(), 1);",
             "let _ = move |x| assert_eq!(x, 1);",
+            "let _ = async || { assert_eq!(f(), 1); };",
+            "let _ = async move |x| { assert_eq!(x, 1); };",
+            "let _ = || -> Array<{ 1 }> { assert_eq!(f(), 1); Array };",
+            "let _ = || -> () { assert_eq!(f(), 1); }.clone();",
         ] {
             let src = format!("#[test]\nfn t() {{\n    {dropped}\n}}\n");
             assert_eq!(hits(&src), [(2, "no-assertion")], "{dropped}");
@@ -8584,6 +8885,12 @@ mod tests {
         assert_eq!(hits(kept), [], "a named closure can be called");
         let awaited = "#[test]\nfn t() {\n    let _ = async { assert_eq!(f(), 1); }.await;\n}\n";
         assert_eq!(hits(awaited), [], "an awaited block runs");
+        let called_now = "#[test]\nfn t() {\n    let _ = async || -> () { assert_eq!(f(), 1); }().await;\n}\n";
+        assert_eq!(hits(called_now), [], "a closure called right away runs");
+        let called_with_pattern = "#[test]\nfn t() {\n    let _ = async |(true | false): bool| -> () { assert_eq!(f(), 1); } (true).await;\n}\n";
+        assert_eq!(hits(called_with_pattern), [], "a pipe inside a parameter pattern does not end the parameter list");
+        let typed = "#[test]\nfn t() {\n    let _ = async move || -> () { assert_eq!(f(), 1); };\n}\n";
+        assert_eq!(hits(typed), [(2, "no-assertion")], "a typed closure that is never called");
         let conditional = "#[test]\nfn t() {\n    if let _ = || () {\n        assert_eq!(f(), 1);\n    };\n}\n";
         assert_eq!(hits(conditional), [], "an `if let` pattern is not a statement");
         let called = unused.replace("    assert!(parse", "    unused();\n    assert!(parse");
@@ -8675,10 +8982,30 @@ mod tests {
         assert_eq!(hits(good), []);
         let borrowed = good.replace("status.success() && destination.exists()", "status.success() && &actual == &expected");
         assert_eq!(hits(&borrowed), []);
-        for condition in ["status.success() && status.code() == Some(0)", "status.success()", "status.success() || destination.exists()"] {
+        let grouped =
+            good.replace("status.success() && destination.exists()", "status.success() && (status.code() == Some(0) && destination.exists())");
+        assert_eq!(hits(&grouped), [], "a grouped conjunction reads the file too");
+        for condition in [
+            "status.success() && status.code() == Some(0)",
+            "status.success()",
+            "status.success() || destination.exists()",
+            "status.success() && (status.code() == Some(0) || destination.exists())",
+            "(status.success() || destination.exists())",
+            "status.success() && ((((status.code() == Some(0)))))",
+        ] {
             let bad = good.replace("status.success() && destination.exists()", condition);
             assert_eq!(hits(&bad), [(2, "exit-status-only")], "{condition}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_status_conditions_are_read_without_overflowing() {
+        let mut nested = "destination.exists()".to_owned();
+        for _ in 0..5000 {
+            nested = format!("status.success()&&({nested})");
+        }
+        assert!(!checks_status_only(&nested));
+        assert!(checks_status_only("status.success()&&(status.code()==Some(0)&&(status.success()))"));
     }
 
     #[test]
@@ -9214,6 +9541,88 @@ mod tests {
         }
         for line in ["  echo hi; MY_SAMPLES=x cargo test", "  printf 'MY_SAMPLES=x\\n' >> \"$GITHUB_ENV\""] {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_printed_assignment_counts_only_when_its_own_pipeline_writes_the_environment_file() {
+        let quoted_separator = "  printf '%s;' 'MY_SAMPLES=fixtures'";
+        assert_eq!(upper_words(quoted_separator).collect::<Vec<_>>(), Vec::<String>::new(), "a `;` inside quotes");
+        let exported = "run: export MESSAGE='echo; ready' MY_SAMPLES=fixtures";
+        assert_eq!(upper_words(exported).collect::<Vec<_>>(), ["MESSAGE", "MY_SAMPLES"]);
+        let substituted = "run: MARKER=$(date) echo 'MY_SAMPLES=x'";
+        assert_eq!(upper_words(substituted).collect::<Vec<_>>(), ["MARKER"], "the command after a substitution prints");
+        for line in [
+            "run: { echo 'MY_SAMPLES=x'; }",
+            "run: (echo 'MY_SAMPLES=x')",
+            "run: if c; then echo 'MY_SAMPLES=x'; fi",
+            "run: ! marker='two words' echo 'MY_SAMPLES=x'",
+            "run: echo $(date) 'MY_SAMPLES=x'",
+            "run: command echo \"MY_SAMPLES=fixtures\"",
+            "  2>&1 echo 'MY_SAMPLES=x'",
+            "  \"echo\" \"MY_SAMPLES=x\"",
+            "run: env -u DEBUG echo 'MY_SAMPLES=x'",
+            "run: time echo 'MY_SAMPLES=x'",
+            "name: echo MY_SAMPLES=x",
+            "  >out.txt builtin printf 'MY_SAMPLES=x'",
+            "  env printf 'MY_SAMPLES=fixtures'",
+            "  command -p echo 'MY_SAMPLES=fixtures'",
+            "  /bin/echo 'MY_SAMPLES=fixtures'",
+            "  &>output.txt echo 'MY_SAMPLES=fixtures'",
+            "  exec 3>>out.txt; echo 'MY_SAMPLES=fixtures' >&3",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
+        }
+        for line in [
+            "  echo \"MY_SAMPLES=fixtures\"; echo \"OTHER=x\" >> \"$GITHUB_ENV\"",
+            "run: \"echo \\\"MY_SAMPLES=fixtures\\\"\\necho \\\"OTHER=x\\\" >> \\\"$GITHUB_ENV\\\"\"",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["OTHER"], "{line}");
+        }
+        for line in [
+            "  printf '%s;' 'MY_SAMPLES=fixtures' >> \"$GITHUB_ENV\"",
+            "  echo \"MY_SAMPLES=fixtures\" | tee -a \"$GITHUB_ENV\"",
+            "  echo \"MY_SAMPLES=fixtures\" 2>&1 >> \"$GITHUB_ENV\"",
+            "run: \"echo 'MY_SAMPLES=fixtures' |\\ntee -a \\\"$GITHUB_ENV\\\"\"",
+            "run: \"echo 'MY_SAMPLES=fixtures' |&\\ntee -a \\\"$GITHUB_ENV\\\"\"",
+            "  { case x in x) echo 'MY_SAMPLES=fixtures';; esac; } >> \"$GITHUB_ENV\"",
+            "  exec 3>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=fixtures' >&3",
+            "run: if true; then echo 'MY_SAMPLES=fixtures'; fi >> \"$GITHUB_ENV\"",
+            "run: while c; do echo 'MY_SAMPLES=x'; done >> \"$GITHUB_ENV\"",
+            "run: while echo 'MY_SAMPLES=x'; do break; done >> \"$GITHUB_ENV\"",
+            "  echo 'MY_SAMPLES=x'; } >> \"$GITHUB_ENV\"",
+            "run: \"echo 'MY_SAMPLES=x' |\\n\\n# note\\ntee -a \\\"$GITHUB_ENV\\\"\"",
+            "run: for i in 1; do echo 'MY_SAMPLES=x'; done >> \"$GITHUB_ENV\"",
+            "run: case x in x) echo 'MY_SAMPLES=x';; esac >> \"$GITHUB_ENV\"",
+            "run: (case x in x) echo 'MY_SAMPLES=fixtures';; esac) >> \"$GITHUB_ENV\"",
+            "run: (case if in (x|if) echo 'MY_SAMPLES=x';; esac) >> \"$GITHUB_ENV\"",
+            "run: if true; then echo fi 'MY_SAMPLES=x'; fi >> \"$GITHUB_ENV\"",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+        for line in [
+            "  { echo 'MY_SAMPLES=fixtures'; echo 'OTHER=x'; } >> \"$GITHUB_ENV\"",
+            "  (echo 'MY_SAMPLES=fixtures'; echo 'OTHER=x') >> \"$GITHUB_ENV\"",
+            "run: \"{\\n  echo 'MY_SAMPLES=fixtures'\\n  echo 'OTHER=x'\\n} >> \\\"$GITHUB_ENV\\\"\"",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES", "OTHER"], "{line}");
+        }
+        let closed = "  { echo 'MY_SAMPLES=fixtures'; }; echo 'OTHER=x' >> \"$GITHUB_ENV\"";
+        assert_eq!(upper_words(closed).collect::<Vec<_>>(), ["OTHER"], "a group that ends before the write");
+    }
+
+    #[test]
+    fn a_hash_inside_a_word_does_not_start_a_comment() {
+        for line in ["run: echo build#1; export MY_SAMPLES=fixtures; cargo test", "run: \"echo build#1; export MY_SAMPLES=fixtures\""] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+        for line in [
+            "run: echo build # MY_SAMPLES=fixtures",
+            "run: \"echo build # MY_SAMPLES=fixtures\"",
+            "run: \"echo build;# MY_SAMPLES=x\"",
+            "run: \"true \\\\\\n# MY_SAMPLES=fixtures\"",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
         }
     }
 
@@ -10953,6 +11362,13 @@ mod tests {
         assert_eq!(hits_in("crates/x/src/tests.rs", &after, &ctx), [], "a binding after the call");
         let looped = src.replace("    keeping(body);", "    for body in [|| {}] {\n        keeping(body);\n    }");
         assert_eq!(hits_in("crates/x/src/tests.rs", &looped, &ctx), [(8, "no-assertion")], "a loop pattern shadows the helper in the loop body");
+        let in_iterator = src.replace("    keeping(body);", "    for body in { keeping(body); [noop as fn()] } {\n        let _ = body;\n    }");
+        assert_eq!(hits_in("crates/x/src/tests.rs", &in_iterator, &ctx), [], "an iterator block is outside the loop body");
+        let block_iterator = src.replace("    keeping(body);", "    for body in { [noop as fn()] } {\n        keeping(body);\n    }");
+        assert_eq!(hits_in("crates/x/src/tests.rs", &block_iterator, &ctx), [(8, "no-assertion")], "the loop body follows a block iterator");
+        let unicode = src.replace("body", "vérifier");
+        let unicode_ctx = Ctx { helpers: asserting_helpers(&[("crates/x/src/tests.rs".to_owned(), unicode.clone())]), ..Ctx::default() };
+        assert_eq!(hits_in("crates/x/src/tests.rs", &unicode, &unicode_ctx), [], "a helper with a non-ASCII name passed by name");
         let after_loop = src.replace("    keeping(body);", "    for body in [|| {}] {\n        let _ = body;\n    }\n    keeping(body);");
         assert_eq!(hits_in("crates/x/src/tests.rs", &after_loop, &ctx), [], "the helper after the loop");
         let unused = src.replace("    keeping(body);", "    let _unused = (body,);");
@@ -11928,7 +12344,14 @@ mod tests {
             let changed = src.replace("    assert!(xs", &format!("    {change}\n    assert!(xs"));
             assert_eq!(only("all-unguarded", &changed), [(7, "all-unguarded")], "{change}");
         }
-        for read in ["(xs).len();", "let pair = (&xs, 0);", "assert_eq!((&xs, 0), (&ys, 0));"] {
+        for read in [
+            "(xs).len();",
+            "let pair = (&xs, 0);",
+            "assert_eq!((&xs, 0), (&ys, 0));",
+            "(other.xs, _) = (vec![], 0);",
+            "other.xs = vec![];",
+            "other.xs.clear();",
+        ] {
             let read = src.replace("    assert!(xs", &format!("    {read}\n    assert!(xs"));
             assert_eq!(only("all-unguarded", &read), [], "{read}");
         }
@@ -12011,6 +12434,10 @@ mod tests {
         assert_eq!(only("fixture-only", indexed), [], "an indexed element of a user-value array");
         let primitive = indexed.replace("Amount(2), Amount(3)", "2, 3");
         assert_eq!(only("fixture-only", &primitive), [(2, "fixture-only")], "an indexed element of a primitive array");
+        let nested = "#[test]\nfn t() {\n    let rows = [[Amount(2), Amount(3)]];\n    assert_eq!(rows[0][0] + rows[0][1], Amount(5));\n}\n";
+        assert_eq!(only("fixture-only", nested), [], "a chained index into a user-value array");
+        let nested_primitive = nested.replace("Amount(2), Amount(3)", "2, 3");
+        assert_eq!(only("fixture-only", &nested_primitive), [(2, "fixture-only")], "a chained index into a primitive array");
     }
 
     #[test]
