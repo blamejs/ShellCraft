@@ -10,7 +10,7 @@ pub const TARGET: &str = "wasm32-unknown-unknown";
 /// The crates checked: every `craft-<name>` crate that builds for the web, every L0 `shellcraft-*`
 /// crate, and later `shellcraft-ui-egui` with its `web` feature (AGENTS.md › Layers). The pull
 /// request that adds such a crate adds it here.
-const CRATES: &[&str] = &["shellcraft-formats"];
+const CRATES: &[&str] = &["craft-vt", "shellcraft-formats"];
 
 /// The crates the step checks.
 pub fn crates() -> &'static [&'static str] {
