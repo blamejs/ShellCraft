@@ -1,0 +1,34 @@
+[package]
+name = "craft-chat-anthropic"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "The Anthropic Messages API wire format for craft-chat: request encoding, streamed event decoding, refusal classification and rate-limit readings, with no I/O"
+autotests = false
+
+[dependencies]
+craft-chat = { path = "../craft-chat" }
+
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", default-features = false, features = ["std", "raw_value"] }
+
+[dev-dependencies]
+# The tests and benchmarks send calls through the transport to the scripted server.
+craft-chat = { path = "../craft-chat", features = ["testing"] }
+craft-testkit = { workspace = true }
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[[bench]]
+name = "wire"
+harness = false
+
+[lints]
+workspace = true
