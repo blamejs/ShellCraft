@@ -107,7 +107,8 @@ impl fmt::Display for EntryFault {
 }
 
 /// Why the relay refused a request or a vault's creation. Nothing changed in the store, except
-/// after [`RelayError::Store`], where the store cannot say.
+/// after [`RelayError::NotFound`], whose read stored the request's counter, and after
+/// [`RelayError::Store`], where the store cannot say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayError {
     /// The authorization header is malformed, the body is too large, or a request signed by an
@@ -135,7 +136,9 @@ pub enum RelayError {
     TooManyDevices,
     /// The vault exists already.
     Exists,
-    /// The item has no stored key wraps.
+    /// The item has no stored key wraps. The relay stored the request's counter before it read
+    /// the wraps, so the same request sent again is refused: as replayed while its time is within
+    /// the allowed skew, and as stale after.
     NotFound,
     /// The relay does not serve this endpoint.
     NotServed,

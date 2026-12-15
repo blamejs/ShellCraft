@@ -573,6 +573,18 @@ fn heads_and_wraps_are_kept_per_device_and_per_item() {
 }
 
 #[test]
+fn a_read_of_wraps_that_finds_none_stores_its_counter() {
+    let (store, clock) = (TestStore::default(), TestClock::at(START));
+    let relay = relay(&store, &clock);
+    let first = Device::new(1);
+    create(&relay, &first);
+    let route = Route::new(VAULT, Endpoint::GetWrap(ItemId::from_bytes([6; 16])));
+    let header = first.sign(&route, b"", START);
+    assert_eq!(block_on(relay.handle(&route, &header, b"")), Err(RelayError::NotFound));
+    assert_eq!(block_on(relay.handle(&route, &header, b"")), Err(RelayError::Auth(AuthError::Replayed { counter: 1, last: 1 })));
+}
+
+#[test]
 fn reads_take_no_body_and_objects_are_not_served() {
     let (store, clock) = (TestStore::default(), TestClock::at(START));
     let relay = relay(&store, &clock);
