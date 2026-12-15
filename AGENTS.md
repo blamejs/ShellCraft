@@ -302,8 +302,11 @@ commit, and elsewhere it is the merge base with `upstream/main` or `origin/main`
 untracked files count as changed. Hits on unchanged lines are counted but do not fail the check,
 with one exception: when a change edits the `mod` declaration or the `cfg` gate that loads a file
 (for example a `#[cfg(target_os = "freebsd")]` added above `mod child;`), a `never-run` hit for a
-test that the edit newly leaves without a CI target fails in that file even though the file itself
-is unchanged. The fix then belongs in the parent's declaration.
+test that the edit newly leaves without a CI target counts as changed in that file even though the
+file itself is unchanged. It fails when the test also does not build on any other supported release
+target, as in the FreeBSD example; a test that still builds on one (an edit that loads `child.rs`
+only on Linux on aarch64) is listed without failing. The fix then belongs in the parent's
+declaration.
 `cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
 
 A comment `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it. For

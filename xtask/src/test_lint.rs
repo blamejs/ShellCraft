@@ -1278,12 +1278,15 @@ fn unquoted(command: &str) -> Vec<u8> {
 
 /// Whether the shell text `region` writes to `$GITHUB_ENV`: a stdout redirection to it, a
 /// `tee` or PowerShell `Out-File`/`Add-Content`/`Tee-Object` with it as the file, or a redirection to a
-/// descriptor that `script` opens on it before the write (`exec 3>>"$GITHUB_ENV"` and then `>&3`).
-/// `region` starts at the offset `region_at` of `script`. Naming the file elsewhere
-/// (`sed -n '/GITHUB_ENV/p'`) does not write it.
+/// descriptor that `script` has open on it at the write (`exec 3>>"$GITHUB_ENV"` and then `>&3`).
+/// A command's redirections apply in order, so the last one of its stdout decides
+/// (`>> "$GITHUB_ENV" > other` writes `other`). `region` starts at the offset `region_at` of
+/// `script`. Naming the file elsewhere (`sed -n '/GITHUB_ENV/p'`) does not write it.
 fn writes_env(region: &str, script: &str, region_at: usize) -> bool {
     let mut tokens = shell_write_tokens(region).peekable();
     let (mut command, mut wrapper, mut path_seen) = (None, "", false);
+    // Whether the current command's stdout goes to the environment file after its redirections so far.
+    let mut stdout_env = false;
     while let Some((at, token)) = tokens.next() {
         let redirect = if token.bytes().all(|c| c.is_ascii_digit()) {
             tokens.next_if(|&(next, op)| next == at + token.len() && matches!(op, ">" | ">>" | ">|" | ">&" | "<"))
@@ -1294,28 +1297,31 @@ fn writes_env(region: &str, script: &str, region_at: usize) -> bool {
         match token {
             ">" | ">>" | ">|" | "&>" | "&>>" => {
                 let target = tokens.next();
-                if stdout && target.is_some_and(|(_, path)| env_file_path(path)) {
-                    return true;
+                if stdout {
+                    stdout_env = target.is_some_and(|(_, path)| env_file_path(path));
                 }
             }
             ">&" => {
                 if let Some((_, target)) = tokens.next()
                     && stdout
+                    && target != "1"
                 {
-                    let writes = if target.bytes().all(|c| c.is_ascii_digit()) {
+                    stdout_env = if target.bytes().all(|c| c.is_ascii_digit()) {
                         env_file_descriptor(script, target, region_at + at)
                     } else {
                         redirect.is_none() && env_file_path(target)
                     };
-                    if writes {
-                        return true;
-                    }
                 }
             }
             "<" => {
                 tokens.next();
             }
-            "|" | ";" | "&" | "(" | ")" | "\n" => (command, wrapper, path_seen) = (None, "", false),
+            "|" | ";" | "&" | "(" | ")" | "\n" => {
+                if stdout_env {
+                    return true;
+                }
+                (command, wrapper, path_seen) = (None, "", false);
+            }
             _ if command.is_none() => {
                 let word = token
                     .strip_prefix('"')
@@ -1331,11 +1337,7 @@ fn writes_env(region: &str, script: &str, region_at: usize) -> bool {
                     if wrapper_option_takes_value(wrapper, token) {
                         tokens.next();
                     }
-                } else if !shell_command_prefix(token)
-                    && !token
-                        .split_once('=')
-                        .is_some_and(|(name, _)| name.as_bytes().first().is_some_and(|c| !c.is_ascii_digit()) && name.bytes().all(is_ident))
-                {
+                } else if !shell_command_prefix(token) && !shell_assignment(token) {
                     command = Some(name);
                 }
             }
@@ -1365,7 +1367,12 @@ fn writes_env(region: &str, script: &str, region_at: usize) -> bool {
             _ => {}
         }
     }
-    false
+    stdout_env
+}
+
+/// Whether a shell word assigns a variable for the command after it (`NAME=value`).
+fn shell_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| name.as_bytes().first().is_some_and(|c| !c.is_ascii_digit()) && name.bytes().all(is_ident))
 }
 
 /// Whether a shell wrapper option takes its value from the next word.
@@ -1383,17 +1390,46 @@ fn wrapper_option_takes_value(wrapper: &str, option: &str) -> bool {
     }
 }
 
-/// Whether `script` opens the descriptor `fd` for writing on `$GITHUB_ENV` (`3>>"$GITHUB_ENV"`)
-/// before the offset `before`, where the write to that descriptor is.
+/// Whether the descriptor `fd` is open for writing on `$GITHUB_ENV` (`3>>"$GITHUB_ENV"`) at the
+/// offset `before` of `script`, where the write to that descriptor is. A redirection of `fd` on an
+/// `exec` with no command lasts until a later one opens it elsewhere or closes it (`exec 3>other`,
+/// `exec 3>&-`); one on any other command (`: 3>>"$GITHUB_ENV"`) holds for that command only.
 fn env_file_descriptor(script: &str, fd: &str, before: usize) -> bool {
-    shell_write_tokens(script).filter(|&(at, word)| word == fd && at < before).any(|(at, _)| {
-        let rest = &script[at + fd.len()..];
-        if !rest.starts_with('>') {
-            return false;
+    let (mut kept, mut own) = (false, None);
+    let (mut command, mut exec_only) = (false, false);
+    let mut tokens = shell_write_tokens(script).peekable();
+    while let Some((at, token)) = tokens.next() {
+        if at >= before {
+            break;
         }
-        let mut tokens = shell_write_tokens(rest);
-        matches!(tokens.next(), Some((_, ">" | ">>" | ">|"))) && tokens.next().is_some_and(|(_, path)| env_file_path(path))
-    })
+        let redirect = if token.bytes().all(|c| c.is_ascii_digit()) {
+            tokens.next_if(|&(next, op)| next == at + token.len() && matches!(op, ">" | ">>" | ">|" | ">&" | "<"))
+        } else {
+            None
+        };
+        match redirect.map_or(token, |(_, op)| op) {
+            op @ (">" | ">>" | ">|" | ">&" | "<" | "&>" | "&>>") => {
+                let target = tokens.next();
+                if redirect.is_some() && token == fd {
+                    let opens = matches!(op, ">" | ">>" | ">|") && target.is_some_and(|(_, path)| env_file_path(path));
+                    if exec_only {
+                        kept = opens;
+                    } else {
+                        own = Some(opens);
+                    }
+                }
+            }
+            "|" | ";" | "&" | "(" | ")" | "\n" => (own, command, exec_only) = (None, false, false),
+            // A workflow key (`run:`) or list marker before the script is not a command.
+            _ if !command => {
+                if !(shell_command_prefix(token) || shell_assignment(token) || token == "-" || token.ends_with(':')) {
+                    (command, exec_only) = (true, token == "exec");
+                }
+            }
+            _ => exec_only = false,
+        }
+    }
+    own.unwrap_or(kept)
 }
 
 /// Whether a shell word refers to the environment file through a shell, PowerShell or `cmd`
@@ -2001,13 +2037,9 @@ const COMMON: &[&str] = &[
     "render", "len", "clone", "push", "vec", "format", "json", "Box", "Arc", "Vec", "String", "main",
 ];
 
-/// The names called in `m[from..to]`: functions (`name(`, also through a path), methods
-/// (`.name(`), including calls with turbofish arguments, and macros (`name!`).
-fn calls(m: &[u8], from: usize, to: usize) -> Vec<(String, bool)> {
-    calls_at(m, from, to).into_iter().map(|(_, name, method)| (name, method)).collect()
-}
-
-/// [`calls`] with the index where each name starts.
+/// The names called in `m[from..to]`, with the index where each name starts: functions (`name(`,
+/// also through a path), methods (`.name(`), including calls with turbofish arguments, and macros
+/// (`name!`).
 fn calls_at(m: &[u8], from: usize, to: usize) -> Vec<(usize, String, bool)> {
     let m = &m[..to];
     let mut out = vec![];
@@ -2184,18 +2216,20 @@ fn asserting_helpers_in(files: &[(String, String)], module_cfgs: &HashMap<String
     let mut defs: HashMap<String, Vec<Def>> = HashMap::new();
     // Each file's path, its definitions, and the names its own definitions decide.
     let mut by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = vec![];
+    let async_fns = async_fns_in(files, module_cfgs);
     for (path, src) in files {
         let m = mask(src);
         let regions = test_regions(path, &m, &tests_in(&m), module_test_only(path, module_cfgs));
         let depths = brace_depths(&m);
         let exec = executed_helpers(&m, &regions);
+        let (own_async, drops) = (async_fns.get(&crate_of(path)), local_drop_bindings(&m));
         let mut nested = HashSet::new();
         let own: Vec<Def> = words(&m, b"fn", 0, m.len())
             .into_iter()
             .chain(words(&m, b"macro_rules", 0, m.len()))
             .filter(|&at| in_regions(&regions, at))
             .filter_map(|at| {
-                let def = definition(&m, &exec, at)?;
+                let def = definition(&m, &exec, at, own_async, drops)?;
                 if depths[at] != 0 {
                     nested.insert(def.0.clone());
                 }
@@ -2264,7 +2298,8 @@ fn declared_async(m: &[u8], at: usize) -> bool {
 
 /// Whether the function call of `name` at `at` makes a future that is never polled: the call is a
 /// whole statement (`validate();`), the whole value of `let _ = validate();`, or the only argument
-/// of the standard `drop` (`drop(validate())`). `drops` is [`local_drop_bindings`] of `m`.
+/// of the standard `drop` (`drop(validate())`, `drop(validate(),)`), grouping parentheses around the
+/// call included (`let _ = (validate());`). `drops` is [`local_drop_bindings`] of `m`.
 fn unpolled_call(m: &[u8], t: &TestFn, at: usize, name: &str, drops: (bool, bool, bool)) -> bool {
     let open = skip_turbofish(m, skip_ws(m, at + name.len()));
     let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { return false };
@@ -2274,8 +2309,16 @@ fn unpolled_call(m: &[u8], t: &TestFn, at: usize, name: &str, drops: (bool, bool
         let head = head.trim_ascii_end();
         start = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
     }
-    let before = m[..start].trim_ascii_end();
-    let after = m[close + 1..].trim_ascii_start();
+    let mut before = m[..start].trim_ascii_end();
+    let mut after = m[close + 1..].trim_ascii_start();
+    // A `(` that follows no callee only groups the call (`(validate())`), which keeps its value.
+    while let Some(head) = before.strip_suffix(b"(")
+        && !head.trim_ascii_end().last().is_some_and(|&c| is_ident(c) || c >= 0x80 || matches!(c, b')' | b']' | b'>' | b'!' | b'?'))
+        && let Some(rest) = after.strip_prefix(b")")
+    {
+        before = head.trim_ascii_end();
+        after = rest.trim_ascii_start();
+    }
     if after.first() == Some(&b';') {
         if before.last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')) {
             return true;
@@ -2286,8 +2329,33 @@ fn unpolled_call(m: &[u8], t: &TestFn, at: usize, name: &str, drops: (bool, bool
         }
     }
     let (local_drop, local_mem, local_root) = drops;
+    let after = after.strip_prefix(b",").map_or(after, <[u8]>::trim_ascii_start);
     after.first() == Some(&b')')
         && std_drop_call(before, local_mem, local_root, |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call))
+}
+
+/// Whether the last `let` of `name` in `m[from..at]` binds an async closure (`let check = async || …;`,
+/// `let check = async move |x| …;`), whose call only makes a future.
+fn binds_async_closure(m: &[u8], from: usize, at: usize, name: &str) -> bool {
+    let binding = words(m, b"let", from, at).into_iter().rev().find_map(|at| {
+        let mut start = skip_ws(m, at + 3);
+        if m[start..].starts_with(b"mut") && m.get(start + 3).is_some_and(u8::is_ascii_whitespace) {
+            start = skip_ws(m, start + 3);
+        }
+        let end = start + name.len();
+        (m[start..].starts_with(name.as_bytes()) && !m.get(end).copied().is_some_and(is_ident) && m.get(skip_ws(m, end)) == Some(&b'='))
+            .then(|| skip_ws(m, skip_ws(m, end) + 1))
+    });
+    binding.is_some_and(|mut value| {
+        for keyword in [&b"async"[..], b"move"] {
+            if m[value..].starts_with(keyword) && !m.get(value + keyword.len()).copied().is_some_and(is_ident) {
+                value = skip_ws(m, value + keyword.len());
+            } else if keyword == b"async" {
+                return false;
+            }
+        }
+        m.get(value) == Some(&b'|')
+    })
 }
 
 /// Whether the masked file names `name` (a function, or `name!` for a macro) after a `::` path,
@@ -2403,14 +2471,17 @@ fn item_at(m: &[u8], at: usize) -> Option<(&[u8], bool, usize, usize)> {
 }
 
 /// The `fn` or `macro_rules!` at `at`, with its checks and calls read from `exec`, the masked text
-/// without the closures and async blocks its body never runs ([`executed_helpers`]).
-fn definition(m: &[u8], exec: &[u8], at: usize) -> Option<Def> {
+/// without the closures and async blocks its body never runs ([`executed_helpers`]). A call of one
+/// of `async_fns` whose future is never polled ([`unpolled_call`]) does not run that function.
+/// `drops` is [`local_drop_bindings`] of `m`.
+fn definition(m: &[u8], exec: &[u8], at: usize, async_fns: Option<&HashSet<String>>, drops: (bool, bool, bool)) -> Option<Def> {
     let (name, is_macro, open, close) = item_at(m, at)?;
     let name = String::from_utf8_lossy(name).into_owned();
-    let called = calls(exec, open, close)
+    let body = TestFn { name: name.clone(), attr: at, fn_at: at, open, close };
+    let called = calls_at(exec, open, close)
         .into_iter()
-        .filter(|(_, method)| !method)
-        .map(|(n, _)| n)
+        .filter(|(at, n, method)| !method && !(async_fns.is_some_and(|names| names.contains(n)) && unpolled_call(exec, &body, *at, n, drops)))
+        .map(|(_, n, _)| n)
         .chain(
             passed_names(exec, open, close)
                 .into_iter()
@@ -2567,13 +2638,20 @@ fn blank_unrun(m: &[u8], out: &mut [u8], t: &TestFn, (local_drop, local_mem, loc
         } else {
             is_async && whole_block(value)
         };
-        // A named one stays unrun when the body only drops it (`drop(check)`) or never uses it.
+        // A named one stays unrun when the body only drops it (`drop(check)`) or never uses it. An
+        // async closure also stays unrun when a call only makes a future that is never polled
+        // (`let _ = check();`).
         let name = &m[wild..name_end];
+        let async_closure = is_async && m.get(value) == Some(&b'|');
         let dropped_unused = name == b"_"
             || words(m, name, end + 1, t.close).into_iter().all(|use_at| {
                 let before = m[..use_at].trim_ascii_end();
                 let shadowed = |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call);
-                m.get(skip_ws(m, use_at + name.len())) == Some(&b')') && std_drop_call(before, local_mem, local_root, shadowed)
+                (m.get(skip_ws(m, use_at + name.len())) == Some(&b')') && std_drop_call(before, local_mem, local_root, shadowed))
+                    || (async_closure
+                        && !before.ends_with(b"::")
+                        && !(before.ends_with(b".") && !before.ends_with(b".."))
+                        && unpolled_call(m, t, use_at, &String::from_utf8_lossy(name), (local_drop, local_mem, local_root)))
             });
         if unrun && dropped_unused && end < t.close {
             blank(out, at, end + 1);
@@ -2708,6 +2786,9 @@ struct View<'a> {
     /// An ignored test with a reason that prints what it measures ([`ignored_with_reason`],
     /// [`prints`]): a diagnostic run by hand, which has nothing to assert.
     diagnostic: bool,
+    /// Where the test calls an async function whose future is never polled ([`unpolled_call`]):
+    /// the function's body does not run there.
+    unpolled: Vec<usize>,
 }
 
 fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
@@ -2724,15 +2805,17 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     let polled = |at: usize, n: &str, method: bool| {
         method
             || n.ends_with('!')
-            || !async_fns.is_some_and(|names| names.contains(n))
+            || !(async_fns.is_some_and(|names| names.contains(n)) || binds_async_closure(&file.m, t.open, at, n))
             || !unpolled_call(m, t, at, n, *drops.get_or_init(|| local_drop_bindings(&file.m)))
     };
     // A bare call of a helper's name reaches a local binding of that name where one is in scope; a
     // name that says it checks (`check_…`) counts either way.
-    let delegates = calls_at(m, t.open, t.close).iter().any(|(at, n, method)| {
+    let all_calls = calls_at(m, t.open, t.close);
+    let unpolled: Vec<usize> = all_calls.iter().filter(|(at, n, method)| !polled(*at, n, *method)).map(|&(at, ..)| at).collect();
+    let delegates = all_calls.iter().any(|(at, n, method)| {
         n != &t.name
             && quiet(*at)
-            && polled(*at, n, *method)
+            && !unpolled.contains(at)
             && !(n.ends_with('!') && is_assert_macro(n))
             && is_helper_call(n, *method, helpers)
             && (*method
@@ -2744,7 +2827,7 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     let checks = checks_itself(m, t.open, t.close);
     let should_panic = should_panic_attr(m, t.attr, t.fn_at);
     let diagnostic = ignored_with_reason(file, t.attr, t.fn_at) && prints(m, t.open, t.close);
-    let v = View { file, t, asserts, delegates, checks, should_panic, diagnostic };
+    let v = View { file, t, asserts, delegates, checks, should_panic, diagnostic, unpolled };
     let mut hits = all_unguarded(&v);
     hits.extend(self_compare(&v));
     hits.extend(early_returns(&v));
@@ -3034,8 +3117,10 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
     let locals = bindings(&body);
     // Each direct size check in an assertion operand: the local whose size it reads, when it reads
     // one, and where the operand ends. One on a local guards an `.all(…)` assertion only while no
-    // code between them may shrink that local (`assert_eq!(xs.len(), 1); xs.clear();`).
-    let mut local_guards: Vec<(String, usize)> = vec![];
+    // code between them may shrink that local (`assert_eq!(xs.len(), 1); xs.clear();`), and only
+    // where the guard's assertion runs whenever the `.all(…)` one does: not under an `if` or in a
+    // closure ([`body_level_statement`]).
+    let mut local_guards: Vec<(String, usize, usize)> = vec![];
     let mut checked = false;
     for a in &v.asserts {
         for &(from, to) in a.args.iter().take(guard_arg_count(&a.name)) {
@@ -3054,7 +3139,7 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                     }
                     let base = base.split(['.', '[']).next().unwrap_or_default();
                     if plain_local(base) {
-                        local_guards.push((base.to_owned(), to));
+                        local_guards.push((base.to_owned(), a.at - v.t.open, to));
                     } else {
                         checked = true;
                     }
@@ -3072,7 +3157,9 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
         .filter(|a| {
             let at = a.at - v.t.open;
-            !local_guards.iter().any(|(base, to)| !may_shrink_outer(&body[..at.max(*to)], base.as_bytes(), *to))
+            !local_guards.iter().any(|(base, guard, to)| {
+                body_level_statement(&body[..at.max(*guard)], *guard) && !may_shrink_outer(&body[..at.max(*to)], base.as_bytes(), *to)
+            })
         })
         .filter(|a| {
             let cond = v.first_arg(a);
@@ -3095,11 +3182,13 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
     let m = &v.file.exec;
     // Failure messages run only after an assertion has failed, so a check there does not count.
     let unmessaged = v.body_without_messages();
+    // An async helper whose future is never polled does not run ([`View::unpolled`]).
+    let runs = |at: usize| !v.unpolled.contains(&(at + v.t.open));
     let helpers_in = |from: usize, to: usize| -> Vec<String> {
-        calls(&unmessaged, from - v.t.open, to - v.t.open)
+        calls_at(&unmessaged, from - v.t.open, to - v.t.open)
             .into_iter()
-            .filter(|(n, method)| !(n.ends_with('!') && is_assert_macro(n)) && is_helper_call(n, *method, helpers))
-            .map(|(n, _)| n)
+            .filter(|(at, n, method)| !(n.ends_with('!') && is_assert_macro(n)) && is_helper_call(n, *method, helpers) && runs(*at))
+            .map(|(_, n, _)| n)
             .collect()
     };
     let weak_in = |from: usize, to: usize, var: &str| {
@@ -3108,7 +3197,10 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
         // A helper counts only where it runs whenever the assertions pass, not after an `||`.
         let (f, t) = (from + 1 - v.t.open, to - v.t.open);
         let helper_runs = calls_at(&unmessaged, f, t).into_iter().any(|(at, n, method)| {
-            !(n.ends_with('!') && is_assert_macro(&n)) && is_helper_call(&n, method, helpers) && runs_with_assertion(&unmessaged, f, t, at)
+            !(n.ends_with('!') && is_assert_macro(&n))
+                && is_helper_call(&n, method, helpers)
+                && runs(at)
+                && runs_with_assertion(&unmessaged, f, t, at)
         });
         !helper_runs
             && !rejects(body)
@@ -5308,18 +5400,21 @@ fn may_shrink(body: &[u8], name: &[u8], from: usize) -> bool {
 /// an assignment, a `&mut` borrow, or passing it to a call when it holds a `&mut` reference.
 /// Growth is harmless only for the source collection.
 fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool {
-    may_change_except(body, name, from, allow_growth, &[])
+    may_change_except(body, name, from, allow_growth, None)
 }
 
 /// [`may_shrink`] for the local `name` in scope at `from`: a `let` of the same name in a block
-/// that closes within `body` binds another local until that block ends ([`block_shadows`]), so
-/// its own uses do not count.
+/// that closes within `body` binds another local until that block ends ([`block_shadows`]), and so
+/// does a `for` pattern, a match arm's pattern or a closure parameter after `from` in the loop body,
+/// arm or closure body ([`for_binding`], [`arm_binding`], [`closure_binding`]). Uses of those other
+/// locals do not count.
 fn may_shrink_outer(body: &[u8], name: &[u8], from: usize) -> bool {
-    may_change_except(body, name, from, true, &block_shadows(body, name, from))
+    may_change_except(body, name, from, true, Some(&block_shadows(body, name, from)))
 }
 
-/// [`may_change`], leaving out the bound names and the scopes of `shadows` ([`block_shadows`]).
-fn may_change_except(body: &[u8], name: &[u8], from: usize, allow_growth: bool, shadows: &[(usize, usize, usize)]) -> bool {
+/// [`may_change`], leaving out, when `shadows` is given, the bound names and the scopes of
+/// `shadows` ([`block_shadows`]) and the uses that a loop, arm or closure binding after `from` binds.
+fn may_change_except(body: &[u8], name: &[u8], from: usize, allow_growth: bool, shadows: Option<&[(usize, usize, usize)]>) -> bool {
     const PRESERVING: &[&str] = &[
         "iter",
         "iter_mut",
@@ -5389,8 +5484,15 @@ fn may_change_except(body: &[u8], name: &[u8], from: usize, allow_growth: bool, 
     words(body, name, from, body.len()).into_iter().any(|p| {
         // A `let` in a block that closes within `body` binds another local of the same name
         // until that block ends.
-        if shadows.iter().any(|&(at, end, close)| p == at || (end < p && p < close)) {
-            return false;
+        if let Some(shadows) = shadows {
+            if shadows.iter().any(|&(at, end, close)| p == at || (end < p && p < close)) {
+                return false;
+            }
+            let local = String::from_utf8_lossy(name);
+            let inner = for_binding(body, &local, p).max(arm_binding(body, &local, p)).max(closure_binding(body, &local, p));
+            if inner.is_some_and(|at| at >= from) {
+                return false;
+            }
         }
         // A field (`other.xs`) or a path segment (`m::xs`) of the same name is not the local.
         let lead = body[..p].trim_ascii_end();
@@ -5737,11 +5839,52 @@ fn exit_status_only(v: &View) -> Option<Hit> {
     strip_stream_configuration(&mut body);
     let reads =
         ["stdout", "stderr", "fs::read", "read_to_string", "from_slice", "from_str", "contains("].iter().any(|w| contains(&body, w.as_bytes()));
-    let status_only = |a: &MacroCall| a.args.iter().take(guard_arg_count(&a.name)).any(|&(from, to)| checks_status_only(&norm(&v.file.m[from..to])));
+    let status_only = |a: &MacroCall| {
+        let operands: Vec<String> = a.args.iter().take(guard_arg_count(&a.name)).map(|&(from, to)| norm(&v.file.m[from..to])).collect();
+        match operands.as_slice() {
+            [left, right] => compares_status_only(left, right),
+            _ => operands.iter().any(|operand| checks_status_only(operand)),
+        }
+    };
     if !runs || reads || v.asserts.is_empty() || !v.asserts.iter().all(status_only) || v.delegates {
         return None;
     }
     Some(v.whole(Rule::ExitStatusOnly, "runs a process and checks only its exit status".into()))
+}
+
+/// Whether an equality assertion between two whitespace-free operands passes on an exit status alone:
+/// either operand checks only the status ([`checks_status_only`]). Two tuples of one length are
+/// compared element by element: each pair of elements is two fixed values, or a status check and a
+/// fixed value or another status check, so `assert_eq!((status.success(), true), (true, out.exists()))`
+/// also reads a file.
+fn compares_status_only(left: &str, right: &str) -> bool {
+    let elements = |operand: &str| -> Option<Vec<String>> {
+        let inner = unparenthesized(operand);
+        let commas = top_level_at(inner, ",");
+        if inner.len() == operand.len() || commas.is_empty() {
+            return None;
+        }
+        let mut start = 0;
+        let parts = commas.into_iter().chain([inner.len()]).map(|end| {
+            let element = inner.get(start..end).unwrap_or_default().to_owned();
+            start = end.saturating_add(1);
+            element
+        });
+        Some(parts.filter(|e| !e.is_empty()).collect())
+    };
+    let fixed = |operand: &str| fixed_status_operand(operand, 64);
+    let pair = |l: &str, r: &str| (checks_status_only(l) && (fixed(r) || checks_status_only(r))) || (checks_status_only(r) && fixed(l));
+    if let (Some(l), Some(r)) = (elements(left), elements(right))
+        && l.len() == r.len()
+    {
+        let mut status = false;
+        return l.iter().zip(&r).all(|(a, b)| {
+            let both_fixed = fixed(a) && fixed(b);
+            status |= !both_fixed;
+            both_fixed || pair(a, b)
+        }) && status;
+    }
+    checks_status_only(left) || checks_status_only(right)
 }
 
 /// Whether a whitespace-free condition passes on an exit status alone: one of its `||` alternatives
@@ -7237,15 +7380,41 @@ fn field_reads_through_deref(receiver: &str, field: &str, pos: usize, local: &dy
 
 /// Whether a prefix `*` on the whitespace-free `operand` runs a user type's own `Deref`
 /// implementation: the operand is a user value itself, not a borrow (`*&input`, or a local bound
-/// to `&Input { … }`), which only reads the value it points to.
+/// to `&Input { … }`), which only reads the value it points to. In a chain (`**input`), each `*`
+/// applies to what the one inside it gives: when `input` is bound to `&Input { … }`, `*input` reads
+/// that value and the outer `*` runs its `Deref`.
 fn derefs_user_value(operand: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> bool {
+    derefs_user_value_within(operand, pos, local, 16)
+}
+
+fn derefs_user_value_within(operand: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>, depth: usize) -> bool {
     let operand = without_grouping(operand);
+    if let Some(inner) = operand.strip_prefix('*') {
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        return borrowed_value(inner, pos, local, 16).is_some_and(|(value, at)| derefs_user_value_within(&value, at, local, depth));
+    }
     if operand.ends_with(']')
         && let Some((value, at)) = indexed_value(operand, pos, local, true)
     {
         return !value.starts_with('*') && !resolves_to_borrow(&value, at, local, 16) && user_value_not_constant(&value, at, local);
     }
     !operand.starts_with('*') && !resolves_to_borrow(operand, pos, local, 16) && user_value(operand, pos, local)
+}
+
+/// The value a whitespace-free expression borrows, and where it is written, when the expression
+/// resolves to a borrow ([`resolves_to_borrow`]): `&value` gives `value`.
+fn borrowed_value(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>, depth: usize) -> Option<(String, usize)> {
+    let expr = without_grouping(expr);
+    if let Some(value) = expr.strip_prefix('&') {
+        return Some((value.to_owned(), pos));
+    }
+    let depth = depth.checked_sub(1)?;
+    if let Some((base, field)) = last_field(expr) {
+        let (value, at) = field_value(base, field, pos, local)?;
+        return borrowed_value(&value, at, local, depth);
+    }
+    let (_, init, at) = local(expr, pos).filter(|_| plain_local(expr))?;
+    borrowed_value(&init, at, local, depth)
 }
 
 /// Whether a whitespace-free expression resolves to a borrow (`&value`, `(&value)`) through up to `depth` local bindings or field reads.
@@ -9687,6 +9856,35 @@ mod tests {
     }
 
     #[test]
+    fn a_size_check_guards_only_where_it_runs_whenever_the_all_does() {
+        let conditional = "#[test]\nfn t() {\n    let xs = f();\n    if ready() {\n        assert_eq!(xs.len(), 1);\n    }\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(only("all-unguarded", conditional), [(7, "all-unguarded")], "the size check may not run");
+        let deferred =
+            "#[test]\nfn t() {\n    let xs = f();\n    let check = || assert_eq!(xs.len(), 1);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(only("all-unguarded", deferred), [(5, "all-unguarded")], "a closure that is never called");
+        let same_branch = "#[test]\nfn t() {\n    let xs = f();\n    if ready() {\n        assert_eq!(xs.len(), 1);\n        assert!(xs.iter().all(|x| *x > 0));\n    }\n}\n";
+        assert_eq!(only("all-unguarded", same_branch), [], "the size check runs before the all() in the same branch");
+        let after = "#[test]\nfn t() {\n    let xs = f();\n    assert!(xs.iter().all(|x| *x > 0));\n    assert_eq!(xs.len(), 1);\n}\n";
+        assert_eq!(only("all-unguarded", after), [], "an unconditional size check after the all()");
+    }
+
+    #[test]
+    fn a_loop_arm_or_closure_binding_of_the_same_name_keeps_the_size_check() {
+        let src = "#[test]\nfn t() {\n    let xs = f();\n    assert_eq!(xs.len(), 1);\n    LOOP\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        for inner in [
+            "for mut xs in [vec![0]] {\n        xs.clear();\n    }",
+            "match g() {\n        Some(mut xs) => xs.clear(),\n        None => {}\n    }",
+            "let empty = |mut xs: Vec<u8>| xs.clear();\n    empty(vec![0]);",
+        ] {
+            assert_eq!(only("all-unguarded", &src.replace("LOOP", inner)), [], "{inner}");
+        }
+        let outer = src.replace("LOOP", "match g() {\n        Some(mut ys) => xs.clear(),\n        None => {}\n    }");
+        assert_eq!(only("all-unguarded", &outer), [(9, "all-unguarded")], "the arm clears the outer local");
+        let captured = src.replace("LOOP", "let mut empty = || xs.clear();\n    empty();");
+        assert_eq!(only("all-unguarded", &captured), [(7, "all-unguarded")], "the closure captures the outer local");
+    }
+
+    #[test]
     fn all_respects_condition_polarity() {
         for condition in [
             "!xs.iter().all(|x| *x > 0)",
@@ -9897,6 +10095,70 @@ mod tests {
         assert_eq!(lint(&unsafe_async, "let _ = validate();"), [(5, "no-assertion")], "an async unsafe fn makes a future too");
         let own_drop = format!("fn drop<T>(_: T) {{}}\n{helper}");
         assert_eq!(lint(&own_drop, "drop(validate());"), [], "the file's own drop may poll it");
+    }
+
+    #[test]
+    fn an_async_future_is_dropped_through_grouping_and_a_trailing_comma() {
+        let helper = "async fn validate() {\n    assert_eq!(parse(\"invalid\"), Err(\"invalid\"));\n}\n";
+        let lint = |body: &str| {
+            let src = format!("{helper}#[tokio::test]\nasync fn t() {{\n    {body}\n}}\n");
+            let files = [("crates/x/src/tests.rs".to_owned(), src.clone())];
+            let ctx = Ctx { helpers: asserting_helpers(&files), async_fns: async_fns_in(&files, &HashMap::new()), ..ctx() };
+            hits_in("crates/x/src/tests.rs", &src, &ctx)
+        };
+        for unpolled in ["drop(validate(),);", "std::mem::drop(validate() , );", "let _ = (validate());", "((validate()));", "drop((validate()));"] {
+            assert_eq!(lint(unpolled), [(5, "no-assertion")], "{unpolled}");
+        }
+        for polled in ["(validate()).await;", "block_on((validate()));", "let _ = (validate()).await;"] {
+            assert_eq!(lint(polled), [], "{polled}");
+        }
+    }
+
+    #[test]
+    fn a_wrapper_that_drops_an_async_future_does_not_check() {
+        let lint = |wrapper: &str| {
+            let src = format!(
+                "async fn validate() {{\n    assert_eq!(parse(\"invalid\"), Err(\"invalid\"));\n}}\nfn wrapper() {{\n    {wrapper}\n}}\n#[test]\nfn t() {{\n    wrapper();\n}}\n"
+            );
+            let files = [("crates/x/src/tests.rs".to_owned(), src.clone())];
+            let ctx = Ctx { helpers: asserting_helpers(&files), async_fns: async_fns_in(&files, &HashMap::new()), ..ctx() };
+            hits_in("crates/x/src/tests.rs", &src, &ctx)
+        };
+        for dropped in ["let _ = validate();", "validate();", "drop(validate());"] {
+            assert_eq!(lint(dropped), [(8, "no-assertion")], "{dropped}");
+        }
+        for driven in ["block_on(validate());", "let check = validate();\n    block_on(check);"] {
+            assert_eq!(lint(driven), [], "{driven}");
+        }
+    }
+
+    #[test]
+    fn a_named_async_closure_runs_only_when_its_future_is_polled() {
+        for call in ["let _ = check();", "check();", "drop(check());"] {
+            let src = format!("#[test]\nfn t() {{\n    let check = async || assert_eq!(compute(), 1);\n    {call}\n}}\n");
+            assert_eq!(hits(&src), [(2, "no-assertion")], "{call}");
+        }
+        for call in ["check().await;", "block_on(check());"] {
+            let src = format!("#[test]\nfn t() {{\n    let check = async || assert_eq!(compute(), 1);\n    {call}\n}}\n");
+            assert_eq!(hits(&src), [], "{call}");
+        }
+        let sync = "#[test]\nfn t() {\n    let check = || assert_eq!(compute(), 1);\n    check();\n}\n";
+        assert_eq!(hits(sync), [], "a synchronous closure runs where it is called");
+    }
+
+    #[test]
+    fn a_census_loop_is_not_exempted_by_a_dropped_async_helper() {
+        let lint = |call: &str| {
+            let src = format!(
+                "async fn validate() {{\n    assert_eq!(parse(\"invalid\"), Err(\"invalid\"));\n}}\n#[tokio::test]\nasync fn t() {{\n    for c in COLORS {{\n        {call}\n        assert!(c.is_some());\n    }}\n}}\n"
+            );
+            let files = [("crates/x/src/tests.rs".to_owned(), src.clone())];
+            let ctx = Ctx { helpers: asserting_helpers(&files), async_fns: async_fns_in(&files, &HashMap::new()), ..ctx() };
+            hits_in("crates/x/src/tests.rs", &src, &ctx).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>()
+        };
+        assert_eq!(lint("validate();"), [(5, "census")], "the future is dropped");
+        assert_eq!(lint("let _ = validate();"), [(5, "census")], "the future is discarded");
+        assert_eq!(lint("validate().await;"), [], "an awaited helper runs for every entry");
     }
 
     #[test]
@@ -10206,6 +10468,16 @@ mod tests {
                 assert_eq!(hits(&message), [], "{name} has no status check in its operands");
             }
         }
+    }
+
+    #[test]
+    fn compared_status_tuples_are_read_element_by_element() {
+        let read = "#[test]\nfn t() {\n    let status = Command::new(bin()).status().unwrap();\n    assert_eq!((status.success(), true), (true, destination.exists()));\n}\n";
+        assert_eq!(only("exit-status-only", read), [], "the right tuple reads the destination");
+        let fixed = read.replace("destination.exists()", "true");
+        assert_eq!(only("exit-status-only", &fixed), [(2, "exit-status-only")], "an entirely fixed expected tuple");
+        let both = read.replace("destination.exists()", "status.code() == Some(0)");
+        assert_eq!(only("exit-status-only", &both), [(2, "exit-status-only")], "a status check on each side");
     }
 
     #[test]
@@ -10746,6 +11018,38 @@ mod tests {
         assert_eq!(upper_words(opened_before).collect::<Vec<_>>(), ["MY_SAMPLES"]);
         let block = "run: |\n  echo 'MY_SAMPLES=fixtures' >&3\n  exec 3>>\"$GITHUB_ENV\"\n  echo 'OTHER=x' >&3";
         assert_eq!(upper_words(block).collect::<Vec<_>>(), ["OTHER"], "only the write after the open");
+    }
+
+    #[test]
+    fn a_descriptor_writes_the_environment_file_only_while_it_is_open_there() {
+        for line in [
+            "  exec 3>>\"$GITHUB_ENV\"; exec 3>\"$other\"; echo 'MY_SAMPLES=x' >&3",
+            "  exec 3>>\"$GITHUB_ENV\"; exec 3>&-; echo 'MY_SAMPLES=x' >&3",
+            "  : 3>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=x' >&3",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
+        }
+        for line in [
+            "  exec 3>\"$other\"; exec 3>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=x' >&3",
+            "  echo 'MY_SAMPLES=x' 3>>\"$GITHUB_ENV\" >&3",
+            "run: exec 3>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=x' >&3",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+    }
+
+    #[test]
+    fn the_last_stdout_redirection_of_a_command_decides_where_it_writes() {
+        let later = "  echo 'MY_SAMPLES=x' >> \"$GITHUB_ENV\" > \"$other\"";
+        assert_eq!(upper_words(later).collect::<Vec<_>>(), Vec::<String>::new(), "the later redirection wins");
+        let earlier = "  echo 'MY_SAMPLES=x' > \"$other\" >> \"$GITHUB_ENV\"";
+        assert_eq!(upper_words(earlier).collect::<Vec<_>>(), ["MY_SAMPLES"]);
+        let moved = "exec 3>>\"$GITHUB_ENV\"; echo 'X=y' >&3 > \"$other\"";
+        assert!(!writes_env(moved, moved, 0), "a file after the descriptor");
+        let kept = "exec 3>>\"$GITHUB_ENV\"; echo 'X=y' > \"$other\" >&3";
+        assert!(writes_env(kept, kept, 0), "the descriptor after a file");
+        let piped = "echo 'X=y' >> \"$GITHUB_ENV\" | cat";
+        assert!(writes_env(piped, piped, 0), "the redirection applies before the pipe");
     }
 
     #[test]
@@ -14041,6 +14345,16 @@ mod tests {
         assert_eq!(only("fixture-only", &grouped), [], "a grouped value still runs Deref::deref");
         let primitive = "#[test]\nfn t() {\n    let n = 6;\n    let r = &n;\n    assert_eq!(*r, 6);\n}\n";
         assert_eq!(only("fixture-only", primitive), [(2, "fixture-only")], "a dereference of a borrowed number");
+    }
+
+    #[test]
+    fn each_dereference_in_a_chain_applies_to_what_the_inner_one_gives() {
+        let borrowed = "#[test]\nfn t() {\n    let input = &Selected { active: true };\n    assert_eq!(**input, 6);\n}\n";
+        assert_eq!(only("fixture-only", borrowed), [], "the outer * runs Deref on the borrowed value");
+        let owned = "#[test]\nfn t() {\n    let input = Selected { active: true };\n    assert_eq!(EXPR, 6);\n}\n";
+        assert_eq!(only("fixture-only", &owned.replace("EXPR", "**&input")), [], "*&input gives the value, and * runs its Deref");
+        assert_eq!(only("fixture-only", &owned.replace("EXPR", "*&input")), [(2, "fixture-only")], "*&input reads the value");
+        assert_eq!(only("fixture-only", &owned.replace("EXPR", "**&&input")), [(2, "fixture-only")], "*&&input gives a borrow");
     }
 
     #[test]
