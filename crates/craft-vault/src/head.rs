@@ -22,6 +22,10 @@ pub const FRESH_HEAD_MS: u64 = 24 * 60 * 60 * 1000;
 /// confirm anything.
 pub const FUTURE_SKEW_MS: u64 = 5 * 60 * 1000;
 
+/// How many heads stamped more than [`FUTURE_SKEW_MS`] ahead a [`HeadBook`] stores for one
+/// device beside its kept head. Past this count it drops the one with the earliest time.
+pub const MAX_DEFERRED_HEADS: usize = 16;
+
 const HEAD_SIGNATURE_CONTEXT: &[u8] = b"craft-vault head signature v1\0";
 const SIGNED_LEN: usize = HEAD_LEN - SIGNATURE_LEN;
 
@@ -209,9 +213,10 @@ pub struct HeadReport {
 pub struct HeadBook {
     vault: VaultId,
     heads: BTreeMap<DeviceId, SignedHead>,
-    /// A device's head of the same entry as its kept head that arrived stamped more than
-    /// [`FUTURE_SKEW_MS`] ahead while the kept head's time was within the allowed skew.
-    later: BTreeMap<DeviceId, SignedHead>,
+    /// A device's heads of the same entry as its kept head that arrived stamped more than
+    /// [`FUTURE_SKEW_MS`] ahead while the kept head's time was within the allowed skew, by
+    /// time, at most [`MAX_DEFERRED_HEADS`] per device.
+    later: BTreeMap<DeviceId, BTreeMap<u64, SignedHead>>,
 }
 
 impl HeadBook {
@@ -240,9 +245,11 @@ impl HeadBook {
     /// about the order. A head that names a later entry than the kept one replaces it. A head
     /// that names the same entry replaces it when its time is later, or when the kept head's time
     /// is more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, so a device that corrects a clock that
-    /// ran ahead can confirm views again. The book keeps a head stamped that far ahead beside
-    /// a kept head of the same entry whose time is within the allowed skew. The head stamped
-    /// ahead counts once it is at most [`FUTURE_SKEW_MS`] ahead of this device's clock.
+    /// ran ahead can confirm views again. The book stores heads stamped that far ahead beside
+    /// a kept head of the same entry whose time is within the allowed skew, up to
+    /// [`MAX_DEFERRED_HEADS`] per device, in whichever order they arrive. Each one counts once it
+    /// is at most [`FUTURE_SKEW_MS`] ahead of this device's clock, and the latest one that counts
+    /// replaces an older kept head at the next call.
     pub fn record(&mut self, log: &Log, head: SignedHead, now_ms: u64) -> Result<Recorded, HeadError> {
         if head.vault != self.vault || log.vault() != self.vault {
             return Err(HeadError::WrongVault);
@@ -253,10 +260,15 @@ impl HeadBook {
         }
         if let Some(kept) = self.heads.get_mut(&head.device) {
             let from_future = |h: &SignedHead| h.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS);
-            if self.later.get(&head.device).is_some_and(|later| !from_future(later) && later.time_ms > kept.time_ms)
-                && let Some(later) = self.later.remove(&head.device)
+            if let Some(deferred) = self.later.get_mut(&head.device)
+                && let Some(time) = deferred.values().rev().find(|later| !from_future(later)).map(|later| later.time_ms)
+                && time > kept.time_ms
             {
-                *kept = later;
+                let mut rest = deferred.split_off(&time);
+                if let Some(later) = rest.remove(&time) {
+                    *kept = later;
+                }
+                *deferred = rest;
             }
             let kept = &*kept;
             let order = head.position.sequence.cmp(&kept.position.sequence);
@@ -268,7 +280,11 @@ impl HeadBook {
                 Ordering::Equal if head.position.hash != kept.position.hash => return Err(HeadError::Conflict(head.device)),
                 Ordering::Equal if head.time_ms <= kept.time_ms && !from_future(kept) => return Ok(Recorded::Older),
                 Ordering::Equal if from_future(&head) && !from_future(kept) => {
-                    self.later.insert(head.device, head);
+                    let deferred = self.later.entry(head.device).or_default();
+                    deferred.entry(head.time_ms).or_insert(head);
+                    if deferred.len() > MAX_DEFERRED_HEADS {
+                        deferred.pop_first();
+                    }
                     return Ok(Recorded::Older);
                 }
                 Ordering::Equal => {}
@@ -279,8 +295,11 @@ impl HeadBook {
                 Ordering::Greater => {}
             }
         }
-        if self.later.get(&head.device).is_some_and(|later| later.position != head.position || later.time_ms <= head.time_ms) {
-            self.later.remove(&head.device);
+        if let Some(deferred) = self.later.get_mut(&head.device) {
+            deferred.retain(|_, later| later.position == head.position && later.time_ms > head.time_ms);
+            if deferred.is_empty() {
+                self.later.remove(&head.device);
+            }
         }
         self.heads.insert(head.device, head);
         Ok(Recorded::Kept)
@@ -316,7 +335,7 @@ impl HeadBook {
                 report.withheld_from.push(head.device);
             }
             let matches = log.hash_at(position.sequence) == Some(position.hash);
-            for candidate in std::iter::once(head).chain(self.later.get(&head.device)) {
+            for candidate in std::iter::once(head).chain(self.later.get(&head.device).into_iter().flat_map(BTreeMap::values)) {
                 if candidate.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS) {
                     continue;
                 }

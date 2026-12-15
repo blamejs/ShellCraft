@@ -404,9 +404,9 @@ fn seal(
 }
 
 fn random_nonce(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN] {
-    let mut nonce = [0u8; NONCE_LEN];
+    let mut nonce = XNonce::default();
     rng.fill_bytes(&mut nonce);
-    nonce
+    nonce.into()
 }
 
 fn seal_in_place(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], data: &mut [u8]) -> Result<[u8; TAG_LEN], ItemError> {

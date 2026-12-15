@@ -1,6 +1,6 @@
 use craft_vault::{
-    Comparison, Entry, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, Position, Recorded, SignedHead, VaultId,
-    ViewCheck,
+    Comparison, Entry, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, MAX_DEFERRED_HEADS, Position, Recorded,
+    SignedHead, VaultId, ViewCheck,
 };
 
 use crate::support::{Device, VAULT, append, item, new_log, sign_next};
@@ -219,6 +219,51 @@ fn a_head_stamped_ahead_confirms_once_this_clock_catches_up() {
     assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
     let later = book.report(&log, a.id, None, NOW + year, FRESH_HEAD_MS);
     assert_eq!(later.view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+}
+
+#[test]
+fn every_head_stamped_ahead_confirms_once_this_clock_catches_up_whatever_the_order() {
+    let (a, b, log, _) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let day = 24 * HOUR;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + 2 * day)), Ok(Recorded::Older));
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + day)), Ok(Recorded::Older));
+    for at in [NOW + day, NOW + 2 * day] {
+        let view = book.report(&log, a.id, None, at, FRESH_HEAD_MS).view;
+        assert_eq!(view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    }
+}
+
+#[test]
+fn past_the_limit_the_book_drops_the_earliest_head_stamped_ahead() {
+    let (a, b, log, _) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let day = 24 * HOUR;
+    let count = MAX_DEFERRED_HEADS as u64 + 1;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    for n in (1..=count).rev() {
+        assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + n * day)), Ok(Recorded::Older));
+    }
+    let first = book.report(&log, a.id, None, NOW + day, FRESH_HEAD_MS).view;
+    assert!(matches!(first, ViewCheck::Unconfirmed { .. }));
+    for n in 2..=count {
+        let view = book.report(&log, a.id, None, NOW + n * day, FRESH_HEAD_MS).view;
+        assert_eq!(view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    }
+}
+
+#[test]
+fn the_latest_head_this_clock_caught_up_with_replaces_the_kept_head() {
+    let (_, b, log, _) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let day = 24 * HOUR;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    for n in [3, 1, 2] {
+        assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + n * day)), Ok(Recorded::Older));
+    }
+    assert_eq!(book.record(&log, head_of(&b, &log, NOW), NOW + 2 * day), Ok(Recorded::Older));
+    assert_eq!(book.get(b.id).unwrap().time_ms(), NOW + 2 * day);
 }
 
 #[test]
