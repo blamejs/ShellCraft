@@ -524,9 +524,10 @@ struct Pending {
 ///
 /// The item under `#[cfg(test)]` usually ends at its first `{ … }` block, at a `;` at its level, or
 /// at the `}`, `)` or `]` that closes the list holding it. A block followed by `else` continues the
-/// item through its `else if` and `else` blocks. A block in a match arm's guard continues the arm
-/// to its `=>` and through the arm's expression. A block inside the item's own `<…>`, `(…)` or `[…]`
-/// does not end it. Neither does a block in the condition of an `if` or `while`, the iterator of a
+/// item through its `else if` and `else` blocks. A block followed by `?` or by a `.` that does not
+/// start `..` continues the item through the method calls, field accesses and `?` after it. A block
+/// in a match arm's guard continues the arm to its `=>` and through the arm's expression. A block
+/// inside the item's own `<…>`, `(…)` or `[…]` does not end it. Neither does a block in the condition of an `if` or `while`, the iterator of a
 /// `for` or the scrutinee of a `match` when the block does not follow an operand or a `..`, nor a
 /// block in a `for` pattern or in the pattern of a `let` in a condition. A `,` at that level ends
 /// the item outside any `<` it opened, outside a `where` clause and outside a closure's parameter
@@ -756,11 +757,18 @@ fn rust_text(src: &str) -> RustText {
                 depth = depth.saturating_sub(1);
                 if test_depth == Some(depth) {
                     test_depth = None;
-                    // A test `if` keeps its exclusion through its `else if` and `else` blocks, and a
-                    // test match arm through the rest of a guard that holds a block.
+                    // A test `if` keeps its exclusion through its `else if` and `else` blocks, a test
+                    // match arm through the rest of a guard that holds a block, and a test item through
+                    // the method calls, field accesses and `?` after its block. A `..` after the block
+                    // starts a range pattern in the next arm.
                     let next = skip_trivia(b, i + 1);
                     let is_else = b.get(next..).is_some_and(|rest| rest.starts_with(b"else")) && !name_byte_at(b, next + 4);
-                    if is_else || (!test_arrow && reaches_arm_arrow(src, i + 1)) {
+                    let postfix = match b.get(next) {
+                        Some(b'?') => true,
+                        Some(b'.') => b.get(next + 1) != Some(&b'.'),
+                        _ => false,
+                    };
+                    if is_else || postfix || (!test_arrow && reaches_arm_arrow(src, i + 1)) {
                         pending = Some(Pending {
                             depth,
                             nest,
@@ -1516,6 +1524,21 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(after), [(3, "konsole")], "an `else` after the item is not part of it");
         let spaced = "fn f() { #[cfg(test)] if true { }\u{2028}else { let _ = \"Ghostty\"; } let _ = \"Tilix\"; }\n";
         assert_eq!(rust(spaced), [(1, "tilix")], "Unicode whitespace before `else` keeps the `if` together");
+    }
+
+    #[test]
+    fn a_test_block_keeps_the_method_calls_after_it() {
+        for src in [
+            "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => { Some(\"\") }.unwrap_or(\"Ghostty\"), _ => \"Tilix\" } }\n",
+            "fn f(n: u8) -> Option<&'static str> { match n { #[cfg(test)] 0 => { g() }?.get(\"Ghostty\"), _ => Some(\"Tilix\") } }\n",
+            "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => { (\"\", 1) }.0.trim_matches('x').get(\"Ghostty\"), _ => \"Tilix\" } }\n",
+            "fn f(k: bool) -> &'static str { match k { #[cfg(test)] true => if k { \"a\" } else { \"b\" }.trim_end_matches(\"Ghostty\"), _ => \"Tilix\" } }\n",
+            "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => { \"\" } /* c */ .trim_matches(\"Ghostty\"), _ => \"Tilix\" } }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "tilix")], "{src}");
+        }
+        let range = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] 0 => { \"\" } ..=5 => \"Ghostty\", _ => \"Tilix\" } }\n";
+        assert_eq!(rust(range), [(1, "ghostty"), (1, "tilix")], "a range pattern after the block starts the next arm");
     }
 
     #[test]
