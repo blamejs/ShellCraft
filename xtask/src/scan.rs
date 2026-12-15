@@ -12,11 +12,11 @@
 //!   `keywords` fields in each `Cargo.toml` (every line of one that does not parse), and every line
 //!   of the other text files. Test code is the items under `#[cfg(test)]`, a file under
 //!   `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
-//!   `tests_*.rs` or `*_tests.rs`. A binary file, UTF-16 text included, is not read, and a text file
-//!   larger than [`MAX_TEXT_BYTES`] is an error.
+//!   `tests_*.rs` or `*_tests.rs`. A binary file, UTF-16 text included, and a `Cargo.lock` are not
+//!   read, and a text file larger than [`MAX_TEXT_BYTES`] is an error.
 //!
 //! A format identifier that the code matches may keep such a name in a Rust source: a string literal
-//! on one line, the only literal on that line, with a comment on the line that holds [`MARKER`]. In a
+//! on one line, the only string literal on that line, with a comment on the line that holds [`MARKER`]. In a
 //! text file other than a manifest or Markdown, a line that holds [`MARKER`] is not checked.
 //!
 //! Both checks run on one thread. Each runs `git ls-files` once and reads each listed file at most
@@ -245,15 +245,16 @@ pub fn brands(root: &Path, log: &mut StepLog) -> Result<(), String> {
     ))
 }
 
-/// The text of the file `path` below `root`, or `None` for a binary file, whatever its size. Bytes
-/// that are not UTF-8 read as U+FFFD. A text file larger than `max_bytes` is an error.
+/// The text of the file `path` below `root`, or `None` for a binary file or UTF-16 text that starts
+/// with a byte order mark, whatever its size. Bytes that are not UTF-8 read as U+FFFD. A text file
+/// larger than `max_bytes` is an error.
 fn read_text(root: &Path, path: &str, max_bytes: u64) -> Result<Option<String>, String> {
     let fail = |e: std::io::Error| format!("brands: read {path}: {e}");
     let too_large = || format!("brands: {path} is larger than {max_bytes} bytes, the most the check reads");
     let mut file = std::fs::File::open(root.join(path)).map_err(fail)?;
     let mut bytes = Vec::with_capacity(BINARY_PROBE_BYTES);
     (&mut file).take(u64::try_from(BINARY_PROBE_BYTES).unwrap_or(u64::MAX)).read_to_end(&mut bytes).map_err(fail)?;
-    if is_binary(&bytes) {
+    if is_binary(&bytes) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return Ok(None);
     }
     if file.metadata().map_err(fail)?.len() > max_bytes {
@@ -430,7 +431,7 @@ fn manifest_value_hits(value: &toml_edit::Value, text: &str, newlines: &[usize],
 }
 
 /// `(first line, name, text)` for each name in a string literal or a doc comment of the Rust source
-/// `src` outside test code. A string literal on one line, the only literal on that line, is passed
+/// `src` outside test code. A string literal on one line, the only string literal on that line, is passed
 /// over when a comment on the line holds [`MARKER`].
 fn rust_hits(src: &str) -> Vec<(usize, &'static str, String)> {
     let text = rust_text(src);
@@ -502,8 +503,9 @@ struct Pending {
 /// attributes.
 ///
 /// The item under `#[cfg(test)]` usually ends at its first `{ … }` block, at a `;` at its level, or
-/// at the `}`, `)` or `]` that closes the list holding it. A block inside the item's own `<…>`,
-/// `(…)` or `[…]` does not end it. A `,` at that level ends the item outside any `<` it opened and
+/// at the `}`, `)` or `]` that closes the list holding it. A block followed by `else` continues the
+/// item through its `else if` and `else` blocks. A block inside the item's own `<…>`, `(…)` or `[…]`
+/// does not end it. A `,` at that level ends the item outside any `<` it opened and
 /// outside a `where` clause. In a match guard, in an arm's expression after `=>` and in a statement
 /// that starts with `while`, `match`, `for`, `loop` or `return`, a `<` outside open angle brackets
 /// that follows an operand is a comparison or part of a shift operator, except that the first `<`
@@ -710,6 +712,24 @@ fn rust_text(src: &str) -> RustText {
                 depth = depth.saturating_sub(1);
                 if test_depth == Some(depth) {
                     test_depth = None;
+                    // A test `if` keeps its exclusion through its `else if` and `else` blocks.
+                    let next = skip_trivia(b, i + 1);
+                    if b.get(next..).is_some_and(|rest| rest.starts_with(b"else"))
+                        && !b.get(next + 4).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_' || !x.is_ascii())
+                    {
+                        pending = Some(Pending {
+                            depth,
+                            nest,
+                            angle: 0,
+                            in_where: false,
+                            generic: false,
+                            semi: false,
+                            settled: true,
+                            assigned: false,
+                            expr: true,
+                            cast_type: false,
+                        });
+                    }
                 }
                 if pending.is_some_and(|p| depth < p.depth) {
                     pending = None;
@@ -896,8 +916,9 @@ fn rust_text(src: &str) -> RustText {
 }
 
 /// Reads a `"…"` literal whose text starts at `i`: the text, and the index after the closing quote.
-/// The text decodes `\"`, `\\`, `\'`, `\n`, `\r`, `\t`, `\xHH` and `\u{…}`, and bytes that are not
-/// UTF-8 read as U+FFFD. A line continuation adds nothing, and any other escape reads as a space.
+/// The text decodes `\"`, `\\`, `\'`, `\n`, `\r`, `\t`, `\0`, `\xHH` and `\u{…}`, and bytes that are
+/// not UTF-8 read as U+FFFD. A line continuation, before LF or CRLF, adds nothing, and any other
+/// escape reads as a space.
 /// `line` counts the line breaks the literal holds.
 fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
     let mut text = Vec::new();
@@ -910,6 +931,7 @@ fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
                     Some(b'n') => text.push(b'\n'),
                     Some(b'r') => text.push(b'\r'),
                     Some(b't') => text.push(b'\t'),
+                    Some(b'0') => text.push(0),
                     Some(b'x') => {
                         // `\xHH`: a byte above 0x7F comes from a byte or C string and is kept, so the
                         // bytes of a UTF-8 sequence decode together.
@@ -943,9 +965,10 @@ fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
                             _ => text.push(b' '),
                         }
                     }
-                    Some(b'\n') => {
+                    next @ Some(b'\n' | b'\r') if next == Some(&b'\n') || b.get(i + 2) == Some(&b'\n') => {
                         // A line continuation adds no character and skips the white space that starts
-                        // the next line.
+                        // the next line. Rust reads CRLF as LF, so a `\` before CRLF continues too.
+                        i += usize::from(next == Some(&b'\r'));
                         *line += 1;
                         while let Some(&w @ (b' ' | b'\t' | b'\n' | b'\r')) = b.get(i + 2) {
                             *line += usize::from(w == b'\n');
@@ -1017,7 +1040,8 @@ fn attribute_start(b: &[u8], i: usize) -> Option<bool> {
 }
 
 /// When the `#` at `i` starts `#[cfg(test)]` or `#![cfg(test)]`, with any white space and comments
-/// between its tokens: whether it is the inner form, and the index after its `]`.
+/// between its tokens and one optional comma after `test`: whether it is the inner form, and the
+/// index after its `]`.
 fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
     let mut j = skip_trivia(b, i + 1);
     let inner = b.get(j) == Some(&b'!');
@@ -1035,6 +1059,10 @@ fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
         }
         if n + 1 < tokens.len() {
             j = skip_trivia(b, j);
+            // A `cfg` list may end with one comma, as in `cfg(test,)`.
+            if *token == b"test" && b.get(j) == Some(&b',') {
+                j = skip_trivia(b, j + 1);
+            }
         }
     }
     Some((inner, j))
@@ -1150,6 +1178,25 @@ mod tests {
     }
 
     #[test]
+    fn utf16_text_with_a_byte_order_mark_is_not_read() {
+        let dir = TempDir(std::env::temp_dir().join(format!("xtask-scan-{}-utf16", std::process::id())));
+        let root = dir.0.clone();
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // `文` (U+6587) repeated holds no NUL byte in either byte order.
+        let little: Vec<u8> = [0xFF, 0xFE].into_iter().chain([0x87, 0x65].repeat(16)).collect();
+        let big: Vec<u8> = [0xFE, 0xFF].into_iter().chain([0x65, 0x87].repeat(16)).collect();
+        std::fs::write(root.join("le.txt"), &little).unwrap();
+        std::fs::write(root.join("be.txt"), &big).unwrap();
+        std::fs::write(root.join("utf8.txt"), "\u{FEFF}plain text\n").unwrap();
+        let read = (read_text(&root, "le.txt", 8), read_text(&root, "be.txt", 8), read_text(&root, "utf8.txt", 64));
+        drop(dir);
+        assert_eq!(read.0.unwrap(), None, "UTF-16LE larger than the limit is passed over, not an error");
+        assert_eq!(read.1.unwrap(), None, "and so is UTF-16BE");
+        assert_eq!(read.2.unwrap().as_deref(), Some("\u{FEFF}plain text\n"), "a UTF-8 byte order mark leaves the file text");
+    }
+
+    #[test]
     fn names_match_whole_words_in_any_case() {
         assert_eq!(names_in("Import from the ITERM2 folder"), ["iterm2"]);
         assert_eq!(names_in("see iterm2.com or iTerm.app"), ["iterm", "iterm2"]);
@@ -1246,6 +1293,35 @@ const AFTER: &str = "cmux";
         let styled = scan("a.rs", Kind::Rust, "const A: &str = \"\\x1b[1m Ghostty\";\n");
         let shown: Vec<String> = styled.iter().map(ToString::to_string).collect();
         assert_eq!(shown, ["a.rs:1: `ghostty` in \" [1m Ghostty\""], "a control character prints as a space");
+    }
+
+    #[test]
+    fn a_rust_string_reads_nul_and_crlf_continuations() {
+        assert!(rust("const A: &str = \"Windows\\0Terminal\";\n").is_empty(), "`\\0` is a NUL, not white space");
+        let crlf = "const A: &str = \"Wez\\\r\n    Term\";\r\nconst B: &str = \"Tilix\";\r\n";
+        assert_eq!(rust(crlf), [(1, "wezterm"), (3, "tilix")], "a `\\` before CRLF continues the line as before LF");
+    }
+
+    #[test]
+    fn a_test_if_keeps_its_else_branches() {
+        let statement = "fn f() { #[cfg(test)] if true { } else { let _ = \"Ghostty\"; } }\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(statement), [(2, "tilix")]);
+        let chain =
+            "fn f(a: bool, b: bool) { #[cfg(test)] if a { } else if b { let _ = \"Ghostty\"; } else { let _ = \"Konsole\"; } let _ = \"Tilix\"; }\n";
+        assert_eq!(rust(chain), [(1, "tilix")], "an `else if` chain stays test code to its last block");
+        let arm = "fn f(k: bool) -> &'static str { match k { #[cfg(test)] true => if k { \"fixture\" } else { \"Ghostty\" }, _ => \"Tilix\" } }\n";
+        assert_eq!(rust(arm), [(1, "tilix")], "a test arm ends at its `,`, after its `else`");
+        let after = "#[cfg(test)]\nfn g() {}\nfn h(x: bool) -> &'static str { if x { \"\" } else { \"Konsole\" } }\n";
+        assert_eq!(rust(after), [(3, "konsole")], "an `else` after the item is not part of it");
+    }
+
+    #[test]
+    fn a_test_attribute_may_end_its_list_with_a_comma() {
+        let comma =
+            "#[cfg(test,)]\nconst A: &str = \"Ghostty\";\n#[cfg(test /* c */ , )]\nconst B: &str = \"Konsole\";\nconst C: &str = \"Tilix\";\n";
+        assert_eq!(rust(comma), [(5, "tilix")]);
+        assert!(rust("#![cfg(test,)]\nconst A: &str = \"Ghostty\";\n").is_empty(), "and so may an inner one");
+        assert_eq!(rust("#[cfg(test,,)]\nconst A: &str = \"Ghostty\";\n"), [(2, "ghostty")], "one comma only");
     }
 
     #[test]

@@ -95,12 +95,13 @@ the maintainer.
   sources outside test code, the `description` and `keywords` of each `Cargo.toml`, and every line
   of the other text files, Markdown included. Test code is the items under `#[cfg(test)]`, a file
   under `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
-  `tests_*.rs` or `*_tests.rs`. Binary files, UTF-16 text included, are not read, and a text file
-  larger than 8 MiB fails the check. The names are `NAMES` in `xtask/src/scan.rs`.
+  `tests_*.rs` or `*_tests.rs`. Binary files, UTF-16 text included, and the `Cargo.lock` files
+  that Cargo writes are not read, and a text file larger than 8 MiB fails the check. The names are
+  `NAMES` in `xtask/src/scan.rs`.
 - A format identifier that the code must match, such as another app's settings key or file
-  extension, stays in a Rust source as a string literal on one line, the only literal on that line,
-  with a comment on the line that holds `brand-ok`. In a text file other than a manifest or
-  Markdown, a line that holds `brand-ok` is not checked.
+  extension, stays in a Rust source as a string literal on one line, the only string literal on
+  that line, with a comment on the line that holds `brand-ok`. In a text file other than a manifest
+  or Markdown, a line that holds `brand-ok` is not checked.
 
 ### Layers
 
