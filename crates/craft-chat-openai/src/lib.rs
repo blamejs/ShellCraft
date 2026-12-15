@@ -101,6 +101,7 @@ pub const THINKING_OFF_MODELS: [&str; 19] = [
 pub struct OpenAiWire {
     provider: String,
     namespace: Option<(String, String)>,
+    strict_tools: bool,
     output_limit: bool,
     cache_breakpoints: bool,
     thinking_off: Vec<String>,
@@ -113,6 +114,7 @@ impl OpenAiWire {
         Self {
             provider: provider.into(),
             namespace: Some((TOOL_NAMESPACE.to_owned(), TOOL_NAMESPACE_DESCRIPTION.to_owned())),
+            strict_tools: false,
             output_limit: false,
             cache_breakpoints: true,
             thinking_off: THINKING_OFF_MODELS.iter().map(|&model| model.to_owned()).collect(),
@@ -131,6 +133,16 @@ impl OpenAiWire {
     #[must_use]
     pub fn without_tool_namespace(mut self) -> Self {
         self.namespace = None;
+        self
+    }
+
+    /// The same format, sending `strict: true` for every function tool instead of `strict: false`.
+    /// Each tool schema must then meet the API's strict mode requirements: every property listed
+    /// in `required` and `additionalProperties: false` on every object
+    /// (https://developers.openai.com/api/docs/guides/function-calling).
+    #[must_use]
+    pub fn with_strict_tools(mut self) -> Self {
+        self.strict_tools = true;
         self
     }
 
@@ -174,6 +186,11 @@ impl OpenAiWire {
     /// sent at the top level.
     pub fn tool_namespace(&self) -> Option<(&str, &str)> {
         self.namespace.as_ref().map(|(name, description)| (name.as_str(), description.as_str()))
+    }
+
+    /// Whether function tools are sent with `strict: true`.
+    pub fn strict_tools(&self) -> bool {
+        self.strict_tools
     }
 
     /// Whether a request's output limit is sent.

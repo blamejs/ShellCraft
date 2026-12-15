@@ -112,7 +112,7 @@ fn tools_are_grouped_in_one_namespace_unless_the_route_takes_them_at_the_top() {
     assert_eq!(body["tools"][0]["type"], "namespace");
     assert_eq!(
         body["tools"][0]["tools"][1],
-        json!({"type":"function","name":"list-dir","description":"reads a file","parameters":{"type":"object","properties":{}}})
+        json!({"type":"function","name":"list-dir","description":"reads a file","parameters":{"type":"object","properties":{}},"strict":false})
     );
 
     let top = body_with(&support::wire().without_tool_namespace(), &request);
@@ -120,6 +120,42 @@ fn tools_are_grouped_in_one_namespace_unless_the_route_takes_them_at_the_top() {
     assert_eq!(top["tools"][0]["type"], "function");
     let calls = body_with(&support::wire().without_tool_namespace(), &support::request(vec![assistant(vec![call("c", "{}")])]));
     assert!(calls["input"][0].get("namespace").is_none(), "a call names a namespace the tools are not in");
+}
+
+#[test]
+fn every_tool_is_sent_non_strict_so_its_optional_parameters_stay_optional() {
+    let schema = r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}"#;
+    let mut request = request(Vec::new());
+    request.tools = vec![tool("read_file", schema), tool("list-dir", r#"{"type":"object"}"#)];
+    let grouped = body(&request);
+    let top = body_with(&support::wire().without_tool_namespace(), &request);
+    for function in grouped["tools"][0]["tools"].as_array().unwrap().iter().chain(top["tools"].as_array().unwrap()) {
+        assert_eq!(function["strict"], json!(false), "{function}");
+    }
+    assert_eq!(top["tools"][0]["parameters"], serde_json::from_str::<Value>(schema).unwrap(), "the schema is sent as the caller wrote it");
+}
+
+#[test]
+fn every_tool_is_sent_strict_when_the_wire_opts_in() {
+    let schema = r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#;
+    let mut request = request(Vec::new());
+    request.tools = vec![tool("read_file", schema), tool("list-dir", schema)];
+    let wire = support::wire();
+    assert!(!wire.strict_tools());
+    let wire = wire.with_strict_tools();
+    assert!(wire.strict_tools());
+
+    let grouped = body_with(&wire, &request);
+    let top = body_with(&wire.without_tool_namespace(), &request);
+    assert_eq!(grouped["tools"][0]["type"], "namespace");
+    for functions in [&grouped["tools"][0]["tools"], &top["tools"]] {
+        let functions = functions.as_array().unwrap();
+        assert_eq!(functions.len(), request.tools.len());
+        for function in functions {
+            assert_eq!(function["type"], "function");
+            assert_eq!(function["strict"], json!(true), "{function}");
+        }
+    }
 }
 
 #[test]
