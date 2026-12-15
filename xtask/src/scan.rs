@@ -562,7 +562,8 @@ struct Pending {
 /// A field of a struct expression keeps going through the blocks of its initializer after its `:`,
 /// up to a `,` at its level or the `}` that closes the struct expression. An enum variant keeps going
 /// through the blocks of its discriminant after its `=`, up to a `,` at its level or the `}` that
-/// closes the enum body. A `const fn` or an inline
+/// closes the enum body. A `return` or `break` keeps going through the blocks of its value, up to its
+/// `;`, a `,` at its level or the `}` that closes the enclosing block. A `const fn` or an inline
 /// `const { … }` ends at its block. A brace after `struct` or `union`, a brace after `enum`, and a
 /// brace after a name directly inside an `enum` body open a body of field or variant declarations;
 /// any other brace may hold the fields of a struct expression.
@@ -1119,8 +1120,10 @@ fn rust_text(src: &str) -> RustText {
                             p.settled = true;
                             p.cond = true;
                         }
-                        // A statement that starts with one of these is an expression.
-                        Some(word @ (b"while" | b"match" | b"for" | b"loop" | b"return"))
+                        // A statement that starts with one of these is an expression. The value of a
+                        // `return` or `break` goes on through the blocks in it, up to its `;`, its `,`
+                        // or the `}` that closes the enclosing block.
+                        Some(word @ (b"while" | b"match" | b"for" | b"loop" | b"return" | b"break"))
                             if !raw && !p.settled && (word != b"for" || next_code_byte(b, i) != Some(b'<')) =>
                         {
                             p.expr = true;
@@ -1128,6 +1131,7 @@ fn rust_text(src: &str) -> RustText {
                             p.settled = true;
                             p.cond = matches!(word, b"while" | b"match" | b"for");
                             p.pattern = word == b"for";
+                            p.init = matches!(word, b"return" | b"break");
                         }
                         Some(b"in") if !raw && p.pattern => p.pattern = false,
                         Some(b"let") if !raw && p.cond => p.pattern = true,
@@ -1809,6 +1813,17 @@ const AFTER: &str = "cmux";
         }
         let after = "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => &{ true } == &\"Ghostty\".is_empty() } }\nconst B: &str = \"Tilix\";\n";
         assert_eq!(rust(after), [(2, "tilix")], "the `}}` that closes the match ends the arm");
+    }
+
+    #[test]
+    fn a_test_return_or_break_goes_on_to_its_semicolon() {
+        for src in [
+            "pub fn f(n: bool) -> bool { if n { #[cfg(test)] return { true } && \"Ghostty\".is_empty(); } \"Tilix\".is_empty() }\n",
+            "pub fn f(n: bool) -> bool { if n { #[cfg(test)] return { true } && \"Ghostty\".is_empty(); let _ = \"Tilix\"; } false }\n",
+            "pub fn f() -> bool { loop { #[cfg(test)] break { true } && \"Ghostty\".is_empty(); let _ = \"Tilix\"; } }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "tilix")], "{src}");
+        }
     }
 
     #[test]
