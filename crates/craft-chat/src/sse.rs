@@ -52,12 +52,14 @@ pub struct SseDecoder {
     first_line: bool,
     event: String,
     data: String,
+    /// Whether the current event has had a `data` line, which an empty `data` cannot tell.
+    has_data: bool,
 }
 
 impl SseDecoder {
     /// A decoder that refuses a line, or an event's data, longer than `limit` bytes.
     pub fn new(limit: usize) -> Self {
-        Self { limit, line: Vec::new(), after_cr: false, first_line: true, event: String::new(), data: String::new() }
+        Self { limit, line: Vec::new(), after_cr: false, first_line: true, event: String::new(), data: String::new(), has_data: false }
     }
 
     /// Decodes `chunk`, the next bytes of the stream, and appends the events it completes to
@@ -91,9 +93,10 @@ impl SseDecoder {
     /// Ends the stream. Returns true when it stopped inside an event or a line, whose bytes are
     /// dropped, as the standard asks.
     pub fn finish(&mut self) -> bool {
-        let pending = !self.line.is_empty() || !self.data.is_empty() || !self.event.is_empty();
+        let pending = !self.line.is_empty() || self.has_data || !self.event.is_empty();
         self.line.clear();
         self.data.clear();
+        self.has_data = false;
         self.event.clear();
         self.after_cr = false;
         pending
@@ -114,20 +117,19 @@ impl SseDecoder {
         }
         let line = String::from_utf8_lossy(bytes);
         let result = match line {
-            Cow::Borrowed(text) => Self::field(&mut self.event, &mut self.data, self.limit, text, out),
-            Cow::Owned(text) => Self::field(&mut self.event, &mut self.data, self.limit, &text, out),
+            Cow::Borrowed(text) => Self::field(&mut self.event, &mut self.data, &mut self.has_data, self.limit, text, out),
+            Cow::Owned(text) => Self::field(&mut self.event, &mut self.data, &mut self.has_data, self.limit, &text, out),
         };
         self.line.clear();
         result
     }
 
-    fn field(event: &mut String, data: &mut String, limit: usize, line: &str, out: &mut Vec<SseEvent>) -> Result<(), SseError> {
+    fn field(event: &mut String, data: &mut String, has_data: &mut bool, limit: usize, line: &str, out: &mut Vec<SseEvent>) -> Result<(), SseError> {
         if line.is_empty() {
-            if data.is_empty() {
-                event.clear();
-            } else {
-                data.pop();
+            if std::mem::take(has_data) {
                 out.push(SseEvent { event: std::mem::take(event), data: std::mem::take(data) });
+            } else {
+                event.clear();
             }
             return Ok(());
         }
@@ -148,11 +150,17 @@ impl SseDecoder {
                 event.push_str(value);
             }
             "data" => {
-                if data.len().saturating_add(value.len()).saturating_add(1) > limit {
+                // A line feed goes between data lines only, so `data` is always what the event
+                // delivers and the limit counts no line feed after the last line.
+                let separator = usize::from(*has_data);
+                if data.len().saturating_add(separator).saturating_add(value.len()) > limit {
                     return Err(SseError::TooLarge);
                 }
+                if *has_data {
+                    data.push('\n');
+                }
                 data.push_str(value);
-                data.push('\n');
+                *has_data = true;
             }
             _ => {}
         }

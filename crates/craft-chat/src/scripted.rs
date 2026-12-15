@@ -176,13 +176,12 @@ impl ScriptedServer {
         if let Some(seen) = read_request(&mut io).await {
             let reply = match seen {
                 Ok(seen) => {
-                    self.shared.seen.lock().unwrap_or_else(PoisonError::into_inner).push(seen);
-                    self.shared
-                        .replies
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pop_front()
-                        .unwrap_or_else(|| Reply::refuse(500, "the script has no reply left"))
+                    // Both locks are held together, so the order of `requests` is the order in
+                    // which the calls took their replies. Every path takes `seen` before `replies`.
+                    let mut seen_calls = self.shared.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut replies = self.shared.replies.lock().unwrap_or_else(PoisonError::into_inner);
+                    seen_calls.push(seen);
+                    replies.pop_front().unwrap_or_else(|| Reply::refuse(500, "the script has no reply left"))
                 }
                 Err(status) => Reply::refuse(status, "the request could not be read"),
             };

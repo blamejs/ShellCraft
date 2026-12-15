@@ -77,6 +77,16 @@ fn a_line_or_event_over_the_limit_is_refused() {
 }
 
 #[test]
+fn the_data_limit_counts_the_delivered_data_only() {
+    // Three lines join into 16 bytes of data; the line feed after the last one is not delivered.
+    let at_limit = b"data: 12345\ndata: 67890\ndata: abcd\n\n";
+    let events = decode_chunks(16, [at_limit.as_slice()]).unwrap();
+    assert_eq!(data(&events), ["12345\n67890\nabcd"]);
+    let over_limit = b"data: 12345\ndata: 67890\ndata: abcde\n\n";
+    assert_eq!(decode_chunks(16, [over_limit.as_slice()]), Err(SseError::TooLarge));
+}
+
+#[test]
 fn finishing_inside_an_event_reports_the_dropped_bytes() {
     let mut decoder = SseDecoder::new(1 << 10);
     let mut out = Vec::new();
