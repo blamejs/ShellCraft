@@ -448,12 +448,18 @@ fn assignment(text: &[u8], start: usize, end: usize, bare: bool) -> Option<(usiz
 }
 
 /// The range of the value that starts at `at`, a string literal or with `bare` a value outside
-/// quotes, when it looks random.
+/// quotes, when it looks random. A string literal may open and close with one quote or with three,
+/// as TOML and Python strings do, and in three quotes the value may sit on a line of its own.
 fn value_at(text: &[u8], at: usize, bare: bool) -> Option<(usize, usize)> {
     let mut at = string_start(text, at);
     let quote = text.get(at).copied().filter(|b| is_quote(*b));
-    if quote.is_some() {
-        at += 1;
+    let mut quotes = 0;
+    if let Some(q) = quote {
+        quotes = if text.get(at..).is_some_and(|rest| rest.starts_with(&[q, q, q])) { 3 } else { 1 };
+        at += quotes;
+        if quotes == 3 {
+            at = skip_line_break(text, at);
+        }
     } else if !bare {
         return None;
     }
@@ -461,7 +467,10 @@ fn value_at(text: &[u8], at: usize, bare: bool) -> Option<(usize, usize)> {
     let in_value = |b: u8| is_value_byte(b) || (quote.is_some() && QUOTED_VALUE_EXTRA.contains(&b));
     let value_end = value_start + run_len(text, value_start, in_value);
     let closed = match quote {
-        Some(q) => text.get(value_end) == Some(&q),
+        Some(q) => {
+            let close = if quotes == 3 { skip_line_break(text, value_end) } else { value_end };
+            text.get(close..close + quotes).is_some_and(|close| close.iter().all(|b| *b == q))
+        }
         None => text.get(value_end).is_none_or(|b| BARE_VALUE_ENDS.contains(b)),
     };
     (closed && looks_random(text.get(value_start..value_end)?)).then_some((value_start, value_end))
@@ -581,6 +590,18 @@ fn skip_to_value(text: &[u8], at: usize) -> (usize, bool) {
         (at + run_len(text, at, |b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')), true)
     } else {
         (at, false)
+    }
+}
+
+/// `at` past every space, tab, line break and TOML line continuation there.
+/// A continuation is a backslash followed by a line break with only spaces or tabs in between.
+fn skip_line_break(text: &[u8], mut at: usize) -> usize {
+    loop {
+        at += run_len(text, at, |b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+        if text.get(at) != Some(&b'\\') || !matches!(text.get(skip_blanks(text, at + 1)), Some(b'\r' | b'\n')) {
+            return at;
+        }
+        at += 1;
     }
 }
 
@@ -924,6 +945,15 @@ mod tests {
             // Hexadecimal digits in both cases, too short for the hexadecimal rule.
             (format!("token = \"{}\"", random(24, 44, MIXED_HEX)), false, "token"),
             (format!("run --secret-{value}={hex}"), true, "a name holding secret"),
+            // TOML's and Python's strings in three quotes.
+            (format!("password = \"\"\"{value}\"\"\""), false, "password"),
+            (format!("password = '''{value}'''"), false, "password"),
+            (format!("password = \"\"\"\n{value}\"\"\""), false, "password"),
+            (format!("password = '''\r\n{value}\r\n'''"), false, "password"),
+            (format!("password = \"\"\"\n    {value}\n    \"\"\""), false, "password"),
+            (format!("password = '''\n\n{value}\r\n\r\n'''"), false, "password"),
+            (format!("password = \"\"\"\\\n\n    {value}\\ \r\n    \"\"\""), false, "password"),
+            (format!("password = \"\"\"\\\n    \\ \t\r\n    {value}\\\r\n    \\ \t\n    \"\"\""), false, "password"),
         ];
         for (line, bare, name) in &cases {
             let found = scan(line.as_bytes(), *bare);
