@@ -931,6 +931,24 @@ fn lines_affecting_tests(path: &str, src: &str, test_only: bool) -> BTreeSet<usi
             out.extend(lines.of(hash)..=lines.of(head));
         }
     }
+    // In a file with a glob import (`use super::*;`), deleting a constant or a static can leave the
+    // tests reading a value of the same name that the import brings in.
+    let glob = words(&m, b"use", 0, m.len()).into_iter().any(|at| norm_words(&m[at + 3..statement_end(&m, at)]).contains('*'));
+    if glob {
+        for keyword in [&b"const"[..], b"static"] {
+            for at in words(&m, keyword, 0, m.len()) {
+                let mut name = skip_ws(&m, at + keyword.len());
+                if m[name..].starts_with(b"mut") && !m.get(name + 3).copied().is_some_and(is_ident) {
+                    name = skip_ws(&m, name + 3);
+                }
+                let len = m[name..].iter().take_while(|&&c| is_ident(c)).count();
+                let lead = m[..at].trim_ascii_end();
+                if len > 0 && m.get(skip_ws(&m, name + len)) == Some(&b':') && !lead.ends_with(b"<") && !lead.ends_with(b",") {
+                    out.extend(lines.of(at)..=lines.of(statement_end(&m, at)));
+                }
+            }
+        }
+    }
     out
 }
 
@@ -1204,14 +1222,14 @@ fn printed(line: &str, from: usize) -> bool {
             }
             _ if !inner.is_empty() || skipping || !ends(i, token) => {}
             _ => {
-                if writes_env(&line[start..i], line) {
+                if writes_env(&line[start..i], line, start) {
                     return false;
                 }
                 skipping = true;
             }
         }
     }
-    skipping || !writes_env(&line[start..], line)
+    skipping || !writes_env(&line[start..], line, start)
 }
 
 /// The opening delimiter that matches this group close.
@@ -1260,9 +1278,10 @@ fn unquoted(command: &str) -> Vec<u8> {
 
 /// Whether the shell text `region` writes to `$GITHUB_ENV`: a stdout redirection to it, a
 /// `tee` or PowerShell `Out-File`/`Add-Content`/`Tee-Object` with it as the file, or a redirection to a
-/// descriptor that `script` opens on it (`exec 3>>"$GITHUB_ENV"` and then `>&3`). Naming the file
-/// elsewhere (`sed -n '/GITHUB_ENV/p'`) does not write it.
-fn writes_env(region: &str, script: &str) -> bool {
+/// descriptor that `script` opens on it before the write (`exec 3>>"$GITHUB_ENV"` and then `>&3`).
+/// `region` starts at the offset `region_at` of `script`. Naming the file elsewhere
+/// (`sed -n '/GITHUB_ENV/p'`) does not write it.
+fn writes_env(region: &str, script: &str, region_at: usize) -> bool {
     let mut tokens = shell_write_tokens(region).peekable();
     let (mut command, mut wrapper, mut path_seen) = (None, "", false);
     while let Some((at, token)) = tokens.next() {
@@ -1284,7 +1303,7 @@ fn writes_env(region: &str, script: &str) -> bool {
                     && stdout
                 {
                     let writes = if target.bytes().all(|c| c.is_ascii_digit()) {
-                        env_file_descriptor(script, target)
+                        env_file_descriptor(script, target, region_at + at)
                     } else {
                         redirect.is_none() && env_file_path(target)
                     };
@@ -1364,9 +1383,10 @@ fn wrapper_option_takes_value(wrapper: &str, option: &str) -> bool {
     }
 }
 
-/// Whether `script` opens the descriptor `fd` for writing on `$GITHUB_ENV` (`3>>"$GITHUB_ENV"`).
-fn env_file_descriptor(script: &str, fd: &str) -> bool {
-    shell_write_tokens(script).filter(|&(_, word)| word == fd).any(|(at, _)| {
+/// Whether `script` opens the descriptor `fd` for writing on `$GITHUB_ENV` (`3>>"$GITHUB_ENV"`)
+/// before the offset `before`, where the write to that descriptor is.
+fn env_file_descriptor(script: &str, fd: &str, before: usize) -> bool {
+    shell_write_tokens(script).filter(|&(at, word)| word == fd && at < before).any(|(at, _)| {
         let rest = &script[at + fd.len()..];
         if !rest.starts_with('>') {
             return false;
@@ -2245,7 +2265,7 @@ fn declared_async(m: &[u8], at: usize) -> bool {
 /// Whether the function call of `name` at `at` makes a future that is never polled: the call is a
 /// whole statement (`validate();`), the whole value of `let _ = validate();`, or the only argument
 /// of the standard `drop` (`drop(validate())`). `drops` is [`local_drop_bindings`] of `m`.
-fn unpolled_call(m: &[u8], t: &TestFn, at: usize, name: &str, drops: (bool, bool)) -> bool {
+fn unpolled_call(m: &[u8], t: &TestFn, at: usize, name: &str, drops: (bool, bool, bool)) -> bool {
     let open = skip_turbofish(m, skip_ws(m, at + name.len()));
     let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { return false };
     // The start of the call's path (`helpers::validate`).
@@ -2265,8 +2285,9 @@ fn unpolled_call(m: &[u8], t: &TestFn, at: usize, name: &str, drops: (bool, bool
             return true;
         }
     }
-    let (local_drop, local_mem) = drops;
-    after.first() == Some(&b')') && std_drop_call(before, local_mem, |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call))
+    let (local_drop, local_mem, local_root) = drops;
+    after.first() == Some(&b')')
+        && std_drop_call(before, local_mem, local_root, |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call))
 }
 
 /// Whether the masked file names `name` (a function, or `name!` for a macro) after a `::` path,
@@ -2508,7 +2529,7 @@ fn executed_helpers(m: &[u8], regions: &[(usize, usize)]) -> Vec<u8> {
 
 /// Replaces in `out` each `let` statement of the body of `t` that binds a closure, async closure
 /// or async block that never runs ([`executed`]). `drops` is [`local_drop_bindings`] of `m`.
-fn blank_unrun(m: &[u8], out: &mut [u8], t: &TestFn, (local_drop, local_mem): (bool, bool)) {
+fn blank_unrun(m: &[u8], out: &mut [u8], t: &TestFn, (local_drop, local_mem, local_root): (bool, bool, bool)) {
     // Only a `let` statement, not the pattern of an `if let` or `while let`.
     let statements =
         words(m, b"let", t.open, t.close).into_iter().filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')));
@@ -2552,7 +2573,7 @@ fn blank_unrun(m: &[u8], out: &mut [u8], t: &TestFn, (local_drop, local_mem): (b
             || words(m, name, end + 1, t.close).into_iter().all(|use_at| {
                 let before = m[..use_at].trim_ascii_end();
                 let shadowed = |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call);
-                m.get(skip_ws(m, use_at + name.len())) == Some(&b')') && std_drop_call(before, local_mem, shadowed)
+                m.get(skip_ws(m, use_at + name.len())) == Some(&b')') && std_drop_call(before, local_mem, local_root, shadowed)
             });
         if unrun && dropped_unused && end < t.close {
             blank(out, at, end + 1);
@@ -2561,24 +2582,30 @@ fn blank_unrun(m: &[u8], out: &mut [u8], t: &TestFn, (local_drop, local_mem): (b
 }
 
 /// Whether the masked file declares its own `fn drop` or imports another `drop`, which a bare
-/// `drop(…)` may call, and whether it declares or imports its own `mem`, which `mem::drop(…)` may
-/// reach.
-fn local_drop_bindings(m: &[u8]) -> (bool, bool) {
+/// `drop(…)` may call, whether it declares or imports its own `mem`, which `mem::drop(…)` may
+/// reach, and whether it declares or imports its own `std` or `core`, which a relative
+/// `std::mem::drop(…)` may reach.
+fn local_drop_bindings(m: &[u8]) -> (bool, bool, bool) {
     let mut local_drop = words(m, b"drop", 0, m.len()).into_iter().any(|at| {
         let before = m[..at].strip_suffix(b"r#").unwrap_or(&m[..at]).trim_ascii_end();
         before.ends_with(b"fn") && !before.len().checked_sub(3).and_then(|i| before.get(i)).copied().is_some_and(is_ident)
     });
-    let mut local_mem = words(m, b"mod", 0, m.len()).into_iter().any(|at| {
-        let name = m[at + 3..].trim_ascii_start();
-        let name = name.strip_prefix(b"r#").unwrap_or(name);
-        name.strip_prefix(b"mem").is_some_and(|tail| matches!(tail.trim_ascii_start().first(), Some(b'{' | b';')))
-    });
+    let declares_mod = |module: &[u8]| {
+        words(m, b"mod", 0, m.len()).into_iter().any(|at| {
+            let name = m[at + 3..].trim_ascii_start();
+            let name = name.strip_prefix(b"r#").unwrap_or(name);
+            name.strip_prefix(module).is_some_and(|tail| matches!(tail.trim_ascii_start().first(), Some(b'{' | b';')))
+        })
+    };
+    let mut local_mem = declares_mod(b"mem");
+    let mut local_root = declares_mod(b"std") || declares_mod(b"core");
     for at in words(m, b"use", 0, m.len()) {
         let tree = norm_words(&m[at + 3..statement_end(m, at)]);
         local_drop |= imports_nonstandard(&tree, "", "drop", &["std::mem::drop", "core::mem::drop"], 64);
         local_mem |= imports_nonstandard(&tree, "", "mem", &["std::mem", "core::mem"], 64);
+        local_root |= imports_nonstandard(&tree, "", "std", &["std"], 64) || imports_nonstandard(&tree, "", "core", &["core"], 64);
     }
-    (local_drop, local_mem)
+    (local_drop, local_mem, local_root)
 }
 
 /// Whether a use tree explicitly binds `binding` to a path outside `standard`.
@@ -2601,8 +2628,9 @@ fn imports_nonstandard(tree: &str, prefix: &str, binding: &str, standard: &[&str
     name.strip_prefix("r#").unwrap_or(name) == binding && !standard.contains(&path)
 }
 
-/// Whether `before` ends with a call to the standard `drop` after checking for local `mem` and `drop` bindings.
-fn std_drop_call(before: &[u8], local_mem: bool, shadowed: impl FnOnce(usize) -> bool) -> bool {
+/// Whether `before` ends with a call to the standard `drop` after checking for local `mem` and `drop`
+/// bindings, and for a local `std` or `core` (`local_root`), which a path without a leading `::` reaches.
+fn std_drop_call(before: &[u8], local_mem: bool, local_root: bool, shadowed: impl FnOnce(usize) -> bool) -> bool {
     let Some(callee) = before.strip_suffix(b"(") else { return false };
     let callee = callee.trim_ascii_end();
     let start = callee.len() - callee.iter().rev().take_while(|&&c| is_ident(c) || matches!(c, b':' | b'#')).count();
@@ -2610,11 +2638,12 @@ fn std_drop_call(before: &[u8], local_mem: bool, shadowed: impl FnOnce(usize) ->
         return false;
     }
     let path = &callee[start..];
+    let absolute = path.starts_with(b"::");
     let path = path.strip_prefix(b"::").unwrap_or(path);
     match path {
         b"drop" => !shadowed(start),
         b"mem::drop" => !local_mem,
-        b"std::mem::drop" | b"core::mem::drop" => true,
+        b"std::mem::drop" | b"core::mem::drop" => absolute || !local_root,
         _ => false,
     }
 }
@@ -3043,7 +3072,7 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
         .filter(|a| {
             let at = a.at - v.t.open;
-            !local_guards.iter().any(|(base, to)| !may_shrink(&body[..at.max(*to)], base.as_bytes(), *to))
+            !local_guards.iter().any(|(base, to)| !may_shrink_outer(&body[..at.max(*to)], base.as_bytes(), *to))
         })
         .filter(|a| {
             let cond = v.first_arg(a);
@@ -5279,6 +5308,18 @@ fn may_shrink(body: &[u8], name: &[u8], from: usize) -> bool {
 /// an assignment, a `&mut` borrow, or passing it to a call when it holds a `&mut` reference.
 /// Growth is harmless only for the source collection.
 fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool {
+    may_change_except(body, name, from, allow_growth, &[])
+}
+
+/// [`may_shrink`] for the local `name` in scope at `from`: a `let` of the same name in a block
+/// that closes within `body` binds another local until that block ends ([`block_shadows`]), so
+/// its own uses do not count.
+fn may_shrink_outer(body: &[u8], name: &[u8], from: usize) -> bool {
+    may_change_except(body, name, from, true, &block_shadows(body, name, from))
+}
+
+/// [`may_change`], leaving out the bound names and the scopes of `shadows` ([`block_shadows`]).
+fn may_change_except(body: &[u8], name: &[u8], from: usize, allow_growth: bool, shadows: &[(usize, usize, usize)]) -> bool {
     const PRESERVING: &[&str] = &[
         "iter",
         "iter_mut",
@@ -5346,6 +5387,11 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
     const ADDING: &[&str] = &["push", "push_back", "push_front", "insert", "extend"];
     let mut_ref = binds_mut_ref(body, name);
     words(body, name, from, body.len()).into_iter().any(|p| {
+        // A `let` in a block that closes within `body` binds another local of the same name
+        // until that block ends.
+        if shadows.iter().any(|&(at, end, close)| p == at || (end < p && p < close)) {
+            return false;
+        }
         // A field (`other.xs`) or a path segment (`m::xs`) of the same name is not the local.
         let lead = body[..p].trim_ascii_end();
         if (lead.ends_with(b".") && !lead.ends_with(b"..")) || lead.ends_with(b"::") {
@@ -5406,6 +5452,32 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
             });
         assigned || borrowed || called || passed
     })
+}
+
+/// Each `let name` or `let mut name` after `from` in a block that opens after `from` and closes
+/// within `body` (`{ let xs = vec![0]; }`): the offset of the bound name, the end of the `let`
+/// statement and the block's closing brace. Between the statement's end and the brace, `name`
+/// reads the inner local.
+fn block_shadows(body: &[u8], name: &[u8], from: usize) -> Vec<(usize, usize, usize)> {
+    words(body, b"let", from, body.len())
+        .into_iter()
+        .filter_map(|at| {
+            let mut start = skip_ws(body, at + 3);
+            if body[start..].starts_with(b"mut") && body.get(start + 3).is_some_and(u8::is_ascii_whitespace) {
+                start = skip_ws(body, start + 3);
+            }
+            let bound = body[start..].starts_with(name) && !body.get(start + name.len()).copied().is_some_and(is_ident);
+            if !bound {
+                return None;
+            }
+            let mut open = enclosing_open(body, at)?;
+            while body[open] != b'{' {
+                open = enclosing_open(body, open)?;
+            }
+            let close = matching(body, open).filter(|_| open >= from)?;
+            Some((start, statement_end(body, start), close))
+        })
+        .collect()
 }
 
 /// Whether `body` has a `let` that binds `name` to a mutable reference (`let xs = &mut v;`,
@@ -7073,6 +7145,8 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
                 if !inert_read && !inert_conversion {
                     return None;
                 }
+            } else if field_reads_through_deref(&op[receiver_start(b, i - 1)..i - 1], name, pos, local) {
+                return None;
             }
         } else if after.starts_with("::") || PLAIN_NAMES.contains(&name) {
         } else if after.starts_with('!') && !after.starts_with("!=") {
@@ -7151,6 +7225,14 @@ fn fixture_operator_runs(op: &str, at: usize, pos: usize, local: &dyn Fn(&str, u
         return derefs_user_value(&op[from..end], pos, local);
     }
     holds_user_value(&op[from..end], pos, local)
+}
+
+/// Whether reading `field` from the whitespace-free `receiver` can run a user type's own `Deref`
+/// implementation: the receiver resolves to a user value whose struct literal does not give that
+/// field, so the read reaches the field through the value's `Deref` target.
+fn field_reads_through_deref(receiver: &str, field: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> bool {
+    let Some((value, at)) = indexed_value(receiver, pos, local, false) else { return false };
+    user_value_not_constant(&value, at, local) && field_value(&value, field, at, local).is_none()
 }
 
 /// Whether a prefix `*` on the whitespace-free `operand` runs a user type's own `Deref`
@@ -9593,6 +9675,18 @@ mod tests {
     }
 
     #[test]
+    fn a_shadow_in_a_closed_block_keeps_the_size_check() {
+        let src = "#[test]\nfn t() {\n    let xs = f();\n    assert_eq!(xs.len(), 1);\n    {\n        let mut xs = vec![0];\n        xs.clear();\n    }\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(only("all-unguarded", src), [], "the block's own xs ends with the block");
+        let replaced = src.replace("        let mut xs = vec![0];\n        xs.clear();\n", "        xs = vec![0];\n");
+        assert_eq!(only("all-unguarded", &replaced), [(8, "all-unguarded")], "an assignment in the block replaces the outer local");
+        let taken = src.replace("let mut xs = vec![0];", "let mut xs = std::mem::take(&mut xs);");
+        assert_eq!(only("all-unguarded", &taken), [(9, "all-unguarded")], "the shadow's initializer can empty the outer local");
+        let open = "#[test]\nfn t() {\n    let xs = f();\n    assert_eq!(xs.len(), 1);\n    {\n        let xs = g();\n        assert!(xs.iter().all(|x| *x > 0));\n    }\n}\n";
+        assert_eq!(only("all-unguarded", open), [(7, "all-unguarded")], "the assertion reads the shadow");
+    }
+
+    #[test]
     fn all_respects_condition_polarity() {
         for condition in [
             "!xs.iter().all(|x| *x > 0)",
@@ -9892,6 +9986,25 @@ mod tests {
         }
         let explicit = body.replace("mem::drop", "std::mem::drop");
         assert_eq!(hits(&format!("use harness as mem;\n{explicit}")), [(3, "no-assertion")]);
+    }
+
+    #[test]
+    fn a_local_std_module_can_run_a_closure() {
+        let body = "#[test]\nfn t() {\n    let check = || assert_eq!(f(), 1);\n    std::mem::drop(check);\n}\n";
+        for binding in [
+            "mod std { pub mod mem { pub fn drop(check: impl FnOnce()) { check(); } } }",
+            "use harness as std;",
+            "use crate::{fake::{self as core}};",
+        ] {
+            let src = format!("{binding}\n{}", if binding.contains("core") { body.replace("std::mem", "core::mem") } else { body.to_owned() });
+            assert_eq!(hits(&src), [], "{binding}");
+        }
+        assert_eq!(hits(body), [(2, "no-assertion")]);
+        for binding in ["use std;", "use harness as other;", "mod std_helpers {}"] {
+            assert_eq!(hits(&format!("{binding}\n{body}")), [(3, "no-assertion")], "{binding}");
+        }
+        let absolute = body.replace("std::mem::drop", "::std::mem::drop");
+        assert_eq!(hits(&format!("use harness as std;\n{absolute}")), [(3, "no-assertion")], "a leading :: names the standard library");
     }
 
     #[test]
@@ -10547,7 +10660,7 @@ mod tests {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
         }
         for command in ["Add-Content $env:GITHUB_ENV 'X=y'", "Add-Content -Encoding utf8 $env:GITHUB_ENV 'X=y'"] {
-            assert!(writes_env(command, command), "{command}");
+            assert!(writes_env(command, command, 0), "{command}");
         }
     }
 
@@ -10623,6 +10736,16 @@ mod tests {
         for line in ["  echo hi; MY_SAMPLES=x cargo test", "  printf 'MY_SAMPLES=x\\n' >> \"$GITHUB_ENV\""] {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
         }
+    }
+
+    #[test]
+    fn a_descriptor_writes_the_environment_file_only_after_it_is_opened_there() {
+        let opened_after = "  echo 'MY_SAMPLES=fixtures' >&3; exec 3>>\"$GITHUB_ENV\"";
+        assert_eq!(upper_words(opened_after).collect::<Vec<_>>(), Vec::<String>::new(), "the write comes before the open");
+        let opened_before = "  exec 3>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=fixtures' >&3";
+        assert_eq!(upper_words(opened_before).collect::<Vec<_>>(), ["MY_SAMPLES"]);
+        let block = "run: |\n  echo 'MY_SAMPLES=fixtures' >&3\n  exec 3>>\"$GITHUB_ENV\"\n  echo 'OTHER=x' >&3";
+        assert_eq!(upper_words(block).collect::<Vec<_>>(), ["OTHER"], "only the write after the open");
     }
 
     #[test]
@@ -10750,7 +10873,7 @@ mod tests {
             assert_eq!(upper_words(&workflow).collect::<Vec<_>>(), ["MY_SAMPLES"], "{writer}");
         }
         let pipeline = "echo 'MY_SAMPLES=fixtures' | env NAME=value NAME2='quoted value' tee -a \"$GITHUB_ENV\"";
-        assert!(writes_env(pipeline, pipeline));
+        assert!(writes_env(pipeline, pipeline, 0));
     }
 
     #[test]
@@ -13460,6 +13583,28 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_constant_beside_a_glob_import_changes_the_next_test() {
+        let path = "crates/x/src/lib.rs";
+        let diff = |deleted: &str| format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -2 +1,0 @@\n-{deleted}\n");
+        for (item, glob) in [
+            ("const LIMIT: usize = 4;", true),
+            ("pub(crate) static mut LIMIT: usize = 4;", true),
+            ("const LIMIT: usize = 4;", false),
+            ("fn unused() {}", true),
+        ] {
+            let import = if glob { "use super::*;" } else { "use super::f;" };
+            let base = format!("{import}\n{item}\n#[test]\nfn t() {{\n    let _ = LIMIT;\n}}\n");
+            let src = base.replace(&format!("{item}\n"), "");
+            let found = lint_file(path, &src, &ctx());
+            assert_eq!(found.iter().map(|h| (h.rule, h.test.as_str())).collect::<Vec<_>>(), [(Rule::NoAssertion, "t")], "{item}");
+            let lines = lines_affecting_tests(path, &base, false);
+            let changed = parse_diff(&diff(item), &|_, line| lines.contains(&line));
+            let constant = !item.starts_with("fn");
+            assert_eq!(touches(&found[0], changed[path].as_ref()), glob && constant, "{import} {item}");
+        }
+    }
+
+    #[test]
     fn deleting_a_poll_condition_changes_the_test_helper() {
         let path = "crates/x/src/lib.rs";
         let condition = "        if ready() { break; }";
@@ -13896,6 +14041,18 @@ mod tests {
         assert_eq!(only("fixture-only", &grouped), [], "a grouped value still runs Deref::deref");
         let primitive = "#[test]\nfn t() {\n    let n = 6;\n    let r = &n;\n    assert_eq!(*r, 6);\n}\n";
         assert_eq!(only("fixture-only", primitive), [(2, "fixture-only")], "a dereference of a borrowed number");
+    }
+
+    #[test]
+    fn a_field_the_literal_does_not_give_can_run_deref() {
+        let src = "#[test]\nfn t() {\n    let input = Selected { first: Inner { n: 5 }, second: Inner { n: 6 } };\n    assert_eq!(input.n, 6);\n}\n";
+        assert_eq!(only("fixture-only", src), [], "input.n reaches n through Deref");
+        let literal = "#[test]\nfn t() {\n    assert_eq!(Selected { first: Inner { n: 5 }, second: Inner { n: 6 } }.n, 6);\n}\n";
+        assert_eq!(only("constant-echo", literal), [], "a constructed value's missing field");
+        let named = src.replace("assert_eq!(input.n, 6)", "assert_eq!(input.second.n, 6)");
+        assert_eq!(only("fixture-only", &named), [(2, "fixture-only")], "the literal gives second and its n");
+        let borrowed = src.replace("let input = Selected", "let input = &Selected");
+        assert_eq!(only("fixture-only", &borrowed), [], "auto-deref through a borrow still runs Deref on the value");
     }
 
     #[test]
