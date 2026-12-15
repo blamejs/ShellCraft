@@ -10,7 +10,8 @@
 //!
 //! Bytes can arrive split anywhere, inside a line ending or a multi-byte character included.
 //! The decoder keeps one line and one event's data at a time, each at most the limit it was
-//! made with.
+//! made with. The data is held with the LF that ends its last line, one byte past the limit at
+//! most, and that LF is dropped when the event ends.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -148,7 +149,9 @@ impl SseDecoder {
                 event.push_str(value);
             }
             "data" => {
-                if data.len().saturating_add(value.len()).saturating_add(1) > limit {
+                // `data` ends with the LF after the line before, which joins the two lines. The
+                // LF this line adds is dropped when the event ends, so it is not counted.
+                if data.len().saturating_add(value.len()) > limit {
                     return Err(SseError::TooLarge);
                 }
                 data.push_str(value);

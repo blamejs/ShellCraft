@@ -9,7 +9,7 @@ use craft_chat::{
     BoxFuture, CallError, CredentialHandle, Event, EventStream, EventStreamExt, Fault, LimitKind, Message, Options, Part, Provider, Request, Role,
     SessionKey, StopReason, Token, TokenUsage,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 const HANDLE: CredentialHandle = CredentialHandle::new(7);
@@ -340,6 +340,22 @@ async fn a_connection_that_never_opens_times_out() {
     let (_, error) = drain(&mut stream).await;
     assert_eq!(error, Some(CallError::Transport(Fault::Timeout)));
     assert!(start.elapsed() >= limits.connect && start.elapsed() < limits.first_event);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_scripted_server_counts_the_head_toward_its_request_limit() {
+    // The scripted server reads at most 64 MiB per request, head included. A body of exactly
+    // 64 MiB leaves no room for the head, so the server answers 413 without reading the body.
+    let server = ScriptedServer::new([Reply::stream([sse("stop", "end_turn")])]);
+    let mut io = server.connector().connect(&Endpoint::new("provider.invalid", 443)).await.unwrap();
+    let head = format!("POST /v1/scripted HTTP/1.1\r\nhost: provider.invalid\r\ncontent-length: {}\r\n\r\n", 64usize << 20);
+    io.write_all(head.as_bytes()).await.unwrap();
+    // Closing the write side makes a server that waits for the body see the end of the request.
+    io.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    io.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 413 "), "the server answered {:?}", String::from_utf8_lossy(&reply));
+    assert!(server.requests().is_empty(), "the server recorded the request it refused");
 }
 
 #[tokio::test]
