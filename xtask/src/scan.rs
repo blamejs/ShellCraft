@@ -12,8 +12,9 @@
 //!   `keywords` fields in each `Cargo.toml` (every line of one that does not parse), and every line
 //!   of the other text files. Test code is the items under `#[cfg(test)]`, a file under
 //!   `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
-//!   `tests_*.rs` or `*_tests.rs`. A binary file, UTF-16 text included, and a `Cargo.lock` are not
-//!   read, and a text file larger than [`MAX_TEXT_BYTES`] is an error.
+//!   `tests_*.rs` or `*_tests.rs`. A file with a NUL byte in its first [`BINARY_PROBE_BYTES`] bytes,
+//!   a file that starts with a UTF-16 byte order mark, and a `Cargo.lock` are not read, and any other
+//!   file larger than [`MAX_TEXT_BYTES`] is an error.
 //!
 //! A format identifier that the code matches may keep such a name in a Rust source: a string literal
 //! on one line, the only string literal on that line, with a comment on the line that holds [`MARKER`]. In a
@@ -437,7 +438,8 @@ fn rust_hits(src: &str) -> Vec<(usize, &'static str, String)> {
     let text = rust_text(src);
     let mut per_line: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     // A string literal in test code still shares its line with the others.
-    let spans = text.literals.iter().map(|literal| (literal.first, literal.last)).chain(text.test_strings.iter().copied());
+    let spans =
+        text.literals.iter().filter(|literal| literal.string).map(|literal| (literal.first, literal.last)).chain(text.test_strings.iter().copied());
     for (first, last) in spans {
         for line in first..=last {
             *per_line.entry(line).or_default() += 1;
@@ -1079,8 +1081,8 @@ fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
 }
 
 /// Whether the code from `i` reaches a match arm's `=>` before a `,`, a `;`, an attribute or the end
-/// of the enclosing brackets. Brackets opened after `i`, strings, char literals and comments are
-/// skipped. A block in a guard (`n if { n == 0 } => …`) is followed by such a `=>`.
+/// of the enclosing brackets. Brackets opened after `i`, strings, raw strings, char literals and
+/// comments are skipped. A block in a guard (`n if { n == 0 } => …`) is followed by such a `=>`.
 fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
     let b = src.as_bytes();
     let mut nest = 0usize;
@@ -1108,6 +1110,23 @@ fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
                 i = quoted(b, i + 1, &mut line).1;
             }
             b'\'' => i = after_quote(src, i),
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') {
+                    i += 1;
+                }
+                // A raw string (`r"…"`, `r#"…"#`, `br"…"`, `cr"…"`) is skipped whole, and so is the `r#`
+                // of a raw identifier such as `r#type`, so the `#` does not read as an attribute.
+                let hashes = b.iter().skip(i).take_while(|&&h| h == b'#').count();
+                let word = b.get(start..i);
+                if word == Some(b"r") && hashes == 1 && b.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_') {
+                    i += 1;
+                } else if matches!(word, Some(b"r" | b"br" | b"cr")) && b.get(i + hashes) == Some(&b'"') {
+                    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+                    let body = i + hashes + 1;
+                    i = (body..b.len()).find(|&j| b.get(j..).is_some_and(|rest| rest.starts_with(&close))).map_or(b.len(), |end| end + close.len());
+                }
+            }
             _ => i += 1,
         }
     }
@@ -1424,6 +1443,12 @@ const AFTER: &str = "cmux";
         let blocks_guard =
             "fn f(n: u8) -> &'static str { match n { #[cfg(test)] n if { n > 0 } && matches! { n, 1 } => \"Ghostty\", _ => \"Tilix\" } }\n";
         assert_eq!(rust(blocks_guard), [(1, "tilix")], "and neither do several");
+        let raw_guard =
+            "fn f(x: u8) -> &'static str { match x { #[cfg(test)] x if { x == 0 } && r#\"ok, #\"#.is_empty() => \"Ghostty\", _ => \"Tilix\" } }\n";
+        assert_eq!(rust(raw_guard), [(1, "tilix")], "a raw string after a block in a guard does not end the arm");
+        let raw_name_guard =
+            "fn f(r#type: u8) -> &'static str { match r#type { #[cfg(test)] x if { x == 0 } && r#type == 1 => \"Ghostty\", _ => \"Tilix\" } }\n";
+        assert_eq!(rust(raw_name_guard), [(1, "tilix")], "and neither does a raw identifier");
         let block_body = "fn f(n: u8) -> &'static str { match n { #[cfg(test)] n if { n == 0 } => { \"Ghostty\" } _ => \"Tilix\" } }\n";
         assert_eq!(rust(block_body), [(1, "tilix")], "an arm whose body is a block ends with that block");
         let if_body = "fn f(k: bool) -> &'static str { match k { #[cfg(test)] true => if k { \"a\" } else { \"Ghostty\" } _ => \"Tilix\" } }\n";
@@ -1501,6 +1526,9 @@ const AFTER: &str = "cmux";
                    const G: [&str; 2] = [\"iTerm2\", \"Ghostty\"]; // brand-ok\n\
                    /// Docs: iTerm2 brand-ok\n";
         assert_eq!(rust(src), [(2, "iterm2"), (4, "iterm2"), (5, "ghostty"), (7, "wezterm"), (9, "iterm2"), (9, "ghostty"), (10, "iterm2")]);
+        let doc_beside = "/** Settings domain. */ const DOMAIN: &str = \"Ghostty\"; // brand-ok\n\
+                          /** Tilix */ const X: &str = \"a\"; // brand-ok\n";
+        assert_eq!(rust(doc_beside), [(2, "tilix")], "a doc comment does not count as a string literal, and the marker does not cover it");
     }
 
     fn lines(kind: Kind, text: &str) -> Vec<(usize, &'static str)> {
