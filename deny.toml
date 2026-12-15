@@ -11,6 +11,8 @@ yanked = "deny"
 
 [licenses]
 confidence-threshold = 0.93
+# Dev-only dependencies are license-checked too (build-only ones are by default).
+include-dev = true
 allow = [
     "ISC",
     "MIT",
@@ -42,7 +44,9 @@ unused-allowed-license = "allow"
 exceptions = []
 
 [licenses.private]
-ignore = true
+# The workspace's own unpublished crates, and Git dependencies with `publish = false`, are
+# license-checked like every other crate.
+ignore = false
 
 [bans]
 multiple-versions = "warn"

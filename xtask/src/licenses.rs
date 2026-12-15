@@ -7,7 +7,9 @@
 //!   `exclude-dev` and `exclude-unpublished` leave nothing out.
 //! - `[licenses] allow` names exactly the identifiers on [`CRAFT_ALLOWLIST`], the list in
 //!   storytold/craft-contrib `standards/licences.md`, and `confidence-threshold` is at least
-//!   [`MIN_CONFIDENCE`]. `[licenses] clarify` is empty, and `[licenses.private]` widens nothing
+//!   [`MIN_CONFIDENCE`]. `[licenses] clarify` is empty. `[licenses] include-dev` is `true` and
+//!   `include-build` is absent or `true`, so dev-only and build-only dependencies are checked.
+//!   `[licenses.private] ignore` is absent or `false`, and `[licenses.private]` widens nothing
 //!   with `ignore-sources` or `registries`.
 //! - MPL-2.0 appears only in a `[licenses] exceptions` entry that names one third-party crate, and an
 //!   exception allows nothing else that is not on the allowlist.
@@ -15,7 +17,8 @@
 //!   storytold organization on GitHub, and requires every Git dependency to name a `rev`.
 //! - `[bans] wildcards` is `"deny"`.
 //!
-//! It then runs `cargo deny --locked check advisories bans licenses sources` over the whole
+//! The step fails when a supplemental exceptions file that cargo-deny would merge into `deny.toml`
+//! exists ([`supplemental_exceptions`]). It then runs `cargo deny --locked check advisories bans licenses sources` over the whole
 //! workspace. The advisories check fetches the RustSec advisory database. The step fails when
 //! `cargo-deny` is not installed or does not run.
 
@@ -73,11 +76,29 @@ pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
     if !problems.is_empty() {
         return Err(format!("licenses: deny.toml has {} problems:\n  {}", problems.len(), problems.join("\n  ")));
     }
+    let extra = supplemental_exceptions(root);
+    if !extra.is_empty() {
+        let list: Vec<String> = extra.iter().map(|p| p.display().to_string()).collect();
+        return Err(format!(
+            "licenses: cargo-deny would add the exceptions in these files to deny.toml's; remove them and put exceptions in deny.toml:\n  {}",
+            list.join("\n  ")
+        ));
+    }
     deny_runs(root)?;
     let mut c = runner::cargo(root);
     c.args(DENY_ARGS);
     let label = format!("cargo {}", DENY_ARGS.join(" "));
     runner::run(c, log.command(&label))
+}
+
+/// The supplemental exception files that cargo-deny reads next to `deny.toml`:
+/// `deny.exceptions.toml`, `.deny.exceptions.toml` or `.cargo/deny.exceptions.toml` in `root` or
+/// one of its ancestors.
+pub fn supplemental_exceptions(root: &Path) -> Vec<std::path::PathBuf> {
+    root.ancestors()
+        .flat_map(|dir| ["deny.exceptions.toml", ".deny.exceptions.toml", ".cargo/deny.exceptions.toml"].map(|name| dir.join(name)))
+        .filter(|path| path.exists())
+        .collect()
 }
 
 /// Checks that `cargo deny --version` runs and exits successfully.
@@ -173,6 +194,15 @@ fn check_licenses(doc: &Item, problems: &mut Vec<String>) {
     if !empty_list(at(doc, &["licenses", "clarify"])) {
         problems.push("`[licenses] clarify` overrides the licenses cargo-deny finds; it must be empty".to_owned());
     }
+    if at(doc, &["licenses", "include-dev"]).and_then(Item::as_bool) != Some(true) {
+        problems.push("`[licenses] include-dev` is not `true`, so dev-only dependencies are not license-checked".to_owned());
+    }
+    if at(doc, &["licenses", "include-build"]).is_some_and(|v| v.as_bool() != Some(true)) {
+        problems.push("`[licenses] include-build` is not `true`, so build-only dependencies are not license-checked".to_owned());
+    }
+    if at(doc, &["licenses", "private", "ignore"]).is_some_and(|v| v.as_bool() != Some(false)) {
+        problems.push("`[licenses.private] ignore` is not `false`, so unpublished crates are not license-checked".to_owned());
+    }
     for key in ["ignore-sources", "registries"] {
         if !empty_list(at(doc, &["licenses", "private", key])) {
             problems.push(format!("`[licenses.private] {key}` must be empty"));
@@ -267,7 +297,7 @@ mod tests {
     fn valid() -> String {
         let allow: Vec<String> = CRAFT_ALLOWLIST.iter().map(|id| format!("\"{id}\"")).collect();
         format!(
-            "[graph]\nall-features = true\n\n[licenses]\nconfidence-threshold = 0.93\nallow = [{}]\n\n[sources]\n\
+            "[graph]\nall-features = true\n\n[licenses]\nconfidence-threshold = 0.93\ninclude-dev = true\nallow = [{}]\n\n[sources]\n\
              unknown-registry = \"deny\"\nunknown-git = \"deny\"\nrequired-git-spec = \"rev\"\n\
              allow-registry = [\"{CRATES_IO}\"]\nallow-org = {{ github = [\"storytold\"] }}\n\n[bans]\nwildcards = \"deny\"\n",
             allow.join(", ")
@@ -346,9 +376,52 @@ mod tests {
         one(&with_licenses("clarify = [{ crate = \"x\", expression = \"MIT\", license-files = [] }]"), "clarify");
         let tables = check_config(&format!("{}\n[[licenses.clarify]]\ncrate = \"x\"\nexpression = \"MIT\"\n", valid())).unwrap();
         one(&tables, "clarify");
-        one(&with_licenses("private = { ignore = true, ignore-sources = [\"https://example.com\"] }"), "ignore-sources");
-        one(&with_licenses("private = { ignore = true, registries = [\"example\"] }"), "registries");
-        assert!(with_licenses("private = { ignore = true, registries = [] }").is_empty());
+        one(&with_licenses("private = { ignore-sources = [\"https://example.com\"] }"), "ignore-sources");
+        one(&with_licenses("private = { registries = [\"example\"] }"), "registries");
+        assert!(with_licenses("private = { ignore = false, registries = [] }").is_empty());
+        assert!(with_licenses("private = {}").is_empty());
+        one(&with_licenses("private = { ignore = true }"), "ignore");
+        one(&with_licenses("private = { ignore = \"no\" }"), "ignore");
+        let tables = check_config(&format!("{}\n[licenses.private]\nignore = true\n", valid())).unwrap();
+        one(&tables, "ignore");
+    }
+
+    #[test]
+    fn dev_and_build_dependencies_are_license_checked() {
+        one(&with("include-dev = true\n", ""), "include-dev");
+        one(&with("include-dev = true", "include-dev = false"), "include-dev");
+        one(&with_licenses("include-build = false"), "include-build");
+        assert!(with_licenses("include-build = true").is_empty());
+    }
+
+    /// A new empty folder under the system temporary folder that this call created.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        for attempt in 0u32.. {
+            let dir = std::env::temp_dir().join(format!("xtask-licenses-{name}-{}-{nanos}-{attempt}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("create {}: {e}", dir.display()),
+            }
+        }
+        panic!("no free scratch folder name for {name}")
+    }
+
+    #[test]
+    fn supplemental_exception_files_are_found_in_the_root_and_its_ancestors() {
+        let top = scratch("supplemental");
+        let root = top.join("repo");
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        assert!(supplemental_exceptions(&root).iter().all(|p| !p.starts_with(&top)));
+        for (dir, file) in [(&root, "deny.exceptions.toml"), (&root, ".deny.exceptions.toml"), (&top, "deny.exceptions.toml")] {
+            std::fs::write(dir.join(file), "exceptions = []\n").unwrap();
+            assert!(supplemental_exceptions(&root).contains(&dir.join(file)), "{file} in {}", dir.display());
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        std::fs::write(root.join(".cargo/deny.exceptions.toml"), "exceptions = []\n").unwrap();
+        assert!(supplemental_exceptions(&root).contains(&root.join(".cargo/deny.exceptions.toml")));
+        std::fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

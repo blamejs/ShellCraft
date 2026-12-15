@@ -251,7 +251,9 @@ GitHub, and every Git dependency names a `rev`.
 - an exception names no crate, names a `shellcraft` or `craft-` crate, or allows a license that
   is neither on the allowlist nor MPL-2.0;
 - `[licenses] confidence-threshold` is missing or below 0.93, `[licenses] clarify` has an entry,
-  or `[licenses.private]` sets `ignore-sources` or `registries`;
+  `[licenses] include-dev` is not `true`, `[licenses] include-build` is set to anything but
+  `true`, `[licenses.private] ignore` is set to anything but `false`, or `[licenses.private]`
+  sets `ignore-sources` or `registries`;
 - `[graph] all-features` is not `true`, or `targets`, `exclude`, `exclude-dev` or
   `exclude-unpublished` leaves crates out;
 - `[sources]` does not deny unknown registries and Git repositories, allows another registry, an
@@ -259,7 +261,9 @@ GitHub, and every Git dependency names a `rev`.
   `required-git-spec = "rev"`;
 - `[bans] wildcards` is not `"deny"`.
 
-It then runs `cargo deny --locked check advisories bans licenses sources` over the whole
+It also fails when a `deny.exceptions.toml`, `.deny.exceptions.toml` or
+`.cargo/deny.exceptions.toml` exists in the workspace root or one of its parent folders.
+cargo-deny adds the exceptions in such a file to those in `deny.toml`. It then runs `cargo deny --locked check advisories bans licenses sources` over the whole
 workspace. The advisories check fetches the RustSec advisory database, so the step needs the
 network. It fails when cargo-deny is not installed (`cargo install cargo-deny --locked`).
 
