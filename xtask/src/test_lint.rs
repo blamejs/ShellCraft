@@ -2479,6 +2479,24 @@ fn definition(m: &[u8], exec: &[u8], at: usize, async_fns: Option<&HashSet<Strin
     let (name, is_macro, open, close) = item_at(m, at)?;
     let name = String::from_utf8_lossy(name).into_owned();
     let body = TestFn { name: name.clone(), attr: at, fn_at: at, open, close };
+    // Declaring a nested function or macro does not run its body, so its checks and calls do not
+    // count for this one; a call of it still does, through its own definition.
+    let nested: Vec<(usize, usize)> = words(m, b"fn", open + 1, close)
+        .into_iter()
+        .chain(words(m, b"macro_rules", open + 1, close))
+        .filter_map(|inner| item_at(m, inner).filter(|&(_, _, _, end)| end < close).map(|(_, _, _, end)| (inner, end)))
+        .collect();
+    let own_exec;
+    let exec = if nested.is_empty() {
+        exec
+    } else {
+        let mut copy = exec.to_vec();
+        for &(from, end) in &nested {
+            blank(&mut copy, from, end + 1);
+        }
+        own_exec = copy;
+        &own_exec[..]
+    };
     let called = calls_at(exec, open, close)
         .into_iter()
         .filter(|(at, n, method)| !method && !(async_fns.is_some_and(|names| names.contains(n)) && unpolled_call(exec, &body, *at, n, drops)))
@@ -7275,7 +7293,8 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
         }
         let end = i + b[i..].iter().take_while(|&&c| ident(c)).count();
         let name = &op[i..end];
-        let after = &op[end..];
+        // A turbofish (`parse::<u32>(…)`) sits between a function's name and its call.
+        let after = turbofish_end(op, end).map_or(&op[end..], |close| &op[close..]);
         let method = op[..i].ends_with('.') && !op[..i].ends_with("..");
         let path_tail = op[..i].ends_with("::");
         if method {
@@ -7322,6 +7341,29 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
         i = end;
     }
     Some((reads_local, user_value(op, pos, local)))
+}
+
+/// The position after the turbofish (`::<u32>`) that starts at `at` in `op`, or `None` when none
+/// starts there or it does not close. A `->` inside it (`::<fn() -> u8>`) does not close it.
+fn turbofish_end(op: &str, at: usize) -> Option<usize> {
+    let b = op.as_bytes();
+    if !op[at..].starts_with("::<") {
+        return None;
+    }
+    let mut depth = 0usize;
+    for i in at + 2..b.len() {
+        match b[i] {
+            b'<' => depth += 1,
+            b'>' if b[i - 1] != b'-' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether the operator at `at` can call an implementation on a user value. Comparisons, logical
@@ -10184,10 +10226,20 @@ mod tests {
             "let check = move || assert!(ok());\n    drop(check);",
             "let _check = async { assert!(ok()); };",
             "let _check = || same(1, 2);",
+            "fn _unused() { assert_eq!(parse(\"invalid\"), Err(\"invalid\")); }",
+            "fn _unused() { same(1, 2); }",
+            "macro_rules! unused { () => { assert!(ok()) }; }",
         ] {
             assert_eq!(lint(unrun), [(7 + unrun.lines().count(), "no-assertion")], "{unrun}");
         }
-        for run in ["assert!(ok());", "let check = || assert!(ok());\n    check();", "let _checked = (|| assert!(ok()))();", "same(1, 2);"] {
+        for run in [
+            "assert!(ok());",
+            "let check = || assert!(ok());\n    check();",
+            "let _checked = (|| assert!(ok()))();",
+            "same(1, 2);",
+            "fn inner() { assert!(ok()); }\n    inner();",
+            "fn inner() { assert!(ok()); }\n    fn _unused() {}\n    inner();",
+        ] {
             assert_eq!(lint(run), [], "{run}");
         }
     }
@@ -11626,6 +11678,18 @@ mod tests {
         assert_eq!(only("fixture-only", src), []);
         let fixture = "#[test]\nfn t() {\n    let 数 = 42;\n    assert_eq!(数, 42);\n}\n";
         assert_eq!(only("fixture-only", fixture), [(2, "fixture-only")]);
+    }
+
+    #[test]
+    fn echoes_count_a_turbofish_call_as_a_call() {
+        for call in ["parse::<u32>(\"five\")", "\"5\".parse::<u32>().unwrap()", "convert::<Vec<u8>, fn() -> u8>(1)"] {
+            let direct = format!("#[test]\nfn t() {{\n    assert_eq!({call}, 5);\n}}\n");
+            assert_eq!(only("constant-echo", &direct), [], "{call}");
+            let local = format!("#[test]\nfn t() {{\n    let got = {call};\n    assert_eq!(got, 5);\n}}\n");
+            assert_eq!(only("fixture-only", &local), [], "{call}");
+        }
+        let constructed = "#[test]\nfn t() {\n    assert_eq!(Some::<u32>(5), Some(5));\n}\n";
+        assert_eq!(only("constant-echo", constructed), [(2, "constant-echo")], "a variant with a turbofish is still a constant");
     }
 
     #[test]
