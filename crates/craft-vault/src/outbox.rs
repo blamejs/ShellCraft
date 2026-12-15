@@ -122,6 +122,9 @@ pub struct StaleDraft {
 /// wrapped before it is stale: `batch` stops before it, and [`Outbox::stale`] lists it with the
 /// devices it leaves out. The caller wraps the item key again with `wrap_to_scope`, keeps the new
 /// records in its [`WrapStore`], and gives the draft their hash with [`Outbox::replace_wrap_set`].
+/// A caller that keeps the outbox across restarts also keeps each pending draft's item key
+/// ([`ItemKey::to_bytes`](crate::ItemKey::to_bytes)) and restores it with
+/// [`ItemKey::from_bytes`](crate::ItemKey::from_bytes).
 #[derive(Clone, Debug, Default)]
 pub struct Outbox {
     drafts: VecDeque<EntryDraft>,

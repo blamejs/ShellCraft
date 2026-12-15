@@ -79,11 +79,23 @@ impl fmt::Debug for VaultKey {
 pub struct ItemKey(Zeroizing<[u8; KEY_LEN]>);
 
 impl ItemKey {
+    /// The item key with these bytes.
+    pub fn from_bytes(bytes: &[u8; KEY_LEN]) -> Self {
+        Self(Zeroizing::new(*bytes))
+    }
+
     /// A new random item key, for a new item or a new key generation.
     pub fn generate(rng: &mut impl CryptoRng) -> Self {
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         rng.fill_bytes(&mut key[..]);
         Self(key)
+    }
+
+    /// The item key's bytes, for the caller to keep in the device's key store while a draft sealed
+    /// under it waits in the outbox, so that the draft can be wrapped again after a restart;
+    /// [`ItemKey::from_bytes`] restores the key. The copy is zeroed when dropped.
+    pub fn to_bytes(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        self.0.clone()
     }
 }
 
@@ -407,10 +419,12 @@ fn seal(
     Ok(std::mem::take(&mut *body))
 }
 
+/// A nonce built from the caller's `CryptoRng` alone, eight bytes per word, with no fixed bytes
+/// in it at any point.
 fn random_nonce(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN] {
-    let mut nonce = [0u8; NONCE_LEN];
-    rng.fill_bytes(&mut nonce);
-    nonce
+    const _: () = assert!(NONCE_LEN.is_multiple_of(8));
+    let words: [u64; NONCE_LEN / 8] = std::array::from_fn(|_| rng.next_u64());
+    std::array::from_fn(|i| words[i / 8].to_le_bytes()[i % 8])
 }
 
 fn seal_in_place(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], data: &mut [u8]) -> Result<[u8; TAG_LEN], ItemError> {

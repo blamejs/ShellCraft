@@ -232,6 +232,27 @@ fn a_draft_wrapped_before_another_devices_add_is_held_back_until_it_is_wrapped_a
 }
 
 #[test]
+fn a_stale_draft_is_wrapped_again_with_its_item_key_restored_after_a_restart() {
+    let mut v = wrapped();
+    let c = Device::new(3);
+    let mut outbox = Outbox::default();
+    outbox.push(v.draft(1, b"kept across a restart")).unwrap();
+    let saved = v.key.to_bytes();
+    // The process restarts: the generated key is gone, and the saved bytes restore it.
+    v.key = ItemKey::from_bytes(&saved);
+    drop(saved);
+
+    v.add_elsewhere(&Device::new(2), &c);
+    assert_eq!(v.batch(&outbox), Err(OutboxError::StaleWraps(ITEM)));
+    let wrap_set = v.wrap(2);
+    outbox.replace_wrap_set(0, wrap_set).unwrap();
+    let sent = v.send(&mut outbox);
+    let opener = Opener { log: &v.log, holder: Holder::Device(c.id, &c.wrap), vault_key: None, min_epoch: 0 };
+    let opened = open_item(&opener, &sent[0], v.store.wraps(ITEM, wrap_set)).unwrap();
+    assert_eq!(&opened.plaintext[..], b"kept across a restart");
+}
+
+#[test]
 fn a_draft_wrapped_again_between_two_device_adds_is_held_back_again() {
     let mut v = wrapped();
     let (c, d) = (Device::new(3), Device::new(4));
