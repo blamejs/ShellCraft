@@ -91,6 +91,30 @@ async fn a_file_that_stops_times_out_and_one_that_trickles_does_not() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_upload_times_out_one_idle_limit_after_its_last_progress() {
+    let limits = Limits::default();
+    let start = tokio::time::Instant::now();
+    let wrote = start + limits.between_events / 2;
+    // One byte halfway through the first idle limit, then nothing more.
+    let (mut writer, reader) = tokio::io::duplex(16);
+    tokio::spawn(async move {
+        tokio::time::sleep_until(wrote).await;
+        writer.write_all(&[1]).await.unwrap();
+        // The writer stays open, so the file neither ends nor yields more.
+        std::future::pending::<()>().await;
+    });
+    let server = ScriptedServer::new([Reply::refuse(200, "{}")]);
+    let transport = transport(&server, limits);
+    let body = Body::Form { form: Form::new("file", "a.bin", None, 4), file: Box::new(reader) };
+    let mut call = std::pin::pin!(send(&transport, Method::Post, body));
+    let second = Duration::from_secs(1);
+    let early = tokio::time::timeout_at(wrote + limits.between_events - second, call.as_mut()).await;
+    assert!(early.is_err(), "the upload ended before one idle limit after the byte: {early:?}");
+    let late = tokio::time::timeout_at(wrote + limits.between_events + second, call.as_mut()).await;
+    assert_eq!(late.ok(), Some(Err(CallError::Transport(Fault::Timeout))), "the idle limit did not run from the last progress");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_reply_over_the_limit_is_malformed() {
     let limits = Limits { max_reply: 1024, ..Limits::default() };
     let server = ScriptedServer::new([Reply::refuse(200, vec![b'x'; 1024]), Reply::refuse(200, vec![b'x'; 1025])]);

@@ -10,10 +10,12 @@
 //!
 //! - [`Limits::connect`] covers the TCP connection and the TLS handshake.
 //! - While the body is being sent, [`Limits::between_events`] limits each stretch in which the
-//!   connection takes none of it, so a large file that keeps moving never times out.
+//!   connection takes none of it, counted from the last piece it took, so a large file that keeps
+//!   moving never times out.
 //! - Once the whole body has been sent, the response head must arrive within
-//!   [`Limits::first_event`]. The transport notices that the body is complete when the
-//!   `between_events` timer next fires, so this wait can start up to `between_events` late.
+//!   [`Limits::first_event`], counted from when the last piece was taken. The transport sees that
+//!   the body is complete when the `between_events` timer fires, so with a `first_event` shorter
+//!   than `between_events` this wait can last up to `between_events`.
 //! - Each wait for more of the reply's body is limited by [`Limits::between_events`].
 //!
 //! # Errors
@@ -139,7 +141,7 @@ struct Exchange {
 
 impl Exchange {
     async fn run(self, runtime: &tokio::runtime::Handle, method: Method, mut head: Head, body: Body) -> Result<Reply, CallError> {
-        let progress = Arc::new(Progress::default());
+        let progress = Arc::new(Progress::new());
         let failure = Arc::new(OnceLock::new());
         let mut builder = hyper::Request::builder()
             .method(match method {
@@ -149,7 +151,7 @@ impl Exchange {
             .header(HOST, self.endpoint.authority());
         let body: UnsyncBoxBody<Bytes, std::io::Error> = match body {
             Body::Empty => {
-                progress.done.store(true, Ordering::Relaxed);
+                progress.finish();
                 Full::new(Bytes::new()).map_err(|never: Infallible| -> std::io::Error { match never {} }).boxed_unsync()
             }
             Body::Form { form, file } => {
@@ -198,10 +200,13 @@ impl Exchange {
 /// Waits for `future` while the body is sent and then for the response head, under the deadlines
 /// in the module docs.
 async fn wait<F: Future>(future: F, progress: &Progress, limits: Limits) -> Result<F::Output, CallError> {
-    let idle = |done: bool| if done { limits.first_event.min(LONGEST_WAIT) } else { limits.between_events };
+    // Both are cut to `LONGEST_WAIT` so that adding them to a time cannot overflow.
+    let idle = |done: bool| if done { limits.first_event } else { limits.between_events }.min(LONGEST_WAIT);
     let mut future = pin!(future);
+    // The first wait runs from now, after the connection is open.
+    progress.touch();
     let mut seen = progress.mark();
-    let mut timer = pin!(tokio::time::sleep(idle(seen.1)));
+    let mut timer = pin!(tokio::time::sleep_until(progress.moved_at() + idle(seen.1)));
     poll_fn(|cx| {
         if let Poll::Ready(output) = future.as_mut().poll(cx) {
             return Poll::Ready(Ok(output));
@@ -212,8 +217,9 @@ async fn wait<F: Future>(future: F, progress: &Progress, limits: Limits) -> Resu
             if now == seen {
                 return Poll::Ready(Err(CallError::Transport(Fault::Timeout)));
             }
+            // Each wait runs from the last change, not from when this timer noticed it.
             seen = now;
-            timer.as_mut().reset(Instant::now() + idle(now.1));
+            timer.as_mut().reset(progress.moved_at() + idle(now.1));
         }
     })
     .await
@@ -240,20 +246,45 @@ async fn read(body: &mut Incoming, limit: usize, between: Duration) -> (Vec<u8>,
     }
 }
 
-/// How far the body has been sent: bytes handed to the connection, and whether it is complete.
-#[derive(Debug, Default)]
+/// How far the body has been sent: bytes handed to the connection, whether it is complete, and
+/// when either last changed.
+#[derive(Debug)]
 struct Progress {
+    start: Instant,
+    /// Nanoseconds from `start` to the last change. It is written before `sent` and `done`, so a
+    /// reader that sees a change also sees its time.
+    moved: AtomicU64,
     sent: AtomicU64,
     done: AtomicBool,
 }
 
 impl Progress {
+    fn new() -> Self {
+        Self { start: Instant::now(), moved: AtomicU64::new(0), sent: AtomicU64::new(0), done: AtomicBool::new(false) }
+    }
+
     fn mark(&self) -> (u64, bool) {
-        (self.sent.load(Ordering::Relaxed), self.done.load(Ordering::Relaxed))
+        (self.sent.load(Ordering::Acquire), self.done.load(Ordering::Acquire))
+    }
+
+    /// When the progress last changed: at or after the change that [`Progress::mark`] last read.
+    fn moved_at(&self) -> Instant {
+        self.start + Duration::from_nanos(self.moved.load(Ordering::Relaxed))
     }
 
     fn add(&self, bytes: usize) {
-        self.sent.fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.touch();
+        self.sent.fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Release);
+    }
+
+    fn finish(&self) {
+        self.touch();
+        self.done.store(true, Ordering::Release);
+    }
+
+    fn touch(&self) {
+        let nanos = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.moved.fetch_max(nanos, Ordering::Relaxed);
     }
 }
 
@@ -337,7 +368,7 @@ impl hyper::body::Body for FormBody {
         }
         if let Some(tail) = this.tail.take() {
             this.progress.add(tail.len());
-            this.progress.done.store(true, Ordering::Relaxed);
+            this.progress.finish();
             return Poll::Ready(Some(Ok(Frame::data(tail))));
         }
         Poll::Ready(None)
