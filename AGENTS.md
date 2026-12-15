@@ -241,11 +241,9 @@ that adds such a benchmark adds its row there. `cargo xtask bench` fails when a 
 target the workspace does not have or a set lists a row twice. No benchmark exists in either set
 yet, so both write a report with no benchmarks and say so.
 
-CI runs `cargo xtask bench --platform` on macOS and Windows for every push to `main` and every
-manual run, and not for pull requests. For a pull request that adds or changes a platform
-benchmark, run the CI workflow by hand on its branch (Actions › CI › Run workflow) and list the
-results in its body. When every benchmark passes, CI uploads the results as `bench-<runner>`, kept for one
-day; when one fails, its output is in the job's log.
+CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
+`cargo xtask bench --platform` on each operating system it measures and list the results in its
+body.
 
 Every pull request has a "Benchmarks" section in its body. A pull request that touches a hot path
 or adds a component lists the affected benchmarks before and after the change. Every other pull

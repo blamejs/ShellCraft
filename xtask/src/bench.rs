@@ -46,8 +46,8 @@ pub struct PlatformBench {
 /// exists yet. The pull request that adds one adds its row here, in order by package and target.
 const END_TO_END: &[Bench] = &[];
 
-/// The platform set, which `cargo xtask bench --platform` runs on the CI gate's macOS and Windows
-/// legs. The pull request that adds one of these benchmarks adds its row here, in order by package
+/// The platform set, which `cargo xtask bench --platform` runs on the operating systems each row
+/// names. The pull request that adds one of these benchmarks adds its row here, in order by package
 /// and target.
 const PLATFORM: &[PlatformBench] = &[];
 
@@ -541,13 +541,6 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_run_passes_quick_to_the_harness() {
-        assert_eq!(bench_args(&A, Phase::Run { quick: false }), ["bench", "--locked", "--package", "craft-a", "--bench", "throughput"]);
-        assert_eq!(bench_label(&A, Phase::Run { quick: true }), "cargo bench --locked --package craft-a --bench throughput -- --quick");
-        assert_eq!(bench_label(&A, Phase::Build), "cargo bench --locked --package craft-a --bench throughput --no-run");
-    }
-
-    #[test]
     fn the_report_names_the_set_the_host_and_the_commit() {
         let runs = [Run { bench: A, passed: false, seconds: Some(1.5), output: Some("craft-a.throughput.txt".into()), error: Some("exited".into()) }];
         let commit = json!({ "sha": "abc", "dirty": false });
@@ -598,7 +591,8 @@ mod tests {
 
     /// A crate with three bench targets: `ok` prints its arguments, `bad` prints them and a line on
     /// standard error and exits with status 3, and `broken` does not compile. Each one is tried, the
-    /// report records all three, and the run fails.
+    /// report records all three, and the run fails. A full run of `ok` afterward passes no `--quick`,
+    /// and without `Cargo.lock` the run fails and does not write one.
     #[test]
     fn runs_each_benchmark_records_its_output_and_fails_when_one_fails() {
         let root = temp_dir("fixture");
@@ -636,10 +630,26 @@ mod tests {
         let ok_output = std::fs::read_to_string(out.join("demo.ok.txt")).unwrap_or_default();
         let bad_output = std::fs::read_to_string(out.join("demo.bad.txt")).unwrap_or_default();
         let report: Value = serde_json::from_str(&std::fs::read_to_string(out.join("report.json")).unwrap_or_default()).unwrap_or_default();
+        let full_out = root.join("full");
+        let full = run_set(&root, &Options::default(), &[ok], &full_out, || {
+            let mut c = runner::cargo(&root);
+            c.env("CARGO_TARGET_DIR", root.join("target")).env_remove("CARGO_BUILD_BUILD_DIR");
+            c
+        });
+        let full_output = std::fs::read_to_string(full_out.join("demo.ok.txt")).unwrap_or_default();
+        std::fs::remove_file(root.join("Cargo.lock")).unwrap();
+        let unlocked = run_set(&root, &Options::default(), &[ok], &root.join("unlocked"), || {
+            let mut c = runner::cargo(&root);
+            c.env("CARGO_TARGET_DIR", root.join("target")).env_remove("CARGO_BUILD_BUILD_DIR");
+            c
+        });
+        let lock_written = root.join("Cargo.lock").exists();
         std::fs::remove_dir_all(&root).unwrap();
         let err = result.unwrap_err();
         assert!(err.contains("2 of 3") && err.contains("demo/broken, demo/bad"), "{err}");
         assert!(ok_output.contains("args:") && ok_output.contains("--quick"), "{ok_output}");
+        assert!(full.is_ok() && full_output.contains("args:") && !full_output.contains("--quick"), "{full:?} {full_output}");
+        assert!(unlocked.is_err() && !lock_written, "{unlocked:?}");
         assert!(bad_output.contains("--quick") && bad_output.contains("bad: gave up"), "{bad_output}");
         assert_eq!(report["set"], "end-to-end");
         let statuses: Vec<&Value> = (0..3).map(|i| &report["benchmarks"][i]["status"]).collect();
