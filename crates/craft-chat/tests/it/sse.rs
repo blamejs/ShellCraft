@@ -77,6 +77,15 @@ fn a_line_or_event_over_the_limit_is_refused() {
 }
 
 #[test]
+fn data_at_the_limit_is_delivered_and_one_byte_more_is_refused() {
+    // Three 2-byte lines join to 8 bytes: `ab\nab\nab`.
+    let at_limit = decode_chunks(8, [b"data:ab\ndata:ab\ndata:ab\n\n".as_slice()]).unwrap();
+    assert_eq!(data(&at_limit), ["ab\nab\nab"]);
+    assert_eq!(decode_chunks(8, [b"data:ab\ndata:ab\ndata:abc\n\n".as_slice()]), Err(SseError::TooLarge));
+    assert_eq!(decode_chunks(8, [b"data:ab\ndata:ab\ndata:ab\ndata:\n\n".as_slice()]), Err(SseError::TooLarge));
+}
+
+#[test]
 fn finishing_inside_an_event_reports_the_dropped_bytes() {
     let mut decoder = SseDecoder::new(1 << 10);
     let mut out = Vec::new();
