@@ -10,7 +10,7 @@ use craft_vault::{
     WrapSecretKey, check_wraps, open_item, seal_under_vault_key,
 };
 
-use crate::support::{Device, TestRng, VAULT, append, new_log, sign_next};
+use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
 
 const X: ItemId = ItemId([0x0A; 16]);
 const Y: ItemId = ItemId([0x0B; 16]);
@@ -301,6 +301,14 @@ fn a_device_that_holds_the_log_refuses_a_checkpoint_at_an_entry_it_holds_another
     // A log that has not reached 12 holds no hash there to compare.
     let at_11 = replay(&honest, &honest.entries[..12]);
     assert!(cp.verify_with_log(&at_11, &signatures).is_ok());
+    // A log started from the checkpoint at 11, which a enrolled at the honest head at 12, expects
+    // the honest hash there and refuses the fork.
+    let base = scene().checkpoint();
+    let head = Position { sequence: 12, hash: honest.entries[12].hash() };
+    let base = base.verify(&enrolled(&honest.a, &honest.a, head), &[base.sign(honest.a.id, &honest.a.key), base.sign(honest.b.id, &honest.b.key)]);
+    let started = Log::from_checkpoint(&base.unwrap());
+    assert_eq!(started.len(), 12);
+    assert_eq!(cp.verify_with_log(&started, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 12 }));
 }
 
 #[test]
@@ -688,6 +696,38 @@ fn after_a_tombstone_the_entry_at_the_checkpoints_sequence_must_have_its_hash() 
         }
         assert_eq!(log.accept(&f.entries[11]), Err(LogError::Fork { sequence: 11 }));
     }
+}
+
+#[test]
+fn a_tombstone_at_a_sequence_the_checkpoint_holds_another_hash_for_is_refused() {
+    let s = scene();
+    let e = &s.entries;
+    let cp = s.checkpoint();
+    let mut log = replay(&s, &e[..5]);
+    let verified = cp.verify_with_log(&log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    // A version of Y at 5, below Y's delete bound, in place of b's version of X, which the
+    // checkpoint holds as current at 5.
+    let rival = Entry::sign(VAULT, 5, e[4].hash(), s.a.id, &s.a.key, &item(0x0B, b"rival"));
+    assert_eq!(log.accept_tombstone(&rival.tombstone(), &verified), Err(LogError::Fork { sequence: 5 }));
+    assert_eq!(log.len(), 5);
+}
+
+#[test]
+fn a_log_past_a_checkpoint_it_holds_no_hash_for_refuses_tombstones_with_it() {
+    let s = scene();
+    let mut ahead = scene();
+    ahead.write(X, 1, 3, &[]);
+    let mut log = Log::from_checkpoint(&verified_by_a_and_b(&ahead, &ahead.checkpoint()).unwrap());
+    assert_eq!(log.start(), 12);
+    // A checkpoint at 11 of a chain whose delete at 11 removes Y's version at 8, which the log
+    // keeps as current.
+    let mut other = scene();
+    other.log = replay(&other, &other.entries[..11]);
+    other.entries.truncate(11);
+    other.delete(Y, 1, 9);
+    let cp = other.checkpoint();
+    let verified = cp.verify_with_log(&log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    assert_eq!(log.accept_tombstone(&s.entries[8].tombstone(), &verified), Err(LogError::BeforeStart { sequence: 11 }));
 }
 
 #[test]

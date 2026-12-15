@@ -203,6 +203,9 @@ fn a_device_that_corrects_a_clock_that_ran_ahead_confirms_views_again() {
     assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Unconfirmed { newest_age_ms: None });
     assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW)), Ok(Recorded::Kept));
     assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    // The earlier head, replayed, does not take the corrected one's place.
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
+    assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
 }
 
 #[test]

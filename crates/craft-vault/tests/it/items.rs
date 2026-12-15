@@ -494,7 +494,10 @@ fn scopes_and_bodies_are_bounded() {
     let seventeen: BTreeSet<DeviceId> = (0..=u8::try_from(MAX_DEVICES).unwrap()).map(|n| DeviceId([n; 16])).collect();
     assert_eq!(seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::Devices(seventeen), &key, b"x").unwrap_err(), ItemError::ScopeTooLarge);
     let overhead = 2 + 1 + 1 + 4 + 2 + 1 + 24 + 16;
-    assert!(seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead]).is_ok());
+    let mut full = seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead]).unwrap();
+    assert!(read_item_header(&full).is_ok());
+    full.push(0);
+    assert_eq!(read_item_header(&full), Err(DecodeError::BodyTooLarge(MAX_BODY as u32 + 1)));
     assert_eq!(
         seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead + 1]).unwrap_err(),
         ItemError::BodyTooLarge(MAX_BODY + 1)

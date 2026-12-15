@@ -39,8 +39,11 @@ A `SignedHead` is a device's signed statement of its last entry and the time. A 
 the heads of one vault, and refuses a head or a log of another. `HeadBook::record`
 checks a head against the device's key in the log and keeps the newest one from each device. A
 head that names a later entry replaces the kept one; a head that names the same entry replaces it
-when its time is later, or when the kept head's time is more than 5 minutes ahead of this device's
-clock, so a device whose clock ran ahead can confirm views again once it is corrected. When two
+when its time is later and at most 5 minutes ahead of this device's clock, or when the kept head's
+time is more than 5 minutes ahead of it, so a device whose clock ran ahead can confirm views again
+once it is corrected. A replay of its earlier head does not undo that while the replay's time is
+more than 5 minutes ahead of this device's clock; after that, the replay is a later head of the same
+entry and replaces the corrected one. When two
 heads of one device name different entries, in whichever order they arrive, the one that names the
 earlier entry must not have the later time; otherwise the head that arrives second is refused as
 `WentBack`. The check is skipped when that later time is more than 5 minutes ahead of this
@@ -243,11 +246,26 @@ least 2 of the devices whose signatures counted must be devices the log adds, ea
 signature was checked with. Otherwise it refuses
 the tombstone with `Fork` or `CheckpointSigners`. It accepts a tombstone only of an item
 version that a delete removed before the checkpoint's entry, at the next sequence of the log, and
-signed by a device the log holds. For every checkpoint a tombstone is given with, also one the log
-already holds, the entry the log takes at the checkpoint's sequence must have the checkpoint's hash;
-when the log is already past it, it must hold that hash. The device then starts its trackers from
-the checkpoint. A vault with one device cannot make a checkpoint that verifies, so back ends keep
-the bodies of a single-device vault.
+signed by a device the log holds. When the checkpoint holds a hash at the version's sequence, a key
+entry's or a current version's, the tombstone must have that hash, or it is refused as `Fork`. For
+every checkpoint a tombstone is given with, also one the log already holds, the entry the log takes
+at the checkpoint's sequence must have the checkpoint's hash; when the log is already past it, it
+must hold that hash, and a log that started from a later checkpoint and holds no hash there refuses
+the tombstone as `BeforeStart`. The device then starts its trackers from the checkpoint. A vault
+with one device cannot make a checkpoint that verifies, so back ends keep the bodies of a
+single-device vault.
+
+A device behind a delete counts only the checkpoint signers its own log adds. When a signer was
+added after that device's head, it can count fewer than 2: `Checkpoint::verify_with_log` returns
+`NotEnoughSigners`, and `Log::accept_tombstone` with a checkpoint verified another way returns
+`CheckpointSigners`. The device then cannot take the tombstone or reach the entries after it. A
+back end therefore keeps a deleted version's body until the signed head of every device in the
+vault names an entry of the chain the checkpoint is on, with the hash the back end holds at that
+sequence, at or past the device-add entries of at least 2 of the signers of a checkpoint that covers
+the delete. A device that is stuck behind a removed body starts a new log from that checkpoint with
+`Checkpoint::verify`. The enrolling device must be one of the checkpoint's signers, and the other
+signatures it is given must be from devices that the checkpoint's key entries add, at least 2
+signers in all.
 
 ## Byte forms
 

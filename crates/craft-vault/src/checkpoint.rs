@@ -185,7 +185,8 @@ impl Checkpoint {
     /// The key entries, current versions and writers are checked as [`Self::verify`] checks them,
     /// from `log`'s first device, and more than [`MAX_DEVICES`] signatures are refused the same
     /// way. Every key entry before `log`'s length must be the entry `log` holds at its sequence, and a
-    /// hash `log` holds at the checkpoint's sequence must be the checkpoint's hash. A signature
+    /// hash `log` holds at the checkpoint's sequence, or expects there because it has not reached
+    /// it, must be the checkpoint's hash. A signature
     /// counts only when `log` adds its device and it verifies with that device's key; one from a
     /// device that only the checkpoint's key entries add is checked with that key and not
     /// counted. At least [`MIN_CHECKPOINT_SIGNERS`] signatures must count, so a device that a
@@ -215,8 +216,8 @@ impl Checkpoint {
     }
 
     /// Checks the checkpoint against the entries `log` holds: every key entry before `log`'s
-    /// length must be the entry `log` holds at its sequence, and a hash `log` holds at the
-    /// checkpoint's sequence must be the checkpoint's hash.
+    /// length must be the entry `log` holds at its sequence, and a hash `log` holds or expects at
+    /// the checkpoint's sequence must be the checkpoint's hash.
     fn check_held(&self, log: &Log) -> Result<(), LogError> {
         for entry in &self.key_entries {
             let sequence = entry.header().sequence;
@@ -225,7 +226,7 @@ impl Checkpoint {
             }
         }
         let position = self.position;
-        if log.hash_at(position.sequence).is_some_and(|hash| hash != position.hash) {
+        if log.known_hash_at(position.sequence).is_some_and(|hash| hash != position.hash) {
             return Err(LogError::Fork { sequence: position.sequence });
         }
         Ok(())

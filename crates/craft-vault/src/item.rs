@@ -155,12 +155,16 @@ pub enum Scope {
     AllDevices,
     /// The listed devices: at least one, and at most [`MAX_DEVICES`].
     Devices(BTreeSet<DeviceId>),
-    /// Only this device. The item has no recovery wrap, and back ends do not receive it.
+    /// Only this device. The item key is wrapped to this device alone, with no recovery wrap, so
+    /// no other device and no back end can open the item. Its entry is an ordinary entry of the
+    /// shared log: the outbox sends it with the other drafts, and back ends store its sealed body
+    /// and header.
     ThisDevice(DeviceId),
 }
 
 impl Scope {
-    /// Whether the item leaves the device that wrote it: false only for [`Scope::ThisDevice`].
+    /// Whether other holders can open the item: false only for [`Scope::ThisDevice`], whose key
+    /// is wrapped to the writing device alone.
     pub fn leaves_device(&self) -> bool {
         !matches!(self, Self::ThisDevice(_))
     }
@@ -285,6 +289,9 @@ struct SealedItem<'a> {
 
 impl<'a> SealedItem<'a> {
     fn parse(body: &'a [u8]) -> Result<Self, DecodeError> {
+        if body.len() > MAX_BODY {
+            return Err(DecodeError::BodyTooLarge(u32::try_from(body.len()).unwrap_or(u32::MAX)));
+        }
         let mut r = Reader::new(body);
         let header = ItemHeader::read(&mut r)?;
         let header_len = body.len() - r.rest_len();
@@ -303,7 +310,8 @@ impl<'a> SealedItem<'a> {
 }
 
 /// Reads the header of a sealed item body, after checking that the whole body has the form
-/// [`seal_under_vault_key`] and [`seal_wrapped`] write.
+/// [`seal_under_vault_key`] and [`seal_wrapped`] write. A body longer than [`MAX_BODY`] is refused
+/// before it is read.
 pub fn read_item_header(body: &[u8]) -> Result<ItemHeader, DecodeError> {
     SealedItem::parse(body).map(|s| s.header)
 }
@@ -404,9 +412,9 @@ fn seal(
 }
 
 fn random_nonce(rng: &mut impl CryptoRng) -> [u8; NONCE_LEN] {
-    let mut nonce = [0u8; NONCE_LEN];
+    let mut nonce = XNonce::default();
     rng.fill_bytes(&mut nonce);
-    nonce
+    nonce.into()
 }
 
 fn seal_in_place(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], aad: &[u8], data: &mut [u8]) -> Result<[u8; TAG_LEN], ItemError> {
@@ -862,8 +870,10 @@ impl WrapStore {
         self.sets.remove(&(item, wrap_set)).map_or(0, |set| set.len())
     }
 
-    /// Deletes every record of `item`, which leaves every version of it unreadable, and returns
-    /// how many it deleted.
+    /// Deletes every stored wrap record of `item` and returns how many it deleted. A version
+    /// whose key is wrapped per device can no longer be opened from the store; a version whose key
+    /// is sealed under the vault key has no wrap records, and opens with the vault key while its
+    /// body is available.
     pub fn remove_item(&mut self, item: ItemId) -> usize {
         let mut removed = 0;
         self.sets.retain(|&(i, _), set| {

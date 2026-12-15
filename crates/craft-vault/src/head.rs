@@ -235,9 +235,12 @@ impl HeadBook {
     /// head is refused as [`HeadError::WentBack`]. The check is skipped when that later time is
     /// more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, since a clock that ran ahead says nothing
     /// about the order. A head that names a later entry than the kept one replaces it. A head
-    /// that names the same entry replaces it when its time is later, or when the kept head's time
-    /// is more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, so a device that corrects a clock that
-    /// ran ahead can confirm views again.
+    /// that names the same entry replaces it when its time is later and at most
+    /// [`FUTURE_SKEW_MS`] ahead of `now_ms`, or when the kept head's time is more than
+    /// [`FUTURE_SKEW_MS`] ahead of `now_ms`, so a device that corrects a clock that ran ahead can
+    /// confirm views again. A replay of its earlier head does not undo that while the replay's
+    /// time is more than [`FUTURE_SKEW_MS`] ahead of `now_ms`; after that, the replay is a later
+    /// head of the same entry and replaces the corrected one.
     pub fn record(&mut self, log: &Log, head: SignedHead, now_ms: u64) -> Result<Recorded, HeadError> {
         if head.vault != self.vault || log.vault() != self.vault {
             return Err(HeadError::WrongVault);
@@ -255,7 +258,7 @@ impl HeadBook {
             };
             match order {
                 Ordering::Equal if head.position.hash != kept.position.hash => return Err(HeadError::Conflict(head.device)),
-                Ordering::Equal if head.time_ms <= kept.time_ms && !from_future(kept) => return Ok(Recorded::Older),
+                Ordering::Equal if (head.time_ms <= kept.time_ms || from_future(&head)) && !from_future(kept) => return Ok(Recorded::Older),
                 Ordering::Equal => {}
                 Ordering::Less | Ordering::Greater if lower.time_ms > higher.time_ms && !from_future(lower) => {
                     return Err(HeadError::WentBack(head.device));
