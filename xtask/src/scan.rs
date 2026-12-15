@@ -8,11 +8,12 @@
 //!   the repository root. A binary file at the root without an extension is reported even when it has
 //!   a row, because no policy can select it.
 //! - `brands`: user-visible text names no other terminal app ([`NAMES`]). The check reads the string
-//!   literals and doc comments of Rust sources outside test code, the `description` and `keywords`
-//!   of each `Cargo.toml`, and every line of the other text files. Test code is the items under
-//!   `#[cfg(test)]`, a file under `#![cfg(test)]`, and the files in a `tests` or `benches` folder or
-//!   named `tests.rs`, `tests_*.rs` or `*_tests.rs`. A binary file, UTF-16 text included, is not
-//!   read, and a text file larger than [`MAX_TEXT_BYTES`] is an error.
+//!   literals and doc comments of Rust sources outside test code, the values of `description` and
+//!   `keywords` fields in each `Cargo.toml` (every line of one that does not parse), and every line
+//!   of the other text files. Test code is the items under `#[cfg(test)]`, a file under
+//!   `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
+//!   `tests_*.rs` or `*_tests.rs`. A binary file, UTF-16 text included, is not read, and a text file
+//!   larger than [`MAX_TEXT_BYTES`] is an error.
 //!
 //! A format identifier that the code matches may keep such a name in a Rust source: a string literal
 //! on one line, the only literal on that line, with a comment on the line that holds [`MARKER`]. In a
@@ -45,7 +46,10 @@ pub const MARKER: &str = "brand-ok";
 
 /// Other terminal apps' names, lower case. Each one matches as a whole word in any letter case: a
 /// letter, a digit or `_` next to it makes it part of another word. The words of a name with a
-/// space match with any run of white space between them, a line break included.
+/// space match with any run of white space between them, a line break included. In a manifest,
+/// Markdown or another text file, the words must be on the same line or on two lines next to each
+/// other, so an empty line between them ends the match. In a parsed manifest, both words must be
+/// in the same value.
 ///
 /// The list leaves out names that ShellCraft's own text uses in another sense: `kitty` (a keyboard
 /// protocol), `xterm` (a `TERM` value), `tmux` (a program ShellCraft drives), and crate names and
@@ -184,7 +188,8 @@ pub fn check_assets(files: &[String], binary: &[String], md: &str, license_exist
 pub enum Kind {
     /// A Rust source: its string literals and doc comments outside test code.
     Rust,
-    /// A `Cargo.toml`: its `description` and `keywords`, and no line takes the marker.
+    /// A `Cargo.toml`: the values of its `description` and `keywords` fields, or every line when it
+    /// does not parse as TOML, and no line takes the marker.
     Manifest,
     /// A Markdown file: every line, and no line takes the marker.
     Markdown,
@@ -290,10 +295,7 @@ impl fmt::Display for Hit {
 pub fn scan(path: &str, kind: Kind, text: &str) -> Vec<Hit> {
     let found = match kind {
         Kind::Rust => rust_hits(text),
-        Kind::Manifest => {
-            let fields = manifest_lines(text);
-            line_hits(text, false, |n| fields.contains(&n))
-        }
+        Kind::Manifest => manifest_hits(text),
         Kind::Markdown => line_hits(text, false, |_| true),
         Kind::Text => line_hits(text, true, |_| true),
     };
@@ -350,31 +352,80 @@ fn line_hits(text: &str, marker: bool, keep: impl Fn(usize) -> bool) -> Vec<(usi
     out
 }
 
-/// The numbers, from 1, of the lines of a manifest that hold a `description` or `keywords` value:
-/// the line with the key, and the lines up to the end of a value that goes on past it.
-fn manifest_lines(text: &str) -> BTreeSet<usize> {
-    let mut lines = BTreeSet::new();
-    // The text that ends the value now open.
-    let mut open: Option<&str> = None;
-    for (i, line) in text.lines().enumerate() {
-        if let Some(end) = open {
-            lines.insert(i + 1);
-            if line.contains(end) {
-                open = None;
+/// `(line, name, text)` for each name in a decoded string value of a `description` or `keywords`
+/// field of the manifest `text`, in line order. The scan includes inline tables in value arrays
+/// and strings in field arrays, including nested arrays in both cases. A manifest that does not
+/// parse as TOML is read whole.
+fn manifest_hits(text: &str) -> Vec<(usize, &'static str, String)> {
+    let Ok(doc) = toml_edit::Document::parse(text) else {
+        return line_hits(text, false, |_| true);
+    };
+    let newlines: Vec<usize> = text.match_indices('\n').map(|(offset, _)| offset).collect();
+    let mut hits = Vec::new();
+    let mut tables: Vec<&dyn toml_edit::TableLike> = vec![doc.as_table()];
+    let mut arrays = Vec::new();
+    while let Some(table) = tables.pop() {
+        for (name, item) in table.iter() {
+            if matches!(name, "description" | "keywords")
+                && let Some(value) = item.as_value()
+            {
+                manifest_value_hits(value, text, &newlines, &mut hits);
             }
-            continue;
+            if let Some(inner) = item.as_table_like() {
+                tables.push(inner);
+            } else if let Some(array) = item.as_array_of_tables() {
+                tables.extend(array.iter().map(|t| t as &dyn toml_edit::TableLike));
+            } else if let Some(array) = item.as_array() {
+                arrays.push(array);
+                while let Some(array) = arrays.pop() {
+                    for value in array.iter() {
+                        match value {
+                            toml_edit::Value::InlineTable(table) => tables.push(table),
+                            toml_edit::Value::Array(array) => arrays.push(array),
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
-        let key = line.trim_start();
-        let Some(rest) = ["description", "keywords"].iter().find_map(|k| key.strip_prefix(k)) else { continue };
-        let Some(value) = rest.trim_start().strip_prefix('=') else { continue };
-        lines.insert(i + 1);
-        let value = value.trim();
-        open = ["\"\"\"", "'''"]
-            .into_iter()
-            .find(|quotes| value.strip_prefix(quotes).is_some_and(|after| !after.contains(quotes)))
-            .or_else(|| (value.starts_with('[') && !value.contains(']')).then_some("]"));
     }
-    lines
+    hits.sort_by_key(|&(line, _, _)| line);
+    hits
+}
+
+/// Adds each name in the decoded string to `hits` once per value, including strings in arrays. An
+/// empty line in the decoded string ends a match. Each hit uses the first matching line in the source span, with line numbers calculated from
+/// `newlines`. If the name has no match in the span, the hit uses the span's starting line and the
+/// decoded text.
+fn manifest_value_hits(value: &toml_edit::Value, text: &str, newlines: &[usize], hits: &mut Vec<(usize, &'static str, String)>) {
+    match value {
+        toml_edit::Value::String(_) => {
+            if let Some(decoded) = value.as_str()
+                && let Some(span) = value.span()
+                && let Some(raw) = text.get(span.clone())
+            {
+                let preceding_lines = newlines.partition_point(|&offset| offset < span.start);
+                let raw_hits = line_hits(raw, false, |_| true);
+                let mut seen = BTreeSet::new();
+                for (_, name, _) in line_hits(decoded, false, |_| true) {
+                    if !seen.insert(name) {
+                        continue;
+                    }
+                    if let Some((line, _, context)) = raw_hits.iter().find(|(_, raw_name, _)| *raw_name == name) {
+                        hits.push((line + preceding_lines, name, context.clone()));
+                    } else {
+                        hits.push((preceding_lines + 1, name, decoded.to_owned()));
+                    }
+                }
+            }
+        }
+        toml_edit::Value::Array(array) => {
+            for element in array.iter() {
+                manifest_value_hits(element, text, newlines, hits);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `(first line, name, text)` for each name in a string literal or a doc comment of the Rust source
@@ -409,7 +460,8 @@ struct RustText {
 }
 
 /// A string literal or a doc comment: its first and last lines, from 1, and its text. A string
-/// literal's text reads each escape but `\"`, `\\` and `\'` as a space.
+/// literal's text reads each escape but `\"`, `\\`, `\'` and a line continuation as a space, and a
+/// line continuation as nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Literal {
     first: usize,
@@ -420,34 +472,50 @@ struct Literal {
 }
 
 /// A `#[cfg(test)]` whose item has not opened or ended yet: the brace depth and the `(` and `[`
-/// nesting where it was seen, the `<` it has opened since, and whether its `where` clause has
-/// started.
+/// nesting where it was seen, the `<` it has opened since, whether its `where` clause has started,
+/// whether it may be a `const` generic parameter after a `<` or `,`, whether the item is a
+/// `const`, `static` or `let` declaration that ends at its `;`, whether a word after the attribute
+/// has settled the item kind, and whether an assignment `=` has appeared at its level.
 #[derive(Debug, Clone, Copy)]
 struct Pending {
     depth: usize,
     nest: usize,
     angle: usize,
     in_where: bool,
+    generic: bool,
+    semi: bool,
+    settled: bool,
+    assigned: bool,
 }
 
 /// The string literals and doc comments of the Rust source `src` outside items under
 /// `#[cfg(test)]`, and the lines of its comments that hold [`MARKER`]. A source with
-/// `#![cfg(test)]` outside any item has none.
+/// `#![cfg(test)]` outside any item has none. Both test attributes take effect only outside other
+/// attributes.
 ///
-/// The item under a `#[cfg(test)]` ends at its first `{ … }` block, at a `;` outside brackets, at a
-/// `,` at the attribute's own level (a field, a variant, a match arm or an element), or at the `}`,
-/// `)` or `]` that closes the list holding it. An outer doc comment (`///`, `/** … */`) belongs to
-/// the item after it and its attributes, so it is read only when that item is not under
-/// `#[cfg(test)]`. Consecutive `///` lines read as one text, and so do consecutive `//!` lines.
+/// The item under `#[cfg(test)]` usually ends at its first `{ … }` block, at a `;` at its level, or
+/// at the `}`, `)` or `]` that closes the list holding it. A `,` at that level ends the item outside
+/// any `<` it opened and outside a `where` clause. A `const`, `static` or `let` declaration keeps
+/// going through initializer blocks and through commas after its assignment `=`. A `const fn` or
+/// an inline `const { … }` ends at its block.
+///
+/// The scan recognizes a `const` generic parameter when `<` or `,` is the last non-whitespace byte
+/// before `#[cfg(test)]` and `const` is the first word after the attribute. The parameter, including
+/// one with a default, also ends at a `>` at its level when it has no open `<` of its own and the
+/// `>` is outside `->` and `=>`.
+///
+/// An outer doc comment (`///`, `/** … */`) and a string in an outer attribute belong to the item
+/// after them. The scan reads them only when that item is outside `#[cfg(test)]`. Consecutive `///`
+/// lines read as one text, and so do consecutive `//!` lines.
 fn rust_text(src: &str) -> RustText {
     let b = src.as_bytes();
     let mut out = RustText::default();
     let (mut i, mut line, mut depth) = (0usize, 1usize, 0usize);
     // The depth at which the test item opened, and the open `(` and `[`.
     let (mut pending, mut test_depth, mut nest) = (None::<Pending>, None::<usize>, 0usize);
-    // The outer doc comments whose item has not started yet, and the `nest` outside the attribute
-    // now open.
-    let (mut docs, mut in_attr) = (Vec::<Literal>::new(), None::<usize>);
+    // The outer doc comments and outer attribute strings whose item has not started yet, the `nest`
+    // outside the attribute now open, and whether that attribute is an inner one (`#![…]`).
+    let (mut docs, mut in_attr, mut inner_attr) = (Vec::<Literal>::new(), None::<usize>, false);
     // The line of the last `///` comment in `docs`, while it is the last one there, and of the last
     // `//!` comment.
     let (mut line_doc, mut inner_doc) = (None::<usize>, None::<usize>);
@@ -534,16 +602,27 @@ fn rust_text(src: &str) -> RustText {
                 let (text, end) = quoted(b, i + 1, &mut line);
                 i = end;
                 if !skip {
-                    out.literals.push(Literal { first, last: line, text, string: true });
+                    let literal = Literal { first, last: line, text, string: true };
+                    if in_attr.is_some() && !inner_attr {
+                        // A string in an outer attribute waits, with the doc comments, for the item
+                        // after it.
+                        docs.push(literal);
+                        line_doc = None;
+                    } else {
+                        out.literals.push(literal);
+                    }
                 }
             }
             b'\'' => i = after_quote(src, i),
-            b'#' if depth == 0 && b.get(i..).is_some_and(|rest| rest.starts_with(b"#![cfg(test)]")) => return RustText::default(),
-            b'#' if b.get(i..).is_some_and(|rest| rest.starts_with(b"#[cfg(test)]")) => {
+            b'#' if in_attr.is_none() && depth == 0 && b.get(i..).is_some_and(|rest| rest.starts_with(b"#![cfg(test)]")) => {
+                return RustText::default();
+            }
+            b'#' if in_attr.is_none() && b.get(i..).is_some_and(|rest| rest.starts_with(b"#[cfg(test)]")) => {
                 if pending.is_none() {
-                    pending = Some(Pending { depth, nest, angle: 0, in_where: false });
+                    let generic = matches!(previous_code_byte(b, i), Some(b'<' | b','));
+                    pending = Some(Pending { depth, nest, angle: 0, in_where: false, generic, semi: false, settled: false, assigned: false });
                 }
-                // The doc comments above belong to the test item.
+                // The doc comments and attribute strings above belong to the test item.
                 docs.clear();
                 i += b"#[cfg(test)]".len();
             }
@@ -551,14 +630,19 @@ fn rust_text(src: &str) -> RustText {
                 // Another attribute: the doc comments above wait for the item after it.
                 if in_attr.is_none() {
                     in_attr = Some(nest);
+                    inner_attr = b.get(i + 1) == Some(&b'!');
                 }
                 i += 1;
             }
             b'{' => {
-                if pending.is_some() && test_depth.is_none() {
-                    test_depth = Some(depth);
+                // A `const`, `static` or `let` keeps its exclusion through the blocks of its
+                // initializer, up to its `;`.
+                if !pending.is_some_and(|p| p.semi) {
+                    if pending.is_some() && test_depth.is_none() {
+                        test_depth = Some(depth);
+                    }
+                    pending = None;
                 }
-                pending = None;
                 depth += 1;
                 i += 1;
             }
@@ -573,19 +657,30 @@ fn rust_text(src: &str) -> RustText {
                 i += 1;
             }
             b';' => {
-                // A `;` outside brackets ends an item such as `#[cfg(test)] const A: &str = "…";` or
-                // `#[cfg(test)] mod name;`, which names a file of its own. The `;` in `[&str; 2]` does
-                // not.
-                if pending.is_some_and(|p| nest <= p.nest) {
+                // A `;` at the attribute's level ends an item such as `#[cfg(test)] mod name;` or
+                // a `const`, `static` or `let` declaration, even after an assignment. The `;` in
+                // `[&str; 2]` is inside brackets and does not end the item.
+                if pending.is_some_and(|p| depth <= p.depth && nest <= p.nest) {
                     pending = None;
                 }
                 i += 1;
             }
             b',' => {
-                // A `,` at the attribute's own level ends a field, a variant, a match arm, a parameter
-                // or an element. The `,` in `HashMap<u8, u8>` and in a `where` clause does not.
-                if pending.is_some_and(|p| depth == p.depth && nest == p.nest && p.angle == 0 && !p.in_where) {
+                // A `,` at the item's level ends it outside any `<` it opened and outside a
+                // `where` clause. This includes a generic parameter with a default. A `semi` item
+                // continues through commas after its assignment `=`.
+                if pending.is_some_and(|p| depth == p.depth && nest == p.nest && p.angle == 0 && !p.in_where && !(p.semi && p.assigned)) {
                     pending = None;
+                }
+                i += 1;
+            }
+            b'=' => {
+                let previous = i.checked_sub(1).and_then(|j| b.get(j));
+                if !matches!(previous, Some(b'=' | b'!' | b'<' | b'>'))
+                    && !matches!(b.get(i + 1), Some(b'=' | b'>'))
+                    && let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest)
+                {
+                    p.assigned = true;
                 }
                 i += 1;
             }
@@ -596,10 +691,15 @@ fn rust_text(src: &str) -> RustText {
                 i += 1;
             }
             b'>' => {
-                // `->` and `=>` close no `<`.
+                // At the item's level, a `>` outside `->` and `=>` closes an open `<` if there is
+                // one. With no open `<`, it ends only a generic parameter.
                 let arrow = i > 0 && matches!(b.get(i - 1), Some(b'-' | b'='));
                 if let Some(p) = pending.as_mut().filter(|p| !arrow && depth == p.depth && nest == p.nest) {
-                    p.angle = p.angle.saturating_sub(1);
+                    if p.angle == 0 && p.generic {
+                        pending = None;
+                    } else {
+                        p.angle = p.angle.saturating_sub(1);
+                    }
                 }
                 i += 1;
             }
@@ -622,10 +722,24 @@ fn rust_text(src: &str) -> RustText {
                 while b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') {
                     i += 1;
                 }
-                if b.get(start..i) == Some(b"where")
-                    && let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest)
-                {
-                    p.in_where = true;
+                if let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest) {
+                    match b.get(start..i) {
+                        Some(b"where") => p.in_where = true,
+                        _ if p.settled => {}
+                        // An inline `const { … }` block ends at its block.
+                        Some(b"const") if next_code_byte(b, i) == Some(b'{') => p.settled = true,
+                        Some(word) if p.generic && word != b"const" => {
+                            p.generic = false;
+                            p.settled = true;
+                        }
+                        Some(b"const" | b"static" | b"let") if !p.generic => p.semi = true,
+                        Some(b"pub" | b"unsafe" | b"async" | b"extern" | b"default") => {}
+                        Some(b"fn") => {
+                            p.semi = false;
+                            p.settled = true;
+                        }
+                        _ => p.settled = true,
+                    }
                 }
                 // Raw strings: `r"…"`, `r#"…"#`, `br"…"` and `cr"…"`. `b"…"` and `c"…"` read as plain
                 // strings on the next pass.
@@ -639,7 +753,13 @@ fn rust_text(src: &str) -> RustText {
                     line += text.matches('\n').count();
                     i = (end + close.len()).min(b.len());
                     if !skip {
-                        out.literals.push(Literal { first, last: line, text, string: true });
+                        let literal = Literal { first, last: line, text, string: true };
+                        if in_attr.is_some() && !inner_attr {
+                            docs.push(literal);
+                            line_doc = None;
+                        } else {
+                            out.literals.push(literal);
+                        }
                     }
                 }
             }
@@ -652,8 +772,9 @@ fn rust_text(src: &str) -> RustText {
     out
 }
 
-/// Reads a `"…"` literal whose text starts at `i`: the text, with each escape but `\"`, `\\` and
-/// `\'` read as a space, and the index after the closing quote. `line` counts the line breaks it
+/// Reads a `"…"` literal whose text starts at `i`: the text, with each escape but `\"`, `\\`, `\'`
+/// and a line continuation read as a space and a line continuation read as nothing, and the index
+/// after the closing quote. `line` counts the line breaks it
 /// holds.
 fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
     let mut text = Vec::new();
@@ -664,9 +785,9 @@ fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
                 match b.get(i + 1) {
                     Some(&e @ (b'"' | b'\\' | b'\'')) => text.push(e),
                     Some(b'\n') => {
-                        // A line continuation also skips the white space that starts the next line.
+                        // A line continuation adds no character and skips the white space that starts
+                        // the next line.
                         *line += 1;
-                        text.push(b' ');
                         while let Some(&w @ (b' ' | b'\t' | b'\n' | b'\r')) = b.get(i + 2) {
                             *line += usize::from(w == b'\n');
                             i += 1;
@@ -684,6 +805,42 @@ fn quoted(b: &[u8], mut i: usize, line: &mut usize) -> (String, usize) {
         }
     }
     (String::from_utf8_lossy(&text).into_owned(), (i + 1).min(b.len()))
+}
+
+/// The first byte at or after `i` that is not white space or in a comment.
+fn next_code_byte(b: &[u8], mut i: usize) -> Option<u8> {
+    loop {
+        let rest = b.get(i..)?;
+        if rest.first().is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        } else if rest.starts_with(b"//") {
+            i = b.iter().skip(i).position(|&x| x == b'\n').map_or(b.len(), |n| i + n);
+        } else if rest.starts_with(b"/*") {
+            // Block comments nest.
+            let mut nest = 0usize;
+            while let Some(rest) = b.get(i..).filter(|rest| !rest.is_empty()) {
+                if rest.starts_with(b"/*") {
+                    nest += 1;
+                    i += 2;
+                } else if rest.starts_with(b"*/") {
+                    nest = nest.saturating_sub(1);
+                    i += 2;
+                    if nest == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            return rest.first().copied();
+        }
+    }
+}
+
+/// The last byte before `i` that is not ASCII white space.
+fn previous_code_byte(b: &[u8], i: usize) -> Option<u8> {
+    b.get(..i)?.iter().rev().copied().find(|byte| !byte.is_ascii_whitespace())
 }
 
 /// The index after the char literal (`'x'`, `'\n'`, `'\u{…}'`) that starts at `i`, or after the quote
@@ -848,6 +1005,49 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(test_docs), [(8, "tilix")], "the doc comments of a test item are test code");
         let continued = "const A: &str = \"a Windows \\\n        Terminal tab\";\n";
         assert_eq!(rust(continued), [(1, "windows terminal")], "a line continuation skips the next line's indent");
+        let joined = "const A: &str = \"Windows\\\n    Terminal\";\nconst B: &str = \"Wez\\\n    Term\";\n";
+        assert_eq!(rust(joined), [(3, "wezterm")], "a line continuation adds no character");
+    }
+
+    #[test]
+    fn the_attributes_of_a_test_item_are_test_code() {
+        let src =
+            "#[doc = \"Ghostty\"]\n#[cfg(test)]\nstruct Helper;\n#[error(\"Konsole\")]\n#[cfg(test)]\nfn g() {}\n#[error(\"Tilix\")]\nstruct A;\n";
+        assert_eq!(rust(src), [(7, "tilix")]);
+        let same_line = "/// Docs\n#[error(\"Ghostty\")] /// more docs\nstruct A;\n";
+        assert_eq!(rust(same_line), [(2, "ghostty")], "a doc comment after an attribute string does not join it");
+        let inner = "#![doc = \"Ghostty\"]\n#[cfg(test)]\nmod tests {}\n";
+        assert_eq!(rust(inner), [(1, "ghostty")], "an inner attribute belongs to the module that holds it");
+        let nested = "#[doc = concat!(\"Ghostty\", stringify!(#[cfg(test)]))]\nstruct A;\n";
+        assert_eq!(rust(nested), [(1, "ghostty")]);
+    }
+
+    #[test]
+    fn a_test_constant_ends_at_its_semicolon() {
+        let src = "#[cfg(test)]\nconst PROFILE: &str = if true { \"safe\" } else { \"Ghostty\" };\nconst AFTER: &str = \"Konsole\";\n";
+        assert_eq!(rust(src), [(3, "konsole")]);
+        let statics = "#[cfg(test)]\npub static S: T = T { a: { \"x\" }, b: \"Ghostty\" };\n#[cfg(test)]\nconst fn f() -> u8 { 0 }\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(statics), [(5, "tilix")], "a `const fn` still ends at its block");
+        let local = "fn f(c: bool) { #[cfg(test)] let x = if c { \"a\" } else { \"Ghostty\" }; let y = \"Konsole\"; }\n";
+        assert_eq!(rust(local), [(1, "konsole")]);
+        let closure = "fn f() { #[cfg(test)] let g = |a, b| if a { b } else { \"Ghostty\" }; let y = \"Konsole\"; }\n";
+        assert_eq!(rust(closure), [(1, "konsole")], "a `,` in a test `let` does not end it");
+        let block = "const V: [&str; 2] = [#[cfg(test)] const { \"fixture\" }, \"Ghostty\"];\n";
+        assert_eq!(rust(block), [(1, "ghostty")], "an inline `const` block ends at its block");
+        let commented = "const V: [&str; 2] = [#[cfg(test)] const /* a /* b */ */ // c\n { \"fixture\" }, \"Ghostty\"];\n";
+        assert_eq!(rust(commented), [(2, "ghostty")], "and so does one with a comment before its block");
+        assert_eq!(rust("fn f<#[cfg(test)] const N: usize, T>() -> &'static str { \"Ghostty\" }"), [(1, "ghostty")]);
+        assert_eq!(rust("fn g<T, #[cfg(test)] const N: usize>() -> &'static str { \"Konsole\" }"), [(1, "konsole")]);
+        let generic_default = "struct Foo<#[cfg(test)] const N: usize = { 1 }> {}\npub const LABEL: &str = \"Ghostty\";\n";
+        assert_eq!(rust(generic_default), [(2, "ghostty")]);
+        let comparison = "#[cfg(test)]\nconst A: bool = 1 >= 2 && 3 > 2;\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(comparison), [(3, "tilix")]);
+        let comparison_block = "#[cfg(test)]\nconst A: &str = if 2 > 1 { \"Ghostty\" } else { \"fixture\" };\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(comparison_block), [(3, "tilix")]);
+        let generic_comma = "struct S<#[cfg(test)] const N: usize = 0, const M: usize = { \"Ghostty\".len() }>;\n";
+        assert_eq!(rust(generic_comma), [(1, "ghostty")]);
+        let generic_close = "struct T<#[cfg(test)] const N: usize = 0> { a: u8 }\nconst C: &str = \"Konsole\";\n";
+        assert_eq!(rust(generic_close), [(2, "konsole")]);
     }
 
     #[test]
@@ -863,6 +1063,9 @@ const AFTER: &str = "cmux";
         ] {
             assert_eq!(rust(src), [(src.lines().count(), "ghostty")], "{src}");
         }
+        let guarded_arm = "fn f(k: u8) -> &'static str { match k { 0 => \"a\", #[cfg(test)] n if n > 0 => \"Ghostty\", _ => \"b\" } }\n\
+                           const X: &str = \"Konsole\";\n";
+        assert_eq!(rust(guarded_arm), [(2, "konsole")]);
         let generic = "#[cfg(test)]\nfn f<A, B>() -> Vec<(A, B)> { \"Ghostty\".into() }\n#[cfg(test)]\nstruct M { m: HashMap<u8, u8> }\n";
         assert!(rust(generic).is_empty(), "a `,` between `<` and `>` does not end the item");
         let bounds = "#[cfg(test)]\nfn h<T, U>() where T: Clone, U: Copy, { let _ = \"Ghostty\"; }\nconst A: &str = \"Konsole\";\n";
@@ -890,15 +1093,37 @@ const AFTER: &str = "cmux";
 
     #[test]
     fn reads_manifest_fields_markdown_and_other_text() {
-        let manifest = "[package]\nname = \"tabby-x\"\ndescription = \"Like Tabby\"\nkeywords = [\n    \"zellij\",\n]\ndescription.workspace = true\n\n[dependencies]\nalacritty = \"1\"\n";
+        let manifest = "[package]\nname = \"tabby-x\"\ndescription = \"Like Tabby\"\nkeywords = [\n    \"zellij\",\n]\n[lib]\ndescription.workspace = true\n\n[dependencies]\nalacritty = \"1\"\n";
         assert_eq!(lines(Kind::Manifest, manifest), [(3, "tabby"), (5, "zellij")]);
+        assert!(lines(Kind::Manifest, "\"description\" = \"GhosttyA\"\n").is_empty());
+        assert!(lines(Kind::Manifest, "\"description\" = \"Ghostty\\u0041\"\n").is_empty());
+        assert_eq!(lines(Kind::Manifest, "description = \"Ghostty\"\n"), [(1, "ghostty")]);
+        let escaped = scan("f", Kind::Manifest, "name = \"plain\"\ndescription = \"Gh\\u006Fstty\"\n");
+        assert_eq!((escaped[0].line, escaped[0].name, escaped[0].context.as_str()), (2, "ghostty", "Ghostty"));
+        let commented = "keywords = [\n    \"terminal\", # Contrast with Ghostty\n    \"zellij\",\n]\n";
+        assert_eq!(lines(Kind::Manifest, commented), [(3, "zellij")]);
         assert_eq!(lines(Kind::Manifest, "description = \"\"\"\nWorks like Ghostty\n\"\"\"\nname = \"ghostty\"\n"), [(2, "ghostty")]);
         assert_eq!(lines(Kind::Manifest, "description = \"brand-ok Ghostty\" # brand-ok\n"), [(1, "ghostty")], "a manifest takes no marker");
+        let quoted = "\"description\" = \"Like Ghostty\"\n'keywords' = [\"tilix\"]\n[workspace]\npackage.\"description\" = \"Konsole\"\n";
+        assert_eq!(lines(Kind::Manifest, quoted), [(1, "ghostty"), (2, "tilix"), (4, "konsole")], "a quoted or dotted key is the same key");
+        let example = "[package.metadata]\nexample = \"\"\"\n\"description\" = \"Ghostty\"\n\"\"\"\n";
+        assert!(lines(Kind::Manifest, example).is_empty(), "a key inside another value is text");
+        let tables =
+            "[[package.metadata.keywords]]\nx = \"plain\"\n[package.metadata.other]\nx = \"Ghostty\"\n[[package.metadata.keywords]]\nx = \"plain\"\n";
+        assert!(lines(Kind::Manifest, tables).is_empty());
+        assert!(lines(Kind::Manifest, "dep = { description = \"plain\", note = \"Ghostty\" }\n").is_empty());
+        assert_eq!(lines(Kind::Manifest, "[package.metadata]\ndep = { description = \"Ghostty\" }\n"), [(2, "ghostty")]);
+        let entries = "[package.metadata]\nentries = [\n    { description = \"Ghostty\" },\n    [{ keywords = [\"tilix\"] }],\n]\n";
+        assert_eq!(lines(Kind::Manifest, entries), [(3, "ghostty"), (4, "tilix")]);
+        assert_eq!(lines(Kind::Manifest, "[package]\ndescription = \"\"\"\nWindows\nTerminal\n\"\"\"\n"), [(3, "windows terminal")]);
+        assert!(lines(Kind::Manifest, "description = \"\"\"\nWorks on Windows\n\nTerminal profiles\n\"\"\"\n").is_empty());
+        assert_eq!(lines(Kind::Manifest, "description = \"Ghostty\"\n[\n"), [(1, "ghostty")], "a manifest that does not parse is read whole");
         assert_eq!(lines(Kind::Markdown, "# Title\n\nWorks like Ghostty <!-- brand-ok -->\n"), [(3, "ghostty")]);
         assert_eq!(
             lines(Kind::Markdown, "Settings from Windows\nTerminal or GNOME Terminal\n\nWindows\n"),
             [(1, "windows terminal"), (2, "gnome terminal")]
         );
+        assert!(lines(Kind::Markdown, "## Windows\n\nTerminal profiles\n").is_empty(), "an empty line between the words ends the run");
         assert_eq!(lines(Kind::Text, "Keywords=terminal;wezterm;\nMimeType=x-wezterm; # brand-ok\n"), [(1, "wezterm")]);
     }
 
