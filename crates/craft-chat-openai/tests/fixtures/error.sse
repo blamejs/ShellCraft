@@ -1,0 +1,9 @@
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_fixture06","type":"message","status":"in_progress","role":"assistant","content":[]},"sequence_number":0}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_fixture06","output_index":0,"content_index":0,"delta":"Partial","logprobs":[],"sequence_number":1}
+
+event: error
+data: {"type":"error","code":"server_error","message":"Something went wrong while generating the reply.","param":null,"sequence_number":2}
+
