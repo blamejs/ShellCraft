@@ -174,6 +174,8 @@ fn an_append_that_waits_late_or_never_holds_nothing() {
         }
         assert_eq!(store.stalled.get(), 1);
     }
+    // Dropping the waiting append leaves nothing counted as waiting.
+    assert_eq!(store.stalled.get(), 0);
     assert_eq!(store.head(VAULT), Some(head));
     let next = second.entry(VAULT, head, None, b"next");
     assert_eq!(append(&relay, &second, slice::from_ref(&next)), Ok(Reply::Appended(after(head, &next))));
@@ -480,9 +482,9 @@ fn a_read_holds_at_most_the_entry_limit() {
     }
     let all = store.all_entries(VAULT);
     let Reply::Entries(page) = block_on(send(&relay, &first, Endpoint::Read { after: 0 }, b"")).unwrap() else { panic!() };
-    // The page stops at the entry limit of 1,000, far below the byte limit.
-    assert_eq!(page.len(), 1_000);
+    // The page stops at the entry limit, short of the whole log and far below the byte limit.
     assert_eq!(page.len(), MAX_READ_ENTRIES);
+    assert!(page.len() < all.len());
     assert!(page.iter().map(Vec::len).sum::<usize>() < MAX_READ_BYTES);
     let Reply::Entries(rest) = block_on(send(&relay, &first, Endpoint::Read { after: page.len() as u64 }, b"")).unwrap() else { panic!() };
     assert_eq!([page, rest].concat(), all);
@@ -604,6 +606,7 @@ fn a_read_returns_pages_that_cover_the_log() {
             .collect();
         append(&relay, &first, &entries).unwrap();
     }
+    let all = store.all_entries(VAULT);
     let mut read = Vec::new();
     let mut pages = 0;
     loop {
@@ -612,9 +615,11 @@ fn a_read_returns_pages_that_cover_the_log() {
             break;
         }
         assert!(page.len() == 1 || page.iter().map(Vec::len).sum::<usize>() <= MAX_READ_BYTES);
+        // Each page continues the log where the last one stopped, so a repeated page fails here.
+        assert_eq!(all.get(read.len()..read.len() + page.len()), Some(page.as_slice()), "page {pages}");
         read.extend(page);
         pages += 1;
     }
     assert!(pages > 1);
-    assert_eq!(read, store.all_entries(VAULT));
+    assert_eq!(read, all);
 }

@@ -185,6 +185,23 @@ impl TestStore {
     }
 }
 
+/// Counts one waiting append for as long as it lives, so an append that is released and one that
+/// is dropped while it waits both leave the count.
+struct Waiting<'a>(&'a Cell<usize>);
+
+impl<'a> Waiting<'a> {
+    fn new(count: &'a Cell<usize>) -> Self {
+        count.set(count.get() + 1);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
 impl RelayStore for TestStore {
     async fn create(&self, vault: VaultId, genesis: &[u8], head: LogHead, device: DeviceRecord) -> Result<bool, StoreError> {
         self.enter().await?;
@@ -199,9 +216,8 @@ impl RelayStore for TestStore {
     async fn append(&self, vault: VaultId, batch: &AppendBatch<'_>) -> Result<Commit, StoreError> {
         self.enter().await?;
         if self.stall_next_append.replace(false) {
-            self.stalled.set(self.stalled.get() + 1);
+            let _waiting = Waiting::new(&self.stalled);
             std::future::poll_fn(|_| if self.release.get() { Poll::Ready(()) } else { Poll::Pending }).await;
-            self.stalled.set(self.stalled.get() - 1);
         }
         let commit = self.inner.append(vault, batch).await;
         if self.fail_after_next_append.replace(false) { Err(StoreError) } else { commit }
