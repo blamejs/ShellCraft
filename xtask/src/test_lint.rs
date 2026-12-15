@@ -30,8 +30,9 @@
 //! * `exit-status-only`: a test that runs a process and checks only its exit status, reading no
 //!   output, with a status check in any condition or compared operand of a standard assertion;
 //! * `no-assertion`: no assertion macro, `panic!`, `unwrap_err`, `expect_err` or asserting helper,
-//!   and no `#[should_panic]`. An asserting helper passed by name as a value
-//!   (`keeping_settings(the_body)`) counts, unless a local binding or parameter shadows the name,
+//!   no `#[should_panic]`, and not an expected result on every `#[test_case]` (`"5" => 5`). An
+//!   asserting helper passed by name as a value (`keeping_settings(the_body)`) counts, unless a
+//!   local binding or parameter shadows the name,
 //!   and so does an `#[ignore = "…"]` test that prints. A top-level test's call reaches the helper
 //!   of its own file when the file defines one of that name at its top level. A call of an async
 //!   helper counts unless its future is never polled: a whole statement, `let _ = …;` or the only
@@ -2808,6 +2809,8 @@ struct View<'a> {
     delegates: bool,
     checks: bool,
     should_panic: bool,
+    /// Every `#[test_case]` of the test gives an expected result ([`test_case_expects`]).
+    expects: bool,
     /// An ignored test with a reason that prints what it measures ([`ignored_with_reason`],
     /// [`prints`]): a diagnostic run by hand, which has nothing to assert.
     diagnostic: bool,
@@ -2851,8 +2854,9 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     }) || passes_helper(m, t, helpers, &quiet);
     let checks = checks_itself(m, t.open, t.close);
     let should_panic = should_panic_attr(m, t.attr, t.fn_at);
+    let expects = test_case_expects(m, t.attr, t.fn_at);
     let diagnostic = ignored_with_reason(file, t.attr, t.fn_at) && prints(m, t.open, t.close);
-    let v = View { file, t, asserts, delegates, checks, should_panic, diagnostic, unpolled };
+    let v = View { file, t, asserts, delegates, checks, should_panic, expects, diagnostic, unpolled };
     let mut hits = all_unguarded(&v);
     hits.extend(self_compare(&v));
     hits.extend(early_returns(&v));
@@ -3086,6 +3090,40 @@ fn should_panic_attr(m: &[u8], from: usize, to: usize) -> bool {
             };
             args.first().is_some_and(|&(f, t)| norm(&m[f..t]) == "test") && args.iter().skip(1).any(name)
         })
+}
+
+/// Whether the attributes in `m[from..to]` include `#[test_case(…)]` and every one of them gives an
+/// expected result (`"5" => 5`, `=> panics`, `=> matches …`): `test_case` then checks the value the
+/// test returns. An `=>` inside an argument (a closure's `match`) is not an expected result.
+fn test_case_expects(m: &[u8], from: usize, to: usize) -> bool {
+    let mut cases = 0usize;
+    let mut i = from;
+    while let Some(at) = find(&m[..to], b"#[", i) {
+        let start = skip_ws(m, at + 2);
+        let end = start + m[start..].iter().take_while(|&&c| is_ident(c) || c == b':').count();
+        let Some(close) = matching(m, at + 1) else { return false };
+        i = close + 1;
+        let path = &m[start..end];
+        if !(path == b"test_case" || path.ends_with(b"::test_case")) {
+            continue;
+        }
+        let open = skip_ws(m, end);
+        let Some(args_close) = matching(m, open).filter(|_| m[open] == b'(') else { return false };
+        let mut depth = 0usize;
+        let arrow = (open + 1..args_close).any(|j| {
+            match m[j] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && m[j..].starts_with(b"=>")
+        });
+        if !arrow {
+            return false;
+        }
+        cases += 1;
+    }
+    cases > 0
 }
 
 impl View<'_> {
@@ -5827,7 +5865,7 @@ fn only_weak(v: &View) -> Option<Hit> {
     // Failure messages run only after an assertion has failed, so a check there does not count.
     let body = v.body_without_messages();
     let other = contains(&body, b"panic!") || rejects(&body);
-    if v.asserts.is_empty() || !all_weak || other || v.delegates || v.should_panic {
+    if v.asserts.is_empty() || !all_weak || other || v.delegates || v.should_panic || v.expects {
         return None;
     }
     Some(v.whole(Rule::OnlyWeak, format!("its {} assertion(s) only check is_ok/is_some/non-empty", v.asserts.len())))
@@ -6032,7 +6070,7 @@ fn strip_stream_configuration(body: &mut [u8]) {
 }
 
 fn no_assertion(v: &View) -> Option<Hit> {
-    if v.checks || v.delegates || v.should_panic || v.diagnostic {
+    if v.checks || v.delegates || v.should_panic || v.expects || v.diagnostic {
         return None;
     }
     Some(v.whole(Rule::NoAssertion, "no assertion and no asserting helper".into()))
@@ -8107,7 +8145,7 @@ fn inert_at(body: &[u8], op: &str, pos: usize, depth: usize) -> Option<(bool, bo
 /// `constant-echo` and `fixture-only`: every assertion of the test reads only constants and
 /// literals, or the test's own locals bound to them, so no result of the code under test is checked.
 fn echoes(v: &View) -> Option<Hit> {
-    if v.asserts.is_empty() || v.delegates || v.should_panic {
+    if v.asserts.is_empty() || v.delegates || v.should_panic || v.expects {
         return None;
     }
     let body = v.body_without_messages();
@@ -11350,6 +11388,20 @@ mod tests {
         let found = lint_file("crates/x/src/tests.rs", &inner.replace("#[should_panic]\n", ""), &ctx());
         assert_eq!(found.iter().map(|h| (h.first, h.last)).collect::<Vec<_>>(), [(3, 6), (7, 10)], "{found:?}");
         assert_eq!(hits(inner), [(9, "no-assertion")], "#[should_panic] before #[test] still belongs to the test");
+    }
+
+    #[test]
+    fn test_case_expected_results_count_as_checks() {
+        for expected in ["\"5\" => 5", "\"5\" => panics", "\"x\" => matches Err(_)", "\"5\" => is greater_than(4)"] {
+            let src = format!("#[test_case({expected})]\nfn parses(input: &str) -> u32 {{\n    parse(input)\n}}\n");
+            assert_eq!(hits(&src), [], "{expected}");
+        }
+        let weak = "#[test_case(1 => 2)]\nfn t(n: u8) -> u8 {\n    assert!(g().is_some());\n    f(n)\n}\n";
+        assert_eq!(hits(weak), [], "the expected result is a check beside the weak assertion");
+        let mixed = "#[test_case(\"5\" => 5)]\n#[test_case(\"6\")]\nfn parses(input: &str) -> u32 {\n    parse(input)\n}\n";
+        assert_eq!(hits(mixed), [(3, "no-assertion")], "a case without an expected result checks nothing");
+        let nested = "#[test_case(|x| match x { _ => 1 })]\nfn t(f: fn(u8) -> u8) {\n    f(2);\n}\n";
+        assert_eq!(hits(nested), [(2, "no-assertion")], "an arrow inside an argument is not an expected result");
     }
 
     #[test]
