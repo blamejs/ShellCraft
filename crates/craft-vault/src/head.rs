@@ -144,6 +144,10 @@ pub enum HeadError {
     /// The head names another entry at the same sequence as the device's kept head: the device
     /// signed two different logs.
     Conflict(DeviceId),
+    /// The head verifies against the log's key for the device, but that key is not the one that
+    /// verified the device's kept head: the two logs added the device with different keys, so
+    /// they are forks of each other.
+    KeyChanged(DeviceId),
 }
 
 impl fmt::Display for HeadError {
@@ -154,6 +158,7 @@ impl fmt::Display for HeadError {
             Self::BadSignature => f.write_str("the head's signature does not verify"),
             Self::WentBack(_) => f.write_str("a device's newer head names an earlier entry than its older head"),
             Self::Conflict(_) => f.write_str("a device signed heads that name two different entries at one sequence"),
+            Self::KeyChanged(_) => f.write_str("the log holds another key for the device than the one that verified its kept head"),
         }
     }
 }
@@ -178,7 +183,8 @@ pub enum ViewCheck {
     Unconfirmed {
         /// The age of the newest head from another device in milliseconds, or `None` when no
         /// other device's head has been recorded or every one is stamped ahead of the allowed
-        /// clock skew.
+        /// clock skew. Only heads of devices that the log holds with the key that verified the
+        /// head are counted.
         newest_age_ms: Option<u64>,
     },
     /// The vault holds only this device, so no other device's head can confirm the view; only
@@ -190,7 +196,8 @@ pub enum ViewCheck {
 /// What [`HeadBook::report`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadReport {
-    /// Other devices whose head names an entry this log holds with a different hash.
+    /// Other devices whose head names an entry this log holds with a different hash, or whose
+    /// head was verified with another key than the one this log holds for the device.
     pub forked: Vec<DeviceId>,
     /// Other devices whose head is past this log's head; their entries can be fetched.
     pub ahead: Vec<DeviceId>,
@@ -204,11 +211,13 @@ pub struct HeadReport {
     pub view: ViewCheck,
 }
 
-/// The newest verified head from each device of one vault.
+/// The newest verified head from each device of one vault, each with the key that verified it.
+/// A kept head confirms a view in [`HeadBook::report`] only against a log that holds that same
+/// key for its device.
 #[derive(Clone, Debug)]
 pub struct HeadBook {
     vault: VaultId,
-    heads: BTreeMap<DeviceId, SignedHead>,
+    heads: BTreeMap<DeviceId, (SignedHead, VerifyingKey)>,
 }
 
 impl HeadBook {
@@ -224,7 +233,7 @@ impl HeadBook {
 
     /// The kept head of `device`.
     pub fn get(&self, device: DeviceId) -> Option<&SignedHead> {
-        self.heads.get(&device)
+        self.heads.get(&device).map(|(head, _)| head)
     }
 
     /// Checks `head` against the device's key in `log` and keeps it when it is the device's
@@ -238,6 +247,11 @@ impl HeadBook {
     /// that names the same entry replaces it when its time is later, or when the kept head's time
     /// is more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, so a device that corrects a clock that
     /// ran ahead can confirm views again.
+    ///
+    /// The book keeps the key that verified each head. When the head verifies against `log`'s key
+    /// for the device but that key is not the one kept with the device's head, the head is
+    /// refused as [`HeadError::KeyChanged`] and the kept head stays. A head that does not verify
+    /// against `log`'s key is refused as [`HeadError::BadSignature`] first.
     pub fn record(&mut self, log: &Log, head: SignedHead, now_ms: u64) -> Result<Recorded, HeadError> {
         if head.vault != self.vault || log.vault() != self.vault {
             return Err(HeadError::WrongVault);
@@ -246,7 +260,10 @@ impl HeadBook {
         if !head.signed_by(key) {
             return Err(HeadError::BadSignature);
         }
-        if let Some(kept) = self.heads.get(&head.device) {
+        if let Some((kept, kept_key)) = self.heads.get(&head.device) {
+            if kept_key != key {
+                return Err(HeadError::KeyChanged(head.device));
+            }
             let from_future = |h: &SignedHead| h.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS);
             let order = head.position.sequence.cmp(&kept.position.sequence);
             let (lower, higher) = match order {
@@ -264,7 +281,7 @@ impl HeadBook {
                 Ordering::Greater => {}
             }
         }
-        self.heads.insert(head.device, head);
+        self.heads.insert(head.device, (head, *key));
         Ok(Recorded::Kept)
     }
 
@@ -273,7 +290,9 @@ impl HeadBook {
     /// at `now_ms` by this device's clock. A head confirms the view when it is less than
     /// `max_age_ms` old, at most [`FUTURE_SKEW_MS`] ahead of `now_ms`, and names an entry `log`
     /// holds with the same hash. A `log` of another vault than the book's is compared with no
-    /// kept head.
+    /// kept head. A kept head whose device `log` holds with another key than the one that verified
+    /// the head comes from a log that added the device differently: its device is listed in
+    /// [`HeadReport::forked`] and the head confirms nothing.
     pub fn report(&self, log: &Log, own: DeviceId, back_end: Option<Option<Position>>, now_ms: u64, max_age_ms: u64) -> HeadReport {
         let mut report = HeadReport {
             forked: Vec::new(),
@@ -285,7 +304,15 @@ impl HeadBook {
         let mut confirmed: Option<(DeviceId, u64)> = None;
         let mut newest: Option<u64> = None;
         let same_vault = log.vault() == self.vault;
-        for head in self.heads.values().filter(|h| same_vault && h.device != own && log.device_key(h.device).is_some()) {
+        for (head, key) in self.heads.values().filter(|(h, _)| same_vault && h.device != own) {
+            match log.device_key(head.device) {
+                None => continue,
+                Some(log_key) if log_key != key => {
+                    report.forked.push(head.device);
+                    continue;
+                }
+                Some(_) => {}
+            }
             let position = head.position;
             match log.hash_at(position.sequence) {
                 Some(hash) if hash != position.hash => report.forked.push(head.device),

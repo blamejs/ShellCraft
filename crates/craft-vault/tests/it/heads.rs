@@ -234,6 +234,48 @@ fn a_head_is_refused_unless_a_device_in_the_vault_signed_it() {
     assert!(book.get(b.id).is_none());
 }
 
+/// Two branches of one vault after its first entry: `a` adds `b` with its key on the first, and a
+/// device with `b`'s id and another key on the second.
+fn branches_that_add_one_device_with_two_keys() -> (Device, Device, Device, Log, Log) {
+    let a = Device::new(1);
+    let b = Device::new(2);
+    let impostor = Device { id: b.id, key: Device::new(9).key };
+    let (mut first, mut first_entries) = new_log(&a);
+    let (mut second, mut second_entries) = new_log(&a);
+    let add = sign_next(&first, &a, &EntryDraft::device_add(b.id, &b.key.verifying_key(), 0));
+    append(&mut first, &mut first_entries, add);
+    let add = sign_next(&second, &a, &EntryDraft::device_add(b.id, &impostor.key.verifying_key(), 0));
+    append(&mut second, &mut second_entries, add);
+    (a, b, impostor, first, second)
+}
+
+#[test]
+fn a_head_against_a_log_that_holds_another_key_for_its_device_is_a_fork_and_confirms_nothing() {
+    let (a, b, _, first, second) = branches_that_add_one_device_with_two_keys();
+    let genesis = Position { sequence: 0, hash: first.hash_at(0).unwrap() };
+    assert_eq!(second.hash_at(0), Some(genesis.hash));
+    let book = book_with(&first, SignedHead::sign(VAULT, b.id, genesis, NOW, &b.key));
+    let r = report(&book, &first, &a, None);
+    assert_eq!(r.view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    assert!(r.forked.is_empty());
+    let r = report(&book, &second, &a, None);
+    assert_eq!(r.view, ViewCheck::Unconfirmed { newest_age_ms: None });
+    assert_eq!(r.forked, vec![b.id]);
+
+    // A head that names an entry the second log holds with another hash is a fork there too.
+    let book = book_with(&first, head_of(&b, &first, NOW));
+    assert_eq!(report(&book, &second, &a, None).forked, vec![b.id]);
+}
+
+#[test]
+fn a_head_verified_with_another_key_than_the_kept_heads_is_refused() {
+    let (_, b, impostor, first, second) = branches_that_add_one_device_with_two_keys();
+    let mut book = book_with(&first, head_of(&b, &first, NOW));
+    let rival = head_of(&impostor, &second, NOW + 1);
+    assert_eq!(record(&mut book, &second, rival), Err(HeadError::KeyChanged(b.id)));
+    assert_eq!(book.get(b.id).unwrap().position(), first.head().unwrap());
+}
+
 #[test]
 fn a_book_holds_the_heads_of_one_vault_only() {
     let (a, b, log, _) = two_devices();
