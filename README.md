@@ -45,9 +45,13 @@ first alpha also needs. It reads the pull requests with `gh`, so `gh` must be si
 `GH_TOKEN` set; each run makes one request for every 100 closed pull requests. `--ref <revision>`
 counts up to a revision other than `origin/main`, and `--tag <tag>` names the alpha tag being
 released, which is not taken as the previous one. The command stops with an error when the clone
-is shallow, when its alpha tags differ from the ones on GitHub (`git fetch --tags --force` brings
-them in line), or, without `--ref`, when `origin/main` differs from `main` on GitHub
-(`git fetch origin` brings it in line).
+is shallow, when its alpha tags differ from the ones on GitHub, or, without `--ref`, when
+`origin/main` differs from `main` on GitHub (`git fetch origin` brings it in line). The error lists
+each alpha tag that differs. When `origin` is the repository `gh` checks,
+`git fetch origin --tags --force --no-prune` updates the tags that are on GitHub and keeps the tags
+that are only in this clone. If such a tag is the alpha being released,
+pass it with `--tag`. Delete any other tag the error marks as only in this clone with
+`git tag -d <tag>` once nothing needs it.
 
 ## License
 
