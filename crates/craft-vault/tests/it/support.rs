@@ -1,0 +1,42 @@
+//! Devices, logs and drafts shared by the tests.
+
+use craft_vault::{DeviceId, Entry, EntryDraft, EntryHash, ItemId, Log, SigningKey, VaultId};
+
+/// A device of a test vault: its id and key.
+pub struct Device {
+    pub id: DeviceId,
+    pub key: SigningKey,
+}
+
+impl Device {
+    pub fn new(n: u8) -> Self {
+        Self { id: DeviceId([n; 16]), key: SigningKey::from_bytes(&[n; 32]) }
+    }
+}
+
+pub const VAULT: VaultId = VaultId([0xA5; 16]);
+
+/// A log whose first device is `first`, holding the entry that adds it.
+pub fn new_log(first: &Device) -> (Log, Vec<Entry>) {
+    let mut log = Log::new(VAULT, first.id, first.key.verifying_key());
+    let genesis = sign_next(&log, first, &EntryDraft::device_add(first.id, &first.key.verifying_key(), 0));
+    log.accept(&genesis).unwrap();
+    (log, vec![genesis])
+}
+
+/// `draft` signed by `device` as the entry after `log`'s head.
+pub fn sign_next(log: &Log, device: &Device, draft: &EntryDraft) -> Entry {
+    let (sequence, previous) = log.head().map_or((0, EntryHash::ZERO), |h| (h.sequence + 1, h.hash));
+    Entry::sign(log.vault(), sequence, previous, device.id, &device.key, draft)
+}
+
+/// Accepts `entry` into `log` and records it in `entries`.
+pub fn append(log: &mut Log, entries: &mut Vec<Entry>, entry: Entry) {
+    log.accept(&entry).unwrap();
+    entries.push(entry);
+}
+
+/// A draft of an item version with `body`.
+pub fn item(n: u8, body: &[u8]) -> EntryDraft {
+    EntryDraft::item(ItemId([n; 16]), 1, EntryHash([n; 32]), body.to_vec(), u64::from(n)).unwrap()
+}
