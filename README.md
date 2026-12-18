@@ -19,6 +19,7 @@ cargo xtask ci
 | Step | What it checks |
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
+| `egui-fork` | every egui package in `Cargo.lock` comes from the egui fork that the pinned craft-libs rev is built with, craft-libs and `winit` packages come from their pinned revs, and `Cargo.lock` holds one version of `windows` at most |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
