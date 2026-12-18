@@ -94,8 +94,10 @@ pub fn write_checked(fs: &dyn ManagedFileFs, path: &Path, expect: Expect, bytes:
 /// The real file system: reads with a size check first, and fails with
 /// [`io::ErrorKind::InvalidInput`] on a path that is not a regular file (a folder, including a
 /// folder path that ends in a separator, a FIFO or a device such as `NUL` on Windows). It opens
-/// a FIFO without waiting for a writer. A read returns [`Found::Missing`] only when nothing
-/// exists at the path. It writes files through
+/// a FIFO without waiting for a writer. A read returns [`Found::Missing`] when no file exists at
+/// the path, which includes a symbolic link that names a missing file. A first write through such
+/// a link creates the file that the link names and keeps the link; when the folder of that file
+/// does not exist, the write fails with an [`io::Error`]. It writes files through
 /// `craft-atomic`, which writes a temporary file beside the target. A new file is linked into
 /// place, which fails when a file already exists there. A replacement checks the target's hash
 /// after the temporary file is written and renames it over the target. Not built for `wasm32`.

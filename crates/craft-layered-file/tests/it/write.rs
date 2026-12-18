@@ -277,6 +277,29 @@ fn a_folder_at_the_path_is_refused_and_never_read_as_missing() {
     assert_eq!(RealFs.read(&dir.0.join("missing.md"), 10).unwrap(), Found::Missing);
 }
 
+/// A symbolic link that names a missing file reads as missing, and a first write creates the file
+/// it names and keeps the link.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_missing_file_reads_as_missing_and_a_first_write_creates_its_target() {
+    let dir = TempDir::new("dangling-link");
+    let path = dir.0.join("rules.md");
+    let target = dir.0.join("target.md");
+    std::os::unix::fs::symlink("target.md", &path).unwrap();
+    assert_eq!(RealFs.read(&path, 10).unwrap(), Found::Missing);
+    let outcome = write_checked(&RealFs, &path, Expect::Absent, b"ours\n").unwrap();
+    assert_eq!(outcome, WriteOutcome::Written(ContentHash::of(b"ours\n")));
+    assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&target).unwrap(), b"ours\n");
+    assert_eq!(RealFs.read(&path, 10).unwrap(), Found::Bytes(b"ours\n".to_vec()));
+
+    let in_missing_folder = dir.0.join("elsewhere.md");
+    std::os::unix::fs::symlink("missing/target.md", &in_missing_folder).unwrap();
+    assert_eq!(RealFs.read(&in_missing_folder, 10).unwrap(), Found::Missing);
+    assert!(write_checked(&RealFs, &in_missing_folder, Expect::Absent, b"ours\n").is_err());
+    assert!(!dir.0.join("missing").exists());
+}
+
 /// A folder that cannot be opened is still a folder, not an unreadable file.
 #[cfg(unix)]
 #[test]
