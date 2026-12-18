@@ -5,18 +5,20 @@
 //! Each benchmark is a bench target of a workspace crate, run as
 //! `cargo bench --locked --package <crate> --bench <target>`. Its standard output and standard error
 //! are shown as it runs and are also written to `<out>/<crate>.<target>.txt`; `<out>/report.json`
-//! records each run. With `--quick`, every benchmark gets `--quick` after `--`, which a
+//! records each run. The output of a build that fails is kept in `<out>/<crate>.<target>.build.txt`,
+//! which the report names. With `--quick`, every benchmark gets `--quick` after `--`, which a
 //! Criterion-style harness reads as a short run.
 //!
 //! The xtask runs one benchmark at a time. The main thread copies the child's standard output and a
 //! second thread, scoped to the run, copies its standard error; each waits only on its pipe. It is
 //! not on a hot path: its cost is one `cargo metadata` call, one build and one run per benchmark.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -76,13 +78,15 @@ struct Options {
 }
 
 /// One benchmark run, as the report records it. `seconds` and `output` are `None` when the
-/// benchmark failed to build or its run did not start.
+/// benchmark failed to build or its run did not start. `build_output` names the file that holds the
+/// output of a build that started and failed.
 #[derive(Debug)]
 struct Run {
     bench: Bench,
     passed: bool,
     seconds: Option<f64>,
     output: Option<String>,
+    build_output: Option<String>,
     error: Option<String>,
 }
 
@@ -95,7 +99,7 @@ pub fn run(root: &Path, args: &[OsString]) -> Result<(), String> {
 fn run_sets(root: &Path, args: &[OsString], end_to_end: &[Bench], platform: &[PlatformBench]) -> Result<(), String> {
     let options = parse(args)?;
     if options.help {
-        print!("{USAGE}");
+        let _ = io::stdout().write_all(USAGE.as_bytes());
         return Ok(());
     }
     let duplicates = duplicate_rows(end_to_end, platform);
@@ -116,7 +120,7 @@ fn run_sets(root: &Path, args: &[OsString], end_to_end: &[Bench], platform: &[Pl
         Some(dir) => out_dir(root, dir)?,
         None => target_directory(&metadata)?.join("bench"),
     };
-    run_set(root, &options, &set, &out, || runner::cargo(root))
+    run_set(root, &options, &set, &out, &mut io::stdout(), || runner::cargo(root))
 }
 
 /// The folder `--out <dir>` names: `dir` itself when it is absolute, otherwise `dir` in the
@@ -129,28 +133,25 @@ fn out_dir(root: &Path, dir: &Path) -> Result<PathBuf, String> {
     Ok(root.join(dir))
 }
 
-/// Builds and runs each benchmark of `set` in turn, writes `<out>/report.json`, and fails when a
-/// benchmark failed. `cargo` gives the `cargo` command the build and the run add their arguments to.
-/// Each benchmark is built first, with `--no-run`; its time is that of the second `cargo bench`
-/// command, which checks that the build is current and runs the benchmark.
-fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, cargo: impl Fn() -> Command) -> Result<(), String> {
+/// Builds and runs each benchmark of `set` in turn, writes `<out>/report.json`, then writes a line
+/// per benchmark to `notices`, and fails when a benchmark failed. `cargo` gives the `cargo` command
+/// the build and the run add their arguments to. Each benchmark is built first, with `--no-run`;
+/// the build's output is held in memory and written to `<out>/<crate>.<target>.build.txt` only when
+/// the build fails. Its time is that of the second `cargo bench` command, which checks that the
+/// build is current and runs the benchmark.
+fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, notices: &mut impl Write, cargo: impl Fn() -> Command) -> Result<(), String> {
     let commit = commit(root);
     let host = host(std::env::var(HOST_LABEL).ok());
     std::fs::create_dir_all(out).map_err(|e| format!("bench: {}: {e}", out.display()))?;
-    let name = set_name(options);
-    if set.is_empty() {
-        if options.platform {
-            println!("bench: the {name} set has no benchmark for {} yet", std::env::consts::OS);
-        } else {
-            println!("bench: the {name} set has no benchmark yet");
-        }
-    }
     let mut runs = Vec::with_capacity(set.len());
     for bench in set {
+        // Remove a build log that an earlier run wrote to the same folder.
+        let _ = std::fs::remove_file(out.join(build_log(bench)));
         let mut build = cargo();
         build.args(bench_args(bench, Phase::Build));
-        if let Err(e) = runner::run(build, &bench_label(bench, Phase::Build)) {
-            runs.push(Run { bench: *bench, passed: false, seconds: None, output: None, error: Some(e) });
+        if let Err(failure) = build_captured(build, &bench_label(bench, Phase::Build)) {
+            let (build_output, error) = keep_build_output(out, bench, failure);
+            runs.push(Run { bench: *bench, passed: false, seconds: None, output: None, build_output, error: Some(error) });
             continue;
         }
         let output = format!("{}.{}.txt", bench.package, bench.target);
@@ -161,26 +162,40 @@ fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, cargo: imp
         let result = run_captured(run, &bench_label(bench, phase), &out.join(&output));
         let seconds = started.elapsed().as_secs_f64();
         runs.push(match result {
-            Ok(()) => Run { bench: *bench, passed: true, seconds: Some(seconds), output: Some(output), error: None },
+            Ok(()) => Run { bench: *bench, passed: true, seconds: Some(seconds), output: Some(output), build_output: None, error: None },
             Err(Failure { message, started: true }) => {
-                Run { bench: *bench, passed: false, seconds: Some(seconds), output: Some(output), error: Some(message) }
+                Run { bench: *bench, passed: false, seconds: Some(seconds), output: Some(output), build_output: None, error: Some(message) }
             }
-            Err(Failure { message, started: false }) => Run { bench: *bench, passed: false, seconds: None, output: None, error: Some(message) },
+            Err(Failure { message, started: false }) => {
+                Run { bench: *bench, passed: false, seconds: None, output: None, build_output: None, error: Some(message) }
+            }
         });
     }
     let report = report(options, &host, &commit, &runs);
     let path = out.join("report.json");
     let text = serde_json::to_string_pretty(&report).map_err(|e| format!("bench: {e}"))?;
     std::fs::write(&path, format!("{text}\n")).map_err(|e| format!("bench: {}: {e}", path.display()))?;
-    for run in &runs {
-        let state = match (run.passed, run.seconds) {
-            (true, Some(s)) => format!("passed in {s:.1} s"),
-            (false, Some(s)) => format!("failed after {s:.1} s"),
-            (_, None) => format!("did not run: {}", run.error.as_deref().unwrap_or_default()),
+    // The notices repeat what the report holds, so a failed write, for example to a closed
+    // standard output, is ignored.
+    let name = set_name(options);
+    if set.is_empty() {
+        let _ = if options.platform {
+            writeln!(notices, "bench: the {name} set has no benchmark for {} yet", std::env::consts::OS)
+        } else {
+            writeln!(notices, "bench: the {name} set has no benchmark yet")
         };
-        println!("bench: {}/{} {state}", run.bench.package, run.bench.target);
     }
-    println!("bench: wrote {}", path.display());
+    for run in &runs {
+        let error = run.error.as_deref().unwrap_or_default();
+        let state = match (run.passed, run.seconds, &run.build_output) {
+            (true, Some(s), _) => format!("passed in {s:.1} s"),
+            (false, Some(s), _) => format!("failed after {s:.1} s"),
+            (_, None, Some(log)) => format!("did not build: {error}; the build output is in {}", out.join(log).display()),
+            (_, None, None) => format!("did not run: {error}"),
+        };
+        let _ = writeln!(notices, "bench: {}/{} {state}", run.bench.package, run.bench.target);
+    }
+    let _ = writeln!(notices, "bench: wrote {}", path.display());
     let failed: Vec<String> = runs.iter().filter(|r| !r.passed).map(|r| format!("{}/{}", r.bench.package, r.bench.target)).collect();
     if failed.is_empty() { Ok(()) } else { Err(format!("bench: {} of {} benchmarks failed: {}", failed.len(), runs.len(), failed.join(", "))) }
 }
@@ -305,6 +320,107 @@ struct Failure {
     started: bool,
 }
 
+/// Why a benchmark's build failed, whether its process started, and what it printed.
+#[derive(Debug)]
+struct BuildFailure {
+    message: String,
+    started: bool,
+    output: Vec<u8>,
+}
+
+/// The name of the file in the results folder that holds the output of `bench`'s failed build.
+fn build_log(bench: &Bench) -> String {
+    format!("{}.{}.build.txt", bench.package, bench.target)
+}
+
+/// How many bytes of a build's output are kept in memory for its build log.
+const BUILD_OUTPUT_LIMIT: usize = 8 << 20;
+
+/// A writer that keeps at most `limit` bytes of what is written to it: the first half and the
+/// latest half, so that both the start of a build's output and the errors it ends with are kept.
+/// It counts the bytes between them that it drops. A write never fails.
+struct Capped {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    head_limit: usize,
+    tail_limit: usize,
+    dropped: u64,
+}
+
+impl Capped {
+    fn new(limit: usize) -> Self {
+        let head_limit = limit / 2;
+        Capped { head: Vec::new(), tail: VecDeque::new(), head_limit, tail_limit: limit - head_limit, dropped: 0 }
+    }
+
+    /// The kept bytes, with a line between the first and the latest ones that counts the dropped
+    /// bytes when there are any.
+    fn into_output(self) -> Vec<u8> {
+        let mut output = self.head;
+        if self.dropped > 0 {
+            output.extend_from_slice(format!("\n[{} bytes of the build's output were not kept]\n", self.dropped).as_bytes());
+        }
+        output.extend(self.tail);
+        output
+    }
+}
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let (head, rest) = buf.split_at(self.head_limit.saturating_sub(self.head.len()).min(buf.len()));
+        self.head.extend_from_slice(head);
+        // Bytes of `rest` before its last `tail_limit` would only pass through the tail.
+        let (skipped, rest) = rest.split_at(rest.len().saturating_sub(self.tail_limit));
+        self.tail.extend(rest);
+        let over = self.tail.len().saturating_sub(self.tail_limit);
+        self.tail.drain(..over);
+        let dropped = skipped.len().saturating_add(over);
+        self.dropped = self.dropped.saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs the build `cmd` with its standard output and standard error copied to this process's and
+/// kept in memory, up to [`BUILD_OUTPUT_LIMIT`] bytes, and fails with that output when the build
+/// cannot be started or exits with a failure status. A build that exits with a success status
+/// passes, whatever happened to the copy.
+fn build_captured(cmd: Command, label: &str) -> Result<(), BuildFailure> {
+    let _ = writeln!(io::stderr(), "$ {label}");
+    let output = Mutex::new(Capped::new(BUILD_OUTPUT_LIMIT));
+    let ran = run_copied(cmd, label, &output);
+    let output = output.into_inner().unwrap_or_else(PoisonError::into_inner).into_output();
+    match ran {
+        Ok((status, _)) if status.success() => Ok(()),
+        Ok((status, Err(CopyError::Read(e)))) => {
+            Err(BuildFailure { message: format!("{label}: exited with {status} after reading its output failed: {e}"), started: true, output })
+        }
+        Ok((status, _)) => Err(BuildFailure { message: format!("{label}: exited with {status}"), started: true, output }),
+        Err(Failure { message, started }) => Err(BuildFailure { message, started, output }),
+    }
+}
+
+/// Writes the output of a failed build to [`build_log`] in `out`, and returns that file's name when
+/// it was written, with the build's error. A build that did not start has no output to keep. When
+/// the file cannot be written, the error says so and no file is named.
+fn keep_build_output(out: &Path, bench: &Bench, failure: BuildFailure) -> (Option<String>, String) {
+    if !failure.started {
+        return (None, failure.message);
+    }
+    let name = build_log(bench);
+    let path = out.join(&name);
+    match std::fs::write(&path, &failure.output) {
+        Ok(()) => (Some(name), failure.message),
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            (None, format!("{}; its output was not kept: {}: {e}", failure.message, path.display()))
+        }
+    }
+}
+
 /// Why copying a pipe stopped.
 #[derive(Debug)]
 enum CopyError {
@@ -317,23 +433,39 @@ enum CopyError {
 /// Runs `cmd` with its standard output and standard error copied to this process's and to `log`,
 /// and fails when it cannot be started or exits with a failure status. When it does not start,
 /// `log` is removed.
-fn run_captured(mut cmd: Command, label: &str, log: &Path) -> Result<(), Failure> {
-    eprintln!("$ {label}");
+fn run_captured(cmd: Command, label: &str, log: &Path) -> Result<(), Failure> {
+    let _ = writeln!(io::stderr(), "$ {label}");
     let file = File::create(log).map_err(|e| Failure { message: format!("{}: {e}", log.display()), started: false })?;
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            drop(file);
-            let _ = std::fs::remove_file(log);
-            return Err(Failure { message: format!("{label}: failed to spawn: {e}"), started: false });
+    let file = Mutex::new(file);
+    let ran = run_copied(cmd, label, &file);
+    let flushed = file.into_inner().unwrap_or_else(PoisonError::into_inner).flush();
+    let (status, copied) = match ran {
+        Ok(ran) => ran,
+        Err(failure) => {
+            if !failure.started {
+                let _ = std::fs::remove_file(log);
+            }
+            return Err(failure);
         }
     };
-    let file = Mutex::new(file);
+    match copied.and(flushed.map_err(CopyError::Write)) {
+        Err(CopyError::Read(e)) => Err(Failure { message: format!("{label}: reading the output: {e}"), started: true }),
+        Err(CopyError::Write(e)) => Err(Failure { message: format!("{}: {e}", log.display()), started: true }),
+        Ok(()) if status.success() => Ok(()),
+        Ok(()) => Err(Failure { message: format!("{label}: exited with {status}"), started: true }),
+    }
+}
+
+/// Runs `cmd` with its standard output and standard error copied to this process's and to `sink`,
+/// and returns its exit status and how the copy ended. Fails when it cannot be started or waited
+/// for.
+fn run_copied(mut cmd: Command, label: &str, sink: &Mutex<impl Write + Send>) -> Result<(ExitStatus, Result<(), CopyError>), Failure> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| Failure { message: format!("{label}: failed to spawn: {e}"), started: false })?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let copied = std::thread::scope(|scope| {
-        let errors = scope.spawn(|| stderr.map_or(Ok(()), |mut pipe| copy_output(&mut pipe, &mut io::stderr(), &file)));
-        let output = stdout.map_or(Ok(()), |mut pipe| copy_output(&mut pipe, &mut io::stdout(), &file));
+        let errors = scope.spawn(|| stderr.map_or(Ok(()), |mut pipe| copy_output(&mut pipe, &mut io::stderr(), sink)));
+        let output = stdout.map_or(Ok(()), |mut pipe| copy_output(&mut pipe, &mut io::stdout(), sink));
         let errors = errors.join().unwrap_or_else(|_| Err(CopyError::Read(io::Error::other("the copy of the error output stopped"))));
         output.and(errors)
     });
@@ -342,13 +474,7 @@ fn run_captured(mut cmd: Command, label: &str, log: &Path) -> Result<(), Failure
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| Failure { message: format!("{label}: {e}"), started: true })?;
-    let flushed = file.into_inner().unwrap_or_else(PoisonError::into_inner).flush();
-    match copied.and(flushed.map_err(CopyError::Write)) {
-        Err(CopyError::Read(e)) => Err(Failure { message: format!("{label}: reading the output: {e}"), started: true }),
-        Err(CopyError::Write(e)) => Err(Failure { message: format!("{}: {e}", log.display()), started: true }),
-        Ok(()) if status.success() => Ok(()),
-        Ok(()) => Err(Failure { message: format!("{label}: exited with {status}"), started: true }),
-    }
+    Ok((status, copied))
 }
 
 /// Copies `pipe` to `echo` and to `file` until the pipe closes. Once `echo` fails, for example
@@ -407,6 +533,7 @@ fn report(options: &Options, host: &Value, commit: &Value, runs: &[Run]) -> Valu
                 "status": if r.passed { "passed" } else { "failed" },
                 "seconds": r.seconds,
                 "output": r.output,
+                "build_output": r.build_output,
                 "error": r.error,
             })
         })
@@ -548,7 +675,14 @@ mod tests {
 
     #[test]
     fn the_report_names_the_set_the_host_and_the_commit() {
-        let runs = [Run { bench: A, passed: false, seconds: Some(1.5), output: Some("craft-a.throughput.txt".into()), error: Some("exited".into()) }];
+        let runs = [Run {
+            bench: A,
+            passed: false,
+            seconds: Some(1.5),
+            output: Some("craft-a.throughput.txt".into()),
+            build_output: None,
+            error: Some("exited".into()),
+        }];
         let commit = json!({ "sha": "abc", "dirty": false });
         let value = report(&Options { quick: true, platform: true, ..Options::default() }, &host(Some(" runner-1 ".into())), &commit, &runs);
         assert_eq!(value["set"], "platform");
@@ -595,9 +729,60 @@ mod tests {
         assert!(!exists);
     }
 
+    #[test]
+    fn a_build_output_past_the_limit_keeps_its_start_and_its_end_and_counts_the_cut() {
+        let mut capped = Capped::new(8);
+        for chunk in [&b"123"[..], b"456789abcdefgh", b"ij", b"klmn"] {
+            capped.write_all(chunk).unwrap();
+        }
+        let output = String::from_utf8(capped.into_output()).unwrap();
+        assert!(output.starts_with("1234\n") && output.ends_with("\nklmn"), "{output}");
+        assert!(output.contains("[15 bytes"), "{output}");
+        let mut under = Capped::new(8);
+        under.write_all(b"1234").unwrap();
+        assert_eq!(under.into_output(), b"1234");
+    }
+
+    /// Runs `script` with `sh` in place of `cargo` for benchmark `A`, with a folder where its build
+    /// log goes so that the log cannot be written, and returns the result and the report.
+    #[cfg(unix)]
+    fn run_with_unwritable_build_log(name: &str, script: &'static str) -> (Result<(), String>, Value) {
+        let out = temp_dir(name);
+        std::fs::create_dir_all(out.join(build_log(&A))).unwrap();
+        let result = run_set(Path::new("."), &Options::default(), &[A], &out, &mut io::sink(), || {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        });
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(out.join("report.json")).unwrap_or_default()).unwrap_or_default();
+        std::fs::remove_dir_all(&out).unwrap();
+        (result, report)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_that_passes_runs_its_benchmark_when_no_build_log_can_be_written() {
+        let (result, report) = run_with_unwritable_build_log("log-pass", "echo output");
+        result.unwrap();
+        assert_eq!(report["benchmarks"][0]["status"], "passed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_build_whose_log_cannot_be_written_names_no_log_and_says_why() {
+        let (result, report) = run_with_unwritable_build_log("log-fail", "echo compile error >&2; exit 1");
+        assert!(result.is_err());
+        let benchmark = &report["benchmarks"][0];
+        assert_eq!(benchmark["status"], "failed");
+        assert_eq!(benchmark["build_output"], Value::Null);
+        let error = benchmark["error"].as_str().unwrap_or_default();
+        assert!(error.contains("exited with") && error.contains("not kept"), "{error}");
+    }
+
     /// A crate with three bench targets: `ok` prints its arguments, `bad` prints them and a line on
     /// standard error and exits with status 3, and `broken` does not compile. Each one is tried, the
-    /// report records all three, and the run fails. A full run of `ok` afterward passes no `--quick`,
+    /// report records all three and names the file that holds `broken`'s compiler errors, and the
+    /// run fails. A full run of `ok` afterward passes no `--quick`,
     /// and without `Cargo.lock` the run fails and does not write one.
     #[test]
     fn runs_each_benchmark_records_its_output_and_fails_when_one_fails() {
@@ -628,7 +813,7 @@ mod tests {
         let broken = Bench { package: "demo", target: "broken" };
         let out = root.join("results");
         let options = Options { quick: true, ..Options::default() };
-        let result = run_set(&root, &options, &[ok, broken, bad], &out, || {
+        let result = run_set(&root, &options, &[ok, broken, bad], &out, &mut io::sink(), || {
             let mut c = runner::cargo(&root);
             c.env("CARGO_TARGET_DIR", root.join("target")).env_remove("CARGO_BUILD_BUILD_DIR");
             c
@@ -637,14 +822,16 @@ mod tests {
         let bad_output = std::fs::read_to_string(out.join("demo.bad.txt")).unwrap_or_default();
         let report: Value = serde_json::from_str(&std::fs::read_to_string(out.join("report.json")).unwrap_or_default()).unwrap_or_default();
         let full_out = root.join("full");
-        let full = run_set(&root, &Options::default(), &[ok], &full_out, || {
+        let broken_build = std::fs::read_to_string(out.join("demo.broken.build.txt")).unwrap_or_default();
+        let ok_build_kept = out.join("demo.ok.build.txt").exists();
+        let full = run_set(&root, &Options::default(), &[ok], &full_out, &mut io::sink(), || {
             let mut c = runner::cargo(&root);
             c.env("CARGO_TARGET_DIR", root.join("target")).env_remove("CARGO_BUILD_BUILD_DIR");
             c
         });
         let full_output = std::fs::read_to_string(full_out.join("demo.ok.txt")).unwrap_or_default();
         std::fs::remove_file(root.join("Cargo.lock")).unwrap();
-        let unlocked = run_set(&root, &Options::default(), &[ok], &root.join("unlocked"), || {
+        let unlocked = run_set(&root, &Options::default(), &[ok], &root.join("unlocked"), &mut io::sink(), || {
             let mut c = runner::cargo(&root);
             c.env("CARGO_TARGET_DIR", root.join("target")).env_remove("CARGO_BUILD_BUILD_DIR");
             c
@@ -662,6 +849,10 @@ mod tests {
         assert_eq!(statuses, ["passed", "failed", "failed"]);
         assert_eq!(report["benchmarks"][1]["output"], Value::Null);
         assert_eq!(report["benchmarks"][1]["seconds"], Value::Null);
+        assert_eq!(report["benchmarks"][1]["build_output"], "demo.broken.build.txt");
+        assert!(broken_build.contains("not_defined"), "{broken_build}");
+        assert_eq!(report["benchmarks"][0]["build_output"], Value::Null);
+        assert!(!ok_build_kept);
         assert_eq!(report["benchmarks"][2]["output"], "demo.bad.txt");
         assert_eq!(report["benchmarks"].as_array().map(Vec::len), Some(3));
         let commit = report["commit"].as_object();
@@ -669,11 +860,13 @@ mod tests {
         assert_eq!(report["host"]["os"], std::env::consts::OS);
     }
 
+    /// The notices go to a closed output, as when standard output is a pipe whose reader has exited;
+    /// the report is still written and the run passes.
     #[test]
-    fn an_empty_set_writes_a_report_with_no_benchmarks() {
+    fn an_empty_set_writes_a_report_with_no_benchmarks_when_the_notices_cannot_be_printed() {
         let out = temp_dir("empty");
         let options = Options { platform: true, ..Options::default() };
-        let result = run_set(Path::new("."), &options, &[], &out, || Command::new("cargo"));
+        let result = run_set(Path::new("."), &options, &[], &out, &mut Closed, || Command::new("cargo"));
         let report: Value = serde_json::from_str(&std::fs::read_to_string(out.join("report.json")).unwrap_or_default()).unwrap_or_default();
         std::fs::remove_dir_all(&out).unwrap();
         result.unwrap();
