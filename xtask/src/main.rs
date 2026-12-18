@@ -3,6 +3,7 @@
 //! The steps run through `craft-xtask`'s runner, which runs them in order, stops at the first
 //! failure and prints a summary. Each step also runs on its own, for example `cargo xtask clippy`.
 
+mod bench;
 mod layers;
 mod release_ready;
 mod version;
@@ -43,6 +44,9 @@ commands:
              build the vault Worker with its test routes, run it in the local Workers runtime
              (workerd, installed by npm ci) and drive its routes; needs Node.js 22.12 or later and
              worker-build 0.9.0
+  bench      the end-to-end benchmarks, or with `--platform` this operating system's own
+             benchmarks; `--quick` makes a short run, and the report goes to bench/ in the
+             target folder (`bench --help` lists the options)
 ";
 
 fn main() -> ExitCode {
@@ -55,6 +59,7 @@ fn main() -> ExitCode {
         Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
         Some(Some("worker-runtime")) => root().and_then(|root| worker_runtime(&root, rest)),
         Some(Some("release-ready")) => return release_ready::main(rest),
+        Some(Some("bench")) => root().and_then(|root| bench::run(&root, rest)),
         Some(Some("-h" | "--help" | "help")) | None => {
             print!("{USAGE}");
             Ok(())
