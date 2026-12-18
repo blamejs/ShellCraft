@@ -49,6 +49,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "craft-accounts"
+version = "0.1.0"
+dependencies = [
+ "craft-testkit",
+]
+
+[[package]]
 name = "craft-atomic"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=6a423aee8b0f7f9b57673bef12da29b81269b113#6a423aee8b0f7f9b57673bef12da29b81269b113"
