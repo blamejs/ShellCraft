@@ -84,3 +84,31 @@ fn damaged_media_types_encode_cleanly_or_are_rejected() {
         hammer(&HammerConfig::new(&format!("craft-chat-anthropic media type seed {i}"), 2_000), seed.as_bytes(), check_media_type);
     }
 }
+
+/// The requests meter's readings with the given `date` and `-reset` headers.
+fn requests_readings(date: &str, reset: &str) -> Vec<craft_chat::Reading> {
+    let headers: Vec<(String, String)> = [
+        ("date", date),
+        ("anthropic-ratelimit-requests-limit", "50"),
+        ("anthropic-ratelimit-requests-remaining", "49"),
+        ("anthropic-ratelimit-requests-reset", reset),
+    ]
+    .iter()
+    .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+    .collect();
+    support::wire().readings(&Response { status: 200, headers: &headers, body: &[] })
+}
+
+fn check_date(data: &[u8]) {
+    assert!(requests_readings(&String::from_utf8_lossy(data), "2026-12-02T10:00:01Z").len() <= 1);
+}
+
+fn check_reset(data: &[u8]) {
+    assert_eq!(requests_readings("Wed, 02 Dec 2026 10:00:00 GMT", &String::from_utf8_lossy(data)).len(), 1, "a damaged reset drops the reading");
+}
+
+#[test]
+fn damaged_rate_limit_dates_read_cleanly() {
+    hammer(&HammerConfig::new("craft-chat-anthropic date header", 2_000), b"Wed, 02 Dec 2026 10:00:00 -0030", check_date);
+    hammer(&HammerConfig::new("craft-chat-anthropic reset header", 2_000), b"2026-12-02T09:30:01.250999999999-00:30", check_reset);
+}
