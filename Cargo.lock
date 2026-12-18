@@ -148,6 +148,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-accounts"
+version = "0.1.0"
+dependencies = [
+ "craft-testkit",
+]
+
+[[package]]
 name = "craft-atomic"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=6a423aee8b0f7f9b57673bef12da29b81269b113#6a423aee8b0f7f9b57673bef12da29b81269b113"
