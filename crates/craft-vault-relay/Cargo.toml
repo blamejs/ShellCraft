@@ -1,0 +1,17 @@
+[package]
+name = "craft-vault-relay"
+description = "The protocol between end-to-end encrypted vault clients and a relay service: routes, device ids and signed requests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+
+[dev-dependencies]
+craft-testkit = { workspace = true }
