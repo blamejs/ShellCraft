@@ -65,3 +65,23 @@ fn damaged_refusals_classify_cleanly() {
         hammer(&HammerConfig::new(&format!("craft-chat-openai refusal seed {i}"), 2_000), seed.as_bytes(), check_refusal);
     }
 }
+
+/// The rate-limit refusal for the given `date` and `retry-after` headers.
+fn rate_limit(date: &str, retry_after: &str) -> CallError {
+    let headers = vec![("date".to_owned(), date.to_owned()), ("retry-after".to_owned(), retry_after.to_owned())];
+    support::wire().classify(&Response { status: 429, headers: &headers, body: RATE_LIMIT.as_bytes() })
+}
+
+fn check_date(data: &[u8]) {
+    assert!(matches!(rate_limit(&String::from_utf8_lossy(data), "Wed, 02 Dec 2026 10:00:30 GMT"), CallError::Limited(_)));
+}
+
+fn check_retry_after(data: &[u8]) {
+    assert!(matches!(rate_limit("Wed, 02 Dec 2026 10:00:00 GMT", &String::from_utf8_lossy(data)), CallError::Limited(_)));
+}
+
+#[test]
+fn damaged_retry_dates_read_cleanly() {
+    hammer(&HammerConfig::new("craft-chat-openai date header", 2_000), b"Wed, 02 Dec 2026 09:30:00 -0030", check_date);
+    hammer(&HammerConfig::new("craft-chat-openai retry-after header", 2_000), b"Wed, 02 Dec 2026 10:00:30 GMT", check_retry_after);
+}
