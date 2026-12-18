@@ -1,0 +1,105 @@
+//! [`VaultEntries`]: the relay's reader of the vault log's entries, format version 1.
+//!
+//! An entry is a 176-byte header, a 64-byte Ed25519 signature, then the body. The header holds,
+//! big-endian and in this order: the format version (`u16`, 1), the kind (`u16`: 1 adds a device,
+//! 2 holds a version of an item), the vault id (16 bytes), the entry's position (`u64`), the
+//! previous entry's hash (32 bytes), the signing device's id (16 bytes), the time in milliseconds
+//! (`u64`), the item id (16 bytes), the item's counter (`u64`), the hash of the item's key-wrap set
+//! (32 bytes), the body's hash (32 bytes) and the body's length (`u32`).
+//!
+//! - The body is at most 64 KiB, and its length is the one the header gives.
+//! - The body hash is BLAKE3 in key-derivation mode with the context `craft-vault entry body v1`.
+//! - The signature covers `craft-vault entry signature v1`, a NUL byte, and the header.
+//! - The entry's hash is BLAKE3 in key-derivation mode with the context
+//!   `craft-vault entry hash v1`, over the header and the signature.
+//! - A device-add entry's body is the new device's id (16 bytes) and its public key (32 bytes).
+//!
+//! The reader refuses an entry whose body does not match its header's hash and length, and a
+//! device-add entry whose body is not 48 bytes, so the relay stores only entries that the
+//! clients read the same way. It reads no clock and allocates one buffer per signature check.
+
+use craft_vault_relay::{DeviceId, EntryFormat, EntryView, VaultId};
+use ed25519_dalek::{Signature, VerifyingKey};
+
+/// The entry format version the reader reads.
+pub const FORMAT_VERSION: u16 = 1;
+
+/// The length of an entry's header in bytes.
+pub const HEADER_LEN: usize = 176;
+
+/// The length of an entry's signature in bytes.
+pub const SIGNATURE_LEN: usize = 64;
+
+/// The longest body, in bytes.
+pub const MAX_BODY: usize = 64 * 1024;
+
+/// The kind of an entry that adds a device.
+pub const KIND_DEVICE_ADD: u16 = 1;
+
+/// The kind of an entry that holds a version of an item.
+pub const KIND_ITEM: u16 = 2;
+
+/// The length of a device-add entry's body.
+pub const DEVICE_ADD_BODY_LEN: usize = 16 + 32;
+
+/// What the signature covers before the header.
+pub const SIGNATURE_CONTEXT: &[u8] = b"craft-vault entry signature v1\0";
+
+/// The key-derivation context of an entry's hash.
+pub const ENTRY_HASH_CONTEXT: &str = "craft-vault entry hash v1";
+
+/// The key-derivation context of a body's hash.
+pub const BODY_HASH_CONTEXT: &str = "craft-vault entry body v1";
+
+/// The vault log's entries, format version 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaultEntries;
+
+impl EntryFormat for VaultEntries {
+    fn read(&self, entry: &[u8]) -> Option<EntryView> {
+        let (header, rest) = entry.split_first_chunk::<HEADER_LEN>()?;
+        let (signature, body) = rest.split_first_chunk::<SIGNATURE_LEN>()?;
+        let mut fields = &header[..];
+        let version = u16::from_be_bytes(take(&mut fields)?);
+        let kind = u16::from_be_bytes(take(&mut fields)?);
+        let vault = VaultId::from_bytes(take(&mut fields)?);
+        let position = u64::from_be_bytes(take(&mut fields)?);
+        let previous: [u8; 32] = take(&mut fields)?;
+        let device = DeviceId::from_bytes(take(&mut fields)?);
+        let _time: [u8; 8] = take(&mut fields)?;
+        let _item: [u8; 16] = take(&mut fields)?;
+        let _counter: [u8; 8] = take(&mut fields)?;
+        let _wrap_set: [u8; 32] = take(&mut fields)?;
+        let body_hash: [u8; 32] = take(&mut fields)?;
+        let body_len = usize::try_from(u32::from_be_bytes(take(&mut fields)?)).ok()?;
+        if version != FORMAT_VERSION || body_len != body.len() || body_len > MAX_BODY || blake3::derive_key(BODY_HASH_CONTEXT, body) != body_hash {
+            return None;
+        }
+        let added = match kind {
+            KIND_DEVICE_ADD => {
+                let (id, key) = <&[u8; DEVICE_ADD_BODY_LEN]>::try_from(body).ok()?.split_first_chunk::<16>()?;
+                Some((DeviceId::from_bytes(*id), <[u8; 32]>::try_from(key).ok()?))
+            }
+            KIND_ITEM => None,
+            _ => return None,
+        };
+        let mut hasher = blake3::Hasher::new_derive_key(ENTRY_HASH_CONTEXT);
+        hasher.update(header);
+        hasher.update(signature);
+        Some(EntryView { vault, position, previous, hash: *hasher.finalize().as_bytes(), device, added })
+    }
+
+    fn signed_by(&self, entry: &[u8], key: &VerifyingKey) -> bool {
+        let Some((header, rest)) = entry.split_first_chunk::<HEADER_LEN>() else { return false };
+        let Some((signature, _)) = rest.split_first_chunk::<SIGNATURE_LEN>() else { return false };
+        let message = [SIGNATURE_CONTEXT, &header[..]].concat();
+        key.verify_strict(&message, &Signature::from_bytes(signature)).is_ok()
+    }
+}
+
+/// The next `N` bytes of `fields`.
+fn take<const N: usize>(fields: &mut &[u8]) -> Option<[u8; N]> {
+    let (first, rest) = fields.split_first_chunk::<N>()?;
+    *fields = rest;
+    Some(*first)
+}
