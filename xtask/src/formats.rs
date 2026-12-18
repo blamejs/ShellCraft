@@ -258,7 +258,7 @@ fn stray_fixture_problems(root: &Path, member: &Member, formats: &[Format], outp
         }
         let mut versions = false;
         for (entry, inner) in entries(&path)? {
-            if version_folder(&entry).is_some() && kind(&inner)? == Kind::Folder && is_scanned(&inner, output_dirs)? {
+            if is_version_name(&entry) && kind(&inner)? == Kind::Folder && is_scanned(&inner, output_dirs)? {
                 versions = true;
                 break;
             }
@@ -386,7 +386,7 @@ fn scan(text: &str) -> (Vec<Literal<'_>>, Vec<usize>) {
                 let (end, lines) = quoted_end(b, i + 1);
                 out.push(Literal { line, text: text.get(i + 1..end).unwrap_or_default(), raw: false });
                 line += lines;
-                i = end + 1;
+                i = after_suffix(b, end + 1);
             }
             b'\'' => i = after_quote(b, i),
             c if c == b'_' || c.is_ascii_alphabetic() || !c.is_ascii() => {
@@ -399,7 +399,7 @@ fn scan(text: &str) -> (Vec<Literal<'_>>, Vec<usize>) {
                         let (end, lines) = quoted_end(b, i + 1);
                         out.push(Literal { line, text: text.get(i + 1..end).unwrap_or_default(), raw: false });
                         line += lines;
-                        i = end + 1;
+                        i = after_suffix(b, end + 1);
                     }
                     (b"r" | b"br" | b"cr", Some(b'"' | b'#')) => {
                         let hashes = b.get(i..).unwrap_or_default().iter().take_while(|&&c| c == b'#').count();
@@ -409,7 +409,7 @@ fn scan(text: &str) -> (Vec<Literal<'_>>, Vec<usize>) {
                             let (end, lines) = raw_end(b, start, hashes);
                             out.push(Literal { line, text: text.get(start..end).unwrap_or_default(), raw: true });
                             line += lines;
-                            i = end + 1 + hashes;
+                            i = after_suffix(b, end + 1 + hashes);
                         }
                     }
                     _ => {}
@@ -598,8 +598,19 @@ fn raw_end(b: &[u8], start: usize, hashes: usize) -> (usize, usize) {
     (b.len(), lines)
 }
 
+/// Where reading goes on after a string or character literal that ends before `i`: past the suffix
+/// that follows its closing quote, if any. The compiler reads `"x"r` as one literal with the suffix
+/// `r`, so a quote after the suffix opens a cooked literal, not a raw one
+/// (<https://doc.rust-lang.org/reference/tokens.html#suffixes>).
+fn after_suffix(b: &[u8], mut i: usize) -> usize {
+    while b.get(i).is_some_and(|&c| c == b'_' || c.is_ascii_alphanumeric() || !c.is_ascii()) && unicode_space_len(b, i) == 0 {
+        i += 1;
+    }
+    i
+}
+
 /// Where reading goes on after the `'` at `i`: past the character literal it opens (`'x'`, `'\n'`,
-/// `'\u{1F600}'`), or past the quote alone when it starts a lifetime or a label.
+/// `'\u{1F600}'`) and its suffix, or past the quote alone when it starts a lifetime or a label.
 fn after_quote(b: &[u8], i: usize) -> usize {
     match b.get(i + 1) {
         Some(b'\\') => {
@@ -607,14 +618,14 @@ fn after_quote(b: &[u8], i: usize) -> usize {
             let mut j = i + 2 + b.get(i + 2).map_or(1, |&c| utf8_len(c));
             while let Some(&c) = b.get(j) {
                 match c {
-                    b'\'' => return j + 1,
+                    b'\'' => return after_suffix(b, j + 1),
                     b'\n' => break,
                     _ => j += 1,
                 }
             }
             i + 1
         }
-        Some(&c) if c != b'\'' && c != b'\n' && b.get(i + 1 + utf8_len(c)) == Some(&b'\'') => i + 2 + utf8_len(c),
+        Some(&c) if c != b'\'' && c != b'\n' && b.get(i + 1 + utf8_len(c)) == Some(&b'\'') => after_suffix(b, i + 2 + utf8_len(c)),
         _ => i + 1,
     }
 }
@@ -666,12 +677,17 @@ fn is_name(name: &str) -> bool {
 }
 
 /// The version of a fixture folder named `v<N>`: `N`, 1 or more, in decimal without a leading zero.
+/// A name of that form whose number does not fit a `u32` has none.
 fn version_folder(name: &str) -> Option<u32> {
-    let digits = name.strip_prefix('v')?;
-    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if !is_version_name(name) {
         return None;
     }
-    digits.parse().ok()
+    name.get(1..)?.parse().ok()
+}
+
+/// Whether `name` has the form `v<N>`, `N` in decimal without a leading zero, whatever its size.
+fn is_version_name(name: &str) -> bool {
+    name.strip_prefix('v').is_some_and(|digits| !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_craft_crate(name: &str) -> bool {
@@ -1100,10 +1116,12 @@ mod tests {
         write(&fixtures.join("unknown/v1/data.bin"), "");
         write(&fixtures.join("inputs/sample.txt"), "");
         write(&fixtures.join("inputs/v1"), "a file, not a version folder");
+        write(&fixtures.join("large/v4294967296/data.bin"), "");
         let problems = stray_fixture_problems(&dir, &member, ROWS, &[]).unwrap();
         assert_eq!(
             problems,
             [
+                "`shellcraft-store`: crates/store/tests/fixtures/large holds fixtures of `large`, which has no row in the shellcraft-formats registry",
                 "`shellcraft-store`: crates/store/tests/fixtures/state holds fixtures of `state`, which belongs to `shellcraft-engine`",
                 "`shellcraft-store`: crates/store/tests/fixtures/unknown holds fixtures of `unknown`, which has no row in the shellcraft-formats registry",
             ]
@@ -1229,6 +1247,7 @@ mod tests {
             r##"let _ = r"\nshellcraft-state-1"; let _ = br#"\x73hellcraft-state-1"#; let _ = cr"\u{73}hellcraft-state-1";"##,
             r#"let _ = "\nshellcraft-state-1"; // format-tag-ok"#,
             r#"let _ = "shellcraft-state-1\r\tshellcraft-state-2\\\0shellcraft-state-1\'\"shellcraft-state-2";"#,
+            r#"m!("x"r"shellcr\x61ft-state-1"); m!(r"y"r"shellcr\x61ft-state-2"); m!(b"z"cr"shellcr\x61ft-state-1"); m!('w'r"shellcr\x61ft-state-2");"#,
         ]
         .join("\n");
         write(&file, &source);
@@ -1245,6 +1264,10 @@ mod tests {
                 "src/lib.rs:9 holds the format tag `shellcraft-state-2`",
                 "src/lib.rs:9 holds the format tag `shellcraft-state-1`",
                 "src/lib.rs:9 holds the format tag `shellcraft-state-2`",
+                "src/lib.rs:10 holds the format tag `shellcraft-state-1`",
+                "src/lib.rs:10 holds the format tag `shellcraft-state-2`",
+                "src/lib.rs:10 holds the format tag `shellcraft-state-1`",
+                "src/lib.rs:10 holds the format tag `shellcraft-state-2`",
             ]
         );
     }
