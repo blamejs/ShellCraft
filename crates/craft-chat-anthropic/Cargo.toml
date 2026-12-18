@@ -5,13 +5,14 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "The Anthropic Messages API wire format for craft-chat: request encoding, streamed event decoding, refusal classification and rate-limit readings, with no I/O"
+publish = false
 autotests = false
 
 [dependencies]
 craft-chat = { path = "../craft-chat" }
 
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+jiff = { version = "1.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std", "raw_value"] }
 
