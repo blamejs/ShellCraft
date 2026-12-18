@@ -1,0 +1,57 @@
+//! Reading the token endpoint's answer.
+
+use std::time::Duration;
+
+use craft_oauth::{Error, MAX_TOKEN_RESPONSE, parse_token_response};
+
+#[test]
+fn a_success_is_read_only_when_it_is_a_bearer_token_response() {
+    let tokens = parse_token_response(
+        200,
+        br#"{"access_token":"a.b-c","token_type":"bearer","expires_in":28800,"refresh_token":"r","scope":"x y","extra":{"n":1}}"#,
+    )
+    .unwrap();
+    assert_eq!(tokens.access().expose_secret(), "a.b-c");
+    assert_eq!(tokens.refresh().map(|token| token.expose_secret()), Some("r"));
+    assert_eq!(tokens.expires_in(), Some(Duration::from_secs(28800)));
+    assert_eq!(tokens.scope(), Some("x y"));
+
+    let refused: [&[u8]; 13] = [
+        br#"{"token_type":"Bearer"}"#,
+        br#"{"access_token":"a"}"#,
+        br#"{"access_token":"a","token_type":"mac"}"#,
+        br#"{"access_token":"","token_type":"Bearer"}"#,
+        br#"{"access_token":"a\nb","token_type":"Bearer"}"#,
+        br#"{"access_token":"a","token_type":"Bearer","expires_in":-1}"#,
+        br#"{"access_token":"a","token_type":"Bearer","expires_in":1.5}"#,
+        br#"{"access_token":"a","token_type":"Bearer","refresh_token":7}"#,
+        br#"{"access_token":"a","token_type":"Bearer","scope":"x  y"}"#,
+        br#"{"access_token":"a","access_token":"b","token_type":"Bearer"}"#,
+        br#"{"access_token":"a","token_type":"Bearer","error":"invalid_grant"}"#,
+        br#"["access_token","a"]"#,
+        br#"["a","Bearer",null,null,null,null]"#,
+    ];
+    for body in refused {
+        assert!(matches!(parse_token_response(200, body), Err(Error::BadTokenResponse)), "{}", String::from_utf8_lossy(body));
+    }
+    let mut long = br#"{"access_token":"a","token_type":"Bearer","pad":""#.to_vec();
+    long.resize(MAX_TOKEN_RESPONSE, b'x');
+    long.extend_from_slice(br#""}"#);
+    assert!(matches!(parse_token_response(200, &long), Err(Error::BadTokenResponse)));
+}
+
+#[test]
+fn a_refusal_carries_the_oauth_error_code_when_it_has_one() {
+    let refused = parse_token_response(400, br#"{"error":"invalid_grant","error_description":"expired"}"#);
+    assert!(matches!(refused, Err(Error::Refused { status: 400, code }) if code.as_str() == "invalid_grant"));
+    let cases: [(u16, &[u8]); 5] = [
+        (500, b"<html>busy</html>"),
+        (401, br#"{"error":"bad\"code"}"#),
+        (400, br#"{"error":""}"#),
+        (302, br#"{"access_token":"a","token_type":"Bearer"}"#),
+        (400, br#"[null,null,null,null,null,"invalid_grant"]"#),
+    ];
+    for (status, body) in cases {
+        assert_eq!(parse_token_response(status, body).err(), Some(Error::Status(status)), "{status}");
+    }
+}
