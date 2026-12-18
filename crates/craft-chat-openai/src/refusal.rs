@@ -240,10 +240,24 @@ pub fn readings(response: &Response<'_>) -> Vec<Reading> {
         .collect()
 }
 
-/// `text` as an RFC 2822 date, or `None` when it does not parse or its offset is 24 hours or more.
+/// `text` as an RFC 2822 date, or `None` when it does not parse, its offset is 24 hours or more,
+/// or its zone is a name other than `UT`, `GMT`, `Z`, `EST`, `EDT`, `CST`, `CDT`, `MST`, `MDT`,
+/// `PST`, `PDT` or a one-letter military zone (any case).
 fn rfc2822(text: &str) -> Option<Timestamp> {
     let date = RFC2822.parse_zoned_datetime(text).ok()?;
-    (date.offset().seconds().abs() < 24 * 60 * 60).then(|| date.timestamp())
+    (known_zone(text) && date.offset().seconds().abs() < 24 * 60 * 60).then(|| date.timestamp())
+}
+
+/// Whether the zone of `text`, its last word before any trailing comment, is a numeric offset or
+/// one of the names [`rfc2822`] lists. jiff reads every other alphabetic zone of three to five
+/// letters as UTC.
+fn known_zone(text: &str) -> bool {
+    let date = text.split('(').next().unwrap_or("");
+    let zone = date.split_ascii_whitespace().next_back().unwrap_or("");
+    let name = zone.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    name.is_empty()
+        || ["ut", "gmt", "z", "est", "edt", "cst", "cdt", "mst", "mdt", "pst", "pdt"].iter().any(|known| name.eq_ignore_ascii_case(known))
+        || (name.len() == 1 && !name.eq_ignore_ascii_case("j"))
 }
 
 /// `at` in whole milliseconds since the Unix epoch, rounded down.

@@ -60,6 +60,10 @@ fn a_retry_after_date_is_read_in_each_rfc_2822_form_and_a_malformed_one_is_no_hi
         (date, "Wed, 02 Dec 2026 09:30:30 -0030"),
         (date, "Thu, 03 Dec 2026 09:59:30 +2359"),
         (date, "Tue, 01 Dec 2026 10:01:30 -2359"),
+        (date, "Wed, 02 Dec 2026 02:00:30 pst"),
+        (date, "Wed, 02 Dec 2026 10:00:30 Z"),
+        (date, "Wed, 02 Dec 2026 10:00:30 A"),
+        (date, "Wed, 02 Dec 2026 10:00:30 GMT (comment)"),
         ("Wed, 02 Dec 2026 09:30:00 -0030", "Wed, 02 Dec 2026 10:00:30 GMT"),
         ("Wed, 02 Dec 2026 11:00:00 +0100", "Wed, 02 Dec 2026 10:00:30 GMT"),
     ] {
@@ -78,6 +82,12 @@ fn a_retry_after_date_is_read_in_each_rfc_2822_form_and_a_malformed_one_is_no_hi
         "Wed, 02 Dec 2026 10:00:30 +9900",
         "Wed, 02 Dec 99999 10:00:30 GMT",
         "Wed, 02 Dec 2026 10:00:30 GMT and more",
+        "Wed, 02 Dec 2026 10:00:30 CEST",
+        "Wed, 02 Dec 2026 10: 00:30 CEST",
+        "Wed, 02 Dec 2026 10:00:30 CEST (comment)",
+        "Wed, 02 Dec 2026 10:00:30 UTC",
+        "Wed, 02 Dec 2026 10:00:30 abcde",
+        "Wed, 02 Dec 2026 10:00:30 J",
         "Wed, 02 D\u{e9}c 2026 10:00:30 GMT",
         "2026-12-02T10:00:30Z",
     ] {
