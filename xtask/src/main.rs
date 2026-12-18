@@ -3,6 +3,7 @@
 //! The steps run through `craft-xtask`'s runner, which runs them in order, stops at the first
 //! failure and prints a summary. Each step also runs on its own, for example `cargo xtask clippy`.
 
+mod bench;
 mod egui_fork;
 mod layers;
 mod release_ready;
@@ -42,6 +43,9 @@ commands:
              count the pull requests merged into main since the previous alpha tag, or since the
              root commit while there is none; exits 0 at 50 or more after the first alpha, 1 when
              not ready and 2 on an error
+  bench      the end-to-end benchmarks, or with `--platform` this operating system's own
+             benchmarks; `--quick` makes a short run, and the report goes to bench/ in the
+             target folder (`bench --help` lists the options)
 ";
 
 fn main() -> ExitCode {
@@ -53,6 +57,7 @@ fn main() -> ExitCode {
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
         Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
         Some(Some("release-ready")) => return release_ready::main(rest),
+        Some(Some("bench")) => root().and_then(|root| bench::run(&root, rest)),
         Some(Some("-h" | "--help" | "help")) | None => {
             print!("{USAGE}");
             Ok(())
