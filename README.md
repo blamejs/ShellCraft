@@ -22,9 +22,11 @@ cargo xtask ci
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
+| `licenses` | every dependency's license is on the Craft license allowlist, or is MPL-2.0 for a crate that `deny.toml` names; every dependency comes from crates.io or a storytold Git repository at a pinned `rev`; no dependency has a RustSec advisory or is yanked (`deny.toml`, through `cargo deny`) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
-Each step also runs on its own, for example `cargo xtask clippy`. The `wasm` step needs the target:
+Each step also runs on its own, for example `cargo xtask clippy`. The `licenses` step needs
+the network and cargo-deny: `cargo install cargo-deny --locked`. The `wasm` step needs the target:
 `rustup target add wasm32-unknown-unknown`. The crates it checks are listed in `xtask/src/wasm.rs`.
 `cargo xtask ci --report <file>` also writes the result
 of each step to `<file>` as JSON.
