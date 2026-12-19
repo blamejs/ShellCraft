@@ -240,7 +240,9 @@ goes on after a benchmark fails and exits with an error at the end. The standard
 standard error of each one go to `bench/<crate>.<target>.txt` in Cargo's target folder (`target/`
 unless `CARGO_TARGET_DIR` or `build.target-dir` in the Cargo configuration names another), and
 `bench/report.json` there records the set, the host's operating system, architecture and CPU count,
-the commit, and each benchmark's status and run time. The report names the host by the value of
+the commit, and each benchmark's status and run time. When a benchmark fails to build, the build's
+output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. The report
+names the host by the value of
 `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative to the
 workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull request
 that adds such a benchmark adds its row there. `cargo xtask bench` fails when a row names a bench
