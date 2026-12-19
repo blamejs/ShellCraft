@@ -4,6 +4,8 @@
 #[cfg(test)]
 mod error;
 #[cfg(test)]
+mod form;
+#[cfg(test)]
 mod hostile;
 #[cfg(test)]
 mod left;
@@ -11,6 +13,8 @@ mod left;
 mod meter;
 #[cfg(test)]
 mod reading;
+#[cfg(test)]
+mod send;
 #[cfg(test)]
 mod sse;
 #[cfg(test)]
