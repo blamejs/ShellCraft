@@ -9,6 +9,9 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+[lints]
+workspace = true
+
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -32,3 +35,6 @@ bench = false
 # main one.
 [workspace]
 members = ["."]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
