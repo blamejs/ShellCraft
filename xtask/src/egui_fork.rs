@@ -15,8 +15,8 @@
 //!   names for `winit`;
 //! - more than one version of the `windows` crate.
 //!
-//! It reads `Cargo.toml` and `Cargo.lock` once each, at most [`MAX_FILE_BYTES`] each, and walks the
-//! lockfile's packages once. `check_lockfile` parses the lockfile a second time.
+//! The pin checks include unused patches. The package counts and `windows` version check include
+//! resolved packages only.
 
 use std::io::Read;
 use std::path::Path;
@@ -100,7 +100,12 @@ fn pins(manifest: &str) -> Result<Vec<Pin>, String> {
     let (winit_git, winit_rev) = entry(["patch", "crates-io"], "winit")?;
     Ok(vec![
         Pin { what: "craft-libs", git: craft_git, rev: craft_rev, names: &[] },
-        Pin { what: "the egui fork", git: craft::egui_fork::GIT.to_owned(), rev: craft::egui_fork::REV.to_owned(), names: &[] },
+        Pin {
+            what: "the egui fork",
+            git: craft::egui_fork::GIT.to_owned(),
+            rev: craft::egui_fork::REV.to_owned(),
+            names: craft::egui_fork::PACKAGES,
+        },
         Pin { what: "winit", git: winit_git, rev: winit_rev, names: &["winit"] },
     ])
 }
@@ -110,24 +115,26 @@ fn pins(manifest: &str) -> Result<Vec<Pin>, String> {
 fn check_packages(lock: &str, pins: &[Pin]) -> Result<Found, String> {
     let doc = Document::parse(lock).map_err(|e| format!("Cargo.lock does not parse: {e}"))?;
     let packages = doc.get("package").and_then(Item::as_array_of_tables).ok_or("Cargo.lock has no [[package]] tables")?;
+    let unused = doc.get("patch").and_then(|patch| patch.get("unused")).and_then(Item::as_array_of_tables);
     let mut found = Found { fork: 0, craft_libs: 0 };
     let mut windows = Vec::new();
     let mut bad = Vec::new();
-    for package in packages.iter() {
+    for (position, package) in packages.iter().chain(unused.into_iter().flat_map(|patches| patches.iter())).enumerate() {
+        let resolved = position < packages.len();
         let name = package.get("name").and_then(Item::as_str).unwrap_or("?");
         let version = package.get("version").and_then(Item::as_str).unwrap_or("?");
         let source = package.get("source").and_then(Item::as_str);
-        if craft::egui_fork::PACKAGES.contains(&name) {
+        if resolved && craft::egui_fork::PACKAGES.contains(&name) {
             found.fork += 1;
         }
-        if name == WINDOWS {
+        if resolved && name == WINDOWS {
             windows.push(version);
         }
         let git = source.and_then(git_source);
         for (index, pin) in pins.iter().enumerate() {
             match git {
                 Some((url, commit)) if same_repository(url, &pin.git) => {
-                    if index == 0 {
+                    if resolved && index == 0 {
                         found.craft_libs += 1;
                     }
                     if !commit.starts_with(pin.rev.as_str()) {
@@ -226,6 +233,15 @@ mod tests {
     fn counts_only_the_packages_on_the_fork_list() {
         assert_eq!(check(&good()), Ok(Found { fork: 2, craft_libs: 2 }));
         assert_eq!(check(&package("xtask", "0.1.0", None)), Ok(Found { fork: 0, craft_libs: 0 }));
+    }
+
+    #[test]
+    fn unused_fork_patches_are_checked_without_counting_them() {
+        let unused = |source| package("eframe", "0.37.0", source).replacen("[[package]]", "[[patch.unused]]", 1);
+        assert_eq!(check(&(good() + &unused(fork()))), check(&good()));
+        let lock = good() + &unused(git(craft::egui_fork::GIT, "3333333333333333333333333333333333333333"));
+        let err = check(&lock).unwrap_err();
+        assert!(err.contains("eframe 0.37.0: the egui fork at 3333"), "{err}");
     }
 
     #[test]
