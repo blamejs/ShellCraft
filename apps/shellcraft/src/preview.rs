@@ -816,7 +816,7 @@ fn project_profile(ui: &mut Ui, words: &Env) {
     card(ui, text(words, "Project profile"), |ui| {
         ui.strong(PROJECT);
         ui.label(text(words, "Rules files"));
-        for file in ["AGENTS.md", "CLAUDE.md", "Project rules"] {
+        for file in ["AGENTS.md".into(), "CLAUDE.md".into(), text(words, "Project rules")] {
             ui.horizontal_wrapped(|ui| {
                 ui.monospace(file);
                 ui.weak(text(words, "Healthy"));
