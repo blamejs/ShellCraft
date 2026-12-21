@@ -19,3 +19,8 @@ Every image, font, sound or other binary asset in the repository has a row here.
 | `assets/app-icon/hicolor/scalable/apps/sh.shellcraft.ShellCraft.svg` | All rights reserved, see `assets/app-icon/LICENSE.txt` | blamejs |
 | `docs/images/main-window.png` | MIT OR Apache-2.0, except the app icon under [its own license](assets/app-icon/LICENSE.txt) | Screenshot of the ShellCraft desktop preview |
 | `docs/images/tools.png` | MIT OR Apache-2.0, except the app icon under [its own license](assets/app-icon/LICENSE.txt) | Screenshot of the ShellCraft Tools menu |
+| `docs/images/accounts.png` | MIT OR Apache-2.0, except the app icon under [its own license](assets/app-icon/LICENSE.txt) | Screenshot of ShellCraft accounts and usage |
+| `docs/images/hosts-and-lanes.png` | MIT OR Apache-2.0, except the app icon under [its own license](assets/app-icon/LICENSE.txt) | Screenshot of ShellCraft hosts and lanes |
+| `docs/images/agent-session.png` | MIT OR Apache-2.0, except the app icon under [its own license](assets/app-icon/LICENSE.txt) | Screenshot of a ShellCraft sample agent session |
+| `docs/images/command-palette.png` | MIT OR Apache-2.0, except the app icon under [its own license](assets/app-icon/LICENSE.txt) | Screenshot of the ShellCraft command palette |
+| `docs/images/settings.png` | MIT OR Apache-2.0, except the app icon under [its own license](assets/app-icon/LICENSE.txt) | Screenshot of ShellCraft vault settings |

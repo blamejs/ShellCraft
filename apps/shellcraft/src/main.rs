@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let capture = capturing.then_some(send);
     let icon = image::load_from_memory(include_bytes!("../../../assets/app-icon/hicolor/64x64/apps/sh.shellcraft.ShellCraft.png"))?.into_rgba8();
     let icon = egui::IconData { width: icon.width(), height: icon.height(), rgba: icon.into_raw() };
+    let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json"))?.theme);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]).with_min_inner_size([900.0, 600.0]).with_icon(icon.clone()),
         renderer: eframe::Renderer::Glow,
@@ -55,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let pixels = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
             let logo = cc.egui_ctx.load_texture("shellcraft-icon", pixels, egui::TextureOptions::LINEAR);
-            Ok(Box::new(preview::Preview::new(screen, capture, logo)))
+            Ok(Box::new(preview::Preview::new(screen, capture, logo, theme)))
         }),
     )?;
     if let Some(path) = screenshot {

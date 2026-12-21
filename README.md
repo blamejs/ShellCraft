@@ -1,13 +1,16 @@
 # ShellCraft
 
 ShellCraft is a native terminal project for macOS, Windows, and Linux, written in Rust.
-The desktop preview includes the terminal workspace, agent session, accounts, hosts, command
-palette, and settings. The preview uses sample data and disables actions that need a backend.
+The desktop preview includes a split terminal workspace, an agent session, accounts, hosts and
+lanes, a command palette, and settings with the vault and project profile. The preview uses sample
+data and disables actions that need a backend.
 `ROADMAP.md` lists the planned milestones.
 
 ![ShellCraft desktop preview with a project sidebar and two terminal panes](docs/images/main-window.png)
 
-[View the Tools menu](docs/images/tools.png).
+[Tools menu](docs/images/tools.png) · [Accounts](docs/images/accounts.png) ·
+[Hosts and lanes](docs/images/hosts-and-lanes.png) · [Agent session](docs/images/agent-session.png) ·
+[Command palette](docs/images/command-palette.png) · [Settings](docs/images/settings.png)
 
 The [ShellCraft repository](https://github.com/blamejs/ShellCraft) hosts the source code.
 
