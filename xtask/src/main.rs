@@ -4,6 +4,7 @@
 //! failure and prints a summary. Each step also runs on its own, for example `cargo xtask clippy`.
 
 mod bench;
+mod egui_fork;
 mod formats;
 mod layers;
 mod release_ready;
@@ -21,20 +22,23 @@ use craft_xtask::runner::{self, RunOptions, Step, StepLog, TestMode};
 const XTASK_PACKAGE: &str = "xtask";
 
 /// The steps of `cargo xtask ci`, in the order they run.
-const CI_STEPS: &[&str] = &["fmt", "clippy", "test", "layers", "formats", "wasm"];
+const CI_STEPS: &[&str] = &["fmt", "egui-fork", "clippy", "test", "layers", "formats", "wasm"];
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
 
 commands:
   fmt        cargo fmt --all -- --check
+  egui-fork  every egui package in Cargo.lock comes from the egui fork that the pinned craft-libs rev
+             is built with (craft::egui_fork), craft-libs and winit packages come from their pinned
+             revs, and Cargo.lock holds one version of the windows crate at most
   clippy     cargo clippy --workspace --all-targets -- -D warnings
   test       the workspace tests, then the tests of this xtask package
   layers     the crate layers, the apps' banned dependencies and the manifest rules (AGENTS.md)
   formats    the format registry, the fixtures of each format version and the format tags in the
              sources (AGENTS.md)
   wasm       cargo check --target wasm32-unknown-unknown for the crates that build for the web
-  ci         fmt, clippy, test, layers, formats and wasm in that order, stopping at the first
+  ci         fmt, egui-fork, clippy, test, layers, formats and wasm in that order, stopping at the first
              failure (wasm is left out while no crate builds for the web); `ci --report <file>`
              also writes the result of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
@@ -131,6 +135,7 @@ fn wasm_has_crates(wasm_crates: &[&str]) -> Result<(), String> {
 fn step<'a>(root: &'a Path, name: &str) -> Option<Step<'a>> {
     let step = match name {
         "fmt" => Step::new("fmt", move |log| fmt(root, log)),
+        "egui-fork" => Step::new("egui-fork", move |log| egui_fork::run(root, log)),
         "clippy" => Step::new("clippy", move |log| clippy(root, log)),
         "test" => Step::new("test", move |log| test(root, log)),
         "layers" => Step::new("layers", move |log| layers::run(root, log)),
@@ -188,7 +193,7 @@ mod tests {
 
     #[test]
     fn ci_leaves_the_wasm_step_out_only_with_no_crate_to_check() {
-        assert_eq!(ci_steps(&[]), ["fmt", "clippy", "test", "layers", "formats"]);
+        assert_eq!(ci_steps(&[]), ["fmt", "egui-fork", "clippy", "test", "layers", "formats"]);
         assert_eq!(ci_steps(&["shellcraft-formats"]), CI_STEPS);
     }
 }
