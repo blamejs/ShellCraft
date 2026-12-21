@@ -1,14 +1,21 @@
 # ShellCraft
 
-ShellCraft is a native terminal for macOS, Windows and Linux, written in Rust. It is in early
-development: the repository holds the Cargo workspace and its checks, and the terminal itself is not
-built yet. `ROADMAP.md` lists the planned milestones.
+ShellCraft is a native terminal project for macOS, Windows, and Linux, written in Rust.
+The desktop preview includes the terminal workspace, agent session, accounts, hosts, command
+palette, and settings. The preview uses sample data and disables actions that need a backend.
+`ROADMAP.md` lists the planned milestones.
 
-Repository: https://github.com/blamejs/ShellCraft
+![ShellCraft desktop preview with a project sidebar and two terminal panes](docs/images/main-window.png)
+
+[View the Tools menu](docs/images/tools.png).
+
+The [ShellCraft repository](https://github.com/blamejs/ShellCraft) hosts the source code.
 
 ## Build
 
 ShellCraft needs Rust 1.95 or newer.
+
+Run the desktop preview with `cargo run -p shellcraft`.
 
 ```sh
 cargo xtask ci

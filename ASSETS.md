@@ -17,3 +17,5 @@ Every image, font, sound or other binary asset in the repository has a row here.
 | `assets/app-icon/hicolor/256x256/apps/sh.shellcraft.ShellCraft.png` | All rights reserved, see `assets/app-icon/LICENSE.txt` | blamejs |
 | `assets/app-icon/hicolor/512x512/apps/sh.shellcraft.ShellCraft.png` | All rights reserved, see `assets/app-icon/LICENSE.txt` | blamejs |
 | `assets/app-icon/hicolor/scalable/apps/sh.shellcraft.ShellCraft.svg` | All rights reserved, see `assets/app-icon/LICENSE.txt` | blamejs |
+| `docs/images/main-window.png` | MIT OR Apache-2.0, except the app icon under [its own license](assets/app-icon/LICENSE.txt) | Screenshot of the ShellCraft desktop preview |
+| `docs/images/tools.png` | MIT OR Apache-2.0, except the app icon under [its own license](assets/app-icon/LICENSE.txt) | Screenshot of the ShellCraft Tools menu |
