@@ -1,8 +1,13 @@
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 
-use craft::egui::{self, Color32, Frame, Key, RichText, ScrollArea, Ui, vec2};
-use craft::ui::runtime::env::{Env, Label, Word};
+use craft::egui::{self, Frame, Key, RichText, ScrollArea, Ui, vec2};
+use craft::theme::{Mode, ModeChoice};
+use craft::ui::runtime::{
+    env::{Env, Label, RootEnv, Word},
+    frame::{self, FrameInput},
+};
+use craft::ui::style::rgba_color;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Screen {
@@ -54,7 +59,8 @@ pub struct Preview {
     settings: &'static str,
     tab: usize,
     focus_screen: bool,
-    light: bool,
+    root: RootEnv,
+    applied_mode: Option<ModeChoice>,
     palette: bool,
     focus_palette: bool,
     palette_return_focus: Option<egui::Id>,
@@ -124,7 +130,8 @@ impl Preview {
             settings: "Vault",
             tab: if screen == Screen::Agent { 2 } else { 0 },
             focus_screen: false,
-            light: false,
+            root: RootEnv::new().mode(ModeChoice::Dark),
+            applied_mode: None,
             palette: screen == Screen::Palette,
             focus_palette: screen == Screen::Palette,
             palette_return_focus: None,
@@ -169,6 +176,14 @@ impl Preview {
             ctx.memory_mut(|memory| memory.request_focus(id));
         } else {
             self.focus_screen = true;
+        }
+    }
+
+    fn theme_button(&mut self, ui: &mut Ui, words: &Env) {
+        let light = self.root.mode == ModeChoice::Light;
+        if action(ui, words, if light { "Dark theme" } else { "Light theme" }, true) {
+            self.root.mode = if light { ModeChoice::Dark } else { ModeChoice::Light };
+            ui.ctx().request_repaint();
         }
     }
 
@@ -237,9 +252,7 @@ impl Preview {
             if action(ui, words, "Notifications", true) {
                 self.notifications = true;
             }
-            if action(ui, words, if self.light { "Dark theme" } else { "Light theme" }, true) {
-                self.light = !self.light;
-            }
+            self.theme_button(ui, words);
         });
         ui.horizontal_wrapped(|ui| {
             for screen in Screen::NAVIGATION {
@@ -304,7 +317,7 @@ impl Preview {
         });
         actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
         ui.separator();
-        let terminal = if self.light { Color32::from_rgb(242, 241, 238) } else { Color32::from_rgb(14, 13, 20) };
+        let terminal = ui.visuals().code_bg_color;
         ui.columns(2, |panes| {
             for (index, pane) in panes.iter_mut().enumerate() {
                 let (host, path, sample) = match (index, self.tab) {
@@ -467,9 +480,7 @@ impl Preview {
             "Vault" => self.vault(ui),
             "Profiles" => project_profile(ui, words),
             "Appearance" => {
-                if action(ui, words, if self.light { "Dark theme" } else { "Light theme" }, true) {
-                    self.light = !self.light;
-                }
+                self.theme_button(ui, words);
                 actions(ui, words, &["Interface font", "Terminal font", "Font size"]);
             }
             "Keys and shortcuts" => actions(ui, words, &["Search shortcuts", "Edit shortcut", "Reset shortcuts"]),
@@ -574,14 +585,48 @@ fn project_profile(ui: &mut Ui, words: &Env) {
 }
 
 impl eframe::App for Preview {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
+        let _ = frame::take_output(ctx);
+        frame::set_input(ctx, FrameInput::new(self.root.clone()));
+        if self.applied_mode == Some(self.root.mode) {
+            return;
+        }
+        let Some(definition) = craft::theme::builtins().iter().find(|definition| &definition.id == self.root.theme_id()) else {
+            return;
+        };
+        let appearance = self.root.appearance(ctx);
+        let colors = craft::theme::resolve_sized(definition, appearance, None, &self.root.sizes).tokens.color;
+        let theme = if appearance.mode == Mode::Light { egui::Theme::Light } else { egui::Theme::Dark };
+        ctx.set_theme(theme);
+        ctx.style_mut_of(theme, |style| {
+            let visuals = &mut style.visuals;
+            visuals.panel_fill = rgba_color(colors.surface.panel);
+            visuals.window_fill = rgba_color(colors.surface.raised);
+            visuals.extreme_bg_color = rgba_color(colors.surface.sunken);
+            visuals.code_bg_color = rgba_color(colors.surface.sunken);
+            visuals.selection.bg_fill = rgba_color(colors.accent.strong);
+            visuals.selection.stroke.color = rgba_color(colors.text.on_strong);
+            visuals.hyperlink_color = rgba_color(colors.accent.text);
+            visuals.window_stroke.color = rgba_color(colors.line.border);
+            visuals.weak_text_color = Some(rgba_color(colors.text.muted));
+            for (widgets, fill) in [
+                (&mut visuals.widgets.noninteractive, colors.surface.background),
+                (&mut visuals.widgets.inactive, colors.surface.control),
+                (&mut visuals.widgets.hovered, colors.state.hover),
+                (&mut visuals.widgets.active, colors.state.pressed),
+                (&mut visuals.widgets.open, colors.state.selected),
+            ] {
+                widgets.bg_fill = rgba_color(fill);
+                widgets.weak_bg_fill = rgba_color(fill);
+                widgets.fg_stroke.color = rgba_color(colors.text.normal);
+                widgets.bg_stroke.color = rgba_color(colors.line.border);
+            }
+        });
+        self.applied_mode = Some(self.root.mode);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let mut visuals = if self.light { egui::Visuals::light() } else { egui::Visuals::dark() };
-        visuals.selection.bg_fill = Color32::from_rgb(81, 68, 201);
-        visuals.selection.stroke.color = Color32::WHITE;
-        visuals.panel_fill = if self.light { Color32::from_rgb(247, 245, 240) } else { Color32::from_rgb(18, 19, 22) };
-        *ui.visuals_mut() = visuals.clone();
-        ctx.set_visuals(visuals);
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::K)) {
             if self.palette {
                 self.close_palette(&ctx);

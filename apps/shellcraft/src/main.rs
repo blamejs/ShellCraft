@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
+use craft::atomic::WriteOptions;
 use craft::egui;
 use craft::i18n::{Word, WordTemplate, Words};
 use craft::ui::{InstallSpec, install};
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
 mod preview;
 
@@ -60,7 +62,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let captured = receive.try_recv()?;
         let [width, height] = captured.size;
         let pixels: Vec<u8> = captured.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
-        image::save_buffer(path, &pixels, width as u32, height as u32, image::ColorType::Rgba8)?;
+        WriteOptions::default().atomic_write_with(&path, |file| {
+            PngEncoder::new(file).write_image(&pixels, width as u32, height as u32, ExtendedColorType::Rgba8).map_err(std::io::Error::other)
+        })?;
     }
     Ok(())
 }
