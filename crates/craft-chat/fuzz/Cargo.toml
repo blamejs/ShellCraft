@@ -18,6 +18,13 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 craft-chat = { path = ".." }
 
 [[bin]]
+name = "http_date"
+path = "fuzz_targets/http_date.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "reading"
 path = "fuzz_targets/reading.rs"
 test = false
