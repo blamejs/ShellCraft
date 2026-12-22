@@ -118,6 +118,11 @@ moved the head; 503 when the store fails. A request that is not signed by an enr
 `RelayError::UnknownDevice` in every case, after the same signature check, so it does not show
 which vaults and devices exist.
 
+The relay bounds each request, not what a vault keeps. It does not limit the length of a log or the
+number of items with key wraps, and it never deletes either. `MemoryStore` sets no limit on them. A
+service whose vaults share storage needs a store that limits each vault's size and fails the call
+that would pass the limit; the client gets that as 503.
+
 ## Fuzzing
 
 `fuzz/` holds a `cargo fuzz` target for each parser, `route`, `authorization` and `frame`, in a
