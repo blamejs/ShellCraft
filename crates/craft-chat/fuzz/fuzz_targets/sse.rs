@@ -5,23 +5,24 @@ use libfuzzer_sys::fuzz_target;
 
 const LIMIT: usize = 4096;
 
-fn decode(data: &[u8], size: usize) -> Result<Vec<SseEvent>, SseError> {
+/// The events of `data` fed `size` bytes at a time, and the error that ended them, if any.
+fn decode(data: &[u8], size: usize) -> (Vec<SseEvent>, Option<SseError>) {
     let mut decoder = SseDecoder::new(LIMIT);
     let mut out = Vec::new();
     for chunk in data.chunks(size) {
-        decoder.feed(chunk, &mut out)?;
+        if let Err(error) = decoder.feed(chunk, &mut out) {
+            return (out, Some(error));
+        }
     }
     decoder.finish();
-    Ok(out)
+    (out, None)
 }
 
-// Any bytes decode to the same events, or the same error, however they are split, and no event is
+// Any bytes decode to the same events, and the same error, however they are split, and no event is
 // larger than the limit. The first byte picks the split size.
 fuzz_target!(|data: &[u8]| {
     let Some((&size, stream)) = data.split_first() else { return };
     let whole = decode(stream, stream.len().max(1));
     assert_eq!(decode(stream, usize::from(size).max(1)), whole);
-    if let Ok(events) = whole {
-        assert!(events.iter().all(|e| e.data.len() <= LIMIT && e.event.len() <= LIMIT));
-    }
+    assert!(whole.0.iter().all(|e| e.data.len() <= LIMIT && e.event.len() <= LIMIT));
 });

@@ -30,6 +30,10 @@
 //! rule that a file id holds a digit or a capital letter after `file_` are this crate's own. No limit names a meter,
 //! since the documented headers name none.
 //!
+//! The first matching row decides. `x-should-retry` affects only the last two rows: a rejected
+//! credential, a limit or a missing file is reported as such whatever the header says. This crate
+//! sends nothing itself, so whether and when to call again is the caller's decision.
+//!
 //! The provider's message is kept for [`CallError::Invalid`], after its error type, once control
 //! characters are turned into spaces, any word that holds `sk-ant-` (the prefix of the provider's keys) is
 //! replaced with `[removed]`, and it is cut to [`MAX_MESSAGE`] characters.

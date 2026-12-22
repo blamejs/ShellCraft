@@ -1,7 +1,7 @@
 //! Damaged stored readings fail cleanly, and any reading that is accepted keeps its rules.
 //! Damaged event streams decode the same however their bytes are split.
 
-use craft_chat::{Reading, Refill, ResetBasis, SseDecoder, SseEvent};
+use craft_chat::{Reading, Refill, ResetBasis, SseDecoder, SseError, SseEvent};
 use craft_testkit::hostile::{HammerConfig, hammer};
 
 const SEEDS: [&str; 3] = [
@@ -39,14 +39,17 @@ const SSE_SEEDS: [&str; 3] = [
     "event: usage\ndata: 12 3\n\nevent: opaque\ndata: c2lnbmF0dXJl\n\nevent: stop\ndata: tool_use\n\n",
 ];
 
-fn decode_in(data: &[u8], size: usize) -> Result<Vec<SseEvent>, craft_chat::SseError> {
+/// The events of `data` fed `size` bytes at a time, and the error that ended them, if any.
+fn decode_in(data: &[u8], size: usize) -> (Vec<SseEvent>, Option<SseError>) {
     let mut decoder = SseDecoder::new(SSE_LIMIT);
     let mut out = Vec::new();
     for chunk in data.chunks(size) {
-        decoder.feed(chunk, &mut out)?;
+        if let Err(error) = decoder.feed(chunk, &mut out) {
+            return (out, Some(error));
+        }
     }
     decoder.finish();
-    Ok(out)
+    (out, None)
 }
 
 fn check_sse(data: &[u8]) {
@@ -54,15 +57,23 @@ fn check_sse(data: &[u8]) {
     for size in [1, 3, 7] {
         assert_eq!(decode_in(data, size), whole, "the events change when the bytes arrive {size} at a time");
     }
-    if let Ok(events) = whole {
-        assert!(events.iter().all(|e| e.data.len() <= SSE_LIMIT && e.event.len() <= SSE_LIMIT), "an event is over the limit");
-    }
+    assert!(whole.0.iter().all(|e| e.data.len() <= SSE_LIMIT && e.event.len() <= SSE_LIMIT), "an event is over the limit");
 }
 
 #[test]
 fn damaged_event_streams_decode_the_same_however_they_are_split() {
     for (i, seed) in SSE_SEEDS.iter().enumerate() {
-        assert_eq!(decode_in(seed.as_bytes(), seed.len()).map(|e| e.len()), Ok([3, 1, 3][i]), "seed {i} does not decode");
+        let (events, error) = decode_in(seed.as_bytes(), seed.len());
+        assert_eq!((events.len(), error), ([3, 1, 3][i], None), "seed {i} does not decode");
         hammer(&HammerConfig::new(&format!("craft-chat sse seed {i}"), 4_000), seed.as_bytes(), check_sse);
     }
+}
+
+#[test]
+fn events_before_an_oversized_one_are_kept_however_the_bytes_are_split() {
+    let stream = format!("data: kept\n\ndata: {}\n\n", "x".repeat(SSE_LIMIT));
+    let (events, error) = decode_in(stream.as_bytes(), stream.len());
+    assert_eq!(events, [SseEvent { event: String::new(), data: "kept".into() }]);
+    assert_eq!(error, Some(SseError::TooLarge));
+    check_sse(stream.as_bytes());
 }

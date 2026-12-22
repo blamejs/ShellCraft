@@ -1,0 +1,17 @@
+{
+  "all": {
+    "size.button": 28.0,
+    "size.dialog.least": 580.0,
+    "size.dock.column": 248.0,
+    "size.float.width": 305.0,
+    "size.length.field.sm": 140.0,
+    "size.popup_min": 200.0,
+    "space.inset.screen": 24.0,
+    "space.pad.dialog": 12.0,
+    "typography.body.size": 14.0,
+    "typography.body_large.size": 16.0,
+    "typography.heading.size": 18.0,
+    "typography.label.size": 14.0,
+    "typography.mono.size": 13.0
+  }
+}

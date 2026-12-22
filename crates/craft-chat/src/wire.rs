@@ -44,7 +44,7 @@ impl Response<'_> {
 pub trait StreamDecoder: Send {
     /// Decodes one server-sent event and appends the events it yields to `out`. An error ends the
     /// call: the provider reported a failure, or the event cannot be decoded. Events appended
-    /// before the error are delivered before it.
+    /// before the error are delivered before it, except a stop, which is dropped.
     fn decode(&mut self, event: &SseEvent, out: &mut Vec<Event>) -> Result<(), CallError>;
 }
 
