@@ -16,12 +16,13 @@ fn decode(wire: &AnthropicWire, data: &[u8], size: usize) -> (Vec<Event>, Option
         let fed = sse.feed(chunk, &mut sse_events);
         for event in sse_events.drain(..) {
             let decoded = decoder.decode(&event, &mut events);
+            if let Err(error) = decoded {
+                events.retain(|event| !matches!(event, Event::Stop(_)));
+                return (events, Some(error));
+            }
             if let Some(stop) = events.iter().position(|e| matches!(e, Event::Stop(_))) {
                 events.truncate(stop + 1);
                 return (events, None);
-            }
-            if let Err(error) = decoded {
-                return (events, Some(error));
             }
         }
         if fed.is_err() {
