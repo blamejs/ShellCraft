@@ -185,10 +185,15 @@ fn an_empty_delta_keeps_the_input_a_tool_call_starts_with() {
     let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{"path":"a.rs"}}}"#;
     let events = feed(&[start, EMPTY_DELTA, TOOL_STOP]).unwrap();
     assert_eq!(tool_arguments(&events)["path"], "a.rs", "an empty delta dropped the starting input");
-    let blank = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" "}}"#;
-    let events = feed(&[start, blank, TOOL_STOP]).unwrap();
-    assert_eq!(tool_arguments(&events)["path"], "a.rs", "a blank delta dropped the starting input");
-    assert_eq!(events.last(), Some(&Event::ToolCallEnd { index: 0 }));
+    // JSON does not count the no-break space U+00A0 as white space, so it must not be passed on.
+    for blank in [
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" "}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\u00a0"}}"#,
+    ] {
+        let events = feed(&[start, blank, TOOL_STOP]).unwrap();
+        assert_eq!(tool_arguments(&events)["path"], "a.rs", "a blank delta changed the starting input: {blank}");
+        assert_eq!(events.last(), Some(&Event::ToolCallEnd { index: 0 }));
+    }
 }
 
 #[test]

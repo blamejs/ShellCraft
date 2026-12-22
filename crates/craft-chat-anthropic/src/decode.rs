@@ -122,11 +122,9 @@ impl AnthropicDecoder {
             }
             ("input_json_delta", Block::Tool { streamed, .. }) => {
                 let json = delta.partial_json.ok_or(MALFORMED)?;
-                // An empty or blank delta, which often comes first, leaves the starting input.
-                if !json.trim().is_empty() {
-                    *streamed = true;
-                }
-                if !json.is_empty() {
+                // Empty and blank deltas before the first JSON are dropped and leave the starting input.
+                *streamed |= !json.trim().is_empty();
+                if *streamed && !json.is_empty() {
                     out.push(Event::ToolArguments { index, delta: json.into_owned() });
                 }
             }
