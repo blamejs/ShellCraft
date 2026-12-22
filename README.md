@@ -1,14 +1,24 @@
 # ShellCraft
 
-ShellCraft is a native terminal for macOS, Windows and Linux, written in Rust. It is in early
-development: the repository holds the Cargo workspace and its checks, and the terminal itself is not
-built yet. `ROADMAP.md` lists the planned milestones.
+ShellCraft is a native terminal project for macOS, Windows, and Linux, written in Rust.
+The desktop preview includes a split terminal workspace, an agent session, accounts, hosts and
+lanes, a command palette, and settings with the vault and project profile. The preview uses sample
+data and disables actions that need a backend.
+`ROADMAP.md` lists the planned milestones.
 
-Repository: https://github.com/blamejs/ShellCraft
+![ShellCraft desktop preview with a project sidebar and two terminal panes](docs/images/main-window.png)
+
+[Tools menu](docs/images/tools.png) · [Accounts](docs/images/accounts.png) ·
+[Hosts and lanes](docs/images/hosts-and-lanes.png) · [Agent session](docs/images/agent-session.png) ·
+[Command palette](docs/images/command-palette.png) · [Settings](docs/images/settings.png)
+
+The [ShellCraft repository](https://github.com/blamejs/ShellCraft) hosts the source code.
 
 ## Build
 
 ShellCraft needs Rust 1.95 or newer.
+
+Run the desktop preview with `cargo run -p shellcraft`.
 
 ```sh
 cargo xtask ci
@@ -24,10 +34,12 @@ cargo xtask ci
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
 | `secrets` | no file Git tracks or would add holds a key or token with a known prefix, a JSON Web Token, a private-key header, a random-looking password in a URL or a high-entropy value assigned to a name such as `api_key` |
+| `licenses` | every dependency's license is on the Craft license allowlist, or is MPL-2.0 for a crate that `deny.toml` names; every dependency comes from crates.io or a storytold Git repository at a pinned `rev`; no dependency is yanked or has a RustSec advisory, except the advisories that `deny.toml` ignores with a reason (`deny.toml`, through `cargo deny`) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources; `AGENTS.md` › Save formats lists the formats it does not find |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
-Each step also runs on its own, for example `cargo xtask clippy`. The `wasm` step needs the target:
+Each step also runs on its own, for example `cargo xtask clippy`. The `licenses` step needs
+the network and cargo-deny: `cargo install cargo-deny --locked`. The `wasm` step needs the target:
 `rustup target add wasm32-unknown-unknown`. The crates it checks are listed in `xtask/src/wasm.rs`.
 `cargo xtask ci --report <file>` also writes the result
 of each step to `<file>` as JSON.
