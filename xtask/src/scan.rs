@@ -959,8 +959,7 @@ fn rust_text(src: &str) -> RustText {
                 i += 1;
             }
             b'.' => {
-                operand = i.checked_sub(1).and_then(|j| b.get(j)).is_some_and(u8::is_ascii_digit)
-                    && !(matches!(b.get(i + 1), Some(b'.')) || (name_byte_at(b, i + 1) && !b.get(i + 1).is_some_and(u8::is_ascii_digit)));
+                operand = ends_float(b, i);
                 i += 1;
             }
             b'<' => {
@@ -1069,28 +1068,7 @@ fn rust_text(src: &str) -> RustText {
                 // space such as U+200E.
                 let raw = (start >= 2 && b.get(start - 2..start) == Some(b"r#".as_slice())) || name_byte_before(b, start) || name_byte_at(b, i);
                 let word = b.get(start..i);
-                operand = raw
-                    || !matches!(
-                        word,
-                        Some(
-                            b"as"
-                                | b"async"
-                                | b"break"
-                                | b"const"
-                                | b"else"
-                                | b"for"
-                                | b"if"
-                                | b"in"
-                                | b"let"
-                                | b"loop"
-                                | b"match"
-                                | b"move"
-                                | b"return"
-                                | b"unsafe"
-                                | b"while"
-                                | b"yield"
-                        )
-                    );
+                operand = raw || !word.is_some_and(precedes_operand);
                 if !raw && matches!(word, Some(b"true" | b"false")) {
                     out.others.push(line);
                 }
@@ -1320,6 +1298,41 @@ fn name_byte_before(b: &[u8], i: usize) -> bool {
         && !OTHER_SPACES.iter().any(|space| before.ends_with(space))
 }
 
+/// Whether the `.` at `i` belongs to a float such as `1.`, `1_.` or `1.5`. The `.` of a range
+/// (`1..2`) or before a name (`t.0.len()`) does not.
+fn ends_float(b: &[u8], i: usize) -> bool {
+    i.checked_sub(1).and_then(|j| b.get(j)).is_some_and(|x| x.is_ascii_digit() || *x == b'_')
+        && b.get(i + 1) != Some(&b'.')
+        && (!name_byte_at(b, i + 1) || b.get(i + 1).is_some_and(u8::is_ascii_digit))
+}
+
+/// Whether `word` is a keyword that an operand, a type or a pattern follows, so a `<` after it opens
+/// a qualified path.
+fn precedes_operand(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"as"
+            | b"async"
+            | b"break"
+            | b"const"
+            | b"dyn"
+            | b"else"
+            | b"for"
+            | b"if"
+            | b"impl"
+            | b"in"
+            | b"let"
+            | b"loop"
+            | b"match"
+            | b"move"
+            | b"mut"
+            | b"return"
+            | b"unsafe"
+            | b"while"
+            | b"yield"
+    )
+}
+
 /// The first byte at or after `i` that is not white space or in a comment.
 fn next_code_byte(b: &[u8], i: usize) -> Option<u8> {
     b.get(skip_trivia(b, i)).copied()
@@ -1479,9 +1492,14 @@ fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
                 i = after_quote(src, i);
                 operand = true;
             }
-            c if c.is_ascii_alphabetic() || c == b'_' => {
+            b'.' => {
+                operand = ends_float(b, i);
+                i += 1;
+            }
+            // The whole name is read at once, so `πif` does not end in the keyword `if`.
+            c if name_byte_at(b, i) && !c.is_ascii_digit() => {
                 let start = i;
-                while b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') {
+                while name_byte_at(b, i) {
                     i += 1;
                 }
                 // A raw string (`r"…"`, `r#"…"#`, `br"…"`, `cr"…"`) is skipped whole, and so is a raw
@@ -1499,36 +1517,12 @@ fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
                     let body = i + hashes + 1;
                     i = (body..b.len()).find(|&j| b.get(j..).is_some_and(|rest| rest.starts_with(&close))).map_or(b.len(), |end| end + close.len());
                 } else {
-                    operand = !matches!(
-                        word,
-                        Some(
-                            b"as"
-                                | b"async"
-                                | b"break"
-                                | b"const"
-                                | b"dyn"
-                                | b"else"
-                                | b"for"
-                                | b"if"
-                                | b"impl"
-                                | b"in"
-                                | b"let"
-                                | b"loop"
-                                | b"match"
-                                | b"move"
-                                | b"mut"
-                                | b"return"
-                                | b"unsafe"
-                                | b"while"
-                                | b"yield"
-                        )
-                    );
+                    operand = !word.is_some_and(precedes_operand);
                 }
             }
             _ => {
-                // A digit or a byte of a name that is not ASCII ends an operand, and so does a `?`
-                // after one.
-                operand = c.is_ascii_digit() || !c.is_ascii() || (c == b'?' && operand);
+                // A digit ends an operand, and so does a `?` after one.
+                operand = c.is_ascii_digit() || (c == b'?' && operand);
                 i += 1;
             }
         }
@@ -1820,6 +1814,38 @@ const AFTER: &str = "cmux";
         }
         let after = "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => &{ true } == &\"Ghostty\".is_empty() } }\nconst B: &str = \"Tilix\";\n";
         assert_eq!(rust(after), [(2, "tilix")], "the `}}` that closes the match ends the arm");
+    }
+
+    #[test]
+    fn a_float_with_a_trailing_dot_in_the_next_guard_ends_an_operand() {
+        for float in ["1.", "1_.", "1.0"] {
+            let src = format!(
+                "fn f(n: u8) -> bool {{ match n {{ #[cfg(test)] 0 => {{ true }} _ if \"Ghostty\".is_empty() && {float} < 2. => true, _ => false }} }}\n"
+            );
+            assert_eq!(rust(&src), [(1, "ghostty")], "a `<` after `{float}` is a comparison");
+        }
+    }
+
+    #[test]
+    fn a_float_that_ends_in_an_underscore_and_a_dot_ends_an_operand() {
+        let src = "fn f(n: f64) { #[cfg(test)] while n + 1_. < 2. { break; } let _ = \"Ghostty\"; }\n";
+        assert_eq!(rust(src), [(1, "ghostty")], "a `<` after `1_.` is a comparison");
+    }
+
+    #[test]
+    fn a_keyword_inside_a_longer_name_in_the_next_guard_is_part_of_the_name() {
+        for name in ["πif", "ifπ", "aπif", "πifπ", "r#πif", "π"] {
+            let src = format!(
+                "fn f(n: u8, {name}: u8) -> bool {{ match n {{ #[cfg(test)] 0 => {{ true }} _ if \"Ghostty\".is_empty() && {name} < 3 => true, _ => false }} }}\n"
+            );
+            assert_eq!(rust(&src), [(1, "ghostty")], "a `<` after `{name}` is a comparison");
+        }
+    }
+
+    #[test]
+    fn a_qualified_path_after_mut_keeps_its_generic_arguments() {
+        let src = "fn f(n: u8) -> bool { match n { #[cfg(test)] 0 => *&mut <S<u8, u8> as T>::f(\"Konsole\"), _ => \"Ghostty\".is_empty() } }\n";
+        assert_eq!(rust(src), [(1, "ghostty")], "a `<` after `mut` starts a qualified path");
     }
 
     #[test]
