@@ -31,11 +31,13 @@ use toml_edit::{Document, Item, Value};
 pub const CRAFT_ALLOWLIST: &[&str] = &[
     "ISC",
     "MIT",
+    "MIT-0",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "Unicode-3.0",
+    "Unicode-DFS-2016",
     "Zlib",
     "BSL-1.0",
     "0BSD",
@@ -335,6 +337,8 @@ mod tests {
         one(&with("\"MIT\"", "\"MIT\", \"MPL-2.0+\""), "exceptions");
         one(&with("\"MIT\", ", ""), "missing `MIT`");
         one(&with("\"Zlib\", ", ""), "missing `Zlib`");
+        one(&with("\"MIT-0\", ", ""), "missing `MIT-0`");
+        one(&with("\"Unicode-DFS-2016\", ", ""), "missing `Unicode-DFS-2016`");
         one(&with("\"MIT\"", "\"MIT\", 1"), "not a string");
         one(&with("allow = [", "allowed = ["), "missing or is not a list");
     }
