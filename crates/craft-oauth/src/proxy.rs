@@ -106,6 +106,9 @@ mod client {
     /// The longest proxy user name or password accepted, in bytes.
     const MAX_CREDENTIAL: usize = 1024;
 
+    /// The start of the `Proxy-Authorization` header value, before the encoded credentials.
+    const SCHEME: &[u8] = b"Basic ";
+
     /// An HTTP proxy that a [`crate::TokenClient`] opens a `CONNECT` tunnel through.
     ///
     /// The client sends `CONNECT host:port` for the token endpoint, and runs TLS with the token
@@ -119,7 +122,7 @@ mod client {
         host: String,
         port: u16,
         /// The `Proxy-Authorization` header value.
-        authorization: Option<Zeroizing<String>>,
+        authorization: Option<Zeroizing<Vec<u8>>>,
     }
 
     impl Proxy {
@@ -158,9 +161,12 @@ mod client {
             pair.push_str(user);
             pair.push(':');
             pair.push_str(password);
-            let mut value = Zeroizing::new(String::with_capacity(6 + pair.len().div_ceil(3) * 4));
-            value.push_str("Basic ");
-            STANDARD.encode_string(pair.as_bytes(), &mut value);
+            // `encode_slice` writes straight into the cleared buffer; `encode_string` would leave a
+            // copy in a buffer of its own.
+            let mut value = Zeroizing::new(vec![0; SCHEME.len() + pair.len().div_ceil(3) * 4]);
+            let (scheme, encoded) = value.split_at_mut(SCHEME.len());
+            scheme.copy_from_slice(SCHEME);
+            STANDARD.encode_slice(pair.as_bytes(), encoded).map_err(|_| Error::Invalid(Field::Proxy))?;
             self.authorization = Some(value);
             Ok(self)
         }
@@ -185,7 +191,7 @@ mod client {
         /// The `CONNECT` request for `host` and `port`, in memory that is cleared when dropped.
         fn request(&self, host: &str, port: u16) -> Zeroizing<Vec<u8>> {
             let authority = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
-            let credentials = self.authorization.as_ref().map(|value| value.as_bytes());
+            let credentials = self.authorization.as_ref().map(|value| value.as_slice());
             let parts = [
                 b"CONNECT ".as_slice(),
                 authority.as_bytes(),

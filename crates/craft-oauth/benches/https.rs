@@ -53,16 +53,18 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         let relay = TcpListener::bind("127.0.0.1:0").await?;
         let proxied = client.clone().with_proxy(Proxy::new("127.0.0.1", relay.local_addr()?.port())?);
-        let start = Instant::now();
+        let mut spent = Duration::ZERO;
         for _ in 0..ROUNDS {
             let request = request(port)?;
+            let start = Instant::now();
             let (tokens, relayed, served) =
                 tokio::join!(proxied.send(&request, std::future::pending()), tunnel(&relay, port), serve(&listener, &acceptor));
+            spent += start.elapsed();
             served?;
             relayed?;
             tokens?;
         }
-        let micros = start.elapsed().as_micros() / u128::from(ROUNDS);
+        let micros = spent.as_micros() / u128::from(ROUNDS);
         println!("{:<40} {micros:>6} us", "send through a CONNECT proxy");
         Ok(())
     })
