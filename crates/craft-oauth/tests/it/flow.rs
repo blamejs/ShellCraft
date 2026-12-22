@@ -59,7 +59,7 @@ fn a_pasted_code_may_hold_query_characters() {
 fn a_pasted_code_may_read_as_a_url_without_a_query() {
     let flow = AuthorizationFlow::new(endpoints(), PASTE_PAGE).unwrap();
     let state = param(&flow.authorization_url(), "state").unwrap();
-    for code in ["https://opaque", "HTTP://a/b", "https://a#b", "https://a&code=b"] {
+    for code in ["https://opaque", "HTTP://a/b", "https://a#b", "https://a#b?c", "https://a&code=b"] {
         let pasted = flow.check_pasted(&format!("{code}#{state}"));
         assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).as_deref(), Ok(code));
     }
@@ -124,6 +124,7 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
         (format!("{PASTE_PAGE}?error=access_denied&state={state}"), Error::Denied(error_code("access_denied"))),
         (format!("{PASTE_PAGE}?state={state}"), Error::MissingCode),
         (format!("{PASTE_PAGE}#{other}"), Error::MissingState),
+        (format!("{PASTE_PAGE}#?code=abc123&state={state}"), Error::MissingState),
         (format!("{PASTE_PAGE}?code=abc123#{state}"), Error::MissingState),
         (format!("{PASTE_PAGE}?code=abc123&state={other}#{state}"), Error::StateMismatch),
         (format!("https://opaque&state={state}#{other}"), Error::MissingState),
@@ -186,6 +187,13 @@ fn provider_data_outside_the_rules_is_refused() {
         ("127.0.0.1:8443", true),
         ("[2001:db8::1]", true),
         ("[::1]:8443", true),
+        ("1.auth-2.example", true),
+        // A browser reads a host whose last label is a number as an IPv4 address.
+        ("999.0.0.1", false),
+        ("127.1", false),
+        ("2130706433", false),
+        ("127.0.0.0x1", false),
+        ("auth.example.0X", false),
         ("auth..example", false),
         (".auth.example", false),
         ("auth.example.", false),

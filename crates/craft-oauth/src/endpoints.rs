@@ -1,6 +1,6 @@
 //! The provider data a flow runs on.
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use crate::error::{Error, Field};
@@ -104,7 +104,16 @@ pub(crate) fn check_url(url: &str, field: Field) -> Result<(), Error> {
     if usable { Ok(()) } else { Err(Error::Invalid(field)) }
 }
 
-/// A DNS name, IPv4 address or bracketed IPv6 address, with an optional nonzero decimal port.
+/// Whether a host's last label is a decimal or `0x` hexadecimal number, which makes a browser read
+/// the whole host as an IPv4 address (<https://url.spec.whatwg.org/#ends-in-a-number-checker>).
+fn ends_in_a_number(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+    last.bytes().all(|byte| byte.is_ascii_digit()) || hex.is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// A DNS name, IPv4 address in dotted decimal or bracketed IPv6 address, with an optional nonzero
+/// decimal port.
 fn check_authority(authority: &str) -> bool {
     let port = if let Some(rest) = authority.strip_prefix('[') {
         let Some((host, suffix)) = rest.split_once(']') else { return false };
@@ -126,6 +135,9 @@ fn check_authority(authority: &str) -> bool {
                 && !label.ends_with('-')
                 && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         }) {
+            return false;
+        }
+        if ends_in_a_number(host) && Ipv4Addr::from_str(host).is_err() {
             return false;
         }
         port

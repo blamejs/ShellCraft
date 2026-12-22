@@ -87,7 +87,9 @@ impl LoopbackListener {
         let mut open: VecDeque<AbortHandle> = VecDeque::with_capacity(MAX_CONNECTIONS);
         loop {
             tokio::select! {
-                accepted = self.listener.accept() => {
+                // Aborted and finished reads keep their connection until they are joined. With more
+                // of them than `open` holds, at least one has been aborted, so a join is due.
+                accepted = self.listener.accept(), if reads.len() <= MAX_CONNECTIONS => {
                     let stream = match accepted {
                         Ok((stream, _)) => stream,
                         Err(error) if is_per_connection(error.kind()) => continue,
