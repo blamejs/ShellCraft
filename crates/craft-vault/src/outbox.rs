@@ -8,7 +8,7 @@ use ed25519_dalek::SigningKey;
 
 use crate::entry::{DeviceId, Entry, EntryDraft, EntryHash, EntryKind, ItemId};
 use crate::item::{Protection, Recipient, Scope, WrapStore, read_item_header};
-use crate::log::{Log, LogError};
+use crate::log::{Log, LogError, Position};
 
 /// The bounds of an outbox. A write past either bound is refused, so the caller can tell the user;
 /// the outbox never drops a write it holds.
@@ -65,6 +65,9 @@ pub enum OutboxError {
         /// The drafts held.
         held: usize,
     },
+    /// The log has not reached this position, which it knows from a checkpoint or from the head of
+    /// the log or device that verified one. The caller accepts the vault's entries up to it first.
+    LogBehind(Position),
     /// The log is full, so no entry can follow its head.
     LogFull,
     /// The oldest draft is a version of this item whose key is wrapped per device, and its wraps
@@ -95,6 +98,7 @@ impl fmt::Display for OutboxError {
             Self::Full { drafts, bytes } => write!(f, "the outbox is full ({drafts} writes, {bytes} bytes)"),
             Self::NotEnrolled(_) => f.write_str("the device is not in the vault with this key"),
             Self::AcknowledgedTooMany { acknowledged, held } => write!(f, "{acknowledged} writes were acknowledged, but the outbox holds {held}"),
+            Self::LogBehind(position) => write!(f, "the log has not reached entry {}, which the vault already holds", position.sequence),
             Self::LogFull => f.write_str("the log holds the most entries it can"),
             Self::StaleWraps(_) => f.write_str("the oldest write's item key is not wrapped to every device of the item's scope"),
             Self::NoDraft { index, held } => write!(f, "the outbox holds {held} writes, so it has none at index {index}"),
@@ -218,7 +222,14 @@ impl Outbox {
     /// [`OutboxError::Refused`], and the drafts after it go out once the caller has removed it with
     /// [`Outbox::discard_oldest`]. `batch` also returns [`OutboxError::Refused`] when `log` is
     /// empty and the oldest draft cannot be its first entry.
+    ///
+    /// A log that started from a checkpoint, or took a tombstone with one, can know of a later
+    /// entry it has yet to reach. Until it does, `batch` returns [`OutboxError::LogBehind`],
+    /// because entries signed after its head would fork the vault's chain.
     pub fn batch(&self, log: &Log, wraps: &WrapStore, device: DeviceId, key: &SigningKey, limits: BatchLimits) -> Result<Vec<Entry>, OutboxError> {
+        if let Some(position) = log.must_reach() {
+            return Err(OutboxError::LogBehind(position));
+        }
         if !log.may_sign(device, &key.verifying_key()) {
             return Err(OutboxError::NotEnrolled(device));
         }

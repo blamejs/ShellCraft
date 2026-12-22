@@ -174,8 +174,8 @@ pub struct Log {
     before_start: BTreeMap<u64, EntryHash>,
     key_entries: Vec<Entry>,
     /// The positions the log has not reached yet and must reach, by sequence: those of the
-    /// checkpoints given with tombstones, and the enrolling device's head for a log started from a
-    /// checkpoint. The entry the log takes at each sequence must have that position's hash.
+    /// checkpoints given with tombstones and, for a log started from a checkpoint, the enrolling
+    /// device's head, or what the log that verified the checkpoint knew past it. The entry the log takes at each sequence must have that position's hash.
     expected: BTreeMap<u64, EntryHash>,
     /// For a log started from a checkpoint, the digest of that checkpoint.
     origin: Option<EntryHash>,
@@ -208,7 +208,9 @@ impl Log {
     /// [`crate::open_item`] check and open a current version's entry fetched from a back end. For
     /// a checkpoint from [`crate::Checkpoint::verify`], the entry the log takes at the enrolling
     /// device's head must have the head's hash, and [`Self::holds`] tells when the log has reached
-    /// it.
+    /// it. For one from [`crate::Checkpoint::verify_with_log`], the log must also reach the head
+    /// that device's log had, when it is after the checkpoint, and every position after the
+    /// checkpoint that log still expected.
     pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint) -> Self {
         checkpoint.log().clone()
     }
@@ -347,6 +349,19 @@ impl Log {
     /// The hash the log holds at `sequence`, or else the hash it expects there.
     pub(crate) fn known_hash_at(&self, sequence: u64) -> Option<EntryHash> {
         self.hash_at(sequence).or_else(|| self.expected.get(&sequence).copied())
+    }
+
+    /// The latest position the log has yet to reach, if it knows of one. An entry signed after the
+    /// head before then would fork the chain the log is catching up with.
+    pub(crate) fn must_reach(&self) -> Option<Position> {
+        self.expected.last_key_value().map(|(&sequence, &hash)| Position { sequence, hash })
+    }
+
+    /// What the log knows of its chain past `sequence`: its head, when that is later, and the
+    /// positions it has yet to reach there.
+    pub(crate) fn known_after(&self, sequence: u64) -> impl Iterator<Item = Position> + '_ {
+        let expected = self.expected.iter().map(|(&sequence, &hash)| Position { sequence, hash });
+        self.head().into_iter().chain(expected).filter(move |p| p.sequence > sequence)
     }
 
     /// The device-add and recovery-key entries, in log order.

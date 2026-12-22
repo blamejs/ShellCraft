@@ -80,14 +80,21 @@ pub struct Checkpoint {
 impl Checkpoint {
     /// The checkpoint of `log` at its head, holding the state of each of `trackers`. Each tracker
     /// must have applied every entry of its item up to the head and none after it; the caller
-    /// passes one for every item that has a version or a delete in the log. A tracker that has
-    /// applied nothing is left out.
+    /// passes one for every item that has a version or a delete in the log. The log holds no item
+    /// ids, so a missing tracker, or one that has not applied every entry, is not found here. A
+    /// tracker whose last entry `log` does not hold is refused. A tracker that has applied nothing
+    /// is left out.
     pub fn build<'a>(log: &Log, trackers: impl IntoIterator<Item = &'a ItemVersions>) -> Result<Self, CheckpointError> {
         let position = log.head().ok_or(CheckpointError::EmptyLog)?;
         let mut items = BTreeMap::new();
         for tracker in trackers {
-            if tracker.last().is_some_and(|last| last.sequence > position.sequence) {
-                return Err(CheckpointError::TrackerAhead(tracker.item()));
+            if let Some(last) = tracker.last() {
+                if last.sequence > position.sequence {
+                    return Err(CheckpointError::TrackerAhead(tracker.item()));
+                }
+                if !log.holds(last) {
+                    return Err(CheckpointError::TrackerOtherLog(tracker.item()));
+                }
             }
             let Some(state) = tracker.state() else { continue };
             if items.insert(tracker.item(), state).is_some() {
@@ -192,7 +199,9 @@ impl Checkpoint {
     /// verifies with that device's key; one from a device that only the checkpoint's key entries
     /// add is checked with that key and not counted. At least [`MIN_CHECKPOINT_SIGNERS`]
     /// signatures must count, so a device that a checkpoint adds after `log`'s head cannot vouch
-    /// for that checkpoint.
+    /// for that checkpoint. The log [`Log::from_checkpoint`] starts from the result keeps what `log`
+    /// knows past the checkpoint: it must reach `log`'s head, when that is later, and the positions
+    /// `log` still expects there, each with the same hash.
     pub fn verify_with_log(&self, log: &Log, signatures: &[CheckpointSignature]) -> Result<VerifiedCheckpoint, CheckpointError> {
         let (first_device, first_key) = log.first_device();
         let mut chain = self.key_chain(first_device, first_key, signatures)?;
@@ -212,6 +221,9 @@ impl Checkpoint {
         }
         if signers.len() < MIN_CHECKPOINT_SIGNERS {
             return Err(CheckpointError::NotEnoughSigners(signers.len()));
+        }
+        for position in log.known_after(self.position.sequence) {
+            chain.expect(position);
         }
         chain.set_origin(digest);
         Ok(VerifiedCheckpoint { checkpoint: self.clone(), log: chain, signers })
@@ -492,7 +504,8 @@ impl VerifiedCheckpoint {
     }
 
     /// The log its key entries make, started at its position, with its current versions' hashes
-    /// and, from [`Checkpoint::verify`], the enrolling device's head it must reach.
+    /// and the positions it must reach: from [`Checkpoint::verify`], the enrolling device's head,
+    /// and from [`Checkpoint::verify_with_log`], what that log knows past the checkpoint.
     pub(crate) fn log(&self) -> &Log {
         &self.log
     }
@@ -514,6 +527,9 @@ pub enum CheckpointError {
     EmptyLog,
     /// A tracker has applied an entry after the log's head.
     TrackerAhead(ItemId),
+    /// The log does not hold the last entry a tracker has applied, so the tracker's versions come
+    /// from another log.
+    TrackerOtherLog(ItemId),
     /// Two trackers track the same item.
     DuplicateItem(ItemId),
     /// More items than a checkpoint's 4-byte count holds.
@@ -546,6 +562,7 @@ impl fmt::Display for CheckpointError {
         match self {
             Self::EmptyLog => f.write_str("the log holds no entry"),
             Self::TrackerAhead(_) => f.write_str("a tracker has applied an entry after the log's head"),
+            Self::TrackerOtherLog(_) => f.write_str("the log does not hold the entries a tracker has applied"),
             Self::DuplicateItem(_) => f.write_str("two trackers track the same item"),
             Self::TooManyItems(n) => write!(f, "{n} items are more than a checkpoint holds"),
             Self::KeyChain(e) => write!(f, "the checkpoint's device entries do not verify: {e}"),

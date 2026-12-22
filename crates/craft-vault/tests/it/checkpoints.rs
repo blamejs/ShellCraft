@@ -4,10 +4,10 @@
 //! checkpoint.
 
 use craft_vault::{
-    Accepted, Basis, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class, Comparison, DecodeError, DeviceId,
-    Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log, LogError,
-    MAX_BODY, MAX_DEVICES, MergeError, Opener, Position, SignedHead, TOMBSTONE_LEN, Tombstone, VaultKey, VerifiedCheckpoint, VersionId, ViewCheck,
-    WrapSecretKey, check_wraps, open_item, seal_under_vault_key,
+    Accepted, Basis, BatchLimits, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class, Comparison, DecodeError,
+    DeviceId, Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log,
+    LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, Position, SignedHead, TOMBSTONE_LEN, Tombstone, VaultKey,
+    VerifiedCheckpoint, VersionId, ViewCheck, WrapSecretKey, WrapStore, check_wraps, open_item, seal_under_vault_key,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -803,6 +803,74 @@ fn a_checkpoint_is_built_only_from_trackers_that_match_the_log() {
     // A tracker that has applied nothing is left out.
     let untouched = ItemVersions::new(ItemId([0x0D; 16]));
     assert_eq!(Checkpoint::build(&s.log, [&untouched]).unwrap().items().count(), 0);
+}
+
+#[test]
+fn a_checkpoint_is_not_built_from_a_tracker_of_another_log() {
+    let (mut s, mut fork) = (scene(), scene());
+    // The two logs hold different entries at the sequence each tracker applied last.
+    s.write(X, 1, 3, &[(2, 2), (3, 2)]);
+    fork.write(X, 1, 3, &[(2, 2)]);
+    let (own, other) = (s.track(&s.log, X), fork.track(&fork.log, X));
+    assert_eq!(Checkpoint::build(&s.log, [&other]), Err(CheckpointError::TrackerOtherLog(X)));
+    assert!(Checkpoint::build(&s.log, [&own]).is_ok());
+}
+
+#[test]
+fn a_log_restarted_from_a_checkpoint_keeps_what_the_old_log_knew_past_it() {
+    let mut s = scene();
+    let early = s.checkpoint();
+    s.write(X, 1, 3, &[(2, 2), (3, 2)]);
+    let late = s.checkpoint();
+    let signed = |s: &Scene, cp: &Checkpoint| [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
+    let rival = {
+        let mut other = replay(&s, &s.entries[..12]);
+        let entry = sign_next(&other, &s.c, &item(0x3E, b"rival"));
+        append(&mut other, &mut Vec::new(), entry.clone());
+        entry
+    };
+
+    // A device behind Y's delete that took a tombstone with the later checkpoint expects its hash.
+    let mut behind = replay(&s, &s.entries[..7]);
+    let late_verified = late.verify_with_log(&behind, &signed(&s, &late)).unwrap();
+    behind.accept_tombstone(&s.entries[7].tombstone(), &late_verified).unwrap();
+    // A device that holds the whole log knows its head.
+    for old in [&behind, &s.log] {
+        let verified = early.verify_with_log(old, &signed(&s, &early)).unwrap();
+        let mut log = Log::from_checkpoint(&verified);
+        assert_eq!(log.accept(&rival), Err(LogError::Fork { sequence: 12 }));
+        assert_eq!(log.accept(&s.entries[12]), Ok(Accepted::Appended));
+    }
+    // One that knows nothing past the checkpoint takes either entry.
+    let short = replay(&s, &s.entries[..12]);
+    let verified = early.verify_with_log(&short, &signed(&s, &early)).unwrap();
+    assert_eq!(Log::from_checkpoint(&verified).accept(&rival), Ok(Accepted::Appended));
+}
+
+#[test]
+fn the_outbox_waits_until_the_log_reaches_the_entry_it_knows_of() {
+    let mut s = scene();
+    let early = s.checkpoint();
+    for counter in [3, 4] {
+        s.write(X, 1, counter, &[]);
+    }
+    let head = s.log.head().unwrap();
+    let signatures = [early.sign(s.a.id, &s.a.key), early.sign(s.b.id, &s.b.key)];
+    let mut outbox = Outbox::default();
+    outbox.push(item(0x3E, b"waiting")).unwrap();
+    let send = |log: &Log| outbox.batch(log, &WrapStore::new(VAULT), s.c.id, &s.c.key, BatchLimits::default());
+    let by_head = early.verify(&enrolled(&s.a, &s.a, head), &signatures).unwrap();
+    let by_log = early.verify_with_log(&s.log, &signatures).unwrap();
+    for verified in [by_head, by_log] {
+        let mut log = Log::from_checkpoint(&verified);
+        for entry in &s.entries[12..] {
+            assert_eq!(send(&log), Err(OutboxError::LogBehind(head)));
+            log.accept(entry).unwrap();
+        }
+        let batch = send(&log).unwrap();
+        assert_eq!(batch[0].header().previous, head.hash);
+        assert_eq!(log.accept(&batch[0]), Ok(Accepted::Appended));
+    }
 }
 
 #[test]

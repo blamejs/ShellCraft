@@ -85,7 +85,11 @@ delete whose bound is past its own sequence. When that is
 the oldest draft, `batch` returns `Refused` with the log's reason, and `Outbox::discard_oldest`
 removes the draft so that the ones after it can be sent. When the log is empty and the oldest draft
 is not the first device adding itself, the reason is `BadFirstEntry`: the caller keeps the drafts,
-accepts the vault's entries into the log, and calls `batch` again.
+accepts the vault's entries into the log, and calls `batch` again. A log that started from a
+checkpoint, or took a tombstone with one, can know of a later entry it has yet to reach (see
+Deletes, tombstones and checkpoints). Until the log reaches it, `batch` returns `LogBehind` with that
+entry's position and signs nothing, because entries signed after the log's head would fork the
+vault's chain.
 
 `batch` also takes the device's `WrapStore`. An item whose scope is `AllDevices` and whose key is
 wrapped per device needs a wrap for every device added before its entry, so a draft wrapped before
@@ -273,8 +277,9 @@ A `Checkpoint` records the log at one entry: the vault, the entry's sequence and
 device-add and recovery-key entries, and for every item with a version or a delete the delete
 bound, each writer's latest counter, and the current versions with their sequences, entry hashes
 and wrap-set hashes. `Checkpoint::build` makes it from the log and the item trackers at the head;
-it refuses an empty log, a tracker that has applied an entry past the head, and two trackers of one
-item. A
+it refuses an empty log, a tracker that has applied an entry past the head or an entry the log does
+not hold, and two trackers of one item. The log holds no item ids, so `build` cannot find an item
+the caller passed no tracker for, or a tracker that has not applied every entry of its item. A
 device writes one every `CHECKPOINT_INTERVAL` (10,000) entries, or when the user asks. Every device
 that holds the same log and tracks the same items builds the same checkpoint byte for byte, so a
 second device builds its own, compares the two, and signs with `Checkpoint::sign` only when they
@@ -317,7 +322,10 @@ Other entries before the checkpoint are refused as `BeforeStart`. `Log::compare`
 before the start as behind unless its hash conflicts with a recorded hash. `HeadBook::report`
 reports those conflicts as forks; a head before the start never confirms the view or counts as
 ahead. For a checkpoint from `Checkpoint::verify`, the entry the log takes at the enrolling
-device's head must have the head's hash, and `Log::holds` tells when the log has reached it.
+device's head must have the head's hash, and `Log::holds` tells when the log has reached it. For a
+checkpoint from `Checkpoint::verify_with_log`, the new log keeps what the old one knew past the
+checkpoint: the entry it takes at the old log's head, and at each later sequence the old log still
+expected a hash for, must have that hash.
 `ItemVersions::from_checkpoint` starts a tracker from the checkpoint's state of
 one item, on a log that holds the checkpoint's entry; it then takes the entries after it. On a log
 that started from that checkpoint, holding its entry is enough. On any other log, the checkpoint
