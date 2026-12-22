@@ -58,10 +58,11 @@ impl AuthorizationFlow {
         for (name, value) in self.endpoints.extra() {
             query.append_pair(name, value);
         }
-        let joiner = match base.contains('?') {
-            false => "?",
-            true if base.ends_with(['?', '&']) => "",
-            true => "&",
+        // The query starts at the first `?`; a later `?` is part of it.
+        let joiner = match base.split_once('?') {
+            None => "?",
+            Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
+            Some(_) => "&",
         };
         format!("{base}{joiner}{}", query.finish())
     }
@@ -108,6 +109,7 @@ fn check_redirect_uri(uri: &str) -> Result<(), Error> {
     let Some(rest) = loopback else { return check_url(uri, Field::RedirectUri) };
     let port = rest.split(['/', '?']).next().unwrap_or_default();
     let usable = !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
         && port.parse::<u16>().is_ok_and(|port| port != 0)
         && uri.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
         && !uri.contains('#')

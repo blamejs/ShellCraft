@@ -26,7 +26,10 @@ data the caller supplies; the crate holds no provider data.
      returns at the first one whose `state` matches the flow, then closes the listener.
    - `AuthorizationFlow::check_pasted` reads what the user pasted: the redirect URL, its query
      string, or the code and its `state` joined by `#`. Surrounding whitespace is ignored, and
-     spaces within the code are preserved.
+     spaces within the code are preserved. If a paste looks like a query string, such as one
+     starting with `code=abc`, `check_pasted` parses it as a query when any of its `state`
+     parameters matches the flow's `state`. Otherwise, it takes the text before the last `#`
+     as the code only if the text after that `#` matches the flow's `state`.
 5. `AuthorizationFlow::token_request` gives the token request: the token endpoint and the form body
    with `grant_type=authorization_code`, the code, the redirect URI, the client id and the code
    verifier ([RFC 7636 section 4.5](https://www.rfc-editor.org/rfc/rfc7636#section-4.5)).
@@ -52,7 +55,12 @@ or an IPv6 address, without a port. `send` then:
   the body is read, or as soon as the bytes read pass the limit;
 - stops when the `deadline` future the caller passes completes, closes the connection and fails
   with `Error::Timeout`. `tokio::time::sleep(duration)` gives a time limit, and a test can pass a
-  future it completes itself.
+  future it completes itself. A deadline that has already completed fails the call before it opens
+  a connection. The system resolver looks up DNS names on the runtime's blocking threads, and a
+  lookup that has started runs to its end there after the deadline.
+
+`TokenClient::check_host` makes the same host check as `send` without opening a connection, and
+fails with `Error::HostNotAllowed` or `Error::Invalid` as `send` would.
 
 ### Proxy
 
