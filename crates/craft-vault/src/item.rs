@@ -182,15 +182,18 @@ impl Scope {
         !matches!(self, Self::ThisDevice(_))
     }
 
-    /// The devices of this scope that `narrower` leaves out, among the devices `log` holds. These
-    /// are the devices whose wraps a narrowing deletes from the key-wrap store.
-    pub fn removed_by(&self, narrower: &Scope, log: &Log) -> BTreeSet<DeviceId> {
+    /// The recipients of this scope that `narrower` leaves out: the devices, among those `log`
+    /// holds, and the recovery key when this scope leaves the device and `narrower` does not. A
+    /// narrowing deletes each one's wraps with [`WrapStore::remove_recipient`].
+    pub fn removed_by(&self, narrower: &Scope, log: &Log) -> BTreeSet<Recipient> {
         let covers = |scope: &Scope, d: DeviceId| match scope {
             Scope::AllDevices => true,
             Scope::Devices(list) => list.contains(&d),
             Scope::ThisDevice(this) => *this == d,
         };
-        log.devices().filter(|&d| covers(self, d) && !covers(narrower, d)).collect()
+        let recovery = log.recovery_key().is_some() && self.leaves_device() && !narrower.leaves_device();
+        let devices = log.devices().filter(|&d| covers(self, d) && !covers(narrower, d)).map(Recipient::Device);
+        devices.chain(recovery.then_some(Recipient::Recovery)).collect()
     }
 
     fn check(&self) -> Result<(), ItemError> {
@@ -887,10 +890,10 @@ impl WrapStore {
     /// the whole set, which prevents anyone from opening that version from the store.
     /// [`Self::insert`] refuses the sets this call deleted.
     ///
-    /// A narrowing calls for this removal for each device it removes. A caller that has not
-    /// loaded every set for the item uses [`Self::restore_removed`] to mark each set the narrowing
-    /// removes before or instead of loading it, using the item and the wrap-set hash its entry
-    /// carries.
+    /// A narrowing calls for this removal for each recipient [`Scope::removed_by`] lists. A caller
+    /// that has not loaded every set for the item uses [`Self::restore_removed`] to mark each set
+    /// the narrowing removes before or instead of loading it, using the item and the wrap-set hash
+    /// its entry carries.
     pub fn remove_recipient(&mut self, item: ItemId, recipient: Recipient) -> usize {
         let mut removed = 0;
         let pruned = &mut self.removed;

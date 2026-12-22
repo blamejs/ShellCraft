@@ -140,9 +140,10 @@ lands ahead of its entry is missing that device's wrap; the outbox stops before 
 Outbox).
 
 A narrowing gives the item a new generation with a new item key. `Scope::removed_by` lists the
-devices the narrowing removes. For each removed device, `WrapStore::remove_recipient` deletes every
-set the store currently holds for the item that contains one of the device's records, across all
-key generations. A partial set would fail to match its entry's wrap-set hash. The store deletes
+recipients the narrowing removes: devices, and the recovery key when the new scope is `ThisDevice`
+and the old one is not. For each of them, `WrapStore::remove_recipient` deletes every set the store
+currently holds for the item that contains one of the recipient's records, across all key
+generations. A partial set would fail to match its entry's wrap-set hash. The store deletes
 the whole set, which prevents anyone from opening that version from the store. `WrapStore::remove_item`
 deletes every wrap set the store holds for an item. Versions sealed under the vault key have no
 wrap records and still open with the vault key.

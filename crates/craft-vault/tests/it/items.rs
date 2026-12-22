@@ -349,7 +349,7 @@ fn narrowing_starts_a_generation_the_removed_device_cannot_open() {
     assert_eq!(open_as(&v, &v.b, &first, store.wraps(ITEM, first_set)).unwrap(), b"v1");
 
     let narrow = devices(&[&v.a, &v.b]);
-    assert_eq!(wide.removed_by(&narrow, &v.log), BTreeSet::from([v.c.id]));
+    assert_eq!(wide.removed_by(&narrow, &v.log), BTreeSet::from([Recipient::Device(v.c.id)]));
     let second_key = ItemKey::generate(&mut TestRng::new(2));
     let (second, second_wraps) = write_scoped(&mut v, &narrow, 1, &second_key, b"v2");
     let second_set = store.insert(ITEM, second_wraps).unwrap();
@@ -369,6 +369,29 @@ fn narrowing_starts_a_generation_the_removed_device_cannot_open() {
     // The second generation's set lost no record to the narrowing; deleting the item still keeps
     // a copy of it from coming back.
     assert_eq!(store.insert(ITEM, second_copy), Err(ItemError::WrapSetRemoved));
+}
+
+#[test]
+fn narrowing_to_one_device_removes_the_recovery_keys_wraps() {
+    let mut v = vault();
+    let mut store = WrapStore::new(VAULT);
+    let narrow = Scope::ThisDevice(v.a.id);
+    let wide = devices(&[&v.a]);
+    let (entry, wraps) = write_scoped(&mut v, &wide, 0, &ItemKey::generate(&mut TestRng::new(1)), b"v1");
+    let set = store.insert(ITEM, wraps).unwrap();
+    let recovery = opener(&v.log, Holder::Recovery(&v.recovery));
+    assert!(open_item(&recovery, &entry, store.wraps(ITEM, set)).is_ok());
+
+    let removed = wide.removed_by(&narrow, &v.log);
+    assert_eq!(removed, BTreeSet::from([Recipient::Recovery]));
+    for recipient in removed {
+        store.remove_recipient(ITEM, recipient);
+    }
+    assert_eq!(open_item(&recovery, &entry, store.wraps(ITEM, set)).unwrap_err(), ItemError::WrapSetMismatch);
+
+    let others = BTreeSet::from([Recipient::Device(v.b.id), Recipient::Device(v.c.id), Recipient::Recovery]);
+    assert_eq!(Scope::AllDevices.removed_by(&narrow, &v.log), others);
+    assert!(narrow.removed_by(&narrow, &v.log).is_empty());
 }
 
 #[test]
@@ -536,7 +559,9 @@ fn more_wraps_than_an_item_can_have_are_refused_before_they_are_read() {
     let mut v = vault();
     let wraps = wraps_for(&v, &Scope::AllDevices, 0);
     let padded: Vec<WrapRecord> = wraps.iter().cycle().take(MAX_DEVICES + 2).cloned().collect();
-    let (entry, padded) = mismatched(&mut v, &Scope::AllDevices, padded);
+    // The entry commits to the unpadded set, so a check that hashed the records first would report
+    // WrapSetMismatch.
+    let (entry, _) = mismatched(&mut v, &Scope::AllDevices, wraps);
     assert_eq!(check_wraps(&v.log, &entry, &padded).unwrap_err(), ItemError::TooManyWraps(MAX_DEVICES + 2));
 }
 

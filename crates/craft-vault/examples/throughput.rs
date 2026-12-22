@@ -16,6 +16,9 @@ use craft_vault::{
 
 const ENTRIES: usize = 10_000;
 
+/// The entries held in memory at once: 16 MiB of bodies at the largest size, in each of three forms.
+const CHUNK: usize = 256;
+
 fn per_op(total: Duration, count: usize) -> String {
     format!("{:.2} µs", total.as_secs_f64() * 1e6 / count as f64)
 }
@@ -43,28 +46,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for size in [256usize, 4096, MAX_BODY] {
         let draft = EntryDraft::item(ItemId([7; 16]), 1, EntryHash([9; 32]), vec![0x5A; size], 0)?;
-        let start = Instant::now();
-        let mut batch = Vec::with_capacity(ENTRIES);
-        let mut scratch = log.clone();
-        for i in 0..ENTRIES {
-            let (device, key) = &devices[i % devices.len()];
-            let entry = sign_next(&scratch, *device, key, &draft);
-            scratch.accept(&entry)?;
-            batch.push(entry);
-        }
-        let sign_and_accept = start.elapsed();
+        let (mut sign_and_accept, mut decode, mut accept) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let (mut scratch, mut fresh) = (log.clone(), log.clone());
+        for first in (0..ENTRIES).step_by(CHUNK) {
+            let start = Instant::now();
+            let mut batch = Vec::with_capacity(CHUNK);
+            for i in first..ENTRIES.min(first + CHUNK) {
+                let (device, key) = &devices[i % devices.len()];
+                let entry = sign_next(&scratch, *device, key, &draft);
+                scratch.accept(&entry)?;
+                batch.push(entry);
+            }
+            sign_and_accept += start.elapsed();
 
-        let bytes: Vec<Vec<u8>> = batch.iter().map(Entry::to_bytes).collect();
-        let start = Instant::now();
-        let decoded: Vec<Entry> = bytes.iter().map(|b| Entry::from_bytes(b)).collect::<Result<_, _>>()?;
-        let decode = start.elapsed();
+            let bytes: Vec<Vec<u8>> = batch.iter().map(Entry::to_bytes).collect();
+            let start = Instant::now();
+            let decoded: Vec<Entry> = bytes.iter().map(|b| Entry::from_bytes(b)).collect::<Result<_, _>>()?;
+            decode += start.elapsed();
 
-        let mut fresh = log.clone();
-        let start = Instant::now();
-        for entry in &decoded {
-            fresh.accept(entry)?;
+            let start = Instant::now();
+            for entry in &decoded {
+                fresh.accept(entry)?;
+            }
+            accept += start.elapsed();
         }
-        let accept = start.elapsed();
         println!(
             "body {size} B: sign and accept {} per entry, decode {} per entry, accept (verify) {} per entry, {} entries",
             per_op(sign_and_accept, ENTRIES),
