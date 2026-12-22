@@ -1,14 +1,24 @@
 # ShellCraft
 
-ShellCraft is a native terminal for macOS, Windows and Linux, written in Rust. It is in early
-development: the repository holds the Cargo workspace and its checks, and the terminal itself is not
-built yet. `ROADMAP.md` lists the planned milestones.
+ShellCraft is a native terminal project for macOS, Windows, and Linux, written in Rust.
+The desktop preview includes a split terminal workspace, an agent session, accounts, hosts and
+lanes, a command palette, and settings with the vault and project profile. The preview uses sample
+data and disables actions that need a backend.
+`ROADMAP.md` lists the planned milestones.
 
-Repository: https://github.com/blamejs/ShellCraft
+![ShellCraft desktop preview with a project sidebar and two terminal panes](docs/images/main-window.png)
+
+[Tools menu](docs/images/tools.png) · [Accounts](docs/images/accounts.png) ·
+[Hosts and lanes](docs/images/hosts-and-lanes.png) · [Agent session](docs/images/agent-session.png) ·
+[Command palette](docs/images/command-palette.png) · [Settings](docs/images/settings.png)
+
+The [ShellCraft repository](https://github.com/blamejs/ShellCraft) hosts the source code.
 
 ## Build
 
 ShellCraft needs Rust 1.95 or newer.
+
+Run the desktop preview with `cargo run -p shellcraft`.
 
 ```sh
 cargo xtask ci
@@ -19,9 +29,11 @@ cargo xtask ci
 | Step | What it checks |
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
+| `egui-fork` | checks the pinned egui fork, craft-libs, and `winit` revisions in resolved packages and unused patches, and checks that resolved packages include at most one version of `windows` |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
+| `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources; `AGENTS.md` › Save formats lists the formats it does not find |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `wasm` step needs the target:
