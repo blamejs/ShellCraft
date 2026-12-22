@@ -56,6 +56,25 @@ fn a_pasted_code_may_hold_query_characters() {
 }
 
 #[test]
+fn a_pasted_code_may_read_as_a_url_without_a_query() {
+    let flow = AuthorizationFlow::new(endpoints(), PASTE_PAGE).unwrap();
+    let state = param(&flow.authorization_url(), "state").unwrap();
+    for code in ["https://opaque", "HTTP://a/b", "https://a#b", "https://a&code=b"] {
+        let pasted = flow.check_pasted(&format!("{code}#{state}"));
+        assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).as_deref(), Ok(code));
+    }
+}
+
+#[test]
+fn a_loopback_redirect_uri_has_its_port_in_plain_decimal() {
+    let refused = ["127.0.0.1:+8123", "127.0.0.1:08123", "[::1]:+8123", "[::1]:08123", "127.0.0.1:", "127.0.0.1:65536"];
+    for authority in refused {
+        let result = AuthorizationFlow::new(endpoints(), &format!("http://{authority}/callback")).map(|_| ());
+        assert_eq!(result, Err(Error::Invalid(Field::RedirectUri)), "{authority}");
+    }
+}
+
+#[test]
 fn a_pasted_code_in_every_accepted_form_redeems_at_the_server() {
     let mut server = ScriptedServer::default();
     let forms: [fn(&crate::support::Issued) -> String; 4] = [
@@ -104,6 +123,10 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
         (format!("{PASTE_PAGE}?error=access_denied&state={other}"), Error::StateMismatch),
         (format!("{PASTE_PAGE}?error=access_denied&state={state}"), Error::Denied(error_code("access_denied"))),
         (format!("{PASTE_PAGE}?state={state}"), Error::MissingCode),
+        (format!("{PASTE_PAGE}#{other}"), Error::MissingState),
+        (format!("{PASTE_PAGE}?code=abc123#{state}"), Error::MissingState),
+        (format!("{PASTE_PAGE}?code=abc123&state={other}#{state}"), Error::StateMismatch),
+        (format!("https://opaque&state={state}#{other}"), Error::MissingState),
         (format!("{PASTE_PAGE}?code=a&code=b&state={state}"), Error::Malformed),
         (format!("{PASTE_PAGE}?code=a&state={state}&state={state}"), Error::Malformed),
         (format!("code=a&code=b&state={state}#{state}"), Error::Malformed),

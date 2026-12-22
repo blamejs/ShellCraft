@@ -29,7 +29,9 @@ data the caller supplies; the crate holds no provider data.
      spaces within the code are preserved. If a paste looks like a query string, such as one
      starting with `code=abc`, `check_pasted` parses it as a query when any of its `state`
      parameters matches the flow's `state`. Otherwise, it takes the text before the last `#`
-     as the code only if the text after that `#` matches the flow's `state`.
+     as the code only if the text after that `#` matches the flow's `state`. A paste that starts
+     with `http://` or `https://` is always read as a redirect URL when it has a `?`. Without one,
+     the text before the last `#` is taken as the code under the same condition.
 5. `AuthorizationFlow::token_request` gives the token request: the token endpoint and the form body
    with `grant_type=authorization_code`, the code, the redirect URI, the client id and the code
    verifier ([RFC 7636 section 4.5](https://www.rfc-editor.org/rfc/rfc7636#section-4.5)). The

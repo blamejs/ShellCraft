@@ -55,8 +55,8 @@ fn damaged_redirects_and_pasted_codes_fail_cleanly() {
 
 #[test]
 fn damaged_codes_pasted_with_this_flows_state_fail_cleanly() {
-    // Codes that read as query strings, each pasted with `#` and the flow's `state` after it.
-    for (i, seed) in ["code=abc&error=x_y", "abc&state=def", "code=a&code=b&state=STATE"].iter().enumerate() {
+    // Codes that read as query strings or URLs, each pasted with `#` and the flow's `state` after it.
+    for (i, seed) in ["code=abc&error=x_y", "abc&state=def", "code=a&code=b&state=STATE", "https://opaque/a"].iter().enumerate() {
         let flow = AuthorizationFlow::new(endpoints(), "http://127.0.0.1:5000/callback").unwrap();
         let state = param(&flow.authorization_url(), "state").unwrap();
         let seed = seed.replace("STATE", &state);

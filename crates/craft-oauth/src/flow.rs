@@ -29,7 +29,7 @@ impl AuthorizationFlow {
     /// provider shows the code for the user to paste.
     ///
     /// An `http` redirect URI is accepted only on the loopback addresses `127.0.0.1` and `[::1]`
-    /// with a port (RFC 8252 section 7.3).
+    /// with a port in decimal without leading zeros (RFC 8252 section 7.3).
     pub fn new(endpoints: Endpoints, redirect_uri: &str) -> Result<Self, Error> {
         check_redirect_uri(redirect_uri)?;
         Ok(Self { endpoints, redirect_uri: redirect_uri.to_owned(), verifier: new_verifier()?, state: State::new(random_token()?) })
@@ -103,13 +103,15 @@ impl AuthorizationFlow {
     }
 }
 
-/// An `https` URL, or an `http` URL on a loopback IP address with a port.
+/// An `https` URL, or an `http` URL on a loopback IP address with a nonzero decimal port written
+/// without a sign or leading zeros, as [`crate::LoopbackListener`] writes its own.
 fn check_redirect_uri(uri: &str) -> Result<(), Error> {
     let loopback = ["http://127.0.0.1:", "http://[::1]:"].into_iter().find_map(|prefix| uri.strip_prefix(prefix));
     let Some(rest) = loopback else { return check_url(uri, Field::RedirectUri) };
     let port = rest.split(['/', '?']).next().unwrap_or_default();
-    let usable = !port.is_empty()
-        && port.parse::<u16>().is_ok_and(|port| port != 0)
+    let usable = port.bytes().all(|byte| byte.is_ascii_digit())
+        && !port.starts_with('0')
+        && port.parse::<u16>().is_ok()
         && uri.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
         && !uri.contains('#')
         && uri.len() <= 2048;
