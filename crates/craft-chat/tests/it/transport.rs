@@ -144,6 +144,50 @@ async fn a_failure_after_output_is_broke_after_output() {
     }
 }
 
+/// [`ScriptedWire`], whose decoder yields text on both sides of a stop before returning an error.
+struct StopThenFail;
+
+struct StopThenFailDecoder;
+
+impl craft_chat::StreamDecoder for StopThenFailDecoder {
+    fn decode(&mut self, _event: &craft_chat::SseEvent, out: &mut Vec<Event>) -> Result<(), CallError> {
+        out.extend([Event::Text("partial".into()), Event::Stop(StopReason::EndTurn), Event::Text("after".into())]);
+        Err(CallError::Transport(Fault::Malformed))
+    }
+}
+
+impl craft_chat::WireFormat for StopThenFail {
+    fn encode(&self, request: &Request, body: &mut Vec<u8>) -> Result<craft_chat::Head, CallError> {
+        craft_chat::WireFormat::encode(&ScriptedWire, request, body)
+    }
+
+    fn authorize(&self, token: &Token, head: &mut craft_chat::Head) {
+        craft_chat::WireFormat::authorize(&ScriptedWire, token, head);
+    }
+
+    fn decoder(&self) -> Box<dyn craft_chat::StreamDecoder> {
+        Box::new(StopThenFailDecoder)
+    }
+
+    fn classify(&self, response: &craft_chat::Response<'_>) -> CallError {
+        craft_chat::WireFormat::classify(&ScriptedWire, response)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_decoded_with_the_stop_still_fails_the_call() {
+    let server = ScriptedServer::new([Reply::stream([sse("text", "any")])]);
+    let mut stream = transport_with(server.connector(), Limits::default()).call(
+        Endpoint::new("provider.invalid", 443),
+        Arc::new(StopThenFail),
+        credentials(),
+        request(),
+    );
+    let (events, error) = drain(&mut stream).await;
+    assert_eq!(events, vec![Event::Text("partial".into()), Event::Text("after".into())]);
+    assert_eq!(error, Some(CallError::BrokeAfterOutput(Fault::Malformed)), "the error decoded with the stop is lost");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failure_before_output_can_be_sent_again() {
     let cases = [

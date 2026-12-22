@@ -117,6 +117,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-process` | L2 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
