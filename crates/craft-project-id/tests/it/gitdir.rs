@@ -144,8 +144,15 @@ fn a_worktree_that_does_not_name_the_folder_in_return_is_refused() {
     }
     // Another file in the folder, also when it differs from `.git` in letter case alone.
     assert_eq!(located(&other, dot_git, files(b"../..\n", b"/tmp/other/HEAD\n")), Err(GitDirError::NotLinkedBack));
+    // A path that can name a folder only, while a worktree's `.git` is a file.
+    for back in [b"/tmp/other/.git/\n".as_slice(), b"/tmp/other/.git/.\n"] {
+        assert_eq!(located(&other, dot_git, files(b"../..\n", back)), Err(GitDirError::NotLinkedBack));
+    }
     let fix = DotGit::File(b"gitdir: C:/src/app/.git/worktrees/fix\n");
     assert_eq!(located(&windows(r"C:\src\fix"), fix, files(b"../..\n", b"C:/src/fix/.GIT\n")), Err(GitDirError::NotLinkedBack));
+    assert!(located(&windows(r"C:\src\fix"), fix, files(b"../..\n", b"C:/src/fix/.git.\n")).unwrap().is_linked_worktree());
+    // A share named `.git` is a root folder with no folder above it.
+    assert_eq!(located(&windows(r"\\srv\.git"), fix, files(b"../..\n", b"//srv/.git\n")), Err(GitDirError::NotLinkedBack));
     let no_back_link = WorktreeFiles { commondir: Some(b"../..\n"), gitdir: None };
     assert_eq!(located(&other, dot_git, no_back_link), Err(GitDirError::NotLinkedBack));
 }

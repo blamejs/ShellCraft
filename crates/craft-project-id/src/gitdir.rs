@@ -174,9 +174,12 @@ pub fn git_dir_path(work_tree: &AbsPath, dot_git: DotGit<'_>) -> Result<AbsPath,
 pub fn worktree_link(git_dir: &AbsPath, files: WorktreeFiles<'_>) -> Result<Option<WorktreeLink>, GitDirError> {
     let Some(commondir) = files.commondir else { return Ok(None) };
     let common_dir = resolve_link(git_dir, path_text(commondir)?)?;
-    let dot_git = resolve_link(git_dir, path_text(files.gitdir.ok_or(GitDirError::NotLinkedBack)?)?)?;
+    let back = path_text(files.gitdir.ok_or(GitDirError::NotLinkedBack)?)?;
+    let dot_git = resolve_link(git_dir, back)?;
     let work_tree = dot_git.resolve("..").map_err(GitDirError::Path)?;
-    if !same_path(&work_tree.resolve(".git").map_err(GitDirError::Path)?, &dot_git) {
+    // A separator or a `.` part at the end names a folder, and a worktree's `.git` is a file.
+    let names_a_folder = matches!(back.rsplit(|c| git_dir.style().is_separator(c)).next(), Some("" | "."));
+    if names_a_folder || !same_path(&work_tree.resolve(".git").map_err(GitDirError::Path)?, &dot_git) {
         return Err(GitDirError::NotLinkedBack);
     }
     Ok(Some(WorktreeLink { common_dir, work_tree }))
