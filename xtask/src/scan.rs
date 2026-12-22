@@ -569,7 +569,7 @@ struct Pending {
 /// any other brace may hold the fields of a struct expression.
 ///
 /// The scan recognizes a `const` generic parameter when `<` or `,` is the last token outside
-/// comments before `#[cfg(test)]` and `const` is the first word after the attribute. The
+/// comments and other attributes before `#[cfg(test)]` and `const` is the first word after them. The
 /// parameter, including one with a default, also ends at a `>` at its level when it has no open `<`
 /// of its own and the `>` is outside `->` and `=>`.
 ///
@@ -598,7 +598,12 @@ fn rust_text(src: &str) -> RustText {
     // The depth, the `nest` and whether it is an `enum`, of a `struct`, `union` or `enum` whose body
     // has not opened yet, and whether a `where` clause has started and its `{` or `;` has not come.
     let (mut declaration, mut where_open) = (None::<(usize, usize, bool)>, false);
+    // `previous_operand`, `previous_token`, `declaration` and `where_open` before the attribute now
+    // open. They return to these values at its `]`, so the item after it is read as if the attribute
+    // were not there.
+    let mut before_attr = (false, None::<u8>, None::<(usize, usize, bool)>, false);
     while let Some(&c) = b.get(i) {
+        let mut token = Some(c);
         let skip = test_depth.is_some() || pending.is_some();
         let starts_comment = c == b'/' && matches!(b.get(i + 1), Some(b'/' | b'*'));
         let space = c.is_ascii_whitespace() || other_space(b, i) > 0;
@@ -766,6 +771,7 @@ fn rust_text(src: &str) -> RustText {
                 if in_attr.is_none() {
                     in_attr = Some(nest);
                     inner_attr = attribute_start(b, i) == Some(true);
+                    before_attr = (previous_operand, previous_token, declaration, where_open);
                 }
                 i += 1;
             }
@@ -1017,6 +1023,7 @@ fn rust_text(src: &str) -> RustText {
                 }
                 if in_attr == Some(nest) {
                     in_attr = None;
+                    (operand, token, declaration, where_open) = before_attr;
                 }
                 i += 1;
             }
@@ -1206,7 +1213,7 @@ fn rust_text(src: &str) -> RustText {
         }
         if !starts_comment && !space {
             previous_operand = operand;
-            previous_token = Some(c);
+            previous_token = token;
         }
     }
     out.literals.append(&mut docs);
@@ -1952,6 +1959,24 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(generic_block), [(3, "tilix")], "a block in the item's generics does not end it");
         let parameter_block = "#[cfg(test)]\nfn g(a: [u8; { 2 }]) -> &'static str { \"Ghostty\" }\nconst B: &str = \"Tilix\";\n";
         assert_eq!(rust(parameter_block), [(3, "tilix")], "and neither does a block in a parameter type");
+    }
+
+    #[test]
+    fn another_attribute_beside_a_test_attribute_keeps_the_context_of_the_item() {
+        for src in [
+            "fn f(n: u8) -> S { S { #[allow(unused)] #[cfg(test)] a: n < 3, b: \"Ghostty\" } }\n",
+            "fn f(n: u8) -> S { S { b: 1, #[allow(unused)] #[expect(dead_code)] /* c */ #[cfg(test)] a: n < 3, c: \"Ghostty\" } }\n",
+            "fn f(n: u8) -> S { S { #[allow(unused)] #[cfg(test)] #[expect(dead_code)] a: { n } < 3, b: \"Ghostty\" } }\n",
+            "fn f() -> S { S { #[allow(unused)] #[cfg(test)] a: { true } && \"Konsole\".is_empty(), b: \"Ghostty\" } }\n",
+            "fn f(n: u8) -> S { S { #[bound(where)] #[cfg(test)] a: n < 3, b: \"Ghostty\" } }\n",
+            "fn f(n: u8) { #[kind(struct)] g((S { #[cfg(test)] a: n < 3, b: \"Ghostty\" })); }\n",
+            "struct S<#[allow(unused)] #[cfg(test)] const N: usize = 0, const M: usize = { \"Ghostty\".len() }>;\n",
+            "const V: [fn(u8, u8) -> &'static str; 1] = [#[cfg(test)] #[allow(unused)] |_, _| \"Konsole\", |_, _| \"Ghostty\"];\n",
+        ] {
+            assert_eq!(rust(src), [(1, "ghostty")], "{src}");
+        }
+        let declared = "struct S { #[allow(unused)] #[cfg(test)] a: HashMap<u8, [u8; \"Konsole\".len()]>, b: u8 }\nconst B: &str = \"Ghostty\";\n";
+        assert_eq!(rust(declared), [(2, "ghostty")], "a declared field keeps its type");
     }
 
     #[test]
