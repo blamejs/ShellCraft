@@ -219,15 +219,26 @@ fn a_reasoning_block_over_the_limit_fails() {
 
 #[test]
 fn a_reasoning_block_whose_json_text_is_over_the_limit_fails() {
-    // Each control character is one byte of text and six bytes (`\u0001`) of JSON text.
+    // Every ASCII character, the control characters, `"` and `\` that JSON escapes included, and
+    // some longer ones that it does not escape.
+    let mix: String = ('\0'..='\x7f').chain("\u{85}\u{a0}\u{e9}\u{2028}\u{2029}\u{1f600}".chars()).collect();
+    let inside = |text: &str| serde_json::to_string(text).unwrap().trim_matches('"').to_owned();
+    // The mix ends in a character that is no quote, so only the string's own quotes are trimmed.
+    let mix = inside(&mix);
     let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#;
-    let escaped = format!(
-        r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"{}"}}}}"#,
-        "\\u0001".repeat(MAX_REASONING / 6 + 1)
-    );
+    let delta =
+        |kind: &str, field: &str, text: &str| format!(r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"{kind}","{field}":"{text}"}}}}"#);
     let stop = r#"{"type":"content_block_stop","index":0}"#;
-    assert_eq!(feed(&[start, escaped.as_str()]).map(|_| ()), Ok(()), "the text alone is over the limit");
-    assert_eq!(feed(&[start, escaped.as_str(), stop]), Err(CallError::Transport(Fault::Malformed)));
+    let room = MAX_REASONING - r#"{"type":"thinking","thinking":"","signature":""}"#.len() - mix.len();
+    let thinking = delta("thinking_delta", "thinking", &format!("{}{}", mix.repeat(room / mix.len()), "x".repeat(room % mix.len())));
+    let signature = delta("signature_delta", "signature", &mix);
+
+    let events = feed(&[start, thinking.as_str(), signature.as_str(), stop]).unwrap();
+    assert_eq!(opaque(&events).first().map(|o| o.data().len()), Some(MAX_REASONING), "the kept block's JSON text is not at the limit");
+    for one_more in [delta("thinking_delta", "thinking", "x"), delta("signature_delta", "signature", "x")] {
+        let over = [start, thinking.as_str(), signature.as_str(), one_more.as_str()];
+        assert_eq!(feed(&over), Err(CallError::Transport(Fault::Malformed)), "a delta past the limit is kept: {one_more}");
+    }
 }
 
 fn text_start(index: usize) -> String {

@@ -56,7 +56,8 @@ pub struct AnthropicDecoder {
 }
 
 /// An open content block. A thinking block's `json` is the length of its JSON text as
-/// [`ThinkingOut`] writes it.
+/// [`ThinkingOut`] writes it, at most [`MAX_REASONING`]: the block's start and each delta are
+/// refused before their text is kept when they would take it past the limit.
 #[derive(Debug)]
 enum Block {
     Text,
@@ -172,10 +173,6 @@ impl AnthropicDecoder {
             Block::Thinking { thinking, signature, .. } => {
                 let data =
                     serde_json::to_vec(&ThinkingOut { kind: "thinking", thinking: &thinking, signature: &signature }).map_err(|_| MALFORMED)?;
-                // Escapes make the JSON text longer than the strings the deltas were checked by.
-                if data.len() > MAX_REASONING {
-                    return Err(MALFORMED);
-                }
                 out.push(Event::Opaque(Opaque::new(self.provider.clone(), "", data)));
             }
             Block::Redacted(raw) => {
