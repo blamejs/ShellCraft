@@ -2,10 +2,15 @@
 name = "craft-chat-fuzz"
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [package.metadata]
 cargo-fuzz = true
+
+[lints]
+workspace = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
@@ -30,3 +35,6 @@ bench = false
 # main one.
 [workspace]
 members = ["."]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

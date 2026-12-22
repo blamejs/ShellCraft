@@ -86,7 +86,7 @@ impl Checkpoint {
         let position = log.head().ok_or(CheckpointError::EmptyLog)?;
         let mut items = BTreeMap::new();
         for tracker in trackers {
-            if tracker.last_sequence().is_some_and(|s| s > position.sequence) {
+            if tracker.last().is_some_and(|last| last.sequence > position.sequence) {
                 return Err(CheckpointError::TrackerAhead(tracker.item()));
             }
             let Some(state) = tracker.state() else { continue };

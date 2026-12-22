@@ -330,11 +330,11 @@ fn two_seals_of_the_same_content_share_no_nonce() {
 #[test]
 fn narrowing_starts_a_generation_the_removed_device_cannot_open() {
     let mut v = vault();
-    let mut store = WrapStore::new();
+    let mut store = WrapStore::new(VAULT);
     let wide = devices(&[&v.a, &v.b, &v.c]);
     let first_key = ItemKey::generate(&mut TestRng::new(1));
     let (first, first_wraps) = write_scoped(&mut v, &wide, 0, &first_key, b"v1");
-    let first_set = store.insert(ITEM, first_wraps);
+    let first_set = store.insert(ITEM, first_wraps).unwrap();
     assert_eq!(first_set, first.header().wrap_set);
     assert_eq!(open_as(&v, &v.c, &first, store.wraps(ITEM, first_set)).unwrap(), b"v1");
 
@@ -343,34 +343,144 @@ fn narrowing_starts_a_generation_the_removed_device_cannot_open() {
     let body = seal_wrapped(&mut rng, &context(2), Class::Secret, 0, &wide, &first_key, b"v1.1").unwrap();
     let wraps = wrap_to_scope(&mut rng, &writer(&v, &v.a), ITEM, 0, &wide, &first_key).unwrap();
     let update = write(&mut v, 1, 2, body, &wraps);
-    let update_set = store.insert(ITEM, wraps);
+    let update_set = store.insert(ITEM, wraps).unwrap();
     assert_ne!(update_set, first_set);
     assert_eq!(open_as(&v, &v.b, &update, store.wraps(ITEM, update_set)).unwrap(), b"v1.1");
     assert_eq!(open_as(&v, &v.b, &first, store.wraps(ITEM, first_set)).unwrap(), b"v1");
 
     let narrow = devices(&[&v.a, &v.b]);
-    assert_eq!(wide.removed_by(&narrow, &v.log), BTreeSet::from([v.c.id]));
+    assert_eq!(wide.removed_by(&narrow, &v.log), BTreeSet::from([Recipient::Device(v.c.id)]));
     let second_key = ItemKey::generate(&mut TestRng::new(2));
     let (second, second_wraps) = write_scoped(&mut v, &narrow, 1, &second_key, b"v2");
-    let second_set = store.insert(ITEM, second_wraps);
+    let second_set = store.insert(ITEM, second_wraps).unwrap();
     assert_eq!(store.remove_recipient(ITEM, Recipient::Device(v.c.id)), 2);
     assert_eq!(open_as(&v, &v.c, &second, store.wraps(ITEM, second_set)).unwrap_err(), ItemError::NotARecipient);
     assert_eq!(open_as(&v, &v.b, &second, store.wraps(ITEM, second_set)).unwrap(), b"v2");
-    // With the removed device's wraps deleted, the first generation's sets no longer match their
-    // entries for anyone, so the store no longer serves them.
+    // The first generation's sets held the removed device's wraps, so the store deleted them
+    // whole and no longer serves them to anyone.
+    assert!(store.wraps(ITEM, first_set).is_empty() && store.wraps(ITEM, update_set).is_empty());
     assert_eq!(open_as(&v, &v.a, &first, store.wraps(ITEM, first_set)).unwrap_err(), ItemError::WrapSetMismatch);
     assert_eq!(open_as(&v, &v.a, &update, store.wraps(ITEM, update_set)).unwrap_err(), ItemError::WrapSetMismatch);
-    assert_eq!(store.len(), 9);
-    // A delete of the first version removes its set and leaves the others.
-    let first_len = store.wraps(ITEM, first_set).len();
-    assert!(first_len > 0);
-    assert_eq!(store.remove_set(ITEM, first_set), first_len);
-    assert_eq!(store.remove_set(ITEM, first_set), 0);
-    assert!(store.wraps(ITEM, first_set).is_empty());
-    assert_eq!(store.wraps(ITEM, update_set).len() + store.wraps(ITEM, second_set).len(), 9 - first_len);
-    assert_eq!(store.remove_item(ITEM), 9 - first_len);
+    assert_eq!(store.len(), 3);
+    let second_copy = store.wraps(ITEM, second_set).to_vec();
+    assert_eq!(store.remove_item(ITEM), 3);
     assert!(store.is_empty());
     assert!(store.wraps(ITEM, second_set).is_empty());
+    // The second generation's set lost no record to the narrowing; deleting the item still keeps
+    // a copy of it from coming back.
+    assert_eq!(store.insert(ITEM, second_copy), Err(ItemError::WrapSetRemoved));
+}
+
+#[test]
+fn removing_a_deleted_versions_set_leaves_the_others_and_refuses_a_copy() {
+    let mut v = vault();
+    let mut store = WrapStore::new(VAULT);
+    let scope = devices(&[&v.a, &v.b]);
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    // The two generations take their randomness from different seeds, so the sets differ.
+    let (_, first_wraps) = write_scoped(&mut v, &scope, 0, &key, b"v1");
+    let (second, second_wraps) = write_scoped(&mut v, &scope, 1, &key, b"v2");
+    let first_set = store.insert(ITEM, first_wraps.clone()).unwrap();
+    let second_set = store.insert(ITEM, second_wraps).unwrap();
+    assert_eq!(store.len(), 6);
+
+    assert_eq!(store.remove_set(ITEM, first_set), 3);
+    assert_eq!(store.remove_set(ITEM, first_set), 0);
+    assert!(store.wraps(ITEM, first_set).is_empty());
+    assert_eq!(store.len(), 3);
+    assert_eq!(open_as(&v, &v.b, &second, store.wraps(ITEM, second_set)).unwrap(), b"v2");
+    assert_eq!(store.insert(ITEM, first_wraps.clone()), Err(ItemError::WrapSetRemoved));
+
+    // A store that never held the set refuses it too, and the zero hash of a version under the
+    // vault key names no set.
+    let mut late = WrapStore::new(VAULT);
+    assert_eq!(late.remove_set(ITEM, EntryHash::ZERO), 0);
+    assert_eq!(late.removed_sets().count(), 0);
+    assert_eq!(late.remove_set(ITEM, first_set), 0);
+    assert_eq!(late.removed_sets().collect::<Vec<_>>(), [(ITEM, first_set)]);
+    assert_eq!(late.insert(ITEM, first_wraps), Err(ItemError::WrapSetRemoved));
+}
+
+#[test]
+fn narrowing_to_one_device_removes_the_recovery_keys_wraps() {
+    let mut v = vault();
+    let mut store = WrapStore::new(VAULT);
+    let narrow = Scope::ThisDevice(v.a.id);
+    let wide = devices(&[&v.a]);
+    let (entry, wraps) = write_scoped(&mut v, &wide, 0, &ItemKey::generate(&mut TestRng::new(1)), b"v1");
+    let set = store.insert(ITEM, wraps).unwrap();
+    let recovery = opener(&v.log, Holder::Recovery(&v.recovery));
+    assert!(open_item(&recovery, &entry, store.wraps(ITEM, set)).is_ok());
+
+    let removed = wide.removed_by(&narrow, &v.log);
+    assert_eq!(removed, BTreeSet::from([Recipient::Recovery]));
+    for recipient in removed {
+        store.remove_recipient(ITEM, recipient);
+    }
+    assert_eq!(open_item(&recovery, &entry, store.wraps(ITEM, set)).unwrap_err(), ItemError::WrapSetMismatch);
+
+    let others = BTreeSet::from([Recipient::Device(v.b.id), Recipient::Device(v.c.id), Recipient::Recovery]);
+    assert_eq!(Scope::AllDevices.removed_by(&narrow, &v.log), others);
+    assert!(narrow.removed_by(&narrow, &v.log).is_empty());
+}
+
+#[test]
+fn a_set_copied_before_a_removal_does_not_restore_the_removed_access() {
+    let mut v = vault();
+    let mut store = WrapStore::new(VAULT);
+    let wide = devices(&[&v.a, &v.b, &v.c]);
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    let (entry, wraps) = write_scoped(&mut v, &wide, 0, &key, b"v1");
+    let set = store.insert(ITEM, wraps).unwrap();
+    let copy = store.wraps(ITEM, set).to_vec();
+    assert_eq!(store.remove_recipient(ITEM, Recipient::Device(v.c.id)), 1);
+    assert_eq!(store.insert(ITEM, copy.clone()), Err(ItemError::WrapSetRemoved));
+    assert!(store.wraps(ITEM, set).iter().all(|w| w.recipient() != Recipient::Device(v.c.id)));
+    assert!(open_as(&v, &v.c, &entry, store.wraps(ITEM, set)).is_err());
+    assert!(store.is_empty());
+    assert_eq!(store.remove_item(ITEM), 0);
+    assert_eq!(store.insert(ITEM, copy.clone()), Err(ItemError::WrapSetRemoved));
+    assert!(store.wraps(ITEM, set).is_empty());
+
+    // A store rebuilt after a restart takes the saved markers, and refuses the copy too.
+    let saved: Vec<(ItemId, EntryHash)> = store.removed_sets().collect();
+    assert_eq!(saved, [(ITEM, set)]);
+    let mut rebuilt = WrapStore::new(VAULT);
+    for (item, hash) in &saved {
+        assert_eq!(rebuilt.restore_removed(*item, *hash), 0);
+    }
+    assert_eq!(rebuilt.insert(ITEM, copy.clone()), Err(ItemError::WrapSetRemoved));
+    // A marker restored after the set was loaded deletes the set.
+    let mut loaded_first = WrapStore::new(VAULT);
+    assert_eq!(loaded_first.insert(ITEM, copy), Ok(set));
+    assert_eq!(loaded_first.restore_removed(ITEM, set), 4);
+    assert!(loaded_first.wraps(ITEM, set).is_empty());
+}
+
+#[test]
+fn a_store_keeps_only_its_own_vaults_records() {
+    let mut v = vault();
+    let mut store = WrapStore::new(VAULT);
+    assert_eq!(store.vault(), VAULT);
+    let scope = devices(&[&v.a, &v.b]);
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    let (_, wraps) = write_scoped(&mut v, &scope, 0, &key, b"v1");
+    // The same records moved to another vault that has an item with the same id.
+    let foreign: Vec<WrapRecord> = wraps
+        .iter()
+        .map(|w| {
+            let mut bytes = w.to_bytes();
+            bytes[2..18].fill(0x5A);
+            WrapRecord::from_bytes(&bytes).unwrap()
+        })
+        .collect();
+    assert_eq!(store.insert(ITEM, foreign), Err(ItemError::WrapNotForEntry));
+    assert!(store.is_empty());
+    // Records of another item, kept under this one, are refused too.
+    assert_eq!(store.insert(ItemId([0x22; 16]), wraps.clone()), Err(ItemError::WrapNotForEntry));
+    let own_set = store.insert(ITEM, wraps).unwrap();
+    assert_eq!(store.len(), 3);
+    assert_eq!(store.wraps(ITEM, own_set).len(), 3);
 }
 
 #[test]
@@ -479,7 +589,9 @@ fn more_wraps_than_an_item_can_have_are_refused_before_they_are_read() {
     let mut v = vault();
     let wraps = wraps_for(&v, &Scope::AllDevices, 0);
     let padded: Vec<WrapRecord> = wraps.iter().cycle().take(MAX_DEVICES + 2).cloned().collect();
-    let (entry, padded) = mismatched(&mut v, &Scope::AllDevices, padded);
+    // The entry commits to the unpadded set, so a check that hashed the records first would report
+    // WrapSetMismatch.
+    let (entry, _) = mismatched(&mut v, &Scope::AllDevices, wraps);
     assert_eq!(check_wraps(&v.log, &entry, &padded).unwrap_err(), ItemError::TooManyWraps(MAX_DEVICES + 2));
 }
 
@@ -494,10 +606,13 @@ fn scopes_and_bodies_are_bounded() {
     let seventeen: BTreeSet<DeviceId> = (0..=u8::try_from(MAX_DEVICES).unwrap()).map(|n| DeviceId([n; 16])).collect();
     assert_eq!(seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::Devices(seventeen), &key, b"x").unwrap_err(), ItemError::ScopeTooLarge);
     let overhead = 2 + 1 + 1 + 4 + 2 + 1 + 24 + 16;
-    let mut full = seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead]).unwrap();
-    assert!(read_item_header(&full).is_ok());
-    full.push(0);
-    assert_eq!(read_item_header(&full), Err(DecodeError::BodyTooLarge(MAX_BODY as u32 + 1)));
+    let largest = seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead]).unwrap();
+    assert_eq!(largest.len(), MAX_BODY);
+    assert!(read_item_header(&largest).is_ok());
+    // The header reader refuses a body longer than any sealer writes before reading it.
+    let mut longer = largest;
+    longer.push(0);
+    assert_eq!(read_item_header(&longer), Err(DecodeError::BodyTooLarge(u32::try_from(MAX_BODY + 1).unwrap())));
     assert_eq!(
         seal_wrapped(&mut rng, &context(1), Class::Secret, 0, &Scope::AllDevices, &key, &vec![0; MAX_BODY - overhead + 1]).unwrap_err(),
         ItemError::BodyTooLarge(MAX_BODY + 1)
