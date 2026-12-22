@@ -2,6 +2,8 @@
 name = "craft-chat-anthropic-fuzz"
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [package.metadata]
@@ -11,6 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 craft-chat = { path = "../../craft-chat" }
 craft-chat-anthropic = { path = ".." }
+serde_json = "1"
 
 [[bin]]
 name = "stream"
@@ -22,6 +25,13 @@ bench = false
 [[bin]]
 name = "refusal"
 path = "fuzz_targets/refusal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "media_type"
+path = "fuzz_targets/media_type.rs"
 test = false
 doc = false
 bench = false

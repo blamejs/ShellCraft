@@ -46,9 +46,9 @@ JSON into a reused buffer, and the cost per event of decoding a stream of text d
 
 ## Fuzzing
 
-`fuzz/` holds the fuzz targets `stream` (the streamed events, split anywhere) and `refusal` (the
-status, headers and body of a refused call). Run one with `cargo fuzz run <target>` from this
-folder, with a nightly toolchain.
+`fuzz/` holds the fuzz targets `stream` (the streamed events, split anywhere), `refusal` (the
+status, headers and body of a refused call), and `media_type` (the media type and bytes of an
+inline document). Run one with `cargo fuzz run <target>` from this folder, with a nightly toolchain.
 
 ## License
 

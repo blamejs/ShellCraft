@@ -30,6 +30,10 @@
 //! rule that a file id holds a digit or a capital letter after `file_` are this crate's own. No limit names a meter,
 //! since the documented headers name none.
 //!
+//! The first matching row decides. `x-should-retry` affects only the last two rows: a rejected
+//! credential, a limit or a missing file is reported as such whatever the header says. This crate
+//! sends nothing itself, so whether and when to call again is the caller's decision.
+//!
 //! The provider's message is kept for [`CallError::Invalid`], after its error type, once control
 //! characters are turned into spaces, any word that holds `sk-ant-` (the prefix of the provider's keys) is
 //! replaced with `[removed]`, and it is cut to [`MAX_MESSAGE`] characters.
@@ -48,9 +52,13 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use chrono::DateTime;
 use craft_chat::{CallError, Fault, Limit, MeterId, Reading, ReadingSource, Refill, Reported, Response, ServerTime};
+use jiff::Timestamp;
+use jiff::fmt::rfc2822::DateTimeParser;
 use serde::Deserialize;
+
+/// Reads the RFC 2822 `date` header.
+static RFC2822: DateTimeParser = DateTimeParser::new();
 
 /// How long an account is left alone after a 429 that gives no `retry-after`.
 pub const NO_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -122,8 +130,9 @@ fn retry_after(response: &Response<'_>) -> Option<Duration> {
 
 /// The limit readings carried by a response's headers.
 pub fn readings(response: &Response<'_>) -> Vec<Reading> {
-    let Some(read_at) = response.header("date").and_then(|v| DateTime::parse_from_rfc2822(v.trim()).ok()) else { return Vec::new() };
-    let read_at = ServerTime::from_unix_millis(read_at.timestamp_millis());
+    let Some(read_at) = response.header("date").and_then(|v| rfc2822(v.trim())).and_then(server_time) else {
+        return Vec::new();
+    };
     let source = if (200..300).contains(&response.status) { ReadingSource::CallResponse } else { ReadingSource::LimitError };
     let number = |name: &str| response.header(name).and_then(|v| v.trim().parse::<u64>().ok());
     METERS
@@ -133,13 +142,86 @@ pub fn readings(response: &Response<'_>) -> Vec<Reading> {
             let remaining = number(&format!("anthropic-ratelimit-{meter}-remaining"))?;
             let full_in = response
                 .header(&format!("anthropic-ratelimit-{meter}-reset"))
-                .and_then(|v| DateTime::parse_from_rfc3339(v.trim()).ok())
-                .map(|at| ServerTime::from_unix_millis(at.timestamp_millis()))
+                .and_then(|v| rfc3339(v.trim()))
+                .and_then(server_time)
                 .map(|at| read_at.until(at).unwrap_or(Duration::ZERO));
             let meter = MeterId::new(*meter).ok()?;
             Reading::new(meter, Reported::Remaining { remaining, limit }, Refill::Continuous { full_in }, read_at, source).ok()
         })
         .collect()
+}
+
+/// `text` as an RFC 2822 date, or `None` when it does not parse, its offset is 24 hours or more,
+/// or its zone is a name other than `UT`, `GMT`, `Z`, `EST`, `EDT`, `CST`, `CDT`, `MST`, `MDT`,
+/// `PST`, `PDT` or a one-letter military zone (any case).
+fn rfc2822(text: &str) -> Option<Timestamp> {
+    let date = RFC2822.parse_zoned_datetime(text).ok()?;
+    (known_zone(text) && date.offset().seconds().abs() < 24 * 60 * 60).then(|| date.timestamp())
+}
+
+/// Whether the zone of `text`, its last word before any trailing comment, is a numeric offset or
+/// one of the names [`rfc2822`] lists. jiff reads every other alphabetic zone of three to five
+/// letters as UTC.
+fn known_zone(text: &str) -> bool {
+    let date = text.split('(').next().unwrap_or("");
+    let zone = date.split_ascii_whitespace().next_back().unwrap_or("");
+    let name = zone.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    name.is_empty()
+        || ["ut", "gmt", "z", "est", "edt", "cst", "cdt", "mst", "mdt", "pst", "pdt"].iter().any(|known| name.eq_ignore_ascii_case(known))
+        || (name.len() == 1 && !name.eq_ignore_ascii_case("j"))
+}
+
+/// `text` as an RFC 3339 date and time: `YYYY-MM-DD`, then `T`, `t` or a space, then `hh:mm:ss`
+/// with optional fractional seconds, then `Z`, `z` or an offset `+hh:mm` or `-hh:mm`. This checks
+/// that layout and jiff checks the date, the time and the offset. Fractional digits past the
+/// ninth are dropped.
+fn rfc3339(text: &str) -> Option<Timestamp> {
+    let bytes = text.as_bytes();
+    let digits = |from: usize, to: usize| bytes.get(from..to).is_some_and(|b| b.iter().all(u8::is_ascii_digit));
+    let one_of = |at: usize, allowed: &[u8]| bytes.get(at).is_some_and(|b| allowed.contains(b));
+    let layout = digits(0, 4)
+        && one_of(4, b"-")
+        && digits(5, 7)
+        && one_of(7, b"-")
+        && digits(8, 10)
+        && one_of(10, b"Tt ")
+        && digits(11, 13)
+        && one_of(13, b":")
+        && digits(14, 16)
+        && one_of(16, b":")
+        && digits(17, 19);
+    if !layout {
+        return None;
+    }
+    // Where the offset starts: after the seconds, or after the dot and its digits.
+    let zone = match bytes.get(19) {
+        Some(b'.') => match bytes.get(20..)?.iter().take_while(|b| b.is_ascii_digit()).count() {
+            0 => return None,
+            fraction => 20 + fraction,
+        },
+        _ => 19,
+    };
+    let offset_ok = match bytes.get(zone..)? {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) && (*h1, *h2) <= (b'2', b'3') && *m1 <= b'5',
+        _ => false,
+    };
+    if !offset_ok {
+        return None;
+    }
+    // jiff reads at most nine fractional digits.
+    if zone <= 29 {
+        return text.parse().ok();
+    }
+    let mut kept = String::with_capacity(29 + (text.len() - zone));
+    kept.push_str(text.get(..29)?);
+    kept.push_str(text.get(zone..)?);
+    kept.parse().ok()
+}
+
+/// `at` in whole milliseconds since the Unix epoch, rounded down.
+fn server_time(at: Timestamp) -> Option<ServerTime> {
+    i64::try_from(at.as_nanosecond().div_euclid(1_000_000)).ok().map(ServerTime::from_unix_millis)
 }
 
 /// The provider's message, cleaned: control characters turned into spaces, words that hold
