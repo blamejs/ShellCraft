@@ -390,6 +390,10 @@ impl Call {
                 let decoded = decoder.decode(&sse_event, &mut events);
                 for event in events.drain(..) {
                     let stop = matches!(event, Event::Stop(_));
+                    // A stop decoded with an error is not sent: the call ends with the error.
+                    if stop && decoded.is_err() {
+                        continue;
+                    }
                     out.send(event).await?;
                     if stop {
                         return Ok(());

@@ -20,7 +20,8 @@
 //! outside [`EXPIRES_IN`] seconds.
 //!
 //! [`uploaded`] reads the file object of a 2xx reply: `type` must be `file` and `id` a non-empty
-//! string without control characters. [`deleted`] reads `{"id": ..., "type": "file_deleted"}`,
+//! string without control characters, and `expires_at`, when present, an RFC 3339 date and time.
+//! [`deleted`] reads `{"id": ..., "type": "file_deleted"}`,
 //! where `type` may be left out, and checks that the id is the one deleted. A reply that does not
 //! read fails with [`Fault::Malformed`]; the API may still have stored the file, so sending the
 //! upload again can store it twice. A reply that is not 2xx goes through
@@ -34,12 +35,11 @@
 
 use std::ops::RangeInclusive;
 
-use chrono::DateTime;
 use craft_chat::{CallError, Fault, FileKind, FileRef, FileSource, Form, Head, Response, ServerTime};
 use serde::Deserialize;
 
 use crate::AnthropicWire;
-use crate::refusal::classify;
+use crate::refusal::{classify, rfc3339, server_time};
 
 /// The path of the Files API.
 pub const FILES_PATH: &str = "/v1/files";
@@ -171,15 +171,9 @@ pub fn uploaded(response: &Response<'_>) -> Result<Uploaded, CallError> {
     }
     let expires_at = match object.expires_at {
         None => None,
-        Some(at) => Some(DateTime::parse_from_rfc3339(&at).map_err(|_| malformed())?.timestamp_millis()),
+        Some(at) => Some(rfc3339(&at).and_then(server_time).ok_or_else(malformed)?),
     };
-    Ok(Uploaded {
-        id: object.id,
-        filename: object.filename,
-        mime_type: object.mime_type,
-        size_bytes: object.size_bytes,
-        expires_at: expires_at.map(ServerTime::from_unix_millis),
-    })
+    Ok(Uploaded { id: object.id, filename: object.filename, mime_type: object.mime_type, size_bytes: object.size_bytes, expires_at })
 }
 
 /// Checks a delete's reply for the file `id`.

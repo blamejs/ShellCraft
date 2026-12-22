@@ -35,13 +35,14 @@ pub fn decode_in(stream: &[u8], size: usize) -> (Vec<Event>, Option<CallError>) 
         let fed = sse.feed(chunk, &mut sse_events);
         for event in sse_events.drain(..) {
             let decoded = decoder.decode(&event, &mut events);
-            // As in the transport, the reply ends at its stop.
+            // As in the transport, the reply ends at its stop; a stop decoded with an error is dropped.
+            if let Err(error) = decoded {
+                events.retain(|event| !matches!(event, Event::Stop(_)));
+                return (events, Some(error));
+            }
             if let Some(stop) = events.iter().position(|e| matches!(e, Event::Stop(_))) {
                 events.truncate(stop + 1);
                 return (events, None);
-            }
-            if let Err(error) = decoded {
-                return (events, Some(error));
             }
         }
         if fed.is_err() {

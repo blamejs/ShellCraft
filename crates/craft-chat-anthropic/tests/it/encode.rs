@@ -321,19 +321,63 @@ fn files_are_sent_inline_as_base64_or_by_their_uploaded_id() {
 }
 
 #[test]
-fn an_inline_plain_text_document_is_sent_as_text() {
-    let text = "line \"one\"\nline two";
-    let request = request(vec![user(vec![Part::File(FileRef {
-        kind: FileKind::Document,
-        media_type: "Text/Plain; charset=utf-8".into(),
-        source: FileSource::Inline(text.as_bytes().to_vec()),
-    })])]);
-    let source = &support::body(&request)["messages"][0]["content"][0]["source"];
-    assert_eq!((source["type"].as_str(), source["media_type"].as_str(), source["data"].as_str()), (Some("text"), Some("text/plain"), Some(text)));
-    let binary = request_with_document(vec![0xff, 0xfe]);
-    assert!(matches!(encode_err(&binary), CallError::Invalid { .. }), "a plain-text document that is not UTF-8 is sent");
-}
-
-fn request_with_document(bytes: Vec<u8>) -> craft_chat::Request {
-    request(vec![user(vec![Part::File(FileRef { kind: FileKind::Document, media_type: "text/plain".into(), source: FileSource::Inline(bytes) })])])
+fn an_inline_text_document_is_sent_as_text_and_a_pdf_as_base64() {
+    let text = |media_type: &str, bytes: &[u8]| {
+        Part::File(FileRef { kind: FileKind::Document, media_type: media_type.into(), source: FileSource::Inline(bytes.to_vec()) })
+    };
+    let pdf = Part::File(FileRef { kind: FileKind::Document, media_type: "application/pdf".into(), source: FileSource::Inline(b"%PDF".to_vec()) });
+    let json = support::body(&request(vec![user(vec![text("Text/Plain", "caf\u{e9} \"notes\"\n".as_bytes()), pdf])]));
+    let source = &json["messages"][0]["content"][0]["source"];
+    assert_eq!(
+        (source["type"].as_str(), source["media_type"].as_str(), source["data"].as_str()),
+        (Some("text"), Some("text/plain"), Some("caf\u{e9} \"notes\"\n"))
+    );
+    assert_eq!(json["messages"][0]["content"][1]["source"]["type"], "base64", "a PDF document is not sent as base64");
+    let mut body = Vec::new();
+    if support::wire().encode(&request(vec![user(vec![text("text/plain\r\n; charset=utf-8", b"notes")])]), &mut body).is_ok() {
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_ne!(json["messages"][0]["content"][0]["source"]["type"], "text", "a media type with a line break is sent as text");
+    }
+    for (media_type, data) in [
+        ("text/plain; charset=utf-8", "notes"),
+        ("text/plain; charset=utf-8 ", "notes"),
+        ("text/plain; charset=utf-8\t", "notes"),
+        ("text/plain \t;\t note*=draft \t;; charset=UTF8", "caf\u{e9}"),
+        (r#"text/plain; note="draft; charset=latin1"; charset=utf-8"#, "caf\u{e9}"),
+        (r#"text/plain; note="draft\"; charset=latin1"; charset="ut\f-8""#, "caf\u{e9}"),
+        ("text/plain; charset=us-ascii", "notes"),
+        ("text/plain; charset=us-ascii; charset=us-ascii", "notes"),
+    ] {
+        let json = support::body(&request(vec![user(vec![text(media_type, data.as_bytes())])]));
+        let source = &json["messages"][0]["content"][0]["source"];
+        assert_eq!((source["type"].as_str(), source["data"].as_str()), (Some("text"), Some(data)), "{media_type}");
+    }
+    let latin1 = text(r#"text/plain; charset="ISO-8859-1""#, b"notes");
+    assert!(matches!(encode_err(&request(vec![user(vec![latin1])])), CallError::Invalid { status: None, .. }), "another charset is read as UTF-8");
+    for media_type in [
+        "text/plain; charset",
+        "text/plain; charset=",
+        r#"text/plain; charset="""#,
+        "text/plain; charset=utf-8; CHARSET",
+        r#"text/plain; note="draft; charset=latin1"#,
+        r#"text/plain; "charset"=ISO-8859-1"#,
+        "text/plain; char set=utf-8",
+        "text/plain; charset=utf 8",
+        "text/plain; =utf-8",
+        "text/plain ; charset = utf-8",
+        "text/plain; note= draft",
+        r#"text/plain; note="""#,
+        r#"text/plain; note="draft""review""#,
+        "text/plain; note=\"draft\\\n\"",
+    ] {
+        assert!(
+            matches!(encode_err(&request(vec![user(vec![text(media_type, b"notes")])])), CallError::Invalid { status: None, .. }),
+            "{media_type}"
+        );
+    }
+    for media_type in ["text/plain; charset=us-ascii", "text/plain; charset=us-ascii; charset=us-ascii"] {
+        let non_ascii = text(media_type, "caf\u{e9}".as_bytes());
+        assert!(matches!(encode_err(&request(vec![user(vec![non_ascii])])), CallError::Invalid { status: None, .. }), "{media_type}");
+    }
+    assert!(matches!(encode_err(&request(vec![user(vec![text("Text/Plain", b"\xff\xfe")])])), CallError::Invalid { status: None, .. }));
 }

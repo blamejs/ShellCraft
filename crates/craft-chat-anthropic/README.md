@@ -7,7 +7,8 @@ sends the bytes and reads the reply.
 - `encode`: a `craft_chat::Request` as a streamed call to `/v1/messages`, with the
   `anthropic-version` header, system and message content blocks, tools, cache breakpoints,
   inline and uploaded files (an inline `text/plain` document as its text), the output limit
-  and the effort. Claude Opus 4.8, Opus 4.7, Opus 4.6 and Sonnet 4.6 think only when asked, so requests for them carry
+  and the effort. Claude Opus 4.8, Opus 4.7, Opus 4.6 and Sonnet 4.6 think only when asked, so
+  requests for them carry
   `thinking: {"type": "adaptive"}`; `with_adaptive_thinking_models` replaces that list. A request
   with `Thinking::Off` carries what turns thinking off on its model: no field on those four and
   on Opus 4.5 and Haiku 4.5 (by dated id or alias), `{"type": "disabled"}` on Haiku 5.5, Opus 5
@@ -56,8 +57,9 @@ JSON into a reused buffer, and the cost per event of decoding a stream of text d
 ## Fuzzing
 
 `fuzz/` holds the fuzz targets `stream` (the streamed events, split anywhere), `refusal` (the
-status, headers and body of a refused call) and `files` (the reply to an upload or a delete). Run one with `cargo fuzz run <target>` from this
-folder, with a nightly toolchain.
+status, headers and body of a refused call), `files` (the reply to an upload or a delete) and
+`media_type` (the media type and bytes of an inline document). Run one with
+`cargo fuzz run <target>` from this folder, with a nightly toolchain.
 
 ## License
 
