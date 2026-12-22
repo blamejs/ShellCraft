@@ -167,8 +167,10 @@ impl FromIterator<CommitId> for RootSet {
 }
 
 impl Extend<CommitId> for RootSet {
+    /// Adds every id of `iter`. The set does not change when `iter` panics.
     fn extend<I: IntoIterator<Item = CommitId>>(&mut self, iter: I) {
-        self.ids.extend(iter);
+        let mut new: Vec<CommitId> = iter.into_iter().collect();
+        self.ids.append(&mut new);
         self.ids.sort_unstable();
         self.ids.dedup();
     }
@@ -224,9 +226,10 @@ impl RootRecord {
     }
 
     /// Records a [`WalkPlan::Since`] walk up to `tip` that found `new_roots`. The roots found
-    /// before are kept, since the new tip still reaches them.
+    /// before are kept, since the new tip still reaches them. The record does not change when
+    /// `new_roots` panics.
     pub fn advance(&mut self, tip: CommitId, new_roots: impl IntoIterator<Item = CommitId>) {
-        self.tip = tip;
         self.roots.extend(new_roots);
+        self.tip = tip;
     }
 }

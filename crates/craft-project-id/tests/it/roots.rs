@@ -1,3 +1,5 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use craft_project_id::{CommitId, CommitIdError, RootRecord, RootSet, WalkPlan};
 
 /// A SHA-1 id whose bytes are all `n`.
@@ -52,4 +54,27 @@ fn a_moved_tip_is_walked_from_the_recorded_one() {
     record.advance(id(11), [id(2)]);
     assert_eq!(record.tip(), &id(11));
     assert!(record.roots().contains(&id(1)) && record.roots().contains(&id(2)));
+}
+
+/// One root, then a panic where the second would be.
+#[cfg(test)]
+fn interrupted_walk() -> impl Iterator<Item = CommitId> {
+    [1, 2].into_iter().map(|n| if n == 2 { panic!("the walk stopped") } else { id(n) })
+}
+
+#[test]
+fn a_walk_that_panics_leaves_a_set_as_it_was() {
+    let before: RootSet = [id(3), id(5)].into_iter().collect();
+    let mut set = before.clone();
+    assert!(catch_unwind(AssertUnwindSafe(|| set.extend(interrupted_walk()))).is_err());
+    assert_eq!(set, before);
+}
+
+#[test]
+fn a_walk_that_panics_leaves_a_record_at_its_old_tip() {
+    let before = RootRecord::new(id(10), [id(3)].into_iter().collect());
+    let mut record = before.clone();
+    assert!(catch_unwind(AssertUnwindSafe(|| record.advance(id(11), interrupted_walk()))).is_err());
+    assert_eq!(record.plan(&id(11), true), WalkPlan::Since(id(10)));
+    assert_eq!(record, before);
 }

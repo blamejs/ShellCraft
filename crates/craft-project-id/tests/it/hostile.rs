@@ -58,6 +58,17 @@ fn git_files() {
 }
 
 #[test]
+fn commondir_files() {
+    hammer(&HammerConfig::new("commondir file", 2_000), b"../..\r\n", |data| {
+        if let Ok(root) = AbsPath::parse("/src/x", PathStyle::Posix)
+            && let Ok(dirs) = locate(&root, DotGit::Directory, Some(data))
+        {
+            assert_eq!(Ok(dirs.git_dir()), root.resolve(".git").as_ref());
+        }
+    });
+}
+
+#[test]
 fn commit_ids() {
     hammer(&HammerConfig::new("commit id", 2_000), b"0123456789abcdef0123456789abcdef01234567", |data| {
         if let Ok(id) = CommitId::parse_hex(&String::from_utf8_lossy(data)) {

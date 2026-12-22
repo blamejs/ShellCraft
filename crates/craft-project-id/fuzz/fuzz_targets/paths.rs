@@ -10,6 +10,11 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(id) = CommitId::from_bytes(data) {
         assert_eq!(CommitId::parse_hex(&id.to_string()).ok(), Some(id));
     }
+    // Any bytes reach the `.git` file and the `commondir` file, each without the other.
+    if let Ok(root) = AbsPath::parse("/src/x", PathStyle::Posix) {
+        let _ = locate(&root, DotGit::File(data), None);
+        let _ = locate(&root, DotGit::Directory, Some(data));
+    }
     let Ok(text) = std::str::from_utf8(data) else { return };
     if let Ok(id) = CommitId::parse_hex(text) {
         assert_eq!(CommitId::parse_hex(&id.to_string()).ok(), Some(id));
