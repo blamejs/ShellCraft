@@ -56,9 +56,12 @@ out. Every limit is in `http::Limits`.
 `http::HttpTransport::send` sends one other request, such as an upload, on its own connection and
 returns the whole reply, up to 64 KiB. A form gets a new random boundary, and its file is read
 from the caller's reader in pieces of 64 KiB as the connection takes them. The request fails
-when the file holds fewer or more bytes than the form states. While the body is sent, the request
+when the file holds fewer or more bytes than the form states. While the request is written, it
 times out only when 90 seconds pass with none of it taken; after that, the reply must start
-within 120 seconds. A reply that is not 2xx goes to the wire format's `classify`.
+within 120 seconds. A 2xx reply that arrives before the whole request has been written to the
+connection is returned only once it has been. A reply that is not 2xx goes to the wire format's
+`classify` with at most `Limits::max_error_body` bytes of its body, and the request does not wait
+for more than that.
 
 `testing` adds the `scripted` module for tests: `ScriptedServer`, a provider server that answers
 each call with the next reply of its script (a stream of events that finishes, drops the

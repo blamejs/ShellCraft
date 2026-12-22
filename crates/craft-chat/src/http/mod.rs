@@ -313,7 +313,8 @@ impl Call {
             .body(Full::new(Bytes::from(body)))
             .map_err(|_| CallError::Invalid { status: None, message: "the encoded request has an invalid path or header".into() })?;
 
-        let (mut sender, _connection) = open(&*self.connector, self.limits, &self.endpoint, runtime).await?;
+        let io = connect(&*self.connector, self.limits, &self.endpoint).await?;
+        let (mut sender, _connection) = start(io, runtime).await?;
 
         let deadline = Instant::now() + self.limits.first_event.min(LONGEST_WAIT);
         let response = timeout_at(deadline, sender.send_request(request))
@@ -403,23 +404,19 @@ impl Call {
     }
 }
 
-/// Opens a connection to `endpoint` within [`Limits::connect`] and makes an HTTP/1.1 session over
-/// it, whose connection task runs on `runtime` until the returned guard is dropped.
-async fn open<B>(
-    connector: &dyn Connector,
-    limits: Limits,
-    endpoint: &Endpoint,
-    runtime: &Handle,
-) -> Result<(hyper::client::conn::http1::SendRequest<B>, AbortOnDrop), CallError>
+/// Opens a connection to `endpoint` within [`Limits::connect`].
+async fn connect(connector: &dyn Connector, limits: Limits, endpoint: &Endpoint) -> Result<Box<dyn Io>, CallError> {
+    timeout(limits.connect, connector.connect(endpoint)).await.map_err(|_| CallError::Transport(Fault::Timeout))?.map_err(CallError::Transport)
+}
+
+/// Makes an HTTP/1.1 session over `io`, whose connection task runs on `runtime` until the returned
+/// guard is dropped.
+async fn start<B>(io: impl Io, runtime: &Handle) -> Result<(hyper::client::conn::http1::SendRequest<B>, AbortOnDrop), CallError>
 where
     B: hyper::body::Body + Send + 'static,
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let io = timeout(limits.connect, connector.connect(endpoint))
-        .await
-        .map_err(|_| CallError::Transport(Fault::Timeout))?
-        .map_err(CallError::Transport)?;
     let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await.map_err(|e| CallError::Transport(fault_of(&e)))?;
     let guard = AbortOnDrop(runtime.spawn(async move {
         // The request's task reads every failure from the request and the body.

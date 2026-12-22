@@ -9,19 +9,23 @@
 //! # Deadlines
 //!
 //! - [`Limits::connect`] covers the TCP connection and the TLS handshake.
-//! - While the body is being sent, [`Limits::between_events`] limits each stretch in which the
-//!   connection takes none of it, counted from the last piece it took, so a large file that keeps
-//!   moving never times out.
-//! - Once the whole body has been sent, the response head must arrive within
-//!   [`Limits::first_event`], counted from when the last piece was taken. The transport sees that
-//!   the body is complete when the `between_events` timer fires, so with a `first_event` shorter
-//!   than `between_events` this wait can last up to `between_events`.
-//! - Each wait for more of the reply's body is limited by [`Limits::between_events`].
+//! - While the request is being written to the connection, [`Limits::between_events`] limits each
+//!   stretch in which the connection takes none of it, counted from the last bytes it took, so a
+//!   large file that keeps moving never times out. A TLS connection takes bytes into a buffer of
+//!   64 KiB, so it must send about that much within the limit.
+//! - Once the whole request has been written, the response head must arrive within
+//!   [`Limits::first_event`], counted from when the last bytes were written.
+//! - A 2xx reply that arrives before the whole request has been written is read while the rest is
+//!   written, and held until then. Only the limit on writing applies in that time.
+//! - After that, each wait for more of the reply's body is limited by [`Limits::between_events`].
 //!
 //! # Errors
 //!
-//! A reply with a status other than 2xx goes to [`WireFormat::classify`], with its body cut at
-//! [`Limits::max_error_body`]. A 2xx reply longer than [`Limits::max_reply`] fails with
+//! A reply with a status other than 2xx goes to [`WireFormat::classify`] without waiting for the
+//! rest of the request to be written. Its body is cut at [`Limits::max_error_body`], and the
+//! request does not wait for more of it than that. When the connection ends before the whole
+//! request has been written, a 2xx reply fails with [`Fault::Closed`], or with the file's error
+//! when that ended it. A 2xx reply longer than [`Limits::max_reply`] fails with
 //! [`Fault::Malformed`]. A file that ends before the form's stated length, holds more than it,
 //! or cannot be read fails with [`CallError::Invalid`] and no status.
 //!
@@ -34,6 +38,7 @@ use std::collections::hash_map::RandomState;
 use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::hash::BuildHasher as _;
+use std::io::IoSlice;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -45,11 +50,11 @@ use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
 
-use super::{AbortOnDrop, Connector, Endpoint, HttpTransport, LONGEST_WAIT, Limits, fault_of, open};
+use super::{AbortOnDrop, Connector, Endpoint, HttpTransport, Io, LONGEST_WAIT, Limits, connect, fault_of, start};
 use crate::credential::{CredentialHandle, CredentialSource};
 use crate::error::{CallError, Fault};
 use crate::form::{Form, Framed};
@@ -151,7 +156,7 @@ impl Exchange {
             .header(HOST, self.endpoint.authority());
         let body: UnsyncBoxBody<Bytes, std::io::Error> = match body {
             Body::Empty => {
-                progress.finish();
+                progress.give_last();
                 Full::new(Bytes::new()).map_err(|never: Infallible| -> std::io::Error { match never {} }).boxed_unsync()
             }
             Body::Form { form, file } => {
@@ -172,8 +177,14 @@ impl Exchange {
         }
         let request = builder.body(body).map_err(|_| invalid("the encoded request has an invalid path or header"))?;
 
-        let (mut sender, _connection) = open(&*self.connector, self.limits, &self.endpoint, runtime).await?;
-        let response = match wait(sender.send_request(request), &progress, self.limits).await? {
+        let io = connect(&*self.connector, self.limits, &self.endpoint).await?;
+        let (tx, rx) = oneshot::channel();
+        let mut written = Written { rx, all: None };
+        let (mut sender, _connection) = start(Watched { io, progress: Arc::clone(&progress), written: Some(tx) }, runtime).await?;
+        // The first wait runs from now, after the connection is open.
+        progress.touch();
+        let mut sending = pin!(sender.send_request(request));
+        let response = match wait(|cx, _| sending.as_mut().poll(cx), &mut written, &progress, self.limits).await? {
             Ok(response) => response,
             // A failure the body recorded, such as a short file, explains the broken request.
             Err(e) => return Err(failure.get().cloned().unwrap_or(CallError::Transport(fault_of(&e)))),
@@ -187,29 +198,64 @@ impl Exchange {
         let mut body = response.into_body();
 
         if !status.is_success() {
-            let (kept, _) = read(&mut body, self.limits.max_error_body, self.limits.between_events).await;
+            let kept = read_prefix(&mut body, self.limits.max_error_body, self.limits.between_events).await;
             return Err(self.wire.classify(&Response { status: status.as_u16(), headers: &headers, body: &kept }));
         }
-        match read(&mut body, self.limits.max_reply, self.limits.between_events).await {
-            (body, Ok(())) => Ok(Reply { status: status.as_u16(), headers, body }),
-            (_, Err(error)) => Err(error),
+        // The provider may answer before it has the whole request. Returning drops the connection,
+        // which would cut off the rest, so the reply counts only once everything is written.
+        let mut reply = ReplyBody { body, kept: Vec::new(), limit: self.limits.max_reply, ended: false };
+        if let Err(error) = wait(|cx, all| reply.poll_until(all, cx), &mut written, &progress, self.limits).await? {
+            return Err(failure.get().cloned().unwrap_or(error));
         }
+        while !reply.ended {
+            timeout(self.limits.between_events, poll_fn(|cx| reply.poll_piece(cx))).await.map_err(|_| CallError::Transport(Fault::Timeout))??;
+        }
+        Ok(Reply { status: status.as_u16(), headers, body: reply.kept })
     }
 }
 
-/// Waits for `future` while the body is sent and then for the response head, under the deadlines
-/// in the module docs.
-async fn wait<F: Future>(future: F, progress: &Progress, limits: Limits) -> Result<F::Output, CallError> {
+/// Whether the whole request has been written to the connection.
+struct Written {
+    rx: oneshot::Receiver<()>,
+    /// `None` while the request is being written, then whether all of it was.
+    all: Option<bool>,
+}
+
+impl Written {
+    /// The current `all`. The task is woken when it changes.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Option<bool> {
+        if self.all.is_none()
+            && let Poll::Ready(result) = Pin::new(&mut self.rx).poll(cx)
+        {
+            self.all = Some(result.is_ok());
+        }
+        self.all
+    }
+}
+
+/// Polls `step`, such as the wait for the response head, while the request is written and after
+/// it, under the deadlines in the module docs. `step` is given what [`Written::poll`] returned.
+async fn wait<T>(
+    mut step: impl FnMut(&mut Context<'_>, Option<bool>) -> Poll<T>,
+    written: &mut Written,
+    progress: &Progress,
+    limits: Limits,
+) -> Result<T, CallError> {
     // Both are cut to `LONGEST_WAIT` so that adding them to a time cannot overflow.
     let idle = |done: bool| if done { limits.first_event } else { limits.between_events }.min(LONGEST_WAIT);
-    let mut future = pin!(future);
-    // The first wait runs from now, after the connection is open.
-    progress.touch();
     let mut seen = progress.mark();
     let mut timer = pin!(tokio::time::sleep_until(progress.moved_at() + idle(seen.1)));
     poll_fn(|cx| {
-        if let Poll::Ready(output) = future.as_mut().poll(cx) {
+        let writing = written.all.is_none();
+        let all = written.poll(cx);
+        if let Poll::Ready(output) = step(cx, all) {
             return Poll::Ready(Ok(output));
+        }
+        // The limit for the response head runs from the last write, not from when the timer for
+        // writing would fire.
+        if writing && all.is_some() {
+            seen = progress.mark();
+            timer.as_mut().reset(progress.moved_at() + idle(seen.1));
         }
         loop {
             ready!(timer.as_mut().poll(cx));
@@ -225,29 +271,118 @@ async fn wait<F: Future>(future: F, progress: &Progress, limits: Limits) -> Resu
     .await
 }
 
-/// Reads a reply's body up to `limit` bytes, with `between` as the deadline for each piece. The
-/// error is [`Fault::Malformed`] when the body is longer than `limit`, and the connection's fault
-/// when it breaks; the bytes read before either are returned with it.
-async fn read(body: &mut Incoming, limit: usize, between: Duration) -> (Vec<u8>, Result<(), CallError>) {
-    let mut kept = Vec::new();
-    loop {
-        let frame = match timeout(between, body.frame()).await {
-            Err(_) => return (kept, Err(CallError::Transport(Fault::Timeout))),
-            Ok(None) => return (kept, Ok(())),
-            Ok(Some(Err(e))) => return (kept, Err(CallError::Transport(fault_of(&e)))),
-            Ok(Some(Ok(frame))) => frame,
-        };
-        let Ok(data) = frame.into_data() else { continue };
-        let room = limit.saturating_sub(kept.len());
-        kept.extend_from_slice(data.get(..room.min(data.len())).unwrap_or_default());
-        if data.len() > room {
-            return (kept, Err(CallError::Transport(Fault::Malformed)));
+/// A 2xx reply's body as it is read, kept whole up to `limit` bytes.
+struct ReplyBody {
+    body: Incoming,
+    kept: Vec<u8>,
+    limit: usize,
+    ended: bool,
+}
+
+impl ReplyBody {
+    /// Reads one piece, or sets `ended`. The error is [`Fault::Malformed`] when the body is longer
+    /// than the limit, and the connection's fault when it breaks.
+    fn poll_piece(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), CallError>> {
+        match ready!(hyper::body::Body::poll_frame(Pin::new(&mut self.body), cx)) {
+            None => self.ended = true,
+            Some(Err(e)) => return Poll::Ready(Err(CallError::Transport(fault_of(&e)))),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    if data.len() > self.limit.saturating_sub(self.kept.len()) {
+                        return Poll::Ready(Err(CallError::Transport(Fault::Malformed)));
+                    }
+                    self.kept.extend_from_slice(&data);
+                }
+            }
         }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Reads what arrives until `all` says that the whole request has been written. Reading
+    /// meanwhile lets a provider that is blocked on its reply go on to read the request. The error
+    /// is that of [`ReplyBody::poll_piece`], or [`Fault::Closed`] when the connection ended first.
+    fn poll_until(&mut self, all: Option<bool>, cx: &mut Context<'_>) -> Poll<Result<(), CallError>> {
+        match all {
+            Some(true) => return Poll::Ready(Ok(())),
+            Some(false) => return Poll::Ready(Err(CallError::Transport(Fault::Closed))),
+            None => {}
+        }
+        while !self.ended {
+            ready!(self.poll_piece(cx))?;
+        }
+        Poll::Pending
     }
 }
 
-/// How far the body has been sent: bytes handed to the connection, whether it is complete, and
-/// when either last changed.
+/// Reads the first `limit` bytes of a refusal's body, or what arrives of them before the body
+/// ends, breaks or stays silent for `between`. It waits for nothing past them.
+async fn read_prefix(body: &mut Incoming, limit: usize, between: Duration) -> Vec<u8> {
+    let mut kept = Vec::new();
+    while kept.len() < limit {
+        let Ok(Some(Ok(frame))) = timeout(between, body.frame()).await else { break };
+        let Ok(data) = frame.into_data() else { continue };
+        let room = limit.saturating_sub(kept.len());
+        kept.extend_from_slice(data.get(..room.min(data.len())).unwrap_or_default());
+    }
+    kept
+}
+
+/// The connection's byte stream, which records what is written to it and reports when that is the
+/// whole request.
+///
+/// `hyper` flushes the stream only when it holds no more unwritten bytes of its own. The first
+/// flush that completes after bytes were written and the body gave its last piece therefore means
+/// that every byte is out; one before any write only means that `hyper` has no request yet. When
+/// the connection ends first, the sender is dropped unused.
+struct Watched {
+    io: Box<dyn Io>,
+    progress: Arc<Progress>,
+    written: Option<oneshot::Sender<()>>,
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let taken = ready!(Pin::new(&mut self.io).poll_write(cx, buf))?;
+        self.progress.add(taken);
+        Poll::Ready(Ok(taken))
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
+        let taken = ready!(Pin::new(&mut self.io).poll_write_vectored(cx, bufs))?;
+        self.progress.add(taken);
+        Poll::Ready(Ok(taken))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+        if self.progress.gave_last()
+            && self.progress.mark().0 > 0
+            && let Some(written) = self.written.take()
+        {
+            self.progress.finish();
+            // The request may already have failed; there is no one left to tell.
+            let _ = written.send(());
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// How far the request has been written: the bytes the connection took, whether that is all of
+/// them, and when either last changed.
 #[derive(Debug)]
 struct Progress {
     start: Instant,
@@ -256,11 +391,21 @@ struct Progress {
     moved: AtomicU64,
     sent: AtomicU64,
     done: AtomicBool,
+    /// Whether the body has given its last piece to `hyper`, which may not have written it yet.
+    last: AtomicBool,
 }
 
 impl Progress {
     fn new() -> Self {
-        Self { start: Instant::now(), moved: AtomicU64::new(0), sent: AtomicU64::new(0), done: AtomicBool::new(false) }
+        Self { start: Instant::now(), moved: AtomicU64::new(0), sent: AtomicU64::new(0), done: AtomicBool::new(false), last: AtomicBool::new(false) }
+    }
+
+    fn give_last(&self) {
+        self.last.store(true, Ordering::Release);
+    }
+
+    fn gave_last(&self) -> bool {
+        self.last.load(Ordering::Acquire)
     }
 
     fn mark(&self) -> (u64, bool) {
@@ -337,7 +482,6 @@ impl hyper::body::Body for FormBody {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
         let this = &mut *self;
         if let Some(head) = this.head.take() {
-            this.progress.add(head.len());
             return Poll::Ready(Some(Ok(Frame::data(head))));
         }
         if this.left > 0 {
@@ -351,9 +495,7 @@ impl hyper::body::Body for FormBody {
                 return fail(&this.failure, "the file ended before its stated length");
             }
             this.left = this.left.saturating_sub(u64::try_from(filled.len()).unwrap_or(u64::MAX));
-            let piece = Bytes::copy_from_slice(filled);
-            this.progress.add(piece.len());
-            return Poll::Ready(Some(Ok(Frame::data(piece))));
+            return Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(filled)))));
         }
         if !this.ended {
             let mut one = [0u8; 1];
@@ -367,8 +509,7 @@ impl hyper::body::Body for FormBody {
             this.ended = true;
         }
         if let Some(tail) = this.tail.take() {
-            this.progress.add(tail.len());
-            this.progress.finish();
+            this.progress.give_last();
             return Poll::Ready(Some(Ok(Frame::data(tail))));
         }
         Poll::Ready(None)
