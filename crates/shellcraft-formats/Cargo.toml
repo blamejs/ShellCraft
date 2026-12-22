@@ -1,0 +1,12 @@
+[package]
+name = "shellcraft-formats"
+description = "The registry of the formats ShellCraft writes: each format's name, the crate that writes it, its version marker and its current version"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
