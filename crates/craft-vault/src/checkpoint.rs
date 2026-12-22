@@ -35,10 +35,12 @@ const CHECKPOINT_DIGEST_CONTEXT: &str = "craft-vault checkpoint v1";
 const CHECKPOINT_SIGNATURE_CONTEXT: &[u8] = b"craft-vault checkpoint signature v1\0";
 
 /// What a new device learns at enrollment, from the enrolling device and not from a back end: the
-/// vault's first device and its key, the enrolling device and its key, which the user confirmed
-/// with the fingerprint both screens show, and the enrolling device's head.
+/// vault, its first device and that device's key, the enrolling device and its key, which the user
+/// confirmed with the fingerprint both screens show, and the enrolling device's head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Enrollment {
+    /// The vault the device joins.
+    pub vault: VaultId,
     /// The vault's first device.
     pub first_device: DeviceId,
     /// The first device's key.
@@ -135,23 +137,26 @@ impl Checkpoint {
 
     /// Checks the checkpoint and `signatures` for a new device, with what `enrollment` gave it.
     ///
-    /// The device-add and recovery-key entries are replayed as the log would accept them, in a
-    /// chain from the enrollment's first device adding itself with its key; entries at consecutive
-    /// sequences must chain, and one at the checkpoint's own sequence must have the checkpoint's
-    /// hash. Every current version's entry hash must match any key entry, checkpoint head or other
-    /// current version at the same sequence, and every writer an item's state names must be a
-    /// device those entries add. More than [`MAX_DEVICES`] signatures are refused before anything
-    /// is checked. The checkpoint must be at or before the enrolling device's head, and a hash the
-    /// checkpoint holds at the head's sequence must be the head's hash. When a key entry adds the
-    /// enrolling device, it must add it with the enrollment's key, and no other device may have that
-    /// key. The enrolling device must have signed, checked with the enrollment's key, and at least
-    /// [`MIN_CHECKPOINT_SIGNERS`] different devices must have signed in all, each other one a
-    /// device the key entries add. A checkpoint whose key entries add a device that the enrolling
-    /// device's log does not hold therefore does not verify, since the enrolling device signs only
-    /// the checkpoint it builds from its own log. The log [`Log::from_checkpoint`] starts from the
-    /// result must reach the enrolling device's head: the entry it takes at the head's sequence must
-    /// have the head's hash.
+    /// The checkpoint must be of the enrollment's vault. The device-add and recovery-key entries are
+    /// replayed as the log would accept them, in a chain from the enrollment's first device adding
+    /// itself with its key; entries at consecutive sequences must chain, and one at the checkpoint's
+    /// own sequence must have the checkpoint's hash. Every current version's entry hash must match any
+    /// key entry, checkpoint head or other current version at the same sequence, and every writer an
+    /// item's state names must be a device those entries add. More than [`MAX_DEVICES`] signatures
+    /// are refused before the key entries are replayed. The checkpoint must be at or before the
+    /// enrolling device's head, and a hash the checkpoint holds at the head's sequence must be the
+    /// head's hash. When a key entry adds the enrolling device, it must add it with the
+    /// enrollment's key, and no other device may have that key. The enrolling device must have
+    /// signed, checked with the enrollment's key, and at least [`MIN_CHECKPOINT_SIGNERS`]
+    /// different devices must have signed in all, each other one a device the key entries add. A
+    /// checkpoint whose key entries add a device that the enrolling device's log does not hold
+    /// therefore does not verify, since the enrolling device signs only the checkpoint it builds
+    /// from its own log. The log [`Log::from_checkpoint`] starts from the result must reach the
+    /// enrolling device's head: the entry it takes at the head's sequence must have the head's hash.
     pub fn verify(&self, enrollment: &Enrollment, signatures: &[CheckpointSignature]) -> Result<VerifiedCheckpoint, CheckpointError> {
+        if self.vault != enrollment.vault {
+            return Err(CheckpointError::OtherVault);
+        }
         let mut log = self.key_chain(enrollment.first_device, &enrollment.first_key, signatures)?;
         let head = enrollment.head;
         if self.position.sequence > head.sequence {
@@ -183,29 +188,37 @@ impl Checkpoint {
         }
         log.expect(head);
         log.set_origin(digest);
-        Ok(VerifiedCheckpoint { checkpoint: self.clone(), log, signers })
+        Ok(VerifiedCheckpoint { checkpoint: self.clone(), digest, log, signers })
     }
 
     /// Checks the checkpoint and `signatures` for a device that holds `log`, such as a device
     /// behind a delete that takes tombstones with it.
     ///
-    /// The key entries, current versions and writers are checked as [`Self::verify`] checks them,
-    /// from `log`'s first device, and more than [`MAX_DEVICES`] signatures are refused the same
-    /// way. Every key entry before `log`'s length must be the entry `log` holds at its sequence.
-    /// The checkpoint's head hash must match any hash `log` holds or expects at that sequence.
-    /// When `log` has not reached the checkpoint's head, each current version's entry hash must
-    /// also match any hash `log` holds or expects at its sequence; a log that holds the head holds
-    /// the same entries before it. A signature counts only when `log` adds its device and it
-    /// verifies with that device's key; one from a device that only the checkpoint's key entries
-    /// add is checked with that key and not counted. At least [`MIN_CHECKPOINT_SIGNERS`]
-    /// signatures must count, so a device that a checkpoint adds after `log`'s head cannot vouch
-    /// for that checkpoint. The log [`Log::from_checkpoint`] starts from the result keeps what `log`
-    /// knows past the checkpoint: it must reach `log`'s head, when that is later, and the positions
-    /// `log` still expects there, each with the same hash.
+    /// The checkpoint must be of `log`'s vault. The key entries, current versions and writers are
+    /// checked as [`Self::verify`] checks them, from `log`'s first device, and more than
+    /// [`MAX_DEVICES`] signatures are refused the same way. Every key entry before `log`'s length
+    /// must be the entry `log` holds at its sequence, a later one must match any hash `log` expects
+    /// there, and the checkpoint must hold every key entry of `log` up to its head. The hash of the
+    /// checkpoint's head, and each current version's entry hash, must match any hash `log` holds or
+    /// expects at its sequence; a log past the checkpoint that holds no hash at the head's sequence,
+    /// because it started from a later one, refuses it as [`LogError::BeforeStart`].
+    ///
+    /// A signature counts only when `log` adds its device and it verifies with that
+    /// device's key; one from a device that only the checkpoint's key entries add is checked
+    /// with that key and not counted. At least [`MIN_CHECKPOINT_SIGNERS`] signatures must count, so a
+    /// device that a checkpoint adds after `log`'s head cannot vouch for that checkpoint.
+    ///
+    /// The log [`Log::from_checkpoint`] starts from the result keeps what `log` knows past the
+    /// checkpoint: the entry it takes at each later sequence `log` holds or expects a hash at must
+    /// have that hash. For a checkpoint past `log`'s head, the signers vouch for the entries in
+    /// between, which are not checked against what `log` holds or expects there.
     pub fn verify_with_log(&self, log: &Log, signatures: &[CheckpointSignature]) -> Result<VerifiedCheckpoint, CheckpointError> {
+        if self.vault != log.vault() {
+            return Err(CheckpointError::OtherVault);
+        }
         let (first_device, first_key) = log.first_device();
         let mut chain = self.key_chain(first_device, first_key, signatures)?;
-        self.check_held(log).map_err(CheckpointError::KeyChain)?;
+        self.check_held(log).and_then(|()| self.check_current(log)).map_err(CheckpointError::KeyChain)?;
         let digest = self.digest();
         let message = signed_message(&digest);
         let mut signers = BTreeMap::new();
@@ -226,33 +239,49 @@ impl Checkpoint {
             chain.expect(position);
         }
         chain.set_origin(digest);
-        Ok(VerifiedCheckpoint { checkpoint: self.clone(), log: chain, signers })
+        Ok(VerifiedCheckpoint { checkpoint: self.clone(), digest, log: chain, signers })
     }
 
-    /// Checks the checkpoint against `log`. Every key entry before `log`'s length must be the entry
-    /// `log` holds at its sequence. The checkpoint's head hash must match any hash `log` holds or
-    /// expects at that sequence. Current versions are compared with the hashes `log` holds or
-    /// expects only while `log` has not reached the checkpoint's head.
+    /// Checks the checkpoint's key entries and head against `log`. Every key entry before `log`'s
+    /// length must be the entry `log` holds at its sequence, and the checkpoint must hold every key
+    /// entry of `log` up to its head. A later key entry and the checkpoint's head must match any
+    /// hash `log` holds or expects at their sequences. A log past the checkpoint must hold a hash
+    /// at the head's sequence.
     fn check_held(&self, log: &Log) -> Result<(), LogError> {
-        for entry in &self.key_entries {
+        for held in self.key_positions() {
+            log.check_known(held)?;
+            if held.sequence < log.len() && !log.holds(held) {
+                return Err(LogError::Fork { sequence: held.sequence });
+            }
+        }
+        for entry in log.key_entries() {
             let sequence = entry.header().sequence;
-            if sequence < log.len() && log.hash_at(sequence) != Some(entry.hash()) {
+            if sequence <= self.position.sequence && !self.key_positions().any(|held| held.sequence == sequence) {
                 return Err(LogError::Fork { sequence });
             }
         }
-        let position = self.position;
-        if log.holds(position) {
-            return Ok(());
-        }
-        if log.known_hash_at(position.sequence).is_some_and(|hash| hash != position.hash) {
-            return Err(LogError::Fork { sequence: position.sequence });
-        }
-        for &(sequence, entry_hash, _) in self.items.values().flat_map(|state| state.current.values()) {
-            if log.known_hash_at(sequence).is_some_and(|hash| hash != entry_hash) {
-                return Err(LogError::Fork { sequence });
-            }
+        log.check_known(self.position)?;
+        // A log past the checkpoint that keeps no hash at its sequence cannot tell whether the
+        // checkpoint is of its chain.
+        if self.position.sequence < log.len() && !log.holds(self.position) {
+            return Err(LogError::BeforeStart { sequence: self.position.sequence });
         }
         Ok(())
+    }
+
+    /// Checks that every current version matches any hash `log` holds or expects at its sequence.
+    fn check_current(&self, log: &Log) -> Result<(), LogError> {
+        self.current_positions().try_for_each(|version| log.check_known(version))
+    }
+
+    /// The positions of the key entries.
+    fn key_positions(&self) -> impl Iterator<Item = Position> + '_ {
+        self.key_entries.iter().map(|entry| Position { sequence: entry.header().sequence, hash: entry.hash() })
+    }
+
+    /// The positions of the current versions.
+    fn current_positions(&self) -> impl Iterator<Item = Position> + '_ {
+        self.items.values().flat_map(|state| state.current.values().map(|&(sequence, hash, _)| Position { sequence, hash }))
     }
 
     /// The log the key entries make, replayed from `first_device` adding itself with `first_key`,
@@ -262,8 +291,8 @@ impl Checkpoint {
         if signatures.len() > MAX_DEVICES {
             return Err(CheckpointError::TooManySignatures(signatures.len()));
         }
-        let current = self.items.values().flat_map(|state| state.current.values().map(|&(sequence, hash, _)| Position { sequence, hash }));
-        let log = Log::restore(self.vault, first_device, *first_key, &self.key_entries, self.position, current).map_err(CheckpointError::KeyChain)?;
+        let log = Log::restore(self.vault, first_device, *first_key, &self.key_entries, self.position, self.current_positions())
+            .map_err(CheckpointError::KeyChain)?;
         for state in self.items.values() {
             if let Some(&device) = state.latest.keys().find(|&&d| log.device_key(d).is_none()) {
                 return Err(CheckpointError::UnknownWriter(device));
@@ -459,6 +488,7 @@ impl CheckpointSignature {
 #[derive(Clone, Debug)]
 pub struct VerifiedCheckpoint {
     checkpoint: Checkpoint,
+    digest: EntryHash,
     log: Log,
     signers: BTreeMap<DeviceId, VerifyingKey>,
 }
@@ -487,20 +517,34 @@ impl VerifiedCheckpoint {
     /// Checks that `log` may use the checkpoint, whichever way it was verified, to take tombstones
     /// or start trackers. A log started from this checkpoint takes it without further checks.
     /// Otherwise the key entries and head are checked as in [`Checkpoint::verify_with_log`].
-    /// Current versions are compared only while `log` has not reached the checkpoint's head.
-    /// A log that holds the head requires one hash lookup per key entry and one for the head.
-    /// At least [`MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices
+    /// Current versions are compared only while `log` has not reached the checkpoint's head and is
+    /// not bound to the checkpoint ([`Log::bind`]); [`crate::ItemVersions::from_checkpoint`]
+    /// compares its own item's. Any other log requires a few hash lookups per key entry and for the
+    /// head. At least [`MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices
     /// `log` adds, each with the key its signature verified with.
     pub(crate) fn check_for(&self, log: &Log) -> Result<(), LogError> {
-        if log.origin().is_some() && log.origin() == self.log.origin() {
+        if log.origin() == Some(self.digest) {
             return Ok(());
         }
         self.checkpoint.check_held(log)?;
+        if !log.holds(self.position()) && !log.bound_to(self.digest) {
+            self.checkpoint.check_current(log)?;
+        }
         let held = self.signers.iter().filter(|&(&device, key)| log.device_key(device) == Some(key)).count();
         if held < MIN_CHECKPOINT_SIGNERS {
             return Err(LogError::CheckpointSigners(held));
         }
         Ok(())
+    }
+
+    /// The digest of the checkpoint.
+    pub(crate) fn digest(&self) -> EntryHash {
+        self.digest
+    }
+
+    /// The positions of the checkpoint's key entries and current versions.
+    pub(crate) fn positions(&self) -> impl Iterator<Item = Position> + '_ {
+        self.checkpoint.key_positions().chain(self.checkpoint.current_positions())
     }
 
     /// The log its key entries make, started at its position, with its current versions' hashes
@@ -534,6 +578,8 @@ pub enum CheckpointError {
     DuplicateItem(ItemId),
     /// More items than a checkpoint's 4-byte count holds.
     TooManyItems(usize),
+    /// The checkpoint is of another vault than the enrollment or the log.
+    OtherVault,
     /// The key entries do not make a log from the first device, or a current version's hash
     /// conflicts with another hash at its sequence: the log's error for that entry.
     KeyChain(LogError),
@@ -565,6 +611,7 @@ impl fmt::Display for CheckpointError {
             Self::TrackerOtherLog(_) => f.write_str("the log does not hold the entries a tracker has applied"),
             Self::DuplicateItem(_) => f.write_str("two trackers track the same item"),
             Self::TooManyItems(n) => write!(f, "{n} items are more than a checkpoint holds"),
+            Self::OtherVault => f.write_str("the checkpoint is of another vault"),
             Self::KeyChain(e) => write!(f, "the checkpoint's device entries do not verify: {e}"),
             Self::UnknownWriter(_) => f.write_str("an item names a writer that is not in the vault"),
             Self::TooManySignatures(n) => write!(f, "{n} signatures were supplied, more than {MAX_DEVICES}"),

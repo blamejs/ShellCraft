@@ -72,8 +72,11 @@
 //! each version. Applying a delete walks the current set once. Building a checkpoint copies each
 //! tracker's state and the key entries; its digest is one BLAKE3 hash of its byte form, and
 //! verifying it replays at most 17 key entries and checks at most 16 signatures; more signatures
-//! are refused before any is checked. Accepting a tombstone costs one Ed25519
-//! verification and two map lookups in the checkpoint.
+//! are refused before any is checked. Verifying it with a log also looks up each current version
+//! and copies the hash of each later entry the log holds. Accepting a tombstone costs one Ed25519
+//! verification, a few lookups per key entry and signer, and two map lookups in the checkpoint. The
+//! first one taken with a checkpoint the log has not reached also looks up and keeps the hash of
+//! each of its current versions; so does one taken after a tombstone with another such checkpoint.
 
 mod checkpoint;
 mod codec;

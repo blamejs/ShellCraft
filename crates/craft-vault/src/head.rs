@@ -209,8 +209,8 @@ pub enum ViewCheck {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadReport {
     /// Other devices whose head, or an earlier head held as proof of a fork, names an entry this
-    /// log holds with a different hash, or whose head was verified with another key than the one
-    /// this log holds for the device.
+    /// log holds, or expects to reach, with a different hash, or whose head was verified with
+    /// another key than the one this log holds for the device.
     pub forked: Vec<DeviceId>,
     /// Other devices, not listed as forked, whose head is past this log's head; their entries can
     /// be fetched.
@@ -276,9 +276,9 @@ impl Kept {
     }
 }
 
-/// Whether `log` holds a different entry at the sequence `head` names.
+/// Whether `log` holds, or expects, a different entry at the sequence `head` names.
 fn differs(log: &Log, head: &SignedHead) -> bool {
-    log.hash_at(head.position.sequence).is_some_and(|hash| hash != head.position.hash)
+    log.known_hash_at(head.position.sequence).is_some_and(|hash| hash != head.position.hash)
 }
 
 impl HeadBook {
@@ -314,8 +314,8 @@ impl HeadBook {
     /// one that counts replaces an older kept head at the next call.
     ///
     /// The head that names the earlier entry is compared with `log` too, in whichever order the
-    /// two arrive. When `log` holds a different hash at its sequence, the book keeps the head that
-    /// names the later entry, holds the earlier one as proof of the fork, and the result is
+    /// two arrive. When `log` holds or expects a different hash at its sequence, the book keeps the
+    /// head that names the later entry, holds the earlier one as proof of the fork, and the result is
     /// [`Recorded::Forked`]. The book holds one proof for each device: heads recorded after that
     /// leave it in place, and a further fork replaces it. A log only appends, so either proof
     /// keeps the device listed as forked for `log`. The comparison is made once, with the entries

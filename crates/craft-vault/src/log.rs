@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Bound;
 
 use craft_keywrap::PublicKey as WrapPublicKey;
 use ed25519_dalek::VerifyingKey;
@@ -174,9 +175,13 @@ pub struct Log {
     before_start: BTreeMap<u64, EntryHash>,
     key_entries: Vec<Entry>,
     /// The positions the log has not reached yet and must reach, by sequence: those of the
-    /// checkpoints given with tombstones and, for a log started from a checkpoint, the enrolling
-    /// device's head, or what the log that verified the checkpoint knew past it. The entry the log takes at each sequence must have that position's hash.
+    /// checkpoints given with tombstones, with their key entries and current versions, and, for a
+    /// log started from a checkpoint, the enrolling device's head, or every position past the
+    /// checkpoint that the log that verified it held or expected. The entry the log takes at each
+    /// sequence must have that position's hash.
     expected: BTreeMap<u64, EntryHash>,
+    /// The digest of the last checkpoint the log was bound to with [`Self::bind`].
+    bound: Option<EntryHash>,
     /// For a log started from a checkpoint, the digest of that checkpoint.
     origin: Option<EntryHash>,
 }
@@ -195,6 +200,7 @@ impl Log {
             before_start: BTreeMap::new(),
             key_entries: Vec::new(),
             expected: BTreeMap::new(),
+            bound: None,
             origin: None,
         }
     }
@@ -232,6 +238,26 @@ impl Log {
         if self.len() <= position.sequence {
             self.expected.insert(position.sequence, position.hash);
         }
+    }
+
+    /// Makes the log expect `checkpoint`'s head and each of its key entries and current versions
+    /// that the log has not reached, once [`VerifiedCheckpoint::check_for`] has accepted it. An
+    /// entry that conflicts with one of them is then refused as it arrives, so the checkpoint's
+    /// current versions need no second comparison with this log.
+    fn bind(&mut self, checkpoint: &VerifiedCheckpoint) {
+        if self.holds(checkpoint.position()) || self.bound_to(checkpoint.digest()) {
+            return;
+        }
+        for position in checkpoint.positions() {
+            self.expect(position);
+        }
+        self.expect(checkpoint.position());
+        self.bound = Some(checkpoint.digest());
+    }
+
+    /// Whether the checkpoint with `digest` is the last one the log was bound to.
+    pub(crate) fn bound_to(&self, digest: EntryHash) -> bool {
+        self.bound == Some(digest)
     }
 
     /// Replays the key entries of a checkpoint at `position` into a new log of `vault`, as
@@ -351,17 +377,28 @@ impl Log {
         self.hash_at(sequence).or_else(|| self.expected.get(&sequence).copied())
     }
 
+    /// Refuses `position` as a fork when the log holds or expects another hash at its sequence.
+    pub(crate) fn check_known(&self, position: Position) -> Result<(), LogError> {
+        match self.known_hash_at(position.sequence) {
+            Some(hash) if hash != position.hash => Err(LogError::Fork { sequence: position.sequence }),
+            _ => Ok(()),
+        }
+    }
+
     /// The latest position the log has yet to reach, if it knows of one. An entry signed after the
     /// head before then would fork the chain the log is catching up with.
     pub(crate) fn must_reach(&self) -> Option<Position> {
         self.expected.last_key_value().map(|(&sequence, &hash)| Position { sequence, hash })
     }
 
-    /// What the log knows of its chain past `sequence`: its head, when that is later, and the
-    /// positions it has yet to reach there.
+    /// What the log knows of its chain past `sequence`: the position of each entry it holds the
+    /// hash of there, and the positions it has yet to reach.
     pub(crate) fn known_after(&self, sequence: u64) -> impl Iterator<Item = Position> + '_ {
-        let expected = self.expected.iter().map(|(&sequence, &hash)| Position { sequence, hash });
-        self.head().into_iter().chain(expected).filter(move |p| p.sequence > sequence)
+        let after = (Bound::Excluded(sequence), Bound::Unbounded);
+        let recorded = self.before_start.range(after).chain(self.expected.range(after)).map(|(&sequence, &hash)| Position { sequence, hash });
+        let from = sequence.saturating_add(1).clamp(self.start, self.len());
+        let hashes = usize::try_from(from - self.start).ok().and_then(|skip| self.hashes.get(skip..)).unwrap_or_default();
+        recorded.chain((from..).zip(hashes).map(|(sequence, &hash)| Position { sequence, hash }))
     }
 
     /// The device-add and recovery-key entries, in log order.
@@ -412,7 +449,8 @@ impl Log {
     /// sequence is the log's length, its previous hash is the head's hash, its signer is a device
     /// in the vault (the first device, for the first entry) and its signature verifies. When a
     /// tombstone was accepted with a checkpoint the log has not reached yet, the entry at the
-    /// checkpoint's sequence must have the checkpoint's hash.
+    /// checkpoint's sequence must have the checkpoint's hash, and so must the entry at the sequence
+    /// of each of its key entries and current versions.
     pub fn accept(&mut self, entry: &Entry) -> Result<Accepted, LogError> {
         let header = entry.header();
         if let Some(held) = self.check_place(header, entry.hash())? {
@@ -437,7 +475,8 @@ impl Log {
     /// A back end may serve a tombstone only for a version that a delete entry removed before a
     /// checkpoint that two devices signed, so the log takes it only with such a `checkpoint`, of
     /// this log's vault and first device. However the checkpoint was verified, it is checked
-    /// against this log as [`crate::Checkpoint::verify_with_log`] checks it: every key entry
+    /// against this log as [`crate::Checkpoint::verify_with_log`] checks it, except that a log that
+    /// has reached the checkpoint's head does not compare its current versions again: every key entry
     /// before the log's length must be the entry the log holds at its sequence, and, unless the log
     /// started from that checkpoint, at least [`MIN_CHECKPOINT_SIGNERS`] of the devices whose
     /// signatures counted must be devices this log adds, each with the key its signature verified
@@ -445,14 +484,14 @@ impl Log {
     /// before the checkpoint and below the delete bound the checkpoint holds for its item, and
     /// when the checkpoint holds a hash at the version's sequence (a key entry's or a current
     /// version's), the tombstone must have that hash. The log then expects to reach the
-    /// checkpoint's head: the entry it takes at the checkpoint's sequence must have the
-    /// checkpoint's hash, and a log already past it must hold that hash there; a log past it that
-    /// holds no hash at that sequence, because it started from a later checkpoint, refuses the
+    /// checkpoint's head: the entry it takes at the checkpoint's sequence, and at the sequence of
+    /// each key entry and current version the checkpoint holds, must have the checkpoint's hash for
+    /// it. A log already past the checkpoint must hold the checkpoint's hash at its sequence; one
+    /// that holds no hash there, because it started from a later checkpoint, refuses the
     /// tombstone as [`LogError::BeforeStart`]. The log keeps this for every checkpoint it is given,
     /// also with a tombstone it already holds.
     pub fn accept_tombstone(&mut self, tombstone: &Tombstone, checkpoint: &VerifiedCheckpoint) -> Result<Accepted, LogError> {
         let header = tombstone.header();
-        let position = checkpoint.position();
         if checkpoint.vault() != self.vault || checkpoint.log().first_device() != self.first_device() {
             return Err(LogError::OtherCheckpoint);
         }
@@ -468,13 +507,6 @@ impl Log {
         if checkpoint.log().hash_at(header.sequence).is_some_and(|hash| hash != tombstone.hash()) {
             return Err(LogError::Fork { sequence: header.sequence });
         }
-        match self.known_hash_at(position.sequence) {
-            Some(hash) if hash != position.hash => return Err(LogError::Fork { sequence: position.sequence }),
-            // A log past the checkpoint that keeps no hash at its sequence cannot tell whether
-            // the checkpoint is of its chain.
-            None if position.sequence < self.len() => return Err(LogError::BeforeStart { sequence: position.sequence }),
-            _ => {}
-        }
         let held = self.check_place(header, tombstone.hash())?;
         if held.is_none() {
             if self.is_empty() {
@@ -487,7 +519,7 @@ impl Log {
         }
         // Every checkpoint a tombstone is taken with binds the log, including one given with a
         // tombstone the log already holds.
-        self.expect(position);
+        self.bind(checkpoint);
         if let Some(held) = held {
             return Ok(held);
         }
@@ -568,19 +600,22 @@ impl Log {
     }
 
     /// How a log whose head is `other` relates to this one. `None` stands for an empty log. A head
-    /// before the checkpoint a log started from is behind it, unless the log keeps a hash at that
-    /// sequence (a key entry's or a current item version's) and the head has another one: that
-    /// head is [`Comparison::Forked`].
+    /// with another hash than the one this log holds, or expects, at its sequence is
+    /// [`Comparison::Forked`]. A head before the checkpoint a log started from is otherwise behind
+    /// it; there the log holds only the hashes of key entries and current item versions.
     pub fn compare(&self, other: Option<Position>) -> Comparison {
         let Some(other) = other else {
             return if self.is_empty() { Comparison::Same } else { Comparison::Behind };
         };
-        match self.hash_at(other.sequence) {
-            None if other.sequence < self.start => Comparison::Behind,
-            None => Comparison::Ahead,
-            Some(hash) if hash != other.hash => Comparison::Forked,
-            Some(_) if other.sequence + 1 == self.len() => Comparison::Same,
-            Some(_) => Comparison::Behind,
+        if self.known_hash_at(other.sequence).is_some_and(|hash| hash != other.hash) {
+            return Comparison::Forked;
+        }
+        if other.sequence >= self.len() {
+            Comparison::Ahead
+        } else if Some(other) == self.head() {
+            Comparison::Same
+        } else {
+            Comparison::Behind
         }
     }
 }

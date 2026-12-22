@@ -213,21 +213,27 @@ impl ItemVersions {
     /// it, the checkpoint is checked against the log as [`Log::accept_tombstone`] checks it: every
     /// key entry must be the entry the log holds at its sequence, and at least
     /// [`crate::MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices
-    /// the log adds, each with the key its signature verified with. An item the checkpoint does
-    /// not hold starts with no version. The tracker applies only entries after the checkpoint.
+    /// the log adds, each with the key its signature verified with. The item's current versions
+    /// must match any hash the log holds at their sequences. An item the checkpoint does
+    /// not hold starts with no version. The tracker applies only entries after the checkpoint, so a
+    /// log that started from a later checkpoint, and does not hold all of them, is refused.
     pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint, log: &Log, item: ItemId) -> Result<Self, MergeError> {
-        if checkpoint.vault() != log.vault() || !log.holds(checkpoint.position()) {
+        let position = checkpoint.position();
+        if checkpoint.vault() != log.vault() || position.sequence < log.start() || !log.holds(position) {
             return Err(MergeError::CheckpointNotInLog);
         }
         checkpoint.check_for(log).map_err(MergeError::CheckpointNotForLog)?;
         let mut tracker = Self::new(item);
         if let Some(state) = checkpoint.item_state(item) {
+            for &(sequence, hash, _) in state.current.values() {
+                log.check_known(Position { sequence, hash }).map_err(MergeError::CheckpointNotForLog)?;
+            }
             tracker.current = state.current.clone();
             tracker.latest = state.latest.clone();
             tracker.max_counter = state.latest.values().copied().max().unwrap_or(0);
             tracker.deleted_below = state.deleted_below;
         }
-        tracker.last = Some(checkpoint.position());
+        tracker.last = Some(position);
         Ok(tracker)
     }
 
@@ -399,7 +405,8 @@ pub enum MergeError {
     TooManyReplaced(usize),
     /// The next counter would pass `u64::MAX`.
     CounterExhausted,
-    /// The checkpoint is of another vault, or the log does not hold its head.
+    /// The checkpoint is of another vault, the log does not hold its head, or the log started from
+    /// a later checkpoint.
     CheckpointNotInLog,
     /// The log holds the checkpoint's head but does not take the checkpoint: a key entry is not
     /// the entry the log holds at its sequence, or too few of its signers are devices of the log.
@@ -421,7 +428,7 @@ impl fmt::Display for MergeError {
             Self::CounterSkipsAhead => f.write_str("the counter is more than one past every earlier version of the item"),
             Self::TooManyReplaced(n) => write!(f, "the basis names at least {n} versions, more than {MAX_BASIS} allowed"),
             Self::CounterExhausted => f.write_str("the item's counter cannot go higher"),
-            Self::CheckpointNotInLog => f.write_str("the log does not hold the checkpoint's head"),
+            Self::CheckpointNotInLog => f.write_str("the log does not hold the checkpoint's head and the entries after it"),
             Self::CheckpointNotForLog(e) => write!(f, "the log does not take the checkpoint: {e}"),
         }
     }

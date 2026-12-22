@@ -119,7 +119,8 @@ fn checkpoints_signatures_and_tombstones_survive_hostile_input() {
     let checkpoint = Checkpoint::build(&log, [&tracker]).unwrap();
     let signatures = [checkpoint.sign(a.id, &a.key), checkpoint.sign(b.id, &b.key)];
     let first_key = a.key.verifying_key();
-    let enrollment = Enrollment { first_device: a.id, first_key, device: b.id, key: b.key.verifying_key(), head: checkpoint.position() };
+    let enrollment =
+        Enrollment { vault: VAULT, first_device: a.id, first_key, device: b.id, key: b.key.verifying_key(), head: checkpoint.position() };
 
     let signed = checkpoint.clone();
     let full = log.clone();

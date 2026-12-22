@@ -137,6 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let body = seal_wrapped(&mut rng, &context, Class::Secret, 0, &Scope::AllDevices, &key, &content)?;
     let entry = sign_next(&log, *first, first_key, &EntryDraft::item(item, 1, wrap_set_hash(&wraps), body, 0)?);
     log.accept(&entry)?;
+    let mut wrapped = ItemVersions::new(item);
+    wrapped.apply(&log, &entry)?;
     let start = Instant::now();
     for _ in 0..rounds {
         check_wraps(&log, &entry, &wraps)?;
@@ -229,12 +231,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         per_op(start.elapsed(), rounds)
     );
 
-    // A checkpoint of 1,000 items, each with one version from each of two devices in conflict,
-    // after the 16 devices and the recovery key.
-    let items = 1_000u32;
+    // A checkpoint of 1,001 items: the wrapped one above, and 1,000 with one version from each of
+    // two devices in conflict, after the 16 devices and the recovery key.
+    let items = 1_001u32;
     let mut scratch = log.clone();
     let mut trackers = Vec::with_capacity(items as usize);
-    for i in 0..items {
+    trackers.push(wrapped.clone());
+    for i in 1..items {
         let mut id = [0u8; 16];
         id[..4].copy_from_slice(&i.to_be_bytes());
         let item = ItemId(id);
@@ -264,6 +267,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let decode = start.elapsed();
     let enrollment = craft_vault::Enrollment {
+        vault,
         first_device: *first,
         first_key: first_key.verifying_key(),
         device: devices[1].0,
@@ -277,6 +281,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let verify = start.elapsed();
     let verified = verified.ok_or("no checkpoint")?;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(checkpoint.verify_with_log(&scratch, &signatures)?);
+    }
+    let with_log = start.elapsed();
+    // A checkpoint before the last 2,000 entries, whose hashes the new log expects.
+    let early = craft_vault::Checkpoint::build(&log, [&wrapped])?;
+    let early_signatures = [early.sign(devices[0].0, &devices[0].1), early.sign(devices[1].0, &devices[1].1)];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(Log::from_checkpoint(&early.verify_with_log(&scratch, &early_signatures)?));
+    }
+    println!(
+        "checkpoint against a log of {} entries: verify at its head {}, verify and restart {} entries behind it {} each",
+        scratch.len(),
+        per_op(with_log, rounds),
+        scratch.len() - log.len(),
+        per_op(start.elapsed(), rounds)
+    );
     let start = Instant::now();
     for _ in 0..rounds {
         let started = Log::from_checkpoint(&verified);
