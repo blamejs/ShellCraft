@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft_chat::http::{Body, Endpoint, HttpTransport, Limits};
 use craft_chat::scripted::{Reply, ScriptedServer, StaticCredentials};
-use craft_chat::{CallError, CredentialHandle, Fault, FileKind, Method, Part, Response, Token};
+use craft_chat::{CallError, CredentialHandle, Fault, FileKind, Method, Part, Response, ServerTime, Token};
 use craft_chat_anthropic::files::{self, EXPIRES_IN, FILES_PATH, FORBIDDEN_IN_FILENAME, MAX_FILE_BYTES, MAX_FILENAME, Upload};
 
 use crate::support::{self, DELETED, FILE_GONE, UPLOADED, request, user};
@@ -82,6 +82,29 @@ fn an_uploaded_file_is_named_by_its_id_in_a_message() {
     assert_eq!(image.kind(), Some(FileKind::Image));
     let other = files::Uploaded { mime_type: "application/zip".into(), ..uploaded };
     assert_eq!(other.file_ref(), None, "a file no message block takes is offered as one");
+}
+
+#[test]
+fn an_expiry_is_read_as_the_instant_it_names() {
+    let expiry = |at: &str| {
+        let mut changed: serde_json::Value = serde_json::from_str(UPLOADED).unwrap();
+        changed["expires_at"] = at.into();
+        files::uploaded(&reply(200, &changed.to_string())).map(|uploaded| uploaded.expires_at)
+    };
+    // 2026-12-02T11:00:00Z in milliseconds since the Unix epoch.
+    let at = 1_796_209_200_000;
+    for (text, millis) in [
+        ("2026-12-02T11:00:00Z", at),
+        ("2026-12-02t11:00:00z", at),
+        ("2026-12-02T16:30:00+05:30", at),
+        ("2026-12-02T10:59:59.999999999999Z", at - 1),
+        ("1969-12-31T23:59:59.9995Z", -1),
+    ] {
+        assert_eq!(expiry(text), Ok(Some(ServerTime::from_unix_millis(millis))), "{text}");
+    }
+    for text in ["", "2026-12-02", "2026-12-02T11:00:00", "2026-02-30T11:00:00Z", "2026-12-02T24:00:01Z", "2026-12-02T11:00:00+24:00"] {
+        assert_eq!(expiry(text), Err(CallError::Transport(Fault::Malformed)), "{text:?}");
+    }
 }
 
 #[test]
