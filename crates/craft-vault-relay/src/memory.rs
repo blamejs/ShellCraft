@@ -87,11 +87,11 @@ impl RelayStore for MemoryStore {
 
     fn append(&self, vault: VaultId, batch: &AppendBatch<'_>) -> impl Future<Output = Result<Commit, StoreError>> {
         ready(self.change(vault, |v| {
-            if v.head != batch.expected {
-                return Commit::NotHead(v.head);
-            }
             if let Some(refused) = v.admits(batch.counter) {
                 return refused;
+            }
+            if v.head != batch.expected {
+                return Commit::NotHead(v.head);
             }
             v.entries.extend(batch.entries.iter().map(|entry| entry.to_vec()));
             v.devices.extend(batch.added.iter().map(|&(device, key)| DeviceRecord { device, key, last_counter: 0 }));

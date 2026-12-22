@@ -87,6 +87,7 @@ they follow, so two appends that race between their awaits never fork the log: t
 refused with `RelayError::NotHead` and the current head. Every call that changes a vault stores
 the request's counter in the same transaction, and refuses a counter that is not higher than the
 stored one, so a request is carried out once even when its replay arrives while it is in flight.
+The counter is checked before the head, so a replayed append is refused as a replay (401).
 A read of key wraps stores the request's counter before it fetches the wraps, so a read answered
 with 404 has stored its counter, and the same request sent again is refused.
 `MemoryStore` keeps vaults in memory.

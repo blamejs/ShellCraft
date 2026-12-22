@@ -33,10 +33,11 @@
 //!
 //! A [`Relay`] holds no lock and no state of its own between calls. Each request awaits one store
 //! call to read the vault's head and device list and one transaction to carry out its change or
-//! store its counter; a read of entries, heads or wraps then awaits one more store call to fetch
-//! them. Requests to one vault may interleave at each of those awaits. The transactions keep the log a single
+//! store its counter; a read then awaits one more store call to fetch what it reads. Requests to
+//! one vault may interleave at each of those awaits. The transactions keep the log a single
 //! chain: an append whose head moved in between changes nothing and is refused with the current
-//! head ([`RelayError::NotHead`]). A request costs one Ed25519 verification of its header and one
+//! head ([`RelayError::NotHead`]), or as a replay when the stored counter has reached its own
+//! ([`AuthError::Replayed`]). A request costs one Ed25519 verification of its header and one
 //! BLAKE3 hash of its body; an append adds one entry read and one Ed25519 verification per entry.
 
 use std::fmt;
@@ -359,7 +360,11 @@ impl<S: RelayStore, C: Clock, F: EntryFormat> Relay<S, C, F> {
                     Endpoint::Read { after } => Ok(Reply::Entries(self.store.entries(vault, after, MAX_READ_ENTRIES, MAX_READ_BYTES).await?)),
                     Endpoint::Heads => Ok(Reply::Heads(self.store.heads(vault).await?)),
                     Endpoint::GetWrap(item) => self.store.wraps(vault, item).await?.map(Reply::Wraps).ok_or(RelayError::NotFound),
-                    _ => Ok(Reply::Devices(state.devices.iter().map(|d| (d.device, d.key)).collect())),
+                    _ => {
+                        // Read again: a device add may have been stored since the first read.
+                        let state = self.store.state(vault).await?.ok_or(RelayError::UnknownDevice)?;
+                        Ok(Reply::Devices(state.devices.iter().map(|d| (d.device, d.key)).collect()))
+                    }
                 }
             }
         }

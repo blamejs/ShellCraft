@@ -116,7 +116,9 @@ pub trait RelayStore {
     fn state(&self, vault: VaultId) -> impl Future<Output = Result<Option<VaultState>, StoreError>>;
 
     /// Appends the batch's entries, enrolls its devices and stores its counter, if the log's head
-    /// is still `batch.expected`; otherwise returns [`Commit::NotHead`] with the current head.
+    /// is still `batch.expected`; otherwise returns [`Commit::NotHead`] with the current head. The
+    /// counter is checked before the head, so a replay of an append that moved the head is
+    /// [`Commit::Replayed`].
     fn append(&self, vault: VaultId, batch: &AppendBatch<'_>) -> impl Future<Output = Result<Commit, StoreError>>;
 
     /// Stores the counter of a request that changes nothing else.
