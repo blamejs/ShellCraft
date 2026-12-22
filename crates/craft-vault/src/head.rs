@@ -277,7 +277,9 @@ impl HeadBook {
     /// names the later entry, holds the earlier one as proof of the fork, and the result is
     /// [`Recorded::Forked`]. The book holds one proof for each device: heads recorded after that
     /// leave it in place, and a further fork replaces it. A log only appends, so either proof
-    /// keeps the device listed as forked for `log`.
+    /// keeps the device listed as forked for `log`. The comparison is made once, with the entries
+    /// `log` holds at that time: when it does not reach the earlier head's entry yet, that head
+    /// is set aside or replaced, and is not compared again.
     ///
     /// The book keeps the key that verified each head. When the head verifies against `log`'s key
     /// for the device but that key is not the one kept with the device's head, the head is

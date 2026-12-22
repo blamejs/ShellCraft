@@ -58,6 +58,43 @@ fn a_batch_refused_because_another_device_wrote_first_is_signed_again_after_the_
 }
 
 #[test]
+fn a_device_add_that_another_device_sent_first_can_be_discarded_so_later_writes_go_out() {
+    let (a, b, mut log) = two_devices();
+    let c = Device::new(3);
+    let add_c = EntryDraft::device_add(c.id, &c.key.verifying_key(), 0);
+    let mut outbox = Outbox::default();
+    for draft in [add_c.clone(), add_c.clone(), item(1, b"x")] {
+        outbox.push(draft).unwrap();
+    }
+    // The second add of one device in the outbox ends the batch.
+    assert_eq!(outbox.batch(&log, b.id, &b.key, BatchLimits::default()).unwrap().len(), 1);
+
+    let by_a = sign_next(&log, &a, &add_c);
+    log.accept(&by_a).unwrap();
+    for _ in 0..2 {
+        let refused = outbox.batch(&log, b.id, &b.key, BatchLimits::default());
+        assert_eq!(refused, Err(OutboxError::Refused(LogError::DeviceAlreadyAdded(c.id))));
+        assert_eq!(outbox.discard_oldest(), Some(add_c.clone()));
+    }
+    let batch = outbox.batch(&log, b.id, &b.key, BatchLimits::default()).unwrap();
+    assert_eq!(log.accept(&batch[0]), Ok(Accepted::Appended));
+    assert_eq!(outbox.bytes(), batch[0].to_bytes().len());
+}
+
+#[test]
+fn a_draft_that_cannot_be_the_first_entry_of_an_empty_log_is_refused() {
+    let a = Device::new(1);
+    let b = Device::new(2);
+    let log = Log::new(VAULT, a.id, a.key.verifying_key());
+    let refused = Err(OutboxError::Refused(LogError::BadFirstEntry));
+    for draft in [item(1, b"x"), EntryDraft::device_add(b.id, &b.key.verifying_key(), 0)] {
+        let mut outbox = Outbox::default();
+        outbox.push(draft).unwrap();
+        assert_eq!(outbox.batch(&log, a.id, &a.key, BatchLimits::default()), refused);
+    }
+}
+
+#[test]
 fn a_batch_stops_at_its_entry_and_byte_bounds_but_always_holds_one_entry() {
     let (a, _, log) = two_devices();
     let mut outbox = Outbox::default();

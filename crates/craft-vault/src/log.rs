@@ -199,10 +199,7 @@ impl Log {
             return Err(LogError::Fork { sequence: header.sequence });
         }
         let signer = if self.is_empty() {
-            if header.device != self.first_device
-                || header.kind != EntryKind::DeviceAdd
-                || entry.added_device() != Some((self.first_device, *self.first_key.as_bytes()))
-            {
+            if !self.may_open_with(entry) {
                 return Err(LogError::BadFirstEntry);
             }
             self.first_key
@@ -213,14 +210,27 @@ impl Log {
             return Err(LogError::BadSignature);
         }
         if header.kind == EntryKind::DeviceAdd {
-            let (device, key) = self.check_device_add(entry)?;
+            let (device, key) = Self::check_device_add(&self.devices, entry)?;
             self.devices.insert(device, key);
         }
         self.hashes.push(entry.hash());
         Ok(Accepted::Appended)
     }
 
-    fn check_device_add(&self, entry: &Entry) -> Result<(DeviceId, VerifyingKey), LogError> {
+    /// Whether `entry` is the first device adding itself with the key the log was opened with, as
+    /// the first entry must be.
+    pub(crate) fn may_open_with(&self, entry: &Entry) -> bool {
+        entry.header().device == self.first_device && entry.added_device() == Some((self.first_device, *self.first_key.as_bytes()))
+    }
+
+    /// The keys of the devices in the vault.
+    pub(crate) fn device_keys(&self) -> &BTreeMap<DeviceId, VerifyingKey> {
+        &self.devices
+    }
+
+    /// The device and key that the device-add `entry` adds to a vault that holds `devices`, or why
+    /// a log refuses it.
+    pub(crate) fn check_device_add(devices: &BTreeMap<DeviceId, VerifyingKey>, entry: &Entry) -> Result<(DeviceId, VerifyingKey), LogError> {
         let header = entry.header();
         if header.item != ItemId::default() || header.counter != 0 || header.wrap_set != EntryHash::ZERO {
             return Err(LogError::BadDeviceAdd);
@@ -230,13 +240,13 @@ impl Log {
         if key.is_weak() {
             return Err(LogError::BadDeviceAdd);
         }
-        if self.devices.contains_key(&device) {
+        if devices.contains_key(&device) {
             return Err(LogError::DeviceAlreadyAdded(device));
         }
-        if self.devices.values().any(|k| k == &key) {
+        if devices.values().any(|k| k == &key) {
             return Err(LogError::KeyAlreadyAdded);
         }
-        if self.devices.len() >= MAX_DEVICES {
+        if devices.len() >= MAX_DEVICES {
             return Err(LogError::TooManyDevices);
         }
         Ok((device, key))

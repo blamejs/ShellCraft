@@ -67,6 +67,12 @@ batch that the log now holds (`Log::hash_at` returns the entry's hash at its seq
 `batch` again. Otherwise the same drafts are signed and sent a second time. Each accepted entry is
 acknowledged once, since `acknowledge` removes the oldest drafts by count.
 
+A batch ends before a device add that the log would refuse, for example one for a device that another
+device added first. When that is the oldest draft, `batch` returns `Refused` with the log's reason,
+and `Outbox::discard_oldest` removes the draft so that the ones after it can be sent. When the log is
+empty and the oldest draft is not the first device adding itself, the reason is `BadFirstEntry`: the
+caller keeps the drafts, accepts the vault's entries into the log, and calls `batch` again.
+
 ## Byte forms
 
 `Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`. Integers are big
