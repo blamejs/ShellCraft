@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 
 use craft::egui::{self, Align, Color32, Frame, Key, Layout, RichText, ScrollArea, Stroke, Ui, vec2};
-use craft::theme::{Mode, ModeChoice, Status, StatusColors, ThemeDef};
+use craft::theme::{AppSizes, Mode, ModeChoice, SizeTokens, SpaceTokens, Status, StatusColors, StrokeTokens, ThemeDef};
 use craft::ui::runtime::{
     env::{Env, Label, RootEnv, Word},
     frame::{self, FrameInput},
@@ -136,6 +136,26 @@ fn text(words: &Env, key: &'static str) -> std::borrow::Cow<'static, str> {
     words.view().resolve(&Label::Word(Word::plain(key))).into()
 }
 
+/// The resolved size tokens the screens lay out with, kept in egui's memory beside the style they belong to.
+#[derive(Clone, Copy, Default)]
+struct Metrics {
+    size: SizeTokens,
+    space: SpaceTokens,
+    stroke: StrokeTokens,
+    /// The font size of the app's name.
+    title: f32,
+}
+
+impl Metrics {
+    fn id() -> egui::Id {
+        egui::Id::unique("shellcraft-metrics")
+    }
+
+    fn of(ctx: &egui::Context) -> Self {
+        ctx.data(|data| data.get_temp(Self::id())).unwrap_or_default()
+    }
+}
+
 fn action(ui: &mut Ui, words: &Env, label: &'static str, enabled: bool) -> bool {
     let response = ui.add_enabled(enabled, egui::Button::new(text(words, label)));
     if !enabled {
@@ -154,31 +174,41 @@ fn actions(ui: &mut Ui, words: &Env, labels: &[&'static str]) {
 }
 
 fn meter(ui: &mut Ui, label: impl Into<egui::WidgetText>, value: f32) {
+    let height = 2.0 * Metrics::of(ui.ctx()).size.groove;
     let label = ui.label(label);
-    ui.add(egui::ProgressBar::new(value).desired_height(8.0)).labelled_by(label.id);
+    ui.add(egui::ProgressBar::new(value).desired_height(height)).labelled_by(label.id);
 }
 
 fn card(ui: &mut Ui, title: impl Into<RichText>, show: impl FnOnce(&mut Ui)) {
     let title = title.into();
+    let space = Metrics::of(ui.ctx()).space;
     ui.push_id(title.text().to_owned(), |ui| {
-        Frame::group(ui.style()).fill(ui.visuals().window_fill()).inner_margin(12).show(ui, |ui| {
+        Frame::group(ui.style()).fill(ui.visuals().window_fill()).inner_margin(space.pad.dialog).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.heading(title);
-            ui.add_space(6.0);
+            ui.add_space(space.gap.stack);
             show(ui);
         });
     });
 }
 
 impl Preview {
-    pub fn new(screen: Screen, capture: Option<SyncSender<Arc<egui::ColorImage>>>, logo: egui::TextureHandle, theme: Arc<ThemeDef>) -> Self {
+    pub fn new(
+        screen: Screen,
+        capture: Option<SyncSender<Arc<egui::ColorImage>>>,
+        logo: egui::TextureHandle,
+        theme: Arc<ThemeDef>,
+        sizes: Arc<AppSizes>,
+    ) -> Self {
+        let mut root = RootEnv::new().mode(ModeChoice::Dark).library_theme(Arc::clone(&theme));
+        root.sizes = sizes;
         Self {
             screen: if matches!(screen, Screen::Palette | Screen::Tools) { Screen::Terminal } else { screen },
             settings: "Vault",
             tab: if screen == Screen::Agent { 2 } else { 0 },
             host: "cargo-build",
             focus_screen: false,
-            root: RootEnv::new().mode(ModeChoice::Dark).library_theme(Arc::clone(&theme)),
+            root,
             theme,
             applied_mode: None,
             status_colors: None,
@@ -246,10 +276,11 @@ impl Preview {
 
     fn chrome(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
+        let Metrics { size, space, title, .. } = Metrics::of(ui.ctx());
         ui.horizontal_wrapped(|ui| {
-            ui.image((self.logo.id(), vec2(24.0, 24.0)));
-            ui.label(RichText::new(text(words, "ShellCraft")).size(16.0).strong());
-            ui.add_space(12.0);
+            ui.image((self.logo.id(), egui::Vec2::splat(size.control.md)));
+            ui.label(RichText::new(text(words, "ShellCraft")).size(title).strong());
+            ui.add_space(space.gap.section);
             ui.menu_button(PROJECT, |ui| {
                 if ui.selectable_label(true, PROJECT).clicked() {
                     ui.close();
@@ -295,9 +326,9 @@ impl Preview {
                     let _ = action(ui, words, label, false);
                 }
             });
-            ui.add_space((ui.available_width() - 900.0).clamp(8.0, 150.0));
+            ui.add_space((ui.available_width() - 900.0).min(150.0).max(space.gap.item));
             let search = ui.add_sized(
-                [(ui.available_width() * 0.36).clamp(155.0, 360.0), 28.0],
+                [(ui.available_width() * 0.36).clamp(155.0, 360.0), size.button],
                 egui::Button::new(text(words, "Search commands, sessions, hosts")),
             );
             if search.clicked() {
@@ -327,6 +358,7 @@ impl Preview {
 
     fn sidebar(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
+        let Metrics { size, space, .. } = Metrics::of(ui.ctx());
         ScrollArea::vertical().show(ui, |ui| {
             ui.label(RichText::new(text(words, "Projects")).strong().weak());
             ui.horizontal(|ui| {
@@ -338,7 +370,7 @@ impl Preview {
                 let _ = action(ui, words, name, false);
             }
             let _ = action(ui, words, "Add project", false);
-            ui.add_space(10.0);
+            ui.add_space(space.gap.section);
             ui.label(RichText::new(text(words, "Sessions in VectorCraft")).strong().weak());
             for (index, label, state) in [
                 (0, "cargo test on build host", "Running"),
@@ -351,7 +383,7 @@ impl Preview {
                 }
                 ui.indent((label, "status"), |ui| ui.weak(text(words, state)));
             }
-            ui.add_space(10.0);
+            ui.add_space(space.gap.section);
             ui.label(RichText::new(text(words, "Hosts")).strong().weak());
             for (name, state) in HOSTS {
                 ui.horizontal(|ui| {
@@ -361,7 +393,7 @@ impl Preview {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, state)));
                 });
             }
-            ui.add_space(10.0);
+            ui.add_space(space.gap.section);
             ui.label(RichText::new(text(words, "Accounts")).strong().weak());
             for (name, value, label) in ACCOUNTS {
                 let quota = ui
@@ -374,7 +406,8 @@ impl Preview {
                     })
                     .inner;
                 if let Some(value) = value {
-                    ui.add(egui::ProgressBar::new(value).desired_height(6.0).fill(self.quota_color(ui, Some(value)))).labelled_by(quota.id);
+                    let bar = egui::ProgressBar::new(value).desired_height(2.0 * size.groove).fill(self.quota_color(ui, Some(value)));
+                    ui.add(bar).labelled_by(quota.id);
                 }
                 if value == Some(0.0) {
                     ui.colored_label(ui.visuals().error_fg_color, text(words, "Limit reached, resets 19:00"));
@@ -433,9 +466,11 @@ impl Preview {
                 _ => ("mac", "~/src/vectorcraft", "main", GIT_TRANSCRIPT),
             }
         };
-        let stroke = if building { Stroke::new(1.0, ui.visuals().selection.bg_fill) } else { ui.visuals().window_stroke };
-        Frame::group(ui.style()).fill(ui.visuals().code_bg_color).stroke(stroke).inner_margin(8.0).show(ui, |ui| {
-            ui.set_min_size(vec2(ui.available_width(), height - 18.0));
+        let Metrics { size, space, stroke: line, .. } = Metrics::of(ui.ctx());
+        let pad = space.pad.regular;
+        let stroke = if building { Stroke::new(line.thin, ui.visuals().selection.bg_fill) } else { ui.visuals().window_stroke };
+        Frame::group(ui.style()).fill(ui.visuals().code_bg_color).stroke(stroke).inner_margin(pad).show(ui, |ui| {
+            ui.set_min_size(vec2(ui.available_width(), height - 2.0 * (pad + stroke.width)));
             ui.horizontal_wrapped(|ui| {
                 ui.strong(host);
                 if building {
@@ -446,7 +481,8 @@ impl Preview {
                 actions(ui, words, &["Stop", "Split", "Pane options"]);
             });
             ui.separator();
-            ScrollArea::vertical().id_salt((self.tab, index)).max_height((ui.available_height() - 32.0).max(24.0)).show(ui, |ui| {
+            let transcript = (ui.available_height() - size.control.md - pad).max(size.control.md);
+            ScrollArea::vertical().id_salt((self.tab, index)).max_height(transcript).show(ui, |ui| {
                 ui.colored_label(ui.visuals().hyperlink_color, RichText::new(format!("{host} {path} ({branch})")).monospace());
                 let success = self.quota_color(ui, Some(1.0));
                 for line in sample.split('\n') {
@@ -474,7 +510,7 @@ impl Preview {
                     }
                 });
                 if building {
-                    ui.add(egui::ProgressBar::new(0.77).desired_height(3.0));
+                    ui.add(egui::ProgressBar::new(0.77).desired_height(size.groove));
                 }
             });
         });
@@ -654,7 +690,7 @@ impl Preview {
                 meter(ui, text(words, "Weekly · 59% left"), 0.59);
                 ui.weak(text(words, "Claude 1 resets at 19:00"));
                 ui.label(text(words, "Rules in force"));
-                ui.monospace("AGENTS.md · CLAUDE.md · project profile");
+                ui.monospace(format!("AGENTS.md · CLAUDE.md · {}", text(words, "Project profile")));
                 ui.label(text(words, "Recent commands"));
                 ui.monospace("cargo test -p vectorcraft-engine");
             });
@@ -681,6 +717,7 @@ impl Preview {
 
     fn vault(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
+        let size = Metrics::of(ui.ctx()).size;
         ui.columns(2, |cols| {
             let [left, right] = cols else { return };
             card(left, text(words, "Vault sync"), |ui| {
@@ -692,7 +729,8 @@ impl Preview {
             });
             card(left, text(words, "Items"), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.vault_filter).desired_width(140.0).hint_text(text(words, "Filter items")));
+                    let filter = egui::TextEdit::singleline(&mut self.vault_filter).desired_width(size.length.field.sm);
+                    ui.add(filter.hint_text(text(words, "Filter items")));
                     for (label, kind) in VAULT_FILTERS {
                         if ui.selectable_label(self.vault_kind == kind, text(words, label)).clicked() {
                             self.vault_kind = kind;
@@ -701,7 +739,7 @@ impl Preview {
                     let _ = action(ui, words, "Add item", false);
                 });
                 let query = self.vault_filter.to_ascii_lowercase();
-                egui::Grid::new("vault-items").striped(true).min_row_height(24.0).show(ui, |ui| {
+                egui::Grid::new("vault-items").striped(true).min_row_height(size.control.md).show(ui, |ui| {
                     for label in ["Name", "Type", "Details", "Actions"] {
                         ui.strong(text(words, label));
                     }
@@ -752,8 +790,9 @@ impl Preview {
         let words = &Env::of_root(ctx);
         let mut selection = None;
         let screen = ctx.content_rect().size();
+        let Metrics { size, space, .. } = Metrics::of(ctx);
         let dialog = egui::Modal::new(egui::Id::unique("command-palette")).show(ctx, |ui| {
-            ui.set_width(580.0_f32.min((screen.x - 24.0).max(0.0)));
+            ui.set_width(size.dialog.least.min((screen.x - space.inset.screen).max(0.0)));
             ui.horizontal_wrapped(|ui| {
                 ui.heading(text(words, "Command palette"));
                 if ui.button(text(words, "Close")).clicked() {
@@ -825,7 +864,8 @@ fn project_profile(ui: &mut Ui, words: &Env) {
         }
         let _ = action(ui, words, "Add rules file", false);
         ui.label(text(words, "Environment"));
-        egui::Grid::new("profile-env").min_row_height(24.0).show(ui, |ui| {
+        let row = Metrics::of(ui.ctx()).size.control.md;
+        egui::Grid::new("profile-env").min_row_height(row).show(ui, |ui| {
             for (name, value) in
                 [("CRAFT_FONTS_DIR", "../craft-fonts"), ("CARGO_BUILD_JOBS", "4"), ("RUST_BACKTRACE", "1"), ("ANTHROPIC_API_KEY", "••••••••")]
             {
@@ -852,7 +892,8 @@ impl eframe::App for Preview {
         }
         let appearance = self.root.appearance(ctx);
         let tokens = craft::theme::resolve_sized(&self.theme, appearance, None, &self.root.sizes).tokens;
-        let colors = tokens.color;
+        let (colors, typography) = (tokens.color, tokens.typography);
+        let metrics = Metrics { size: tokens.size, space: tokens.space, stroke: tokens.stroke, title: typography.body_large.size };
         self.status_colors = Some(colors.status);
         let theme = if appearance.mode == Mode::Light { egui::Theme::Light } else { egui::Theme::Dark };
         ctx.set_theme(theme);
@@ -882,14 +923,21 @@ impl eframe::App for Preview {
                 widgets.fg_stroke.color = rgba_color(colors.text.normal);
                 widgets.bg_stroke.color = rgba_color(colors.line.border);
             }
-            for (role, size) in [(egui::TextStyle::Body, 14.0), (egui::TextStyle::Button, 14.0), (egui::TextStyle::Heading, 18.0)] {
+            for (role, token) in [
+                (egui::TextStyle::Small, typography.caption),
+                (egui::TextStyle::Body, typography.body),
+                (egui::TextStyle::Button, typography.label),
+                (egui::TextStyle::Heading, typography.heading),
+                (egui::TextStyle::Monospace, typography.mono),
+            ] {
                 if let Some(font) = style.text_styles.get_mut(&role) {
-                    font.size = size;
+                    font.size = token.size;
                 }
             }
-            style.spacing.item_spacing = vec2(4.0, 4.0);
-            style.spacing.interact_size.y = 24.0;
+            style.spacing.item_spacing = vec2(metrics.space.gap.inline, metrics.space.gap.row);
+            style.spacing.interact_size.y = metrics.size.control.md;
         });
+        ctx.data_mut(|data| data.insert_temp(Metrics::id(), metrics));
         self.applied_mode = Some(self.root.mode);
     }
 
@@ -904,7 +952,8 @@ impl eframe::App for Preview {
             }
         }
 
-        let chrome_frame = Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(6.0).stroke(ui.visuals().window_stroke);
+        let Metrics { size, space, .. } = Metrics::of(&ctx);
+        let chrome_frame = Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(space.pad.control).stroke(ui.visuals().window_stroke);
         egui::Panel::top("chrome").frame(chrome_frame).show(ui, |ui| self.chrome(ui));
         egui::Panel::bottom("status").frame(chrome_frame).show(ui, |ui| {
             let words = &Env::of(ui);
@@ -925,15 +974,16 @@ impl eframe::App for Preview {
             });
         });
         if matches!(self.screen, Screen::Terminal | Screen::Agent) {
-            egui::Panel::left("projects").exact_size(248.0).frame(chrome_frame).show(ui, |ui| self.sidebar(ui));
+            egui::Panel::left("projects").exact_size(size.dock.column).frame(chrome_frame).show(ui, |ui| self.sidebar(ui));
         }
         if self.screen == Screen::Settings {
-            egui::Panel::left("settings-nav").exact_size(200.0).frame(chrome_frame).show(ui, |ui| {
+            egui::Panel::left("settings-nav").exact_size(size.popup_min).frame(chrome_frame).show(ui, |ui| {
                 let words = &Env::of(ui);
                 ui.heading(text(words, "Settings"));
-                ui.add_space(8.0);
+                ui.add_space(space.gap.item);
                 for page in SETTINGS {
-                    if ui.add_sized([ui.available_width(), 28.0], egui::Button::selectable(self.settings == page, text(words, page))).clicked() {
+                    let button = egui::Button::selectable(self.settings == page, text(words, page));
+                    if ui.add_sized([ui.available_width(), size.button], button).clicked() {
                         self.settings = page;
                     }
                 }
@@ -959,9 +1009,11 @@ impl eframe::App for Preview {
             self.command_palette(&ctx);
         }
         if self.sample_notice && self.screen == Screen::Terminal && !self.palette && !self.show_tools_in_capture {
-            let notice = egui::Area::new(egui::Id::unique("sample-usage-notice")).anchor(egui::Align2::RIGHT_BOTTOM, [-24.0, -72.0]);
+            let inset = space.inset.screen;
+            let offset = [-inset, -(inset + 2.0 * size.control.md)];
+            let notice = egui::Area::new(egui::Id::unique("sample-usage-notice")).anchor(egui::Align2::RIGHT_BOTTOM, offset);
             notice.show(&ctx, |ui| {
-                ui.set_max_width(305.0);
+                ui.set_max_width(size.float.width);
                 let words = &Env::of(ui);
                 card(ui, text(words, "Codex 2 is usable again"), |ui| {
                     ui.weak(text(words, "Sample notification · 14:20"));
@@ -996,5 +1048,38 @@ impl eframe::App for Preview {
                 close.send_viewport_cmd(egui::ViewportCommand::Close);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The egui text sizes, spacing and layout sizes the preview applies under the size overrides `sizes`.
+    fn applied(sizes: &str) -> Vec<f32> {
+        let ctx = egui::Context::default();
+        let logo = ctx.load_texture("logo", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
+        let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json")).unwrap().theme);
+        let sizes = Arc::new(AppSizes::parse(sizes.as_bytes()).unwrap());
+        let mut preview = Preview::new(Screen::Terminal, None, logo, theme, sizes);
+        eframe::App::raw_input_hook(&mut preview, &ctx, &mut egui::RawInput::default());
+        let style = ctx.style_of(egui::Theme::Dark);
+        let mut values: Vec<f32> = style.text_styles.values().map(|font| font.size).collect();
+        values.extend([style.spacing.item_spacing.x, style.spacing.item_spacing.y, style.spacing.interact_size.y]);
+        values.push(Metrics::of(&ctx).space.pad.regular);
+        values
+    }
+
+    #[test]
+    fn text_and_spacing_follow_the_size_tokens() {
+        let base = applied("{}");
+        let larger = applied(
+            r#"{"all": {
+                "typography.caption.size": 14, "typography.body.size": 16, "typography.label.size": 16,
+                "typography.heading.size": 20, "typography.mono.size": 16, "space.gap.inline": 30, "space.gap.row": 30,
+                "size.control.md": 30, "space.pad.regular": 30
+            }}"#,
+        );
+        assert!(base.iter().zip(&larger).all(|(base, larger)| larger > base), "{base:?} {larger:?}");
     }
 }
