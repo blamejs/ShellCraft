@@ -305,7 +305,8 @@ GitHub, and every Git dependency names a `rev`.
   `true`, `[licenses.private] ignore` is set to anything but `false`, or `[licenses.private]`
   sets `ignore-sources` or `registries`;
 - `[graph] all-features` is not `true`, or `targets`, `exclude`, `exclude-dev` or
-  `exclude-unpublished` leaves crates out;
+  `exclude-unpublished` leaves crates out, or `targets`, `exclude`, `all-features` or `exclude-dev`
+  is set at the top level, where it replaces the `[graph]` setting;
 - `[sources]` does not deny unknown registries and Git repositories, allows another registry, an
   `allow-git` or `private` entry or another organization, or does not set
   `required-git-spec = "rev"`;
@@ -318,7 +319,9 @@ It also fails when a `deny.exceptions.toml`, `.deny.exceptions.toml` or
 `.cargo/deny.exceptions.toml` exists in the workspace root or one of its parent folders.
 cargo-deny adds the exceptions in such a file to those in `deny.toml`. It fails too when a
 dependency comes from a path and is not a workspace member, because cargo-deny does not check the
-source of such a package. It then runs
+source of such a package, and when a crate with an MPL-2.0 exception, at any version, comes from
+anywhere but crates.io, because cargo-deny applies an exception to a changed copy of the crate too.
+It then runs
 `cargo deny --locked check advisories bans licenses sources` over the whole workspace. The advisories
 check fetches the RustSec advisory database, so the step needs the network. It fails when cargo-deny
 is not installed (`cargo install cargo-deny --locked`).
