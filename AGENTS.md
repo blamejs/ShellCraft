@@ -286,6 +286,43 @@ ShellCraft catalogs carry, and the i18n test fails on a string without a row in 
 locale. A pull request that changes an English string marks that string's rows in the other locales
 as needing a new translation.
 
+### Licenses
+
+`deny.toml` allows every identifier on the allowlist of standards/licences.md, and no other.
+MPL-2.0 is allowed only for a third-party crate used unmodified, named in its own
+`[licenses] exceptions` entry (with `crate` or `name`), and the pull request that adds such a
+crate adds its entry. Dependencies come only from crates.io and the storytold repositories on
+GitHub, and every Git dependency names a `rev`.
+
+`cargo xtask licenses` checks `deny.toml` first. It fails when:
+
+- `[licenses] allow` differs from the allowlist (identifiers compare exactly, case included), or
+  names MPL-2.0;
+- an exception names no crate, names `xtask`, a `shellcraft` crate, `craft` or a `craft-` crate, or
+  allows a license that is neither on the allowlist nor MPL-2.0;
+- `[licenses] confidence-threshold` is missing or below 0.93, `[licenses] clarify` has an entry,
+  `[licenses] include-dev` is not `true`, `[licenses] include-build` is set to anything but
+  `true`, `[licenses.private] ignore` is set to anything but `false`, or `[licenses.private]`
+  sets `ignore-sources` or `registries`;
+- `[graph] all-features` is not `true`, or `targets`, `exclude`, `exclude-dev` or
+  `exclude-unpublished` leaves crates out;
+- `[sources]` does not deny unknown registries and Git repositories, allows another registry, an
+  `allow-git` or `private` entry or another organization, or does not set
+  `required-git-spec = "rev"`;
+- `[bans] wildcards` is not `"deny"`;
+- `[advisories] yanked` is not `"deny"`, `unmaintained` or `unsound` is not `"all"`, an `ignore`
+  entry does not name one advisory with `id` and give a `reason`, or `[advisories]` has any other
+  setting except `unused-ignored-advisory`.
+
+It also fails when a `deny.exceptions.toml`, `.deny.exceptions.toml` or
+`.cargo/deny.exceptions.toml` exists in the workspace root or one of its parent folders.
+cargo-deny adds the exceptions in such a file to those in `deny.toml`. It fails too when a
+dependency comes from a path and is not a workspace member, because cargo-deny does not check the
+source of such a package. It then runs
+`cargo deny --locked check advisories bans licenses sources` over the whole workspace. The advisories
+check fetches the RustSec advisory database, so the step needs the network. It fails when cargo-deny
+is not installed (`cargo install cargo-deny --locked`).
+
 ### Save formats
 
 Every format ShellCraft writes has a row in `FORMATS` in `crates/shellcraft-formats/src/lib.rs`,
@@ -337,6 +374,7 @@ failure:
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
