@@ -84,13 +84,18 @@ file, such as a folder (also a folder path that ends in a separator), a FIFO or 
 `Found::Missing` when no file exists at the path, which includes a symbolic link that names a
 missing file. A first write through such a link creates the file that the link names and keeps
 the link; when the folder of that file does not exist, the write fails with an `io::Error`. On Unix
-the file is opened with
-`O_NONBLOCK`, so a FIFO does not block the read. `craft-atomic` writes a temporary
-file beside the target. A new file is linked into place, which fails when a file already exists
-there. On a volume without hard links, such as FAT or exFAT, a first write creates nothing and
-fails with `io::ErrorKind::Unsupported`. A replacement reads the target again after the temporary
-file is written, then renames the temporary file over the target, so each replacement reads the
-file twice.
+the file is opened with `O_NONBLOCK`, so a FIFO does not block the read.
+
+`craft-atomic` writes a temporary file beside the target. A new file is linked into place, which
+fails when a file already exists there. On a volume without hard links, such as FAT or exFAT, a
+first write creates nothing and fails with `io::ErrorKind::Unsupported`. On Unix, a link that the
+system denies with `EPERM` gives the same error, because such volumes report `EPERM` too. A link
+that fails for another reason keeps its own error.
+
+A replacement reads the target again after the temporary file is written and flushed, before each
+attempt to rename it over the target, so a replacement whose first rename succeeds reads the file
+twice. When the path is a symbolic link that names another file by then, nothing is replaced and
+`WriteOutcome::Changed` returns what that file holds.
 
 ## Conflicts
 

@@ -43,14 +43,16 @@ pub enum ComposeError {
 /// The markers use `\r\n` when the base or the section does. An empty section still
 /// writes both markers, so the device's place in the file stays marked.
 pub fn compose(scope: Scope, base: &str, section: &str, device: &DeviceId, markers: &Markers) -> Result<String, ComposeError> {
+    if scope != Scope::SharedBase && !section.is_empty() {
+        return Err(ComposeError::SectionOutsideSharedBase);
+    }
+    // Before anything is copied. The check at the end counts the markers and added line breaks.
+    if base.len().saturating_add(section.len()) > MAX_FILE_BYTES {
+        return Err(ComposeError::TooLarge);
+    }
     markers.check_text(base).map_err(ComposeError::MarkerInBase)?;
     let text = match scope {
-        Scope::MachineSpecific | Scope::Synced => {
-            if !section.is_empty() {
-                return Err(ComposeError::SectionOutsideSharedBase);
-            }
-            base.to_owned()
-        }
+        Scope::MachineSpecific | Scope::Synced => base.to_owned(),
         Scope::SharedBase => {
             markers.check_text(section).map_err(ComposeError::MarkerInSection)?;
             let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };

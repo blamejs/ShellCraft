@@ -197,24 +197,43 @@ fn a_file_created_after_the_check_is_kept() {
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "a temporary file was left behind");
 }
 
-/// `craft_atomic::RealFs` on a volume that has no hard links.
-struct NoHardLinks;
+/// `craft_atomic::RealFs` with another program at work during a write.
+struct Busy<'a> {
+    /// Runs when the temporary file is flushed.
+    on_sync: &'a dyn Fn(),
+    /// Runs before each rename, which fails when it does.
+    on_rename: &'a dyn Fn() -> io::Result<()>,
+    /// The error every hard link fails with.
+    link: Option<&'a dyn Fn() -> io::Error>,
+}
 
-impl craft_atomic::AtomicFs for NoHardLinks {
+impl Default for Busy<'_> {
+    fn default() -> Self {
+        Self { on_sync: &|| (), on_rename: &|| Ok(()), link: None }
+    }
+}
+
+impl craft_atomic::AtomicFs for Busy<'_> {
     fn create_new(&self, path: &Path, permissions: craft_atomic::NewFilePermissions) -> io::Result<std::fs::File> {
         craft_atomic::RealFs.create_new(path, permissions)
     }
 
     fn sync(&self, file: &std::fs::File) -> io::Result<()> {
-        craft_atomic::RealFs.sync(file)
+        craft_atomic::RealFs.sync(file)?;
+        (self.on_sync)();
+        Ok(())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        (self.on_rename)()?;
         craft_atomic::RealFs.rename(from, to)
     }
 
-    fn hard_link(&self, _: &Path, _: &Path) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        match self.link {
+            Some(error) => Err(error()),
+            None => craft_atomic::RealFs.hard_link(from, to),
+        }
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -239,9 +258,66 @@ impl craft_atomic::AtomicFs for NoHardLinks {
 fn a_volume_without_hard_links_creates_nothing() {
     let dir = TempDir::new("no-links");
     let path = dir.0.join("rules.md");
-    let err = RealFs::create_new_on(&NoHardLinks, &path, b"ours\n").unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+    // 1 is `EPERM` on Unix and `ERROR_INVALID_FUNCTION` on Windows, which FAT volumes give.
+    let errors: [&dyn Fn() -> io::Error; 2] = [&|| io::ErrorKind::Unsupported.into(), &|| io::Error::from_raw_os_error(1)];
+    for link in errors {
+        let err = RealFs::create_new_on(&Busy { link: Some(link), ..Busy::default() }, &path, b"ours\n").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0, "a file was left behind");
+    }
+}
+
+#[test]
+fn a_link_that_fails_for_another_reason_keeps_its_error() {
+    let dir = TempDir::new("link-error");
+    let path = dir.0.join("rules.md");
+    let busy = Busy { link: Some(&|| io::ErrorKind::PermissionDenied.into()), ..Busy::default() };
+    let err = RealFs::create_new_on(&busy, &path, b"ours\n").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0, "a file was left behind");
+}
+
+const NO_WAIT: craft_atomic::RenameRetry = craft_atomic::RenameRetry { attempts: 1, first_delay_ms: 0 };
+
+#[test]
+fn an_edit_during_the_flush_or_between_renames_is_kept() {
+    let dir = TempDir::new("late-edit");
+    let path = dir.0.join("rules.md");
+    let edit = || std::fs::write(&path, b"saved by editor\n").unwrap();
+    let locked = || {
+        edit();
+        Err(io::ErrorKind::PermissionDenied.into())
+    };
+    for busy in [Busy { on_sync: &edit, ..Busy::default() }, Busy { on_rename: &locked, ..Busy::default() }] {
+        std::fs::write(&path, b"one\n").unwrap();
+        let outcome = RealFs::replace_on(&busy, NO_WAIT, &path, b"two\n", ContentHash::of(b"one\n")).unwrap();
+        assert_eq!(outcome, Some(Found::Bytes(b"saved by editor\n".to_vec())));
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved by editor\n");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "a temporary file was left behind");
+    }
+}
+
+/// The link names another file with the expected content by the time of the rename, and the file
+/// it named before was edited.
+#[cfg(unix)]
+#[test]
+fn a_link_that_moves_to_another_file_during_the_write_stops_it() {
+    let dir = TempDir::new("moved-link");
+    let (path, old, new) = (dir.0.join("rules.md"), dir.0.join("old.md"), dir.0.join("new.md"));
+    std::fs::write(&old, b"one\n").unwrap();
+    std::fs::write(&new, b"one\n").unwrap();
+    std::os::unix::fs::symlink("old.md", &path).unwrap();
+    let h = ContentHash::of(b"one\n");
+    assert_eq!(RealFs::replace_on(&Busy::default(), NO_WAIT, &path, b"one\n", h).unwrap(), None);
+    let repoint = || {
+        std::fs::write(&old, b"edited\n").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("new.md", &path).unwrap();
+    };
+    let busy = Busy { on_sync: &repoint, ..Busy::default() };
+    assert_eq!(RealFs::replace_on(&busy, NO_WAIT, &path, b"two\n", h).unwrap(), Some(Found::Bytes(b"one\n".to_vec())));
+    assert_eq!(std::fs::read(&old).unwrap(), b"edited\n");
+    assert_eq!(std::fs::read(&new).unwrap(), b"one\n");
 }
 
 #[cfg(unix)]

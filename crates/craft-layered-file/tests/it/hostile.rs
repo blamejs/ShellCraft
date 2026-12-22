@@ -1,6 +1,6 @@
 //! Every parser in the crate, run on damaged copies of valid input.
 
-use craft_layered_file::{CommentSyntax, ContentHash, DeviceId, LocalEdit, Markers, Scope, diff3, local_edit, merge, read_file};
+use craft_layered_file::{CommentSyntax, ContentHash, DeviceId, LocalEdit, MarkerLine, Markers, Scope, diff3, local_edit, merge, read_file};
 use craft_testkit::hostile::{HammerConfig, hammer};
 
 const FILE: &str = "# Rules\nbase line\n<!-- app:v1 machine dev-1 begin -->\nsection\n<!-- app:v1 machine dev-1 end -->\ntail\n";
@@ -43,7 +43,16 @@ fn three_way_merges() {
 }
 
 #[test]
-fn ids_and_hashes() {
+fn ids_tags_and_hashes() {
+    hammer(&HammerConfig::new("marker tag", 1_000), b"app-2", |data| {
+        let tag = String::from_utf8_lossy(data);
+        for syntax in [CommentSyntax::Html, CommentSyntax::Hash] {
+            let (Ok(markers), Ok(device)) = (Markers::new(&tag, syntax), DeviceId::parse("dev-1")) else { continue };
+            // A tag that is accepted gives markers that read back.
+            assert_eq!(markers.classify(&markers.begin(&device)), Some(MarkerLine::Begin(device.clone())));
+            assert_eq!(markers.classify(&markers.end(&device)), Some(MarkerLine::End(device)));
+        }
+    });
     hammer(&HammerConfig::new("device id", 1_000), b"dev-01_A", |data| {
         if let Ok(id) = DeviceId::parse(&String::from_utf8_lossy(data)) {
             assert_eq!(DeviceId::parse(id.as_str()).ok(), Some(id));

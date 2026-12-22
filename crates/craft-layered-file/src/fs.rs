@@ -100,7 +100,8 @@ pub fn write_checked(fs: &dyn ManagedFileFs, path: &Path, expect: Expect, bytes:
 /// does not exist, the write fails with an [`io::Error`]. It writes files through
 /// `craft-atomic`, which writes a temporary file beside the target. A new file is linked into
 /// place, which fails when a file already exists there. A replacement checks the target's hash
-/// after the temporary file is written and renames it over the target. Not built for `wasm32`.
+/// after the temporary file is written and flushed, before each attempt to rename it over the
+/// target ([`RealFs::replace_on`]). Not built for `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealFs;
@@ -110,22 +111,66 @@ impl RealFs {
     /// Creates `path` with `bytes` through `atomic`, as [`ManagedFileFs::create_new`] does with
     /// `craft_atomic::RealFs`. The temporary file is linked into place. On a volume without hard
     /// links (FAT and exFAT, for example) nothing is created and the call fails with
-    /// [`io::ErrorKind::Unsupported`].
+    /// [`io::ErrorKind::Unsupported`], also when the system denies the link with `EPERM`, the
+    /// error Unix gives for such a volume. When the link fails for another reason, the call
+    /// fails with that error.
     pub fn create_new_on(atomic: &dyn craft_atomic::AtomicFs, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        craft_atomic::write_new_custom(&LinkOnly(atomic), path, bytes)
+        craft_atomic::write_new_custom(&Guarded::new(atomic, None), path, bytes)
+    }
+
+    /// Replaces `path` with `bytes` through `atomic`, as [`ManagedFileFs::replace`] does with
+    /// `craft_atomic::RealFs` and `RenameRetry::platform()`. Before each attempt to rename the
+    /// temporary file, the file about to be replaced is read again and its hash compared with
+    /// `expected`. When `path` is a symbolic link, it must also still name that file; when it
+    /// names another one by then, nothing is replaced and the call returns what that one holds.
+    pub fn replace_on(
+        atomic: &dyn craft_atomic::AtomicFs,
+        retry: craft_atomic::RenameRetry,
+        path: &Path,
+        bytes: &[u8],
+        expected: ContentHash,
+    ) -> io::Result<Option<Found>> {
+        let guarded = Guarded::new(atomic, Some((path, expected)));
+        let written = craft_atomic::atomic_write_custom(&guarded, retry, path, bytes);
+        match guarded.changed.into_inner() {
+            Some(found) => Ok(Some(found)),
+            None => written.map(|()| None),
+        }
     }
 }
 
-/// An `AtomicFs` that refuses to create a file directly, so `craft-atomic` cannot fall back to
-/// copying the temporary file into a new target when linking it fails. Temporary files are still
-/// created through `create_new_keeping`.
+/// The `AtomicFs` of a checked write. It refuses to create a file directly, so `craft-atomic`
+/// cannot fall back to copying the temporary file into a new target when linking it fails
+/// (temporary files are still created through `create_new_keeping`), and it checks the target
+/// before each rename.
 #[cfg(not(target_arch = "wasm32"))]
-struct LinkOnly<'a>(&'a dyn craft_atomic::AtomicFs);
+struct Guarded<'a> {
+    inner: &'a dyn craft_atomic::AtomicFs,
+    /// Why linking the temporary file into place failed.
+    link_error: std::cell::RefCell<Option<io::Error>>,
+    /// The caller's path and the hash its file must still have, for a replacement.
+    replacing: Option<(&'a Path, ContentHash)>,
+    /// What the path held when it was not what the caller expected.
+    changed: std::cell::RefCell<Option<Found>>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
-impl craft_atomic::AtomicFs for LinkOnly<'_> {
+impl<'a> Guarded<'a> {
+    fn new(inner: &'a dyn craft_atomic::AtomicFs, replacing: Option<(&'a Path, ContentHash)>) -> Self {
+        Self { inner, link_error: None.into(), replacing, changed: None.into() }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft_atomic::AtomicFs for Guarded<'_> {
     fn create_new(&self, _: &Path, _: craft_atomic::NewFilePermissions) -> io::Result<std::fs::File> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "the volume cannot link a new file into place"))
+        Err(match self.link_error.take() {
+            Some(e) if no_hard_links(&e) => {
+                io::Error::new(io::ErrorKind::Unsupported, format!("the volume or the system does not allow linking a new file into place ({e})"))
+            }
+            Some(e) => e,
+            None => io::ErrorKind::Unsupported.into(),
+        })
     }
 
     fn create_new_keeping(
@@ -134,37 +179,77 @@ impl craft_atomic::AtomicFs for LinkOnly<'_> {
         permissions: craft_atomic::NewFilePermissions,
         keep: Option<&std::fs::Metadata>,
     ) -> io::Result<std::fs::File> {
-        self.0.create_new_keeping(path, permissions, keep)
+        self.inner.create_new_keeping(path, permissions, keep)
     }
 
     fn sync(&self, file: &std::fs::File) -> io::Result<()> {
-        self.0.sync(file)
+        self.inner.sync(file)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.0.rename(from, to)
+        if let Some((path, expected)) = self.replacing {
+            let same_file = link_target(path)? == to;
+            let found = RealFs.read(path, MAX_FILE_BYTES as u64)?;
+            if !same_file || !matches!(&found, Found::Bytes(b) if ContentHash::of(b) == expected) {
+                *self.changed.borrow_mut() = Some(found);
+                return Err(io::Error::other("the file changed before it was replaced"));
+            }
+        }
+        self.inner.rename(from, to)
     }
 
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.0.hard_link(from, to)
+        self.inner.hard_link(from, to).map_err(|e| {
+            let kind = e.kind();
+            *self.link_error.borrow_mut() = Some(e);
+            kind.into()
+        })
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
-        self.0.remove(path)
+        self.inner.remove(path)
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        self.0.sync_dir(dir)
+        self.inner.sync_dir(dir)
     }
 
     fn set_permissions(&self, file: &std::fs::File, perms: std::fs::Permissions) -> io::Result<()> {
-        self.0.set_permissions(file, perms)
+        self.inner.set_permissions(file, perms)
     }
 
     #[cfg(unix)]
     fn set_group(&self, file: &std::fs::File, gid: u32) -> io::Result<()> {
-        self.0.set_group(file, gid)
+        self.inner.set_group(file, gid)
     }
+}
+
+/// Whether linking a file failed as it does on a volume without hard links. Unix reports that as
+/// `EPERM` or `ENOTSUP`, and Windows as `ERROR_INVALID_FUNCTION` or `ERROR_NOT_SUPPORTED`. A
+/// sandbox that denies the call also gives `EPERM`; the two cannot be told apart.
+#[cfg(not(target_arch = "wasm32"))]
+fn no_hard_links(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EPERM, libc::ENOTSUP];
+    #[cfg(not(unix))]
+    let codes = [1, 50];
+    e.kind() == io::ErrorKind::Unsupported || e.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// The file `path` names after its symbolic links are followed, spelled as `craft-atomic` spells
+/// the file it replaces: `path` itself when it is not a link.
+#[cfg(not(target_arch = "wasm32"))]
+fn link_target(path: &Path) -> io::Result<std::path::PathBuf> {
+    let mut target = path.to_path_buf();
+    // `craft-atomic` follows at most this many links.
+    for _ in 0..40 {
+        if !std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_symlink()) {
+            return Ok(target);
+        }
+        let next = std::fs::read_link(&target)?;
+        target = target.parent().map(|dir| dir.join(&next)).unwrap_or(next);
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: too many levels of symbolic links", path.display())))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -219,21 +304,7 @@ impl ManagedFileFs for RealFs {
     }
 
     fn replace(&self, path: &Path, bytes: &[u8], expected: ContentHash) -> io::Result<Option<Found>> {
-        use std::io::Write as _;
-        let changed = std::cell::RefCell::new(None);
-        let written = craft_atomic::atomic_write_with(path, |file| {
-            file.write_all(bytes)?;
-            let found = self.read(path, MAX_FILE_BYTES as u64)?;
-            if matches!(&found, Found::Bytes(b) if ContentHash::of(b) == expected) {
-                return Ok(());
-            }
-            *changed.borrow_mut() = Some(found);
-            Err(io::Error::other("the file changed before it was replaced"))
-        });
-        match changed.into_inner() {
-            Some(found) => Ok(Some(found)),
-            None => written.map(|()| None),
-        }
+        Self::replace_on(&craft_atomic::RealFs, craft_atomic::RenameRetry::platform(), path, bytes, expected)
     }
 }
 
