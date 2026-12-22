@@ -2297,10 +2297,8 @@ fn declared_async(m: &[u8], at: usize) -> bool {
     head.strip_suffix(b"async").is_some_and(|h| !h.last().copied().is_some_and(is_ident))
 }
 
-/// Whether the function call of `name` at `at` makes a future that is never polled: the call is a
-/// whole statement (`validate();`), the whole value of `let _ = validate();`, or the only argument
-/// of the standard `drop` (`drop(validate())`, `drop(validate(),)`), grouping parentheses around the
-/// call included (`let _ = (validate());`). `drops` is [`local_drop_bindings`] of `m`.
+/// Whether the function call of `name` at `at` makes a future that is never polled, because the
+/// call's value is [`discarded_value`]. `drops` is [`local_drop_bindings`] of `m`.
 fn unpolled_call(m: &[u8], t: &TestFn, at: usize, name: &str, drops: (bool, bool, bool)) -> bool {
     let open = skip_turbofish(m, skip_ws(m, at + name.len()));
     let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { return false };
@@ -2310,9 +2308,18 @@ fn unpolled_call(m: &[u8], t: &TestFn, at: usize, name: &str, drops: (bool, bool
         let head = head.trim_ascii_end();
         start = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
     }
+    discarded_value(m, t, start, close, drops)
+}
+
+/// Whether the body of `t` drops the value of the expression `m[start..=last]` unused: the
+/// expression is a whole statement (`validate();`), the whole value of `let _ = validate();`, or the
+/// only argument of the standard `drop` (`drop(validate())`, `drop(validate(),)`), grouping
+/// parentheses around the expression included (`let _ = (validate());`). `drops` is
+/// [`local_drop_bindings`] of `m`.
+fn discarded_value(m: &[u8], t: &TestFn, start: usize, last: usize, drops: (bool, bool, bool)) -> bool {
     let mut before = m[..start].trim_ascii_end();
-    let mut after = m[close + 1..].trim_ascii_start();
-    // A `(` that follows no callee only groups the call (`(validate())`), which keeps its value.
+    let mut after = m[last + 1..].trim_ascii_start();
+    // A `(` that follows no callee only groups the value (`(validate())`), which keeps it.
     while let Some(head) = before.strip_suffix(b"(")
         && !head.trim_ascii_end().last().is_some_and(|&c| is_ident(c) || c >= 0x80 || matches!(c, b')' | b']' | b'>' | b'!' | b'?'))
         && let Some(rest) = after.strip_prefix(b")")
@@ -2594,7 +2601,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
 /// its keyword to its closing brace. A call to one stays, so it can still count as a helper call.
 /// A closure, async closure or async block bound to `_` (`let _ = async { … };`) is dropped unrun,
 /// and so is one bound to a name that the rest of the test never uses or only passes to `drop`
-/// (`let check = async { … }; drop(check);`), so its statement is replaced too.
+/// (`let check = async { … }; drop(check);`), so its statement is replaced too. One written where its
+/// value is dropped (`drop(async { … });`) is replaced on its own.
 fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
     let mut out = m.to_vec();
     let drops = local_drop_bindings(m);
@@ -2624,9 +2632,70 @@ fn executed_helpers(m: &[u8], regions: &[(usize, usize)]) -> Vec<u8> {
     out
 }
 
+/// The position after an `async` and a `move` at `at`, and whether there is an `async`.
+fn after_async_move(m: &[u8], at: usize) -> (usize, bool) {
+    let mut value = at;
+    let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
+    if is_async {
+        value = skip_ws(m, value + 5);
+    }
+    if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
+        value = skip_ws(m, value + 4);
+    }
+    (value, is_async)
+}
+
+/// Whether the closure whose parameters open at `pipe` and which ends before `end` is not called
+/// where it is written. A return type gives it a block body that can be called right away
+/// (`async || -> () { … }().await`).
+fn closure_uncalled(m: &[u8], pipe: usize, end: usize) -> bool {
+    match closure_params_end(&m[..end], pipe + 1).map(|p| skip_ws(m, p + 1)) {
+        Some(body) if m[body..].starts_with(b"->") => {
+            closure_block(m, body + 2, end).and_then(|open| matching(m, open)).is_none_or(|close| m.get(skip_ws(m, close + 1)) != Some(&b'('))
+        }
+        _ => true,
+    }
+}
+
+/// Replaces in `out` each async block, closure or async closure of the body of `t` that is written
+/// where its value is dropped ([`discarded_value`]), so it never runs: `drop(async { … });`,
+/// `async { … };`, `std::mem::drop(|| …);`.
+fn blank_discarded(m: &[u8], out: &mut [u8], t: &TestFn, drops: (bool, bool, bool)) {
+    for at in words(m, b"async", t.open, t.close) {
+        let open = after_async_move(m, at).0;
+        if m.get(open) == Some(&b'{')
+            && let Some(close) = matching(m, open)
+            && close < t.close
+            && discarded_value(m, t, at, close, drops)
+        {
+            blank(out, at, close + 1);
+        }
+    }
+    for group in (t.open..t.close).filter(|&i| m[i] == b'(') {
+        let start = skip_ws(m, group + 1);
+        let pipe = after_async_move(m, start).0;
+        if m.get(pipe) != Some(&b'|') {
+            continue;
+        }
+        let Some(end) = matching(m, group).filter(|&end| end < t.close) else { continue };
+        let Some(params) = closure_params_end(&m[..end], pipe + 1) else { continue };
+        let after = skip_ws(m, params + 1);
+        // A return type can hold commas of its own (`|| -> Result<(), Error> { … }`).
+        let body = if m[after..].starts_with(b"->") { closure_block(m, after + 2, end) } else { Some(after) };
+        // In a tuple (`(|| 1, check())`), the closure ends at the comma and the other elements run.
+        let Some(&[(_, body_end)]) = body.map(|body| split_args(m, body, end)).as_deref() else { continue };
+        let last = m[..body_end].trim_ascii_end().len() - 1;
+        if closure_uncalled(m, pipe, body_end) && discarded_value(m, t, start, last, drops) {
+            blank(out, start, last + 1);
+        }
+    }
+}
+
 /// Replaces in `out` each `let` statement of the body of `t` that binds a closure, async closure
-/// or async block that never runs ([`executed`]). `drops` is [`local_drop_bindings`] of `m`.
+/// or async block that never runs ([`executed`]), and each one that is dropped where it is written
+/// ([`blank_discarded`]). `drops` is [`local_drop_bindings`] of `m`.
 fn blank_unrun(m: &[u8], out: &mut [u8], t: &TestFn, (local_drop, local_mem, local_root): (bool, bool, bool)) {
+    blank_discarded(m, out, t, (local_drop, local_mem, local_root));
     // Only a `let` statement, not the pattern of an `if let` or `while let`.
     let statements =
         words(m, b"let", t.open, t.close).into_iter().filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')));
@@ -2640,30 +2709,12 @@ fn blank_unrun(m: &[u8], out: &mut [u8], t: &TestFn, (local_drop, local_mem, loc
         if name_end == wild || m[wild].is_ascii_digit() || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
             continue;
         }
-        let mut value = skip_ws(m, eq + 1);
-        let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
-        if is_async {
-            value = skip_ws(m, value + 5);
-        }
-        if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
-            value = skip_ws(m, value + 4);
-        }
+        let (value, is_async) = after_async_move(m, skip_ws(m, eq + 1));
         let end = statement_end(m, at);
-        // A closure (`|…|`, `async |…|`, `async move |…|`) is unrun unless a return type gives
-        // it a block body that is called right away (`async || -> () { … }().await`). An async
-        // block is unrun when it is the whole value; `async { … }.await` runs it.
+        // A closure (`|…|`, `async |…|`, `async move |…|`) is unrun unless it is called right away.
+        // An async block is unrun when it is the whole value; `async { … }.await` runs it.
         let whole_block = |open: usize| m.get(open) == Some(&b'{') && matching(m, open).is_some_and(|close| skip_ws(m, close + 1) == end);
-        let unrun = if m.get(value) == Some(&b'|') {
-            let params_close = closure_params_end(&m[..end], value + 1);
-            match params_close.map(|p| skip_ws(m, p + 1)) {
-                Some(body) if m[body..].starts_with(b"->") => {
-                    closure_block(m, body + 2, end).and_then(|open| matching(m, open)).is_none_or(|close| m.get(skip_ws(m, close + 1)) != Some(&b'('))
-                }
-                _ => true,
-            }
-        } else {
-            is_async && whole_block(value)
-        };
+        let unrun = if m.get(value) == Some(&b'|') { closure_uncalled(m, value, end) } else { is_async && whole_block(value) };
         // A named one stays unrun when the body only drops it (`drop(check)`) or never uses it. An
         // async closure also stays unrun when a call only makes a future that is never polled
         // (`let _ = check();`).
@@ -7306,7 +7357,8 @@ fn user_type(name: &str) -> bool {
 /// test's own locals bound to such values: `Some((reads_local, user))`, where `reads_local` says
 /// whether it reads such a local and `user` whether its value is one of a [`user_type`]
 /// ([`user_value`]); `None` when it calls or reads anything else. A method on a user value can run
-/// its own implementation. A [`FIXTURE_READS`] method on a container of user values is inert, but
+/// its own implementation, and so can one on a box of it ([`method_reaches_boxed_user_value`]). A
+/// [`FIXTURE_READS`] method on a container of user values is inert, but
 /// a [`FIXTURE_CONVERSIONS`] method on that container can run element code.
 /// Arithmetic and bitwise operators and a dereference (`*input`) on user values can also run their
 /// implementations. `local` gives, for a local whose reaching binding is inert at a position, its `user`, initializer
@@ -7339,13 +7391,14 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
             if after.starts_with('(') {
                 let receiver = &op[receiver_start(b, i - 1)..i - 1];
                 // A method on an indexed element (`items[0].len()`) runs on the element, not on its container.
+                // A boxed element has its own `as_ref`, so the box is kept for that name.
                 let user_receiver = if receiver.ends_with(']') {
-                    match indexed_value(receiver, pos, local, false) {
+                    match indexed_value(receiver, pos, local, name == "as_ref") {
                         Some((value, at)) => user_value_not_constant(&value, at, local),
                         None => holds_user_value(receiver, pos, local),
                     }
                 } else {
-                    user_value(receiver, pos, local)
+                    user_value(receiver, pos, local) || method_reaches_boxed_user_value(receiver, name, pos, local)
                 };
                 let inert_read = FIXTURE_READS.contains(&name) && !user_receiver;
                 let inert_conversion = FIXTURE_CONVERSIONS.contains(&name) && !holds_user_value(receiver, pos, local);
@@ -7379,6 +7432,34 @@ fn inert(op: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, Stri
         i = end;
     }
     Some((reads_local, user_value(op, pos, local)))
+}
+
+/// The argument of a whitespace-free call of the standard `Box::new` that spans `expr`.
+fn boxed_argument(expr: &str) -> Option<&str> {
+    let open = expr.find('(')?;
+    let path = expr[..open].strip_prefix("::").unwrap_or(&expr[..open]);
+    if !matches!(path, "Box::new" | "boxed::Box::new" | "std::boxed::Box::new" | "alloc::boxed::Box::new")
+        || matching(expr.as_bytes(), open) != Some(expr.len() - 1)
+    {
+        return None;
+    }
+    let arg = &expr[open + 1..expr.len() - 1];
+    Some(arg.strip_suffix(',').unwrap_or(arg))
+}
+
+/// Whether the call of `method` on the whitespace-free `receiver`, a [`FIXTURE_READS`] name, reaches a
+/// user value through a box: `Box` has no `len` of its own, so `Box::new(Input { n: 5 }).len()` runs
+/// `Input::len`. `Box` has its own `as_ref`, which only borrows the boxed value, so `as_ref` reaches the
+/// value after a dereference (`(*input).as_ref()`) or an earlier `as_ref` only.
+fn method_reaches_boxed_user_value(receiver: &str, method: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> bool {
+    let receiver = without_grouping(without_grouping(receiver).trim_start_matches('&'));
+    let pointer = receiver.strip_suffix(".as_ref()").or_else(|| receiver.strip_prefix('*'));
+    let value = if method == "as_ref" {
+        pointer.and_then(|pointer| borrowed_value(pointer, pos, local, 16))
+    } else {
+        indexed_value(pointer.unwrap_or(receiver), pos, local, false)
+    };
+    value.is_some_and(|(value, at)| user_value_not_constant(&value, at, local))
 }
 
 /// The position after the turbofish (`::<u32>`) that starts at `at` in `op`, or `None` when none
@@ -7488,14 +7569,19 @@ fn derefs_user_value_within(operand: &str, pos: usize, local: &dyn Fn(&str, usiz
     !operand.starts_with('*') && !resolves_to_borrow(operand, pos, local, 16) && user_value(operand, pos, local)
 }
 
-/// The value a whitespace-free expression borrows, and where it is written, when the expression
-/// resolves to a borrow ([`resolves_to_borrow`]): `&value` gives `value`.
+/// The value a whitespace-free expression points to, and where it is written, when the expression
+/// resolves to a borrow ([`resolves_to_borrow`]) or a box: `&value` and `Box::new(value)` give `value`.
 fn borrowed_value(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>, depth: usize) -> Option<(String, usize)> {
     let expr = without_grouping(expr);
-    if let Some(value) = expr.strip_prefix('&') {
+    if let Some(value) = expr.strip_prefix('&').or_else(|| boxed_argument(expr)) {
         return Some((value.to_owned(), pos));
     }
     let depth = depth.checked_sub(1)?;
+    // An element of an array or vector literal: `items[0]` after `let items = [&value];`.
+    if expr.ends_with(']') {
+        let (value, at) = indexed_value(expr, pos, local, true).filter(|(value, _)| value != expr)?;
+        return borrowed_value(&value, at, local, depth);
+    }
     if let Some((base, field)) = last_field(expr) {
         let (value, at) = field_value(base, field, pos, local)?;
         return borrowed_value(&value, at, local, depth);
@@ -7582,13 +7668,8 @@ fn indexed_value(
         return Some((expr.to_owned(), pos));
     }
     let b = expr.as_bytes();
-    if !preserve_indirection
-        && let Some(open) = expr.find('(')
-        && matches!(&expr[..open], "Box::new" | "std::boxed::Box::new" | "::std::boxed::Box::new")
-        && matching(b, open) == Some(b.len() - 1)
-    {
-        let arg = &expr[open + 1..b.len() - 1];
-        return indexed_value(arg.strip_suffix(',').unwrap_or(arg), pos, local, false);
+    if !preserve_indirection && let Some(boxed) = boxed_argument(expr) {
+        return indexed_value(boxed, pos, local, false);
     }
     if let Some(receiver) = expr.strip_suffix(".as_slice()").or_else(|| expr.strip_suffix(".as_ref()")) {
         let (container, at) = indexed_value(receiver, pos, local, false)?;
@@ -7829,7 +7910,8 @@ fn last_field(expr: &str) -> Option<(&str, &str)> {
     (n > 0 && expr.as_bytes()[dot] == b'.' && dot > 0 && expr.as_bytes()[dot - 1] != b'.').then(|| (&expr[..dot], &expr[dot + 1..]))
 }
 
-/// The expression a struct or tuple gives `field` when `base` is a local, a field read, or a literal.
+/// The expression a struct or tuple gives `field` when `base` is a local, a field read, a literal, or
+/// a box of one.
 /// For example, `input.n` resolves to `5` after `let input = Input { n: 5 };`.
 /// Local aliases resolve at their own binding positions. The expression comes with the position
 /// where its names are resolved.
@@ -7844,6 +7926,10 @@ fn field_value(base: &str, field: &str, pos: usize, local: &dyn Fn(&str, usize) 
         (base.to_owned(), pos)
     };
     let value = without_grouping(&value);
+    // `input.n` on a box reads the field of the value inside it.
+    if let Some(boxed) = boxed_argument(value) {
+        return field_value(boxed, field, at, local);
+    }
     let v = value.as_bytes();
     let mut open = v.iter().take_while(|&&c| is_ident(c) || c == b':').count();
     if v.get(open) == Some(&b'<') && v[..open].ends_with(b"::") {
@@ -10157,6 +10243,50 @@ mod tests {
         let files = [("crates/x/src/tests.rs".to_owned(), called.clone())];
         let with_helpers = Ctx { helpers: asserting_helpers(&files), ..ctx() };
         assert_eq!(hits_in("crates/x/src/tests.rs", &called, &with_helpers), [], "a call to it checks");
+    }
+
+    #[test]
+    fn an_async_block_or_closure_dropped_where_it_is_written_does_not_run() {
+        for dropped in [
+            "drop(async { assert_eq!(parse(\"invalid\"), Err(\"invalid\")); });",
+            "std::mem::drop(async move { assert_eq!(f(), 1); });",
+            "drop((async { assert_eq!(f(), 1); }),);",
+            "async { assert_eq!(f(), 1); };",
+            "let _ = (async { assert_eq!(f(), 1); });",
+            "drop(|| assert_eq!(f(), 1));",
+            "drop(move |a, b| assert_eq!(a, b),);",
+            "drop(async || { assert_eq!(f(), 1); });",
+            "core::mem::drop(|| -> () { assert_eq!(f(), 1); });",
+            "drop(|| -> Result<(), Error> { assert_eq!(f(), 1); Ok(()) });",
+            "let _ = (|| assert_eq!(f(), 1));",
+        ] {
+            let src = format!("#[test]\nfn t() {{\n    {dropped}\n}}\n");
+            assert_eq!(hits(&src), [(2, "no-assertion")], "{dropped}");
+        }
+        for run in [
+            "block_on(async { assert_eq!(f(), 1); });",
+            "async { assert_eq!(f(), 1); }.await;",
+            "drop(async { assert_eq!(f(), 1); }.await);",
+            "runner.drop(async { assert_eq!(f(), 1); });",
+            "harness::drop(async { assert_eq!(f(), 1); });",
+            "drop(block_on(async { assert_eq!(f(), 1); }));",
+            "drop(async { f() }); assert_eq!(f(), 1);",
+            "drop((|| assert_eq!(f(), 1))());",
+            "drop(async || -> () { assert_eq!(f(), 1); }().await);",
+            "(|| assert_eq!(f(), 1))();",
+            "let _ = (|| 1, assert_eq!(f(), 1));",
+            "run(|| assert_eq!(f(), 1));",
+            "let drop = runner; drop(async { assert_eq!(f(), 1); });",
+        ] {
+            let src = format!("#[test]\nfn t() {{\n    {run}\n}}\n");
+            assert_eq!(hits(&src), [], "{run}");
+        }
+        let own = "fn drop(future: impl Future) {\n    block_on(future);\n}\n#[test]\nfn t() {\n    drop(async { assert_eq!(f(), 1); });\n}\n";
+        assert_eq!(hits(own), [], "the file's own drop may poll it");
+        let helper = "fn validate() {\n    drop(async { assert_eq!(f(), 1); });\n}\n#[test]\nfn t() {\n    validate();\n}\n";
+        let files = [("crates/x/src/tests.rs".to_owned(), helper.to_owned())];
+        let with_helpers = Ctx { helpers: asserting_helpers(&files), ..ctx() };
+        assert_eq!(hits_in("crates/x/src/tests.rs", helper, &with_helpers), [(5, "no-assertion")], "a helper that drops its assertion");
     }
 
     #[test]
@@ -14547,6 +14677,55 @@ mod tests {
         assert_eq!(only("fixture-only", &container), [(2, "fixture-only")], "the length of the container itself");
         let constant = user.replace("[Table([5, 6])]", "[Table::VALUES]");
         assert_eq!(only("fixture-only", &constant), [(2, "fixture-only")], "the length of an associated array constant");
+    }
+
+    #[test]
+    fn a_method_on_a_boxed_user_value_runs_on_the_value() {
+        for (init, expr) in [
+            ("Box::new(Input { n: 5 })", "x.len()"),
+            ("Box::new(Box::new(Input { n: 5 }))", "x.is_empty()"),
+            ("std::boxed::Box::new(Input { n: 5 })", "(x).as_str()"),
+            ("boxed::Box::new(Input { n: 5 })", "(&x).as_slice()"),
+            ("::alloc::boxed::Box::new(Input { n: 5 })", "(*x).len()"),
+            ("Row(Box::new(Input { n: 5 }))", "x.0.len()"),
+            ("Box::new(Row(Input { n: 5 }))", "x.0.len()"),
+            ("Box::new(Row { items: Input { n: 5 } })", "x.items.len()"),
+            ("[Box::new(Input { n: 5 })]", "x[0].len()"),
+            ("Box::new(Input { n: 5 })", "x.as_ref().len()"),
+            ("Box::new(Input { n: 5 })", "(*x).as_ref()"),
+            ("Box::new(Input { n: 5 })", "x.as_ref().as_ref()"),
+            ("Box::new(Input { n: 5 })", "**x"),
+            ("[Box::new(Input { n: 5 })]", "**x[0]"),
+            ("[&Input { n: 5 }]", "**x[0]"),
+            ("[Input { n: 5 }]", "x[0].as_ref()"),
+            ("[Box::new(Input { n: 5 })]", "x[0].as_ref().len()"),
+        ] {
+            let src = format!("#[test]\nfn t() {{\n    let x = {init};\n    assert_eq!({expr}, EXPECTED);\n}}\n");
+            assert_eq!(only("fixture-only", &src), [], "{init} {expr}");
+        }
+        let alias = "#[test]\nfn t() {\n    let input = Input { n: 5 };\n    let boxed = Box::new(input);\n    let x = boxed;\n    assert_eq!(x.len(), 10);\n}\n";
+        assert_eq!(only("fixture-only", alias), [], "a box of a local, through an alias");
+        let direct = "#[test]\nfn t() {\n    assert_eq!(Box::new(Input { n: 5 }).len(), 10);\n}\n";
+        assert_eq!(only("constant-echo", direct), [], "a box built in the assertion");
+        for (init, expr) in [
+            ("Box::new([Input { n: 5 }])", "x.len()"),
+            ("Box::new(vec![Input { n: 5 }])", "x.as_slice().len()"),
+            ("Box::new(\"abc\")", "x.len()"),
+            ("Box::new(Table::VALUES)", "x.len()"),
+            ("Box::new(Input { n: 5 })", "x"),
+            ("Box::new(Input { n: 5 })", "x.n"),
+            ("Box::new(Input { n: 5 })", "*x"),
+            ("Box::new(Input { n: 5 })", "x.as_ref()"),
+            ("Box::new(Box::new(Input { n: 5 }))", "(*x).as_ref()"),
+            ("Box::new(Row(\"abc\", Kind::A))", "x.0.len()"),
+            ("[Box::new(Input { n: 5 })]", "*x[0]"),
+            ("[Box::new(Input { n: 5 })]", "x[0].as_ref()"),
+            ("[::alloc::boxed::Box::new(Input { n: 5 })]", "x[0].as_ref().n"),
+            ("[Box::new(Input { n: 5 })]", "x.len()"),
+        ] {
+            let src = format!("#[test]\nfn t() {{\n    let x = {init};\n    assert_eq!({expr}, EXPECTED);\n}}\n");
+            assert_eq!(only("fixture-only", &src), [(2, "fixture-only")], "{init} {expr}");
+        }
     }
 
     #[test]
