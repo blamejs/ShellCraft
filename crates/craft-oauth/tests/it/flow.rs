@@ -37,13 +37,19 @@ fn the_authorization_url_keeps_a_query_the_endpoint_already_has() {
     let endpoints = Endpoints::new("https://auth.example/authorize&", TOKEN, CLIENT, &[], &[]).unwrap();
     let url = AuthorizationFlow::new(endpoints, PASTE_PAGE).unwrap().authorization_url();
     assert!(url.starts_with("https://auth.example/authorize&?response_type=code&"), "{url}");
+    let endpoints = Endpoints::new("https://auth.example/authorize?tenant=a?", TOKEN, CLIENT, &[], &[]).unwrap();
+    let url = AuthorizationFlow::new(endpoints, PASTE_PAGE).unwrap().authorization_url();
+    assert_eq!(param(&url, "tenant").as_deref(), Some("a?"), "{url}");
+    assert_eq!(param(&url, "response_type").as_deref(), Some("code"), "{url}");
 }
 
 #[test]
 fn a_pasted_code_may_hold_query_characters() {
     let flow = AuthorizationFlow::new(endpoints(), PASTE_PAGE).unwrap();
     let state = param(&flow.authorization_url(), "state").unwrap();
-    for code in ["abc?def", "abc&def", "abc=def", "a#b", "abc def"] {
+    // Codes that read as query strings too: the `state` after the last `#` ties them to the flow.
+    let query_like = ["code=abc", "state=abc", "abc&error=def", "abc&state=def", "code=a&code=b", "code=a#b"];
+    for code in ["abc?def", "abc&def", "abc=def", "a#b", "abc def"].into_iter().chain(query_like) {
         let pasted = flow.check_pasted(&format!("{code}#{state}"));
         assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).ok().as_deref(), Some(code));
     }
@@ -100,6 +106,8 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
         (format!("{PASTE_PAGE}?state={state}"), Error::MissingCode),
         (format!("{PASTE_PAGE}?code=a&code=b&state={state}"), Error::Malformed),
         (format!("{PASTE_PAGE}?code=a&state={state}&state={state}"), Error::Malformed),
+        (format!("code=a&code=b&state={state}#{state}"), Error::Malformed),
+        (format!("code=a&state={state}&state={state}#{state}"), Error::Malformed),
         (format!("ab\u{7}c#{state}"), Error::Malformed),
         (format!("abc\tdef#{state}"), Error::Malformed),
         (format!("abc\u{7f}def#{state}"), Error::Malformed),

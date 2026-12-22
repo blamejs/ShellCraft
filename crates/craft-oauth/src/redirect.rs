@@ -58,7 +58,8 @@ impl Callback {
 fn parse_query(query: &str) -> Result<Callback, Error> {
     let mut callback = Callback { code: None, state: None, error: None };
     for (name, value) in form_urlencoded::parse(query.as_bytes()) {
-        let slot = match name.as_ref() {
+        let (name, value) = (QueryField::from(name), QueryField::from(value));
+        let slot = match name.as_str() {
             "code" => &mut callback.code,
             "state" => &mut callback.state,
             "error" => &mut callback.error,
@@ -67,12 +68,48 @@ fn parse_query(query: &str) -> Result<Callback, Error> {
         if slot.is_some() {
             return Err(Error::Malformed);
         }
-        *slot = Some(match value {
-            Cow::Borrowed(value) => hidden(value),
-            Cow::Owned(value) => Zeroizing::new(value),
-        });
+        *slot = Some(value.into_secret());
     }
     Ok(callback)
+}
+
+/// A query field borrows from the input or clears its owned string when dropped.
+enum QueryField<'a> {
+    Borrowed(&'a str),
+    Owned(Zeroizing<String>),
+}
+
+impl<'a> From<Cow<'a, str>> for QueryField<'a> {
+    fn from(value: Cow<'a, str>) -> Self {
+        match value {
+            Cow::Borrowed(value) => Self::Borrowed(value),
+            Cow::Owned(value) => Self::Owned(Zeroizing::new(value)),
+        }
+    }
+}
+
+impl QueryField<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value.as_str(),
+        }
+    }
+
+    fn into_secret(self) -> Zeroizing<String> {
+        match self {
+            Self::Borrowed(value) => hidden(value),
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+/// Checks whether any `state` parameter in the query matches the flow's state.
+fn holds_state(query: &str, state: &State) -> bool {
+    form_urlencoded::parse(query.as_bytes()).any(|(name, value)| {
+        let (name, value) = (QueryField::from(name), QueryField::from(value));
+        name.as_str() == "state" && state.matches(value.as_str())
+    })
 }
 
 /// Reads the request head the browser sent to the loopback listener.
@@ -109,13 +146,15 @@ pub fn parse_callback(head: &[u8], path: &str) -> Result<Option<Callback>, Error
 ///
 /// 1. A URL (`http://` or `https://`): the `code`, `state` and `error` parameters of its query.
 /// 2. A query string: input that starts with `code=`, `state=` or `error=`, or holds one of them
-///    after a `&`.
+///    after a `&`. When no `state` parameter in it is `state` but the part after its last `#` is,
+///    the input is read as in 3 instead, so a code such as `code=abc` or `abc&error=d` can be
+///    pasted with its `state`.
 /// 3. A code and its `state` joined by `#`, split at the last `#`, so the code may hold any
 ///    character RFC 6749 allows, spaces, `?`, `&` and `=` included.
 /// 4. A code alone, which [`Callback::accept`] refuses for want of a `state`.
 ///
 /// Surrounding whitespace is removed. Remaining control characters and non-ASCII are refused.
-pub(crate) fn parse_pasted(input: &str) -> Result<Callback, Error> {
+pub(crate) fn parse_pasted(input: &str, state: &State) -> Result<Callback, Error> {
     if input.len() > MAX_PASTE_LEN {
         return Err(Error::Malformed);
     }
@@ -131,11 +170,15 @@ pub(crate) fn parse_pasted(input: &str) -> Result<Callback, Error> {
         return parse_query(before_fragment(query));
     }
     let names = ["code=", "state=", "error="];
+    let joined = input.rsplit_once('#');
     if names.iter().any(|name| input.starts_with(name) || input.contains(&format!("&{name}"))) {
-        return parse_query(before_fragment(input));
+        let query = before_fragment(input);
+        if !joined.is_some_and(|(_, given)| state.matches(given)) || holds_state(query, state) {
+            return parse_query(query);
+        }
     }
-    if let Some((code, state)) = input.rsplit_once('#') {
-        return Ok(Callback { code: Some(hidden(code)), state: Some(hidden(state)), error: None });
+    if let Some((code, given)) = joined {
+        return Ok(Callback { code: Some(hidden(code)), state: Some(hidden(given)), error: None });
     }
     Ok(Callback { code: Some(hidden(input)), state: None, error: None })
 }

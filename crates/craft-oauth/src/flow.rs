@@ -58,10 +58,11 @@ impl AuthorizationFlow {
         for (name, value) in self.endpoints.extra() {
             query.append_pair(name, value);
         }
-        let joiner = match base.contains('?') {
-            false => "?",
-            true if base.ends_with(['?', '&']) => "",
-            true => "&",
+        // The query starts at the first `?`; a later `?` is part of it.
+        let joiner = match base.split_once('?') {
+            None => "?",
+            Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
+            Some(_) => "&",
         };
         format!("{base}{joiner}{}", query.finish())
     }
@@ -71,7 +72,7 @@ impl AuthorizationFlow {
     /// `state` is refused. Inner spaces are preserved; control characters and non-ASCII remaining
     /// after trimming are refused.
     pub fn check_pasted(&self, input: &str) -> Result<AuthorizationCode, Error> {
-        parse_pasted(input)?.accept(&self.state)
+        parse_pasted(input, &self.state)?.accept(&self.state)
     }
 
     /// Checks a redirect against this flow's `state` and returns its code.

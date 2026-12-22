@@ -16,7 +16,8 @@ fn a_success_is_read_only_when_it_is_a_bearer_token_response() {
     assert_eq!(tokens.expires_in(), Some(Duration::from_secs(28800)));
     assert_eq!(tokens.scope(), Some("x y"));
 
-    let refused: [&[u8]; 13] = [
+    let refused: [&[u8]; 14] = [
+        b"{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"extra\":\"\xff\"}",
         br#"{"token_type":"Bearer"}"#,
         br#"{"access_token":"a"}"#,
         br#"{"access_token":"a","token_type":"mac"}"#,
@@ -44,8 +45,18 @@ fn a_success_is_read_only_when_it_is_a_bearer_token_response() {
 fn a_refusal_carries_the_oauth_error_code_when_it_has_one() {
     let refused = parse_token_response(400, br#"{"error":"invalid_grant","error_description":"expired"}"#);
     assert!(matches!(refused, Err(Error::Refused { status: 400, code }) if code.as_str() == "invalid_grant"));
-    let cases: [(u16, &[u8]); 5] = [
+    // Fields of a success that a refusal does not need are not checked in a refusal.
+    for body in [br#"{"error":"invalid_grant","expires_in":-1}"#.as_slice(), br#"{"error":"invalid_grant","access_token":7,"scope":[]}"#] {
+        let refused = parse_token_response(400, body);
+        assert!(
+            matches!(refused, Err(Error::Refused { status: 400, code }) if code.as_str() == "invalid_grant"),
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+    let cases: [(u16, &[u8]); 6] = [
         (500, b"<html>busy</html>"),
+        (400, b"{\"error\":\"invalid_grant\",\"access_token\":\"\xff\"}"),
         (401, br#"{"error":"bad\"code"}"#),
         (400, br#"{"error":""}"#),
         (302, br#"{"access_token":"a","token_type":"Bearer"}"#),

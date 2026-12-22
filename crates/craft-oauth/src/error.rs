@@ -53,6 +53,10 @@ pub enum Field {
 }
 
 /// What went wrong in a sign-in.
+///
+/// The `Display` text is an English description, and for [`Error::Denied`] and [`Error::Refused`]
+/// it holds the server's `error` value. An app that tells the user matches the variant and shows
+/// its own translated message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {

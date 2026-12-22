@@ -95,24 +95,32 @@ struct Wire {
     error: Option<String>,
 }
 
+/// The one field of an error response that the crate reads; others, including the fields of a
+/// success, are ignored.
+#[derive(Deserialize)]
+struct ErrorWire {
+    error: Option<String>,
+}
+
 /// Reads the token endpoint's answer: its HTTP status and body.
 ///
 /// A success (2xx) must be a JSON object with an `access_token` and a `token_type` of `Bearer`
 /// (in any case), and may carry `expires_in` in whole seconds, a `refresh_token` and a `scope`;
 /// anything else is [`Error::BadTokenResponse`]. Any other status gives [`Error::Refused`] when
-/// the body is an OAuth error response with a well-formed `error`, and [`Error::Status`]
-/// otherwise. A body longer than [`MAX_TOKEN_RESPONSE`] is not read.
+/// the body is a JSON object with a well-formed `error`, whatever other fields it holds, and
+/// [`Error::Status`] otherwise. A body longer than [`MAX_TOKEN_RESPONSE`] is not read.
 pub fn parse_token_response(status: u16, body: &[u8]) -> Result<Tokens, Error> {
     let success = (200..300).contains(&status);
-    if body.len() > MAX_TOKEN_RESPONSE || body.iter().copied().find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r')) != Some(b'{') {
+    let object = body.len() <= MAX_TOKEN_RESPONSE && body.iter().copied().find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r')) == Some(b'{');
+    // The whole body must be UTF-8 (RFC 8259 section 8.1), fields the crate skips included.
+    let Some(body) = object.then(|| std::str::from_utf8(body).ok()).flatten() else {
         return Err(if success { Error::BadTokenResponse } else { Error::Status(status) });
-    }
-    let wire = serde_json::from_slice::<Wire>(body);
+    };
     if !success {
-        let code = wire.ok().and_then(|wire| wire.error).and_then(|error| ErrorCode::parse(&error));
+        let code = serde_json::from_str::<ErrorWire>(body).ok().and_then(|wire| wire.error).and_then(|error| ErrorCode::parse(&error));
         return Err(code.map_or(Error::Status(status), |code| Error::Refused { status, code }));
     }
-    let Ok(wire) = wire else { return Err(Error::BadTokenResponse) };
+    let Ok(wire) = serde_json::from_str::<Wire>(body) else { return Err(Error::BadTokenResponse) };
     let bearer = wire.token_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("bearer"));
     let token = |value: &Zeroizing<String>| all_in(value, MAX_TOKEN, is_vschar);
     let scope_ok = |scope: &String| scope.split(' ').all(|part| all_in(part, MAX_SCOPE, is_nqchar)) && scope.len() <= MAX_SCOPE;
