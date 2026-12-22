@@ -187,8 +187,8 @@ fn debug_forms_show_no_secret_bytes() {
     let secret = SecretKey::from_seed(&[0xC3; KEY_LEN]);
     // The messages leave the Debug forms out, so a failing run does not print a leaked secret.
     let shown = format!("{secret:?}");
-    assert!(shown.starts_with("SecretKey(Fingerprint("), "the secret key's Debug form does not start with its fingerprint");
-    assert!(!shown.contains("195, 195"), "the secret key's Debug form shows its seed");
+    assert!(shown.starts_with("SecretKey(Fingerprint("), "the secret key's Debug form is not its fingerprint");
+    assert!(!shown.contains("195, 195"), "the secret key's Debug form shows its bytes");
     let w = wrap(&mut TestRng::new(1), secret.public_key(), &context(0), &KEY).unwrap();
     let shown = format!("{w:?}");
     assert!(!shown.contains("encapped") && !shown.contains("sealed"), "the wrap's Debug form shows its sealed parts");

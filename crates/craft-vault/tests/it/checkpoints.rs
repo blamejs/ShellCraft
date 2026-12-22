@@ -4,13 +4,13 @@
 //! checkpoint.
 
 use craft_vault::{
-    Accepted, Basis, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class, Comparison, DecodeError, DeviceId,
-    Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log, LogError,
-    MAX_BODY, MAX_DEVICES, MergeError, Opener, Position, SignedHead, TOMBSTONE_LEN, Tombstone, VaultKey, VerifiedCheckpoint, VersionId, ViewCheck,
-    WrapSecretKey, check_wraps, open_item, seal_under_vault_key,
+    Accepted, Basis, BatchLimits, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class, Comparison, DecodeError,
+    DeviceId, Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log,
+    LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, Position, SignedHead, TOMBSTONE_LEN, Tombstone, VaultId, VaultKey,
+    VerifiedCheckpoint, VersionId, ViewCheck, WrapSecretKey, WrapStore, check_wraps, open_item, seal_under_vault_key,
 };
 
-use crate::support::{Device, TestRng, VAULT, append, new_log, sign_next};
+use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
 
 const X: ItemId = ItemId([0x0A; 16]);
 const Y: ItemId = ItemId([0x0B; 16]);
@@ -113,7 +113,7 @@ fn replay(s: &Scene, entries: &[Entry]) -> Log {
 /// What a device enrolled by `by` learns, in a vault whose first device is `first`, with `head`
 /// as the enrolling device's head.
 fn enrolled(first: &Device, by: &Device, head: Position) -> Enrollment {
-    Enrollment { first_device: first.id, first_key: first.key.verifying_key(), device: by.id, key: by.key.verifying_key(), head }
+    Enrollment { vault: VAULT, first_device: first.id, first_key: first.key.verifying_key(), device: by.id, key: by.key.verifying_key(), head }
 }
 
 /// `cp` verified for a device that a enrolls at the checkpoint's own entry, with a's and b's
@@ -301,6 +301,14 @@ fn a_device_that_holds_the_log_refuses_a_checkpoint_at_an_entry_it_holds_another
     // A log that has not reached 12 holds no hash there to compare.
     let at_11 = replay(&honest, &honest.entries[..12]);
     assert!(cp.verify_with_log(&at_11, &signatures).is_ok());
+    // A log started from the checkpoint at 11, which a enrolled at the honest head at 12, expects
+    // the honest hash there and refuses the fork.
+    let base = scene().checkpoint();
+    let head = Position { sequence: 12, hash: honest.entries[12].hash() };
+    let base = base.verify(&enrolled(&honest.a, &honest.a, head), &[base.sign(honest.a.id, &honest.a.key), base.sign(honest.b.id, &honest.b.key)]);
+    let started = Log::from_checkpoint(&base.unwrap());
+    assert_eq!(started.len(), 12);
+    assert_eq!(cp.verify_with_log(&started, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 12 }));
 }
 
 #[test]
@@ -496,6 +504,40 @@ fn a_current_version_hash_that_conflicts_with_a_held_sequence_is_refused() {
     let hash_at = bytes.len() - 32 - 32;
     bytes[hash_at] ^= 1;
     assert_eq!(key_chain_error(&s, &bytes), CheckpointError::KeyChain(LogError::Fork { sequence: 8 }));
+}
+
+#[test]
+fn a_device_that_holds_the_log_refuses_a_checkpoint_whose_current_version_it_holds_another_hash_for() {
+    let s = scene();
+    let e = &s.entries;
+    let x = item_bytes(0x0A, 0, &[(2, 2)], &[(2, 2, 5)]);
+    let cp = Checkpoint::from_bytes(&with_items(&e[11], &[&e[0], &e[1], &e[2], &e[3]], &[x])).unwrap();
+    let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
+    // The log holds a different hash at sequence 5.
+    assert_eq!(cp.verify_with_log(&replay(&s, &e[..7]), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 5 }));
+    // A log that has not reached 5 holds no hash there to compare.
+    assert!(cp.verify_with_log(&replay(&s, &e[..5]), &signatures).is_ok());
+    // One that holds the checkpoint's head compares 5 too, and starts no tracker of X from it.
+    let fork = LogError::Fork { sequence: 5 };
+    assert_eq!(cp.verify_with_log(&s.log, &signatures).unwrap_err(), CheckpointError::KeyChain(fork));
+    let verified = verified_by_a_and_b(&s, &cp).unwrap();
+    assert_eq!(ItemVersions::all_from_checkpoint(&verified, &s.log), Err(MergeError::CheckpointNotForLog(fork)));
+    assert_eq!(ItemVersions::from_checkpoint(&verified, &s.log, X), Err(MergeError::CheckpointNotForLog(fork)));
+}
+
+#[test]
+fn a_device_that_holds_the_log_refuses_a_checkpoint_without_one_of_its_key_entries() {
+    let s = scene();
+    let e = &s.entries;
+    // c's add at 3 is left out.
+    let cp = Checkpoint::from_bytes(&checkpoint_bytes(&e[11], &[&e[0], &e[1], &e[2]])).unwrap();
+    let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
+    assert_eq!(cp.verify_with_log(&s.log, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 3 }));
+    let mut behind = replay(&s, &e[..7]);
+    let verified = verified_by_a_and_b(&s, &cp).unwrap();
+    assert_eq!(behind.accept_tombstone(&e[7].tombstone(), &verified), Err(LogError::Fork { sequence: 3 }));
+    // A log that has not reached the add takes the checkpoint.
+    assert!(cp.verify_with_log(&replay(&s, &e[..3]), &signatures).is_ok());
 }
 
 #[test]
@@ -716,6 +758,42 @@ fn after_a_tombstone_every_entry_the_checkpoint_records_must_have_its_hash() {
 }
 
 #[test]
+fn a_tombstone_at_a_sequence_the_checkpoint_holds_another_hash_for_is_refused() {
+    let s = scene();
+    let e = &s.entries;
+    let cp = s.checkpoint();
+    let mut log = replay(&s, &e[..5]);
+    let verified = cp.verify_with_log(&log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    // A version of Y at 5, below Y's delete bound, in place of b's version of X, which the
+    // checkpoint holds as current at 5.
+    let rival = Entry::sign(VAULT, 5, e[4].hash(), s.a.id, &s.a.key, &item(0x0B, b"rival"));
+    assert_eq!(log.accept_tombstone(&rival.tombstone(), &verified), Err(LogError::Fork { sequence: 5 }));
+    assert_eq!(log.len(), 5);
+}
+
+#[test]
+fn a_log_past_a_checkpoint_it_holds_no_hash_for_refuses_it_and_tombstones_with_it() {
+    let s = scene();
+    let mut ahead = scene();
+    ahead.write(X, 1, 3, &[]);
+    let mut log = Log::from_checkpoint(&verified_by_a_and_b(&ahead, &ahead.checkpoint()).unwrap());
+    assert_eq!(log.start(), 12);
+    // A checkpoint at 11 of a chain whose delete at 11 removes Y's version at 8, which the log
+    // keeps as current.
+    let mut other = scene();
+    other.log = replay(&other, &other.entries[..11]);
+    other.entries.truncate(11);
+    other.delete(Y, 1, 9);
+    let cp = other.checkpoint();
+    let refused = LogError::BeforeStart { sequence: 11 };
+    let with_log = cp.verify_with_log(&log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]);
+    assert_eq!(with_log.unwrap_err(), CheckpointError::KeyChain(refused));
+    // Nor does it take a tombstone with the checkpoint verified for a new device.
+    let verified = verified_by_a_and_b(&other, &cp).unwrap();
+    assert_eq!(log.accept_tombstone(&s.entries[8].tombstone(), &verified), Err(refused));
+}
+
+#[test]
 fn a_log_started_from_a_checkpoint_refuses_unrecorded_entries_before_it_and_compares_heads_after_it() {
     let s = scene();
     let cp = s.checkpoint();
@@ -793,6 +871,147 @@ fn a_checkpoint_is_built_only_from_trackers_that_match_the_log() {
     // A tracker that has applied nothing is left out.
     let untouched = ItemVersions::new(ItemId([0x0D; 16]));
     assert_eq!(Checkpoint::build(&s.log, [&untouched]).unwrap().items().count(), 0);
+}
+
+#[test]
+fn a_checkpoint_is_not_built_from_a_tracker_of_another_log() {
+    let (mut s, mut fork) = (scene(), scene());
+    // The two logs hold different entries at the sequence each tracker applied last.
+    s.write(X, 1, 3, &[(2, 2), (3, 2)]);
+    fork.write(X, 1, 3, &[(2, 2)]);
+    let (own, other) = (s.track(&s.log, X), fork.track(&fork.log, X));
+    assert_eq!(Checkpoint::build(&s.log, [&other]), Err(CheckpointError::TrackerOtherLog(X)));
+    assert!(Checkpoint::build(&s.log, [&own]).is_ok());
+}
+
+#[test]
+fn a_log_restarted_from_a_checkpoint_keeps_what_the_old_log_knew_past_it() {
+    let mut s = scene();
+    let early = s.checkpoint();
+    s.write(X, 1, 3, &[(2, 2), (3, 2)]);
+    let late = s.checkpoint();
+    let signed = |s: &Scene, cp: &Checkpoint| [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
+    let rival = {
+        let mut other = replay(&s, &s.entries[..12]);
+        let entry = sign_next(&other, &s.c, &item(0x3E, b"rival"));
+        append(&mut other, &mut Vec::new(), entry.clone());
+        entry
+    };
+
+    // A device behind Y's delete that took a tombstone with the later checkpoint expects its hash.
+    let mut behind = replay(&s, &s.entries[..7]);
+    let late_verified = late.verify_with_log(&behind, &signed(&s, &late)).unwrap();
+    behind.accept_tombstone(&s.entries[7].tombstone(), &late_verified).unwrap();
+    // A device that holds the whole log knows its head.
+    for old in [&behind, &s.log] {
+        let verified = early.verify_with_log(old, &signed(&s, &early)).unwrap();
+        let mut log = Log::from_checkpoint(&verified);
+        assert_eq!(log.accept(&rival), Err(LogError::Fork { sequence: 12 }));
+        assert_eq!(log.accept(&s.entries[12]), Ok(Accepted::Appended));
+    }
+    // One that knows nothing past the checkpoint takes either entry.
+    let short = replay(&s, &s.entries[..12]);
+    let verified = early.verify_with_log(&short, &signed(&s, &early)).unwrap();
+    assert_eq!(Log::from_checkpoint(&verified).accept(&rival), Ok(Accepted::Appended));
+    // One that holds several entries past it knows each of them.
+    s.write(X, 1, 4, &[]);
+    let verified = early.verify_with_log(&s.log, &signed(&s, &early)).unwrap();
+    assert_eq!(Log::from_checkpoint(&verified).accept(&rival), Err(LogError::Fork { sequence: 12 }));
+}
+
+#[test]
+fn a_tracker_does_not_start_from_a_checkpoint_before_the_logs_start() {
+    let mut s = scene();
+    s.write(X, 1, 3, &[]);
+    let early = s.checkpoint();
+    s.write(X, 2, 4, &[]);
+    let late = s.checkpoint();
+    let head = s.log.head().unwrap();
+    let verify = |cp: &Checkpoint| cp.verify(&enrolled(&s.a, &s.a, head), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    let (early, late) = (verify(&early), verify(&late));
+    let log = Log::from_checkpoint(&late);
+    // The early checkpoint's head is X's version by A, still current, so the log holds its hash.
+    assert!(log.holds(early.position()));
+    assert_eq!(ItemVersions::from_checkpoint(&early, &log, X), Err(MergeError::CheckpointNotInLog));
+    assert!(ItemVersions::from_checkpoint(&late, &log, X).is_ok());
+}
+
+#[test]
+fn a_checkpoint_of_another_vault_is_refused() {
+    let s = scene();
+    let cp = s.checkpoint();
+    let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
+    // The same devices and keys in another vault, whose enrolling device's head is later.
+    let other = VaultId([0x5A; 16]);
+    let head = Position { sequence: 40, hash: EntryHash([1; 32]) };
+    let joining = Enrollment { vault: other, ..enrolled(&s.a, &s.a, head) };
+    assert_eq!(cp.verify(&joining, &signatures).unwrap_err(), CheckpointError::OtherVault);
+    let log = Log::new(other, s.a.id, s.a.key.verifying_key());
+    assert_eq!(cp.verify_with_log(&log, &signatures).unwrap_err(), CheckpointError::OtherVault);
+}
+
+#[test]
+fn a_head_that_conflicts_with_an_entry_the_log_has_yet_to_reach_is_a_fork() {
+    let mut s = scene();
+    let cp = s.checkpoint();
+    s.write(X, 1, 3, &[]);
+    let head = s.log.head().unwrap();
+    let verified = cp.verify(&enrolled(&s.a, &s.a, head), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    let log = Log::from_checkpoint(&verified);
+    let rival = Position { hash: EntryHash([1; 32]), ..head };
+    let cases = [(head, Comparison::Ahead, vec![], vec![s.b.id]), (rival, Comparison::Forked, vec![s.b.id], vec![])];
+    for (position, comparison, forked, ahead) in cases {
+        assert_eq!(log.compare(Some(position)), comparison);
+        let mut book = HeadBook::new(VAULT);
+        book.record(&log, SignedHead::sign(VAULT, s.b.id, position, 1_000, &s.b.key), 1_000).unwrap();
+        let report = book.report(&log, s.c.id, None, 1_000, FRESH_HEAD_MS);
+        assert_eq!((report.forked, report.ahead), (forked, ahead));
+        // Neither confirms the view before the log holds the entry.
+        assert!(matches!(report.view, ViewCheck::Unconfirmed { .. }));
+    }
+}
+
+#[test]
+fn after_a_tombstone_the_entries_the_checkpoint_holds_must_have_its_hashes() {
+    let s = scene();
+    let cp = s.checkpoint();
+    let mut log = replay(&s, &s.entries[..7]);
+    let verified = cp.verify_with_log(&log, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    log.accept_tombstone(&s.entries[7].tombstone(), &verified).unwrap();
+    // The checkpoint holds Y's current version at 8.
+    let rival = sign_next(&log, &s.a, &item(0x3E, b"rival"));
+    assert_eq!(log.accept(&rival), Err(LogError::Fork { sequence: 8 }));
+    for entry in &s.entries[8..10] {
+        assert_eq!(log.accept(entry), Ok(Accepted::Appended));
+    }
+    // A later tombstone with the same checkpoint is taken as before.
+    assert_eq!(log.accept_tombstone(&s.entries[10].tombstone(), &verified), Ok(Accepted::Appended));
+}
+
+#[test]
+fn the_outbox_waits_until_the_log_reaches_the_entry_it_knows_of() {
+    let mut s = scene();
+    let early = s.checkpoint();
+    for counter in [3, 4] {
+        s.write(X, 1, counter, &[]);
+    }
+    let head = s.log.head().unwrap();
+    let signatures = [early.sign(s.a.id, &s.a.key), early.sign(s.b.id, &s.b.key)];
+    let mut outbox = Outbox::default();
+    outbox.push(item(0x3E, b"waiting")).unwrap();
+    let send = |log: &Log| outbox.batch(log, &WrapStore::new(VAULT), s.c.id, &s.c.key, BatchLimits::default());
+    let by_head = early.verify(&enrolled(&s.a, &s.a, head), &signatures).unwrap();
+    let by_log = early.verify_with_log(&s.log, &signatures).unwrap();
+    for verified in [by_head, by_log] {
+        let mut log = Log::from_checkpoint(&verified);
+        for entry in &s.entries[12..] {
+            assert_eq!(send(&log), Err(OutboxError::LogBehind(head)));
+            log.accept(entry).unwrap();
+        }
+        let batch = send(&log).unwrap();
+        assert_eq!(batch[0].header().previous, head.hash);
+        assert_eq!(log.accept(&batch[0]), Ok(Accepted::Appended));
+    }
 }
 
 #[test]

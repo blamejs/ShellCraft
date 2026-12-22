@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 
-use craft_vault::{DeviceId, Entry, EntryDraft, EntryHash, ItemId, Log, SigningKey, VaultId, WrapSecretKey};
+use craft_vault::{Accepted, DeviceId, Entry, EntryDraft, EntryHash, ItemId, Log, SigningKey, VaultId, WrapSecretKey};
 use rand_core::{TryCryptoRng, TryRng};
 
 /// A device of a test vault: its id, its signing key and its wrapping key pair.
@@ -39,9 +39,9 @@ pub fn sign_next(log: &Log, device: &Device, draft: &EntryDraft) -> Entry {
     Entry::sign(log.vault(), sequence, previous, device.id, &device.key, draft)
 }
 
-/// Accepts `entry` into `log` and records it in `entries`.
+/// Appends `entry` to `log` and records it in `entries`. An entry the log already holds fails.
 pub fn append(log: &mut Log, entries: &mut Vec<Entry>, entry: Entry) {
-    log.accept(&entry).unwrap();
+    assert_eq!(log.accept(&entry), Ok(Accepted::Appended));
     entries.push(entry);
 }
 

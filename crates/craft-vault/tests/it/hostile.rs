@@ -45,15 +45,13 @@ fn entries_survive_hostile_input() {
     let a = Device::new(1);
     let (log, _) = new_log(&a);
     let seed = sign_next(&log, &a, &item(1, b"sealed body")).to_bytes();
-    let first_key = a.key.verifying_key();
-    let first_device = a.id;
+    assert!(log.clone().accept(&Entry::from_bytes(&seed).unwrap()).is_ok());
     hammer(&HammerConfig::new("craft-vault entry", 2_000), &seed, move |bytes| {
         if let Ok(entry) = Entry::from_bytes(bytes) {
             assert_eq!(Entry::from_bytes(&entry.to_bytes()).as_ref(), Ok(&entry));
-            let mut log = Log::new(VAULT, first_device, first_key);
-            let before = log.len();
-            if log.accept(&entry).is_err() {
-                assert_eq!(log.len(), before);
+            let mut fed = log.clone();
+            if fed.accept(&entry).is_err() {
+                assert_eq!(fed.head(), log.head());
             }
         }
     });
@@ -136,7 +134,8 @@ fn checkpoints_signatures_and_tombstones_survive_hostile_input() {
     let checkpoint = Checkpoint::build(&log, [&tracker]).unwrap();
     let signatures = [checkpoint.sign(a.id, &a.key), checkpoint.sign(b.id, &b.key)];
     let first_key = a.key.verifying_key();
-    let enrollment = Enrollment { first_device: a.id, first_key, device: b.id, key: b.key.verifying_key(), head: checkpoint.position() };
+    let enrollment =
+        Enrollment { vault: VAULT, first_device: a.id, first_key, device: b.id, key: b.key.verifying_key(), head: checkpoint.position() };
 
     let signed = checkpoint.clone();
     let full = log.clone();

@@ -54,9 +54,10 @@
 //!
 //! The crate does no I/O, reads no clock and takes its randomness from the caller: callers pass
 //! the time and a [`CryptoRng`], store the entries, drafts and wrap records in their byte forms,
-//! and talk to the back ends. Every decoder takes one record and refuses trailing bytes and bodies
-//! over [`MAX_BODY`] before reading them. Vault keys, item keys and opened content are zeroed when
-//! dropped.
+//! and talk to the back ends. Every record decoder takes one record and refuses trailing bytes and
+//! bodies over [`MAX_BODY`] before reading them. [`read_item_header`] also refuses a body over
+//! [`MAX_BODY`]. It reads the bytes after the content nonce as the ciphertext, which
+//! [`open_item`] authenticates. Vault keys, item keys and opened content are zeroed when dropped.
 //!
 //! # Thread model and costs
 //!
@@ -78,8 +79,11 @@
 //! each version. Applying a delete walks the current set once. Building a checkpoint copies each
 //! tracker's state and the key entries; its digest is one BLAKE3 hash of its byte form, and
 //! verifying it replays at most 17 key entries and checks at most 16 signatures; more signatures
-//! are refused before any is checked. Accepting a tombstone costs one Ed25519
-//! verification and two map lookups in the checkpoint.
+//! are refused before any is checked. Verifying it with a log also looks up each current version
+//! and copies the hash of each later entry the log holds. Accepting a tombstone costs one Ed25519
+//! verification, a few lookups per key entry and signer, and two map lookups in the checkpoint. The
+//! first one taken with a checkpoint the log has not reached also looks up and keeps the hash of
+//! each of its current versions; so does one taken after a tombstone with another such checkpoint.
 
 mod checkpoint;
 mod codec;
@@ -100,7 +104,7 @@ pub use entry::{
     DELETE_BODY_LEN, DEVICE_ADD_BODY_LEN, DRAFT_HEADER_LEN, DeviceId, DraftError, Entry, EntryDraft, EntryHash, EntryKind, FORMAT_VERSION,
     HEADER_LEN, Header, ItemId, MAX_BODY, RECOVERY_KEY_BODY_LEN, SIGNATURE_LEN, TOMBSTONE_LEN, Tombstone, VaultId, body_hash,
 };
-pub use head::{FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, HeadReport, Recorded, SignedHead, ViewCheck};
+pub use head::{FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, HeadReport, MAX_DEFERRED_HEADS, Recorded, SignedHead, ViewCheck};
 pub use item::{
     Access, Class, Grant, Holder, ITEM_FORMAT_VERSION, ItemContext, ItemError, ItemHeader, ItemKey, KEY_LEN, MAX_GRACE_MS, NONCE_LEN, OpenedItem,
     Opener, Protection, Recipient, Scope, TAG_LEN, VaultKey, WRAP_RECORD_LEN, WrapRecord, WrapStore, Writer, check_wraps, open_item, open_secret,

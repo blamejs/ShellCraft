@@ -19,6 +19,9 @@ use craft_vault::{
 
 const ENTRIES: usize = 10_000;
 
+/// The entries held in memory at once: 16 MiB of bodies at the largest size, in each of three forms.
+const CHUNK: usize = 256;
+
 fn per_op(total: Duration, count: usize) -> String {
     format!("{:.2} µs", total.as_secs_f64() * 1e6 / count as f64)
 }
@@ -43,37 +46,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             log.accept(&sign_next(&log, *first, first_key, &EntryDraft::recovery_key(recovery.public_key(), 0)))?;
         }
     }
-    // The log with only the device adds and the recovery key, which the checkpoint workload starts
-    // from so that its trackers cover every item of the log.
-    let key_log = log.clone();
 
     for size in [256usize, 4096, MAX_BODY] {
         let draft = EntryDraft::item(ItemId([7; 16]), 1, EntryHash([9; 32]), vec![0x5A; size], 0)?;
-        let start = Instant::now();
-        let mut batch = Vec::with_capacity(ENTRIES);
-        let mut scratch = log.clone();
-        for i in 0..ENTRIES {
-            let (device, key) = &devices[i % devices.len()];
-            let entry = sign_next(&scratch, *device, key, &draft);
-            scratch.accept(&entry)?;
-            batch.push(entry);
-        }
-        let sign_and_accept = start.elapsed();
+        let (mut sign_and_accept, mut decode, mut accept) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let (mut scratch, mut fresh) = (log.clone(), log.clone());
+        for first in (0..ENTRIES).step_by(CHUNK) {
+            let start = Instant::now();
+            let mut batch = Vec::with_capacity(CHUNK);
+            for i in first..ENTRIES.min(first + CHUNK) {
+                let (device, key) = &devices[i % devices.len()];
+                let entry = sign_next(&scratch, *device, key, &draft);
+                scratch.accept(&entry)?;
+                batch.push(entry);
+            }
+            sign_and_accept += start.elapsed();
 
-        // Each stage drops the one before it, so at most two copies of the bodies are held at once.
-        let bytes: Vec<Vec<u8>> = batch.iter().map(Entry::to_bytes).collect();
-        drop(batch);
-        let start = Instant::now();
-        let decoded: Vec<Entry> = bytes.iter().map(|b| Entry::from_bytes(b)).collect::<Result<_, _>>()?;
-        let decode = start.elapsed();
-        drop(bytes);
+            let bytes: Vec<Vec<u8>> = batch.iter().map(Entry::to_bytes).collect();
+            let start = Instant::now();
+            let decoded: Vec<Entry> = bytes.iter().map(|b| Entry::from_bytes(b)).collect::<Result<_, _>>()?;
+            decode += start.elapsed();
 
-        let mut fresh = log.clone();
-        let start = Instant::now();
-        for entry in &decoded {
-            fresh.accept(entry)?;
+            let start = Instant::now();
+            for entry in &decoded {
+                fresh.accept(entry)?;
+            }
+            accept += start.elapsed();
         }
-        let accept = start.elapsed();
         println!(
             "body {size} B: sign and accept {} per entry, decode {} per entry, accept (verify) {} per entry, {} entries",
             per_op(sign_and_accept, ENTRIES),
@@ -118,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let rounds = 1_000;
     for _ in 0..rounds {
-        std::hint::black_box(outbox.batch(&log, &WrapStore::new(), *first, first_key, BatchLimits::default())?);
+        std::hint::black_box(outbox.batch(&log, &WrapStore::new(vault), *first, first_key, BatchLimits::default())?);
     }
     println!("outbox: one batch of 32 entries of 4 KiB under the vault key {} each", per_op(start.elapsed(), rounds));
 
@@ -145,6 +144,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let body = seal_wrapped(&mut rng, &context, Class::Secret(Access::Unattended), 0, &Scope::AllDevices, &key, &content)?;
     let entry = sign_next(&log, *first, first_key, &EntryDraft::item(item, 1, wrap_set_hash(&wraps), body, 0)?);
     log.accept(&entry)?;
+    let mut wrapped = ItemVersions::new(item);
+    wrapped.apply(&log, &entry)?;
     let start = Instant::now();
     for _ in 0..rounds {
         check_wraps(&log, &entry, &wraps)?;
@@ -164,16 +165,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // A secret with a grace period: one confirmation of the user's presence, then grants within
-    // the period, each opening the version once.
+    // the period, each opening the version once. It goes into its own copy of the log, so the
+    // checkpoint workload's trackers cover every item of `log`.
+    let mut secret_log = log.clone();
     let secret = ItemId([8; 16]);
     let secret_key = ItemKey::generate(&mut rng);
     let secret_context = ItemContext { vault, item: secret, writer: *first, counter: 1, basis: Basis::default() };
     let secret_wraps =
         wrap_to_scope(&mut rng, &Writer { log: &log, device: *first, signing_key: first_key, epoch: 0 }, secret, 0, &Scope::AllDevices, &secret_key)?;
     let body = seal_wrapped(&mut rng, &secret_context, Class::Secret(Access::Grace(60_000)), 0, &Scope::AllDevices, &secret_key, &content)?;
-    let secret_entry = sign_next(&log, *first, first_key, &EntryDraft::item(secret, 1, wrap_set_hash(&secret_wraps), body, 0)?);
-    log.accept(&secret_entry)?;
-    let opener = Opener { log: &log, holder: Holder::Device(devices[15].0, &holder), vault_key: None, min_epoch: 0 };
+    let secret_entry = sign_next(&secret_log, *first, first_key, &EntryDraft::item(secret, 1, wrap_set_hash(&secret_wraps), body, 0)?);
+    secret_log.accept(&secret_entry)?;
+    let opener = Opener { log: &secret_log, holder: Holder::Device(devices[15].0, &holder), vault_key: None, min_epoch: 0 };
     let mut gate = PresenceGate::new();
     gate.confirm(&secret_entry, 0)?;
     let rounds = 100_000;
@@ -195,7 +198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&(n as u64).to_be_bytes());
             let draft = EntryDraft::item(ItemId(id), 1, EntryHash([1; 32]), secret_entry.body().to_vec(), 0)?;
-            Ok(sign_next(&log, *first, first_key, &draft))
+            Ok(sign_next(&secret_log, *first, first_key, &draft))
         })
         .collect::<Result<_, craft_vault::DraftError>>()?;
     let mut full = PresenceGate::new();
@@ -214,8 +217,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         per_op(start.elapsed(), others.len() - GRACE_CAPACITY)
     );
 
-    let mut store = WrapStore::new();
-    let wrap_set = store.insert(item, wraps);
+    let mut store = WrapStore::new(vault);
+    let wrap_set = store.insert(item, wraps)?;
     let mut outbox = Outbox::default();
     for counter in 0..64 {
         outbox.push(EntryDraft::item(item, counter + 2, wrap_set, entry.body().to_vec(), 0)?)?;
@@ -288,12 +291,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         per_op(start.elapsed(), rounds)
     );
 
-    // A checkpoint of 1,000 items, each with one version from each of two devices in conflict,
-    // after the 16 devices and the recovery key.
-    let items = 1_000u32;
-    let mut scratch = key_log;
+    // A checkpoint of 1,001 items: the wrapped one above, and 1,000 with one version from each of
+    // two devices in conflict, after the 16 devices and the recovery key.
+    let items = 1_001u32;
+    let mut scratch = log.clone();
     let mut trackers = Vec::with_capacity(items as usize);
-    for i in 0..items {
+    trackers.push(wrapped.clone());
+    for i in 1..items {
         let mut id = [0u8; 16];
         id[..4].copy_from_slice(&i.to_be_bytes());
         let item = ItemId(id);
@@ -323,6 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let decode = start.elapsed();
     let enrollment = craft_vault::Enrollment {
+        vault,
         first_device: *first,
         first_key: first_key.verifying_key(),
         device: devices[1].0,
@@ -336,6 +341,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let verify = start.elapsed();
     let verified = verified.ok_or("no checkpoint")?;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(checkpoint.verify_with_log(&scratch, &signatures)?);
+    }
+    let with_log = start.elapsed();
+    // A checkpoint before the last 2,000 entries, whose hashes the new log expects.
+    let early = craft_vault::Checkpoint::build(&log, [&wrapped])?;
+    let early_signatures = [early.sign(devices[0].0, &devices[0].1), early.sign(devices[1].0, &devices[1].1)];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(Log::from_checkpoint(&early.verify_with_log(&scratch, &early_signatures)?));
+    }
+    println!(
+        "checkpoint against a log of {} entries: verify at its head {}, verify and restart {} entries behind it {} each",
+        scratch.len(),
+        per_op(with_log, rounds),
+        scratch.len() - log.len(),
+        per_op(start.elapsed(), rounds)
+    );
     let start = Instant::now();
     for _ in 0..rounds {
         let started = Log::from_checkpoint(&verified);

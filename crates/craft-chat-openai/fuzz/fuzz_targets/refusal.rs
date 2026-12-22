@@ -7,8 +7,8 @@ use libfuzzer_sys::fuzz_target;
 
 // Any status, header values and body classify and read without failing, and a kept message is
 // short and holds no key. The first two bytes pick the status; the rest is split at the first
-// zero byte into the header values and the body, which leaves the zero byte out. Without a zero
-// byte the body is empty.
+// zero byte into the header values and the body, which starts after that byte. Without a zero byte
+// the body is empty.
 fuzz_target!(|data: &[u8]| {
     let Some((&[high, low], rest)) = data.split_first_chunk::<2>() else { return };
     let status = 100 + u16::from_be_bytes([high, low]) % 500;
