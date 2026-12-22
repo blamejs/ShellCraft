@@ -5,10 +5,11 @@
 //! so its checks and its changes cannot interleave with another request's, and a call that
 //! fails keeps none of its changes. The futures it returns are ready when they are made.
 //!
-//! An append runs the check of the expected head, the check of the request counter, the entry
+//! An append runs the check of the request counter, the check of the expected head, the entry
 //! rows, the enrolled devices, the head update and the counter update in one transaction. A
 //! second append that read the same head before the first one committed finds the head moved
-//! and changes nothing ([`Commit::NotHead`]), so the log stays one chain.
+//! and changes nothing ([`Commit::NotHead`]), so the log stays one chain. A replay of the first
+//! one finds its counter stored ([`Commit::Replayed`]).
 //!
 //! A store opened on a database with no schema ([`SqlStore::open`]) reads it as holding no vault
 //! and does not write to it. Only [`RelayStore::create`] migrates it, in the transaction that
@@ -178,11 +179,13 @@ impl<D: Database> SqlStore<D> {
             let Some(head) = self.head(vault)? else {
                 return Ok(Commit::NoVault);
             };
-            if head != batch.expected {
-                return Ok(Commit::NotHead(head));
-            }
+            // The counter comes first: a replay of an append that moved the head is a replay, not
+            // an append after a stale head.
             if let Some(refused) = self.refusal(batch.counter)? {
                 return Ok(refused);
+            }
+            if head != batch.expected {
+                return Ok(Commit::NotHead(head));
             }
             for (position, entry) in (start..).zip(&batch.entries) {
                 self.db.query("INSERT INTO entries (position, entry) VALUES (?, ?)", &[Param::Integer(integer(position)?), Param::Blob(entry)])?;

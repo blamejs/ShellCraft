@@ -69,6 +69,24 @@ fn a_replayed_request_is_refused_after_the_object_restarts() {
 }
 
 #[test]
+fn an_append_replayed_while_it_is_in_flight_is_refused_as_a_replay() {
+    let db = Sqlite::migrated();
+    let device = Device::new(1);
+    let head = create(&db, &device);
+    let entry = device.item(VAULT, head, b"sealed item");
+    let body = frame::join([&entry[..]]);
+    let append = Route::new(VAULT, Endpoint::Append);
+    let header = device.sign(&append, &body);
+    // Both copies read the vault before either is stored, so the original moves the head the
+    // replay expects.
+    let relay = Relay::new(Yielding(SqlStore::new(&db)), FixedClock, VaultEntries, verifier());
+    let (original, replay) = race(relay.handle(&append, &header, &body), relay.handle(&append, &header, &body));
+    assert_eq!(original, Ok(Reply::Appended(after(head, &entry))));
+    assert_eq!(replay, Err(RelayError::Auth(AuthError::Replayed { counter: 1, last: 1 })));
+    assert_eq!(db.count("entries"), 2, "the replay stores no entry");
+}
+
+#[test]
 fn an_unsigned_request_gets_the_same_answer_whether_the_vault_exists_or_not() {
     let db = Sqlite::migrated();
     let (device, stranger) = (Device::new(1), Device::new(8));
