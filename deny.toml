@@ -8,6 +8,9 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+# Report unmaintained and unsound crates anywhere in the dependency graph, not only direct dependencies.
+unmaintained = "all"
+unsound = "all"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable. craft-i18n and craft-update (directly and through the sigstore crates) bring it in; remove this entry when both stop using chrono." },
     { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained, not vulnerable. zbus 5 brings it in, through accesskit_unix (eframe) and craft-platform; remove this entry when they move to zbus 6 and zvariant is no longer in Cargo.lock." },
@@ -48,7 +51,7 @@ allow = [
 unused-allowed-license = "allow"
 # MPL-2.0 is allowed only for third-party crates used unmodified (standards/licences.md, MPL-2.0),
 # each named in its own entry: `{ allow = ["MPL-2.0"], crate = "<name>" }`.
-# `cargo xtask licenses` rejects an entry for a `shellcraft` or `craft-` crate.
+# `cargo xtask licenses` rejects an entry for `xtask`, a `shellcraft` crate, `craft` or a `craft-` crate.
 exceptions = [
     # craft-settings uses it through dirs and dirs-sys.
     { allow = ["MPL-2.0"], crate = "option-ext" },

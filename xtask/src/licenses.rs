@@ -16,16 +16,22 @@
 //! - `[sources]` denies unknown registries and Git repositories, allows only crates.io and the
 //!   storytold organization on GitHub, and requires every Git dependency to name a `rev`.
 //! - `[bans] wildcards` is `"deny"`.
+//! - `[advisories] yanked` is `"deny"`, `unmaintained` and `unsound` are `"all"`, every `ignore` entry
+//!   names one advisory with `id` and gives a `reason`, and no other setting narrows the check.
 //!
 //! The step fails when a supplemental exceptions file that cargo-deny would merge into `deny.toml`
-//! exists ([`supplemental_exceptions`]). It then runs `cargo deny --locked check advisories bans licenses sources` over the whole
+//! exists ([`supplemental_exceptions`]), and when a dependency comes from a path and is not a
+//! workspace member ([`path_dependencies`]): cargo-deny's `sources` check skips packages without a
+//! source. It then runs `cargo deny --locked check advisories bans licenses sources` over the whole
 //! workspace. The advisories check fetches the RustSec advisory database. The step fails when
 //! `cargo-deny` is not installed or does not run.
 
 use std::path::Path;
 
 use craft_xtask::runner::{self, StepLog};
-use toml_edit::{Document, Item, Value};
+use toml_edit::{Document, Item, TableLike, Value};
+
+use crate::workspace;
 
 /// The license identifiers of storytold/craft-contrib `standards/licences.md`, "The allowlist".
 pub const CRAFT_ALLOWLIST: &[&str] = &[
@@ -86,6 +92,13 @@ pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
             list.join("\n  ")
         ));
     }
+    let paths = path_dependencies(&workspace::resolved_metadata(root)?)?;
+    if !paths.is_empty() {
+        return Err(format!(
+            "licenses: these dependencies come from a path and are not workspace members; dependencies come only from crates.io and storytold Git repositories:\n  {}",
+            paths.join("\n  ")
+        ));
+    }
     deny_runs(root)?;
     let mut c = runner::cargo(root);
     c.args(DENY_ARGS);
@@ -101,6 +114,24 @@ pub fn supplemental_exceptions(root: &Path) -> Vec<std::path::PathBuf> {
         .flat_map(|dir| ["deny.exceptions.toml", ".deny.exceptions.toml", ".cargo/deny.exceptions.toml"].map(|name| dir.join(name)))
         .filter(|path| path.exists())
         .collect()
+}
+
+/// The packages in resolved `cargo metadata` output that have no source and are not workspace
+/// members, each as its name and manifest path. Cargo gives a path dependency no source.
+pub fn path_dependencies(metadata: &[u8]) -> Result<Vec<String>, String> {
+    let value: serde_json::Value = serde_json::from_slice(metadata).map_err(|e| format!("cargo metadata: {e}"))?;
+    let list = |key: &str| value.get(key).and_then(serde_json::Value::as_array).ok_or_else(|| format!("cargo metadata: no `{key}` list"));
+    let members = list("workspace_members")?;
+    let mut found = Vec::new();
+    for package in list("packages")? {
+        let id = package.get("id").ok_or("cargo metadata: a package has no id")?;
+        if package.get("source").is_some_and(|source| !source.is_null()) || members.contains(id) {
+            continue;
+        }
+        let field = |key: &str| package.get(key).and_then(serde_json::Value::as_str).unwrap_or("?");
+        found.push(format!("{} ({})", field("name"), field("manifest_path")));
+    }
+    Ok(found)
 }
 
 /// Checks that `cargo deny --version` runs and exits successfully.
@@ -126,6 +157,7 @@ pub fn check_config(text: &str) -> Result<Vec<String>, String> {
     check_graph(doc, &mut problems);
     check_licenses(doc, &mut problems);
     check_sources(doc, &mut problems);
+    check_advisories(doc, &mut problems);
     if at(doc, &["bans", "wildcards"]).and_then(Item::as_str) != Some("deny") {
         problems.push("`[bans] wildcards` is not `\"deny\"`".to_owned());
     }
@@ -231,10 +263,11 @@ fn check_licenses(doc: &Item, problems: &mut Vec<String>) {
 }
 
 /// Whether the crate `spec` names (`name`, `name@version` or `name:version`) is one of the
-/// workspace's own `shellcraft` crates or a Craft crate.
+/// workspace's own crates (`xtask` and the `shellcraft` crates) or a Craft crate (the `craft`
+/// facade and the `craft-` crates).
 fn first_party(spec: &str) -> bool {
     let name = spec.split(['@', ':']).next().unwrap_or(spec);
-    name == "shellcraft" || name.starts_with("shellcraft-") || name.starts_with("craft-")
+    ["shellcraft", "xtask", "craft"].contains(&name) || name.starts_with("shellcraft-") || name.starts_with("craft-")
 }
 
 /// The problems in exception entry `i` (counted from 0), given its crate and `allow` values.
@@ -291,6 +324,34 @@ fn check_sources(doc: &Item, problems: &mut Vec<String>) {
     }
 }
 
+fn check_advisories(doc: &Item, problems: &mut Vec<String>) {
+    for (key, required) in [("yanked", "deny"), ("unmaintained", "all"), ("unsound", "all")] {
+        if at(doc, &["advisories", key]).and_then(Item::as_str) != Some(required) {
+            problems.push(format!("`[advisories] {key}` is not `\"{required}\"`"));
+        }
+    }
+    for (key, _) in at(doc, &["advisories"]).and_then(Item::as_table_like).into_iter().flat_map(TableLike::iter) {
+        if !["yanked", "unmaintained", "unsound", "ignore", "unused-ignored-advisory"].contains(&key) {
+            problems.push(format!("`[advisories] {key}` can hide advisories; remove it"));
+        }
+    }
+    let entries: Vec<Option<&dyn TableLike>> = match at(doc, &["advisories", "ignore"]) {
+        None => Vec::new(),
+        Some(Item::Value(Value::Array(entries))) => entries.iter().map(|entry| entry.as_inline_table().map(|t| t as &dyn TableLike)).collect(),
+        Some(Item::ArrayOfTables(entries)) => entries.iter().map(|table| Some(table as &dyn TableLike)).collect(),
+        Some(_) => {
+            problems.push("`[advisories] ignore` is not a list of tables".to_owned());
+            Vec::new()
+        }
+    };
+    for (i, entry) in entries.iter().enumerate() {
+        let filled = |key: &str| entry.and_then(|t| t.get(key)).and_then(Item::as_str).is_some_and(|text| !text.trim().is_empty());
+        if !filled("id") || !filled("reason") {
+            problems.push(format!("`[advisories] ignore` entry {} does not name one advisory with `id` and give a `reason`", i + 1));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,7 +360,7 @@ mod tests {
     fn valid() -> String {
         let allow: Vec<String> = CRAFT_ALLOWLIST.iter().map(|id| format!("\"{id}\"")).collect();
         format!(
-            "[graph]\nall-features = true\n\n[licenses]\nconfidence-threshold = 0.93\ninclude-dev = true\nallow = [{}]\n\n[sources]\n\
+            "[graph]\nall-features = true\n\n[advisories]\nunmaintained = \"all\"\nunsound = \"all\"\nyanked = \"deny\"\n\n[licenses]\nconfidence-threshold = 0.93\ninclude-dev = true\nallow = [{}]\n\n[sources]\n\
              unknown-registry = \"deny\"\nunknown-git = \"deny\"\nrequired-git-spec = \"rev\"\n\
              allow-registry = [\"{CRATES_IO}\"]\nallow-org = {{ github = [\"storytold\"] }}\n\n[bans]\nwildcards = \"deny\"\n",
             allow.join(", ")
@@ -456,8 +517,49 @@ mod tests {
     }
 
     #[test]
+    fn the_advisory_check_reports_everything_but_named_advisories() {
+        let ignore = |entry: &str| with("yanked = \"deny\"\n", &format!("yanked = \"deny\"\nignore = [{entry}]\n"));
+        assert!(ignore("{ id = \"RUSTSEC-2026-0543\", reason = \"why\" }").is_empty());
+        one(&ignore("\"RUSTSEC-2026-0543\""), "ignore");
+        one(&ignore("{ id = \"RUSTSEC-2026-0543\" }"), "reason");
+        one(&ignore("{ id = \"RUSTSEC-2026-0543\", reason = \" \" }"), "reason");
+        one(&ignore("{ crate = \"some-crate@1.0.0\", reason = \"why\" }"), "`id`");
+        let tables = |fields: &str| check_config(&format!("{}\n[[advisories.ignore]]\n{fields}", valid())).unwrap();
+        assert!(tables("id = \"RUSTSEC-2026-0543\"\nreason = \"why\"\n").is_empty());
+        one(&tables("id = \"RUSTSEC-2026-0543\"\n"), "reason");
+        one(&with("yanked = \"deny\"\n", "yanked = \"deny\"\nignore = \"all\"\n"), "not a list of tables");
+        one(&with("yanked = \"deny\"", "yanked = \"warn\""), "yanked");
+        for (key, line) in [("yanked", "yanked = \"deny\"\n"), ("unmaintained", "unmaintained = \"all\"\n"), ("unsound", "unsound = \"all\"\n")] {
+            one(&with(line, ""), key);
+        }
+        one(&with("unmaintained = \"all\"", "unmaintained = \"workspace\""), "unmaintained");
+        one(&with("unsound = \"all\"", "unsound = \"none\""), "unsound");
+        for setting in ["disable-yank-checking = true", "db-urls = []"] {
+            one(&with("yanked = \"deny\"\n", &format!("yanked = \"deny\"\n{setting}\n")), "hide advisories");
+        }
+    }
+
+    #[test]
+    fn a_path_dependency_outside_the_workspace_is_reported() {
+        let metadata = |local: &str| {
+            format!(
+                r#"{{"workspace_members":["app"],"packages":[
+                {{"name":"shellcraft","id":"app","source":null,"manifest_path":"/w/app/Cargo.toml"}},
+                {{"name":"serde","id":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","manifest_path":"/r/serde/Cargo.toml"}}{local}]}}"#
+            )
+        };
+        assert!(path_dependencies(metadata("").as_bytes()).unwrap().is_empty());
+        let local = r#",{"name":"helper","id":"helper","source":null,"manifest_path":"/elsewhere/helper/Cargo.toml"}"#;
+        assert_eq!(path_dependencies(metadata(local).as_bytes()).unwrap(), ["helper (/elsewhere/helper/Cargo.toml)"]);
+        assert!(path_dependencies(br#"{"packages":[]}"#).is_err());
+        assert!(path_dependencies(br#"{"workspace_members":[]}"#).is_err());
+    }
+
+    #[test]
     fn first_party_names() {
         assert!(first_party("shellcraft") && first_party("shellcraft-vt") && first_party("craft-pty:0.1"));
+        assert!(first_party("xtask") && first_party("craft") && first_party("craft@0.1.0"));
         assert!(!first_party("option-ext") && !first_party("shellcraftish") && !first_party("minecraft-x"));
+        assert!(!first_party("xtask-helper") && !first_party("crafty"));
     }
 }
