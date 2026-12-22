@@ -193,8 +193,19 @@ fn a_failed_store_call_changes_nothing_and_a_lost_reply_is_told_apart() {
     assert!(matches!(failed, Err(RelayError::Store(_))));
     assert_eq!(failed.unwrap_err().status(), 503);
     assert_eq!(store.head(VAULT), Some(head));
+    // The append fails in the store before it is stored: its counter is not stored either, so the
+    // same signed request sent again is carried out.
+    let route = Route::new(VAULT, Endpoint::Append);
+    let body = frame::join([entry.as_slice()]);
+    let header = first.sign(&route, &body, START);
+    store.fail_next_append.set(true);
+    assert!(matches!(block_on(relay.handle(&route, &header, &body)), Err(RelayError::Store(_))));
+    assert_eq!(store.head(VAULT), Some(head));
+    let head = after(head, &entry);
+    assert_eq!(block_on(relay.handle(&route, &header, &body)), Ok(Reply::Appended(head)));
     // The append is stored but its reply is lost; sent again, it is refused with a head that is
     // the entry itself, so the device knows it landed.
+    let entry = first.entry(VAULT, head, None, b"lost reply");
     store.fail_after_next_append.set(true);
     assert!(matches!(append(&relay, &first, slice::from_ref(&entry)), Err(RelayError::Store(_))));
     assert_eq!(append(&relay, &first, slice::from_ref(&entry)), Err(RelayError::NotHead(after(head, &entry))));

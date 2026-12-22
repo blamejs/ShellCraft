@@ -161,6 +161,8 @@ pub struct TestStore {
     pub inner: MemoryStore,
     /// The next call fails before it changes anything.
     pub fail_next: Cell<bool>,
+    /// The next append fails before it is stored.
+    pub fail_next_append: Cell<bool>,
     /// The next append is stored, and then its call fails.
     pub fail_after_next_append: Cell<bool>,
     /// The next append waits, before it is stored, until `release` is set.
@@ -218,6 +220,9 @@ impl RelayStore for TestStore {
         if self.stall_next_append.replace(false) {
             let _waiting = Waiting::new(&self.stalled);
             std::future::poll_fn(|_| if self.release.get() { Poll::Ready(()) } else { Poll::Pending }).await;
+        }
+        if self.fail_next_append.replace(false) {
+            return Err(StoreError);
         }
         let commit = self.inner.append(vault, batch).await;
         if self.fail_after_next_append.replace(false) { Err(StoreError) } else { commit }
