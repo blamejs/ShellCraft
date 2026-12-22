@@ -54,7 +54,9 @@ or an IPv6 address, without a port. `send` then:
   the body is read, or as soon as the bytes read pass the limit;
 - stops when the `deadline` future the caller passes completes, closes the connection and fails
   with `Error::Timeout`. `tokio::time::sleep(duration)` gives a time limit, and a test can pass a
-  future it completes itself.
+  future it completes itself. A deadline that has already completed fails the call before it opens
+  a connection. The system resolver looks up DNS names on the runtime's blocking threads, and a
+  lookup that has started runs to its end there after the deadline.
 
 `TokenClient::check_host` makes the same host check as `send` without opening a connection, and
 fails with `Error::HostNotAllowed` or `Error::Invalid` as `send` would.

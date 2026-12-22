@@ -7,7 +7,7 @@
 
 use std::error::Error;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use craft_oauth::{AuthorizationFlow, Endpoints, TokenClient, TokenRequest};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
@@ -21,13 +21,7 @@ use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 const ROUNDS: u32 = 500;
 const ANSWER: &[u8] = br#"{"access_token":"at.0123456789abcdef","token_type":"Bearer","expires_in":28800,"refresh_token":"rt.0123456789abcdef","scope":"profile inference"}"#;
 
-fn main() {
-    if let Err(error) = run() {
-        eprintln!("bench failed: {error}");
-    }
-}
-
-fn run() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let mut params = CertificateParams::new(Vec::new())?;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
@@ -44,14 +38,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     runtime.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let start = Instant::now();
+        let mut spent = Duration::ZERO;
         for _ in 0..ROUNDS {
             let request = request(port)?;
+            let start = Instant::now();
             let (tokens, served) = tokio::join!(client.send(&request, std::future::pending()), serve(&listener, &acceptor));
+            spent += start.elapsed();
             served?;
             tokens?;
         }
-        let micros = start.elapsed().as_micros() / u128::from(ROUNDS);
+        let micros = spent.as_micros() / u128::from(ROUNDS);
         println!("{:<40} {micros:>6} us", "send: connect, handshake, post, read");
         Ok(())
     })

@@ -107,14 +107,27 @@ impl TokenClient {
     /// with [`Error::TooLarge`], as soon as its `Content-Length` or the bytes read so far exceed
     /// the limit. When `deadline` completes first, the exchange stops, the connection closes and
     /// the call fails with [`Error::Timeout`]; pass `tokio::time::sleep(duration)` for a time
-    /// limit. Dropping the returned future closes the connection.
+    /// limit. A deadline that has already completed fails the call before any connection is made.
+    /// Dropping the returned future closes the connection.
+    ///
+    /// A DNS name is looked up by the system resolver on the runtime's blocking threads. A lookup
+    /// that has started runs to its end there after the deadline, and dropping the runtime waits
+    /// for it unless the caller shuts it down with a timeout or in the background.
     pub async fn send(&self, request: &TokenRequest, deadline: impl Future<Output = ()>) -> Result<Tokens, Error> {
         let target = self.target(request.url())?;
+        let mut deadline = pin!(deadline);
+        // A deadline that has already completed ends the call before the exchange is first polled.
+        tokio::select! {
+            biased;
+            () = &mut deadline => return Err(Error::Timeout),
+            () = std::future::ready(()) => {}
+        }
         let exchange = self.exchange(&target, request);
+        // The exchange is polled first, so an answer that is complete when the deadline passes is kept.
         tokio::select! {
             biased;
             result = exchange => result,
-            () = deadline => Err(Error::Timeout),
+            () = &mut deadline => Err(Error::Timeout),
         }
     }
 

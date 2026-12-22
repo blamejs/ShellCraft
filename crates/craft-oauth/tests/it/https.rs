@@ -140,10 +140,19 @@ async fn a_host_off_the_allowlist_is_refused_before_connecting() {
     let request = request(listener.local_addr().unwrap().port());
     let pki = pki();
     let client = TokenClient::trusting(&["auth.example", "127.0.0.2", "[::1]"], &[pki.ca.as_ref()]).unwrap();
-    // The deadline has already passed, so a client that connected would fail with a timeout.
+    // The deadline has already passed, so a client that went past the host check would fail with a timeout.
     assert_eq!(client.send(&request, std::future::ready(())).await.err(), Some(Error::HostNotAllowed));
     let accepted = listener.accept();
     assert!(matches!(&accepted, Err(error) if error.kind() == ErrorKind::WouldBlock), "the client connected: {accepted:?}");
+}
+
+#[test]
+fn a_deadline_that_has_passed_ends_the_call_before_connecting() {
+    // A runtime without an I/O driver: opening a socket on it panics.
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let client = TokenClient::new(&["127.0.0.1"]).unwrap();
+    let request = request(443);
+    assert_eq!(runtime.block_on(client.send(&request, std::future::ready(()))).err(), Some(Error::Timeout));
 }
 
 #[tokio::test]
