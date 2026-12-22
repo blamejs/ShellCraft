@@ -45,23 +45,23 @@ CraftVault device=<32 hex digits>,time=<seconds>,counter=<n>,signature=<128 hex 
 ```
 
 ```rust
-use craft_vault_relay::{Authorization, DeviceId, Endpoint, Environment, Request, Route, VaultId, Verifier, body_hash, sign};
+use craft_vault_relay::{Authorization, DeviceId, Endpoint, Environment, Request, Route, VaultId, Verifier, body_hash, frame, sign};
 use ed25519_dalek::SigningKey;
 
 let key = SigningKey::from_bytes(&[7; 32]);
 let device = DeviceId::from_bytes([1; 16]);
 let route = Route::new(VaultId::from_bytes([2; 16]), Endpoint::Append);
-let body = b"sealed entry";
+let body = frame::join([&b"sealed entry"[..]]);
 
 // The device signs the request with its next counter.
-let request = Request { environment: Environment::Staging, host: "vault.example", route: &route, body_hash: body_hash(body) };
+let request = Request { environment: Environment::Staging, host: "vault.example", route: &route, body_hash: body_hash(&body) };
 let header = sign(&key, device, &request, 1_700_000_000, 1).unwrap().header_value();
 
 // The relay reads the header, finds the device's key in the vault's device list, and checks the
 // request against its own clock and the last counter it stored for the device.
 let auth = Authorization::parse(&header).unwrap();
 let verifier = Verifier::new(Environment::Staging, "vault.example").unwrap();
-assert!(verifier.check(&route, body, &auth, &key.verifying_key(), 1_700_000_030, 0).is_ok());
+assert!(verifier.check(&route, &body, &auth, &key.verifying_key(), 1_700_000_030, 0).is_ok());
 ```
 
 `Verifier::check` refuses, in this order, a body longer than 1 MiB, a signature that does not
