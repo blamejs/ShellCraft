@@ -174,6 +174,8 @@ fn an_append_that_waits_late_or_never_holds_nothing() {
         }
         assert_eq!(store.stalled.get(), 1);
     }
+    // Dropping the waiting append leaves nothing counted as waiting.
+    assert_eq!(store.stalled.get(), 0);
     assert_eq!(store.head(VAULT), Some(head));
     let next = second.entry(VAULT, head, None, b"next");
     assert_eq!(append(&relay, &second, slice::from_ref(&next)), Ok(Reply::Appended(after(head, &next))));
@@ -191,8 +193,19 @@ fn a_failed_store_call_changes_nothing_and_a_lost_reply_is_told_apart() {
     assert!(matches!(failed, Err(RelayError::Store(_))));
     assert_eq!(failed.unwrap_err().status(), 503);
     assert_eq!(store.head(VAULT), Some(head));
+    // The append fails in the store before it is stored: its counter is not stored either, so the
+    // same signed request sent again is carried out.
+    let route = Route::new(VAULT, Endpoint::Append);
+    let body = frame::join([entry.as_slice()]);
+    let header = first.sign(&route, &body, START);
+    store.fail_next_append.set(true);
+    assert!(matches!(block_on(relay.handle(&route, &header, &body)), Err(RelayError::Store(_))));
+    assert_eq!(store.head(VAULT), Some(head));
+    let head = after(head, &entry);
+    assert_eq!(block_on(relay.handle(&route, &header, &body)), Ok(Reply::Appended(head)));
     // The append is stored but its reply is lost; sent again, it is refused with a head that is
     // the entry itself, so the device knows it landed.
+    let entry = first.entry(VAULT, head, None, b"lost reply");
     store.fail_after_next_append.set(true);
     assert!(matches!(append(&relay, &first, slice::from_ref(&entry)), Err(RelayError::Store(_))));
     assert_eq!(append(&relay, &first, slice::from_ref(&entry)), Err(RelayError::NotHead(after(head, &entry))));
@@ -247,6 +260,31 @@ fn a_request_that_lands_after_one_with_an_equal_or_higher_counter_is_refused() {
     assert_eq!(got_lower, Err(RelayError::Auth(AuthError::Replayed { counter: 4, last: 5 })));
     assert_eq!(store.head(VAULT), Some(head));
     assert_eq!(store.all_entries(VAULT).len(), 1);
+    // An append replayed while the original is in flight is refused as a replay, not as an append
+    // after a stale head, although the original moved the head.
+    let header = first.sign(&append_route, &body, START);
+    let (replay, original) = interleave(relay.handle(&append_route, &header, &body), relay.handle(&append_route, &header, &body), 0b10110);
+    assert!(original.is_ok());
+    assert_eq!(replay, Err(RelayError::Auth(AuthError::Replayed { counter: 6, last: 6 })));
+    assert_eq!(store.all_entries(VAULT).len(), 2);
+}
+
+#[test]
+fn a_device_list_holds_a_device_enrolled_before_its_counter_was_stored() {
+    let (store, clock) = (TestStore::default(), TestClock::at(START));
+    let relay = relay(&store, &clock);
+    let (first, second) = (Device::new(1), Device::new(2));
+    let head = create(&relay, &first);
+    let add_route = Route::new(VAULT, Endpoint::Append);
+    let add = frame::join([first.entry(VAULT, head, Some(second.enrollment()), b"").as_slice()]);
+    let add_header = first.sign(&add_route, &add, START);
+    let list_route = Route::new(VAULT, Endpoint::Devices);
+    let list_header = first.sign(&list_route, b"", START);
+    // The list request reads the vault, the device add is carried out, and then the list request
+    // stores its higher counter.
+    let (list, added) = interleave(relay.handle(&list_route, &list_header, b""), relay.handle(&add_route, &add_header, &add), 0b011100);
+    assert!(added.is_ok());
+    assert_eq!(list, Ok(Reply::Devices(vec![first.enrollment(), second.enrollment()])));
 }
 
 #[test]
@@ -480,9 +518,9 @@ fn a_read_holds_at_most_the_entry_limit() {
     }
     let all = store.all_entries(VAULT);
     let Reply::Entries(page) = block_on(send(&relay, &first, Endpoint::Read { after: 0 }, b"")).unwrap() else { panic!() };
-    // The page stops at the entry limit of 1,000, far below the byte limit.
-    assert_eq!(page.len(), 1_000);
+    // The page stops at the entry limit, short of the whole log and far below the byte limit.
     assert_eq!(page.len(), MAX_READ_ENTRIES);
+    assert!(page.len() < all.len());
     assert!(page.iter().map(Vec::len).sum::<usize>() < MAX_READ_BYTES);
     let Reply::Entries(rest) = block_on(send(&relay, &first, Endpoint::Read { after: page.len() as u64 }, b"")).unwrap() else { panic!() };
     assert_eq!([page, rest].concat(), all);
@@ -616,6 +654,7 @@ fn a_read_returns_pages_that_cover_the_log() {
             .collect();
         append(&relay, &first, &entries).unwrap();
     }
+    let all = store.all_entries(VAULT);
     let mut read = Vec::new();
     let mut pages = 0;
     loop {
@@ -624,9 +663,11 @@ fn a_read_returns_pages_that_cover_the_log() {
             break;
         }
         assert!(page.len() == 1 || page.iter().map(Vec::len).sum::<usize>() <= MAX_READ_BYTES);
+        // Each page continues the log where the last one stopped, so a repeated page fails here.
+        assert_eq!(all.get(read.len()..read.len() + page.len()), Some(page.as_slice()), "page {pages}");
         read.extend(page);
         pages += 1;
     }
     assert!(pages > 1);
-    assert_eq!(read, store.all_entries(VAULT));
+    assert_eq!(read, all);
 }

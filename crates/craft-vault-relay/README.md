@@ -45,23 +45,23 @@ CraftVault device=<32 hex digits>,time=<seconds>,counter=<n>,signature=<128 hex 
 ```
 
 ```rust
-use craft_vault_relay::{Authorization, DeviceId, Endpoint, Environment, Request, Route, VaultId, Verifier, body_hash, sign};
+use craft_vault_relay::{Authorization, DeviceId, Endpoint, Environment, Request, Route, VaultId, Verifier, body_hash, frame, sign};
 use ed25519_dalek::SigningKey;
 
 let key = SigningKey::from_bytes(&[7; 32]);
 let device = DeviceId::from_bytes([1; 16]);
 let route = Route::new(VaultId::from_bytes([2; 16]), Endpoint::Append);
-let body = b"sealed entry";
+let body = frame::join([&b"sealed entry"[..]]);
 
 // The device signs the request with its next counter.
-let request = Request { environment: Environment::Staging, host: "vault.example", route: &route, body_hash: body_hash(body) };
+let request = Request { environment: Environment::Staging, host: "vault.example", route: &route, body_hash: body_hash(&body) };
 let header = sign(&key, device, &request, 1_700_000_000, 1).unwrap().header_value();
 
 // The relay reads the header, finds the device's key in the vault's device list, and checks the
 // request against its own clock and the last counter it stored for the device.
 let auth = Authorization::parse(&header).unwrap();
 let verifier = Verifier::new(Environment::Staging, "vault.example").unwrap();
-assert!(verifier.check(&route, body, &auth, &key.verifying_key(), 1_700_000_030, 0).is_ok());
+assert!(verifier.check(&route, &body, &auth, &key.verifying_key(), 1_700_000_030, 0).is_ok());
 ```
 
 `Verifier::check` refuses, in this order, a body longer than 1 MiB, a signature that does not
@@ -87,6 +87,7 @@ they follow, so two appends that race between their awaits never fork the log: t
 refused with `RelayError::NotHead` and the current head. Every call that changes a vault stores
 the request's counter in the same transaction, and refuses a counter that is not higher than the
 stored one, so a request is carried out once even when its replay arrives while it is in flight.
+The counter is checked before the head, so a replayed append is refused as a replay (401).
 A read of key wraps stores the request's counter before it fetches the wraps, so a read answered
 with 404 has stored its counter, and the same request sent again is refused.
 `MemoryStore` keeps vaults in memory.
@@ -117,6 +118,11 @@ for a stale time or a replayed counter in a request that is; 409 for an append a
 moved the head; 503 when the store fails. A request that is not signed by an enrolled device gets
 `RelayError::UnknownDevice` in every case, after the same signature check, so it does not show
 which vaults and devices exist.
+
+The relay bounds each request, not what a vault keeps. It does not limit the length of a log or the
+number of items with key wraps, and it never deletes either. `MemoryStore` sets no limit on them. A
+service whose vaults share storage needs a store that limits each vault's size and fails the call
+that would pass the limit; the client gets that as 503.
 
 ## Fuzzing
 

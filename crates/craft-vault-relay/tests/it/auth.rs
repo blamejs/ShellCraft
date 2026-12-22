@@ -199,10 +199,11 @@ fn only_the_one_written_form_of_a_header_is_read() -> Result<(), AuthError> {
 
 #[test]
 fn the_longest_header_fits_the_limit() -> Result<(), AuthError> {
-    let header = signed(&route(), b"", u64::MAX, u64::MAX)?.header_value();
-    assert_eq!(header.len(), 244, "{header}");
-    assert!(header.len() <= MAX_AUTHORIZATION_LEN);
-    assert!(Authorization::parse(&header).is_ok());
+    let auth = signed(&route(), b"", u64::MAX, u64::MAX)?;
+    let header = auth.header_value();
+    assert!(header.len() <= MAX_AUTHORIZATION_LEN, "{header}");
+    // The largest time and counter are read back whole.
+    assert_eq!(Authorization::parse(&header)?, auth);
     Ok(())
 }
 

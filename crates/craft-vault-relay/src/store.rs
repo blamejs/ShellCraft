@@ -102,6 +102,11 @@ impl std::error::Error for StoreError {}
 /// [`CounterStamp`] in the same transaction, and change nothing when the device's stored counter
 /// is not lower than the stamp's ([`Commit::Replayed`]) or the device is not in the vault
 /// ([`Commit::NoVault`]).
+///
+/// The relay bounds each request, not what a vault keeps: it does not limit the length of a log or
+/// the number of items with key wraps, and it never deletes either. [`crate::MemoryStore`] sets no
+/// limit on them. A service whose vaults share storage needs a store that limits each vault's size
+/// and fails the call that would pass the limit.
 pub trait RelayStore {
     /// Creates `vault` with its first entry `genesis`, whose hash and position give `head`, and
     /// its first device. Returns false and changes nothing when the vault exists.
@@ -111,7 +116,9 @@ pub trait RelayStore {
     fn state(&self, vault: VaultId) -> impl Future<Output = Result<Option<VaultState>, StoreError>>;
 
     /// Appends the batch's entries, enrolls its devices and stores its counter, if the log's head
-    /// is still `batch.expected`; otherwise returns [`Commit::NotHead`] with the current head.
+    /// is still `batch.expected`; otherwise returns [`Commit::NotHead`] with the current head. The
+    /// counter is checked before the head, so a replay of an append that moved the head is
+    /// [`Commit::Replayed`].
     fn append(&self, vault: VaultId, batch: &AppendBatch<'_>) -> impl Future<Output = Result<Commit, StoreError>>;
 
     /// Stores the counter of a request that changes nothing else.
