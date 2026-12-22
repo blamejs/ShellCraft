@@ -7,6 +7,7 @@ use crate::error::{Error, Field};
 use crate::pkce::{code_challenge, new_verifier};
 use crate::redirect::{Callback, parse_pasted};
 use crate::secret::{AuthorizationCode, CodeVerifier, State, random_token};
+use crate::text::is_path_and_query;
 use crate::token::TokenRequest;
 
 /// One run of the authorization code flow with PKCE.
@@ -29,7 +30,9 @@ impl AuthorizationFlow {
     /// provider shows the code for the user to paste.
     ///
     /// An `http` redirect URI is accepted only on the loopback addresses `127.0.0.1` and `[::1]`
-    /// with a port in decimal without leading zeros (RFC 8252 section 7.3).
+    /// with a port in decimal without leading zeros (RFC 8252 section 7.3). A redirect URI with a
+    /// fragment, user information, or a character or percent escape RFC 3986 does not allow is
+    /// refused.
     pub fn new(endpoints: Endpoints, redirect_uri: &str) -> Result<Self, Error> {
         check_redirect_uri(redirect_uri)?;
         Ok(Self { endpoints, redirect_uri: redirect_uri.to_owned(), verifier: new_verifier()?, state: State::new(random_token()?) })
@@ -104,7 +107,8 @@ impl AuthorizationFlow {
 }
 
 /// An `https` URL, or an `http` URL on a loopback IP address with a nonzero decimal port written
-/// without a sign or leading zeros, as [`crate::LoopbackListener`] writes its own.
+/// without a sign or leading zeros, as [`crate::LoopbackListener`] writes its own. Either is an
+/// absolute URI without a fragment (RFC 6749 section 3.1.2).
 fn check_redirect_uri(uri: &str) -> Result<(), Error> {
     let loopback = ["http://127.0.0.1:", "http://[::1]:"].into_iter().find_map(|prefix| uri.strip_prefix(prefix));
     let Some(rest) = loopback else { return check_url(uri, Field::RedirectUri) };
@@ -112,8 +116,7 @@ fn check_redirect_uri(uri: &str) -> Result<(), Error> {
     let usable = port.bytes().all(|byte| byte.is_ascii_digit())
         && !port.starts_with('0')
         && port.parse::<u16>().is_ok()
-        && uri.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
-        && !uri.contains('#')
+        && is_path_and_query(&rest[port.len()..])
         && uri.len() <= 2048;
     if usable { Ok(()) } else { Err(Error::Invalid(Field::RedirectUri)) }
 }

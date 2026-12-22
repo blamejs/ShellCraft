@@ -51,6 +51,10 @@ data the caller supplies; the crate holds no provider data.
   it as the connection takes at once, after which the connection closes, so a page should stay
   within a few KiB. Dropping the `wait` future cancels the sign-in and closes the listener and
   every connection.
+- The endpoints and the redirect URI must be at most 2048 bytes long, with characters outside
+  [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986) percent-encoded, and may not have a fragment or
+  user information. The endpoints are `https`. A redirect URI is `https`, or `http` on `127.0.0.1`
+  or `[::1]` with a port.
 - The authorization endpoint's own query and the extra parameters may not hold a parameter the
   flow sets, and no parameter may appear twice.
 - A pasted input longer than 8 KiB, or with control characters or non-ASCII after trimming, is

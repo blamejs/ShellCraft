@@ -4,7 +4,7 @@ use std::net::Ipv6Addr;
 use std::str::FromStr;
 
 use crate::error::{Error, Field};
-use crate::text::{all_in, is_nqchar, is_vschar};
+use crate::text::{all_in, is_nqchar, is_path_and_query, is_vschar};
 
 /// The longest URL, client id or parameter value accepted, in bytes.
 const MAX_VALUE: usize = 2048;
@@ -16,7 +16,8 @@ const MAX_ITEMS: usize = 64;
 const RESERVED: [&str; 7] = ["response_type", "client_id", "redirect_uri", "scope", "state", "code_challenge", "code_challenge_method"];
 
 /// A provider's authorization and token endpoints, client id, scopes, and any extra parameters
-/// its authorization request needs. Both endpoints must be `https` URLs without a fragment.
+/// its authorization request needs. Both endpoints must be `https` URLs without a fragment, with
+/// characters outside RFC 3986 percent-encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoints {
     authorize_url: String,
@@ -93,13 +94,13 @@ impl Endpoints {
 }
 
 /// An `https` URL with a usable host and optional port, no fragment, no user information, and
-/// only printable ASCII.
+/// only the characters and percent escapes RFC 3986 allows.
 pub(crate) fn check_url(url: &str, field: Field) -> Result<(), Error> {
     let Some(rest) = url.strip_prefix("https://") else {
         return Err(Error::Invalid(field));
     };
     let authority = rest.split(['/', '?']).next().unwrap_or_default();
-    let usable = all_in(url, MAX_VALUE, |byte| byte > 0x20 && byte < 0x7f) && !url.contains('#') && check_authority(authority);
+    let usable = url.len() <= MAX_VALUE && check_authority(authority) && is_path_and_query(&rest[authority.len()..]);
     if usable { Ok(()) } else { Err(Error::Invalid(field)) }
 }
 
