@@ -187,7 +187,8 @@ impl PresenceGate {
     }
 
     /// Ends the grace period of `vault`'s `item` and drops the gate's record of the item, and
-    /// returns whether the item had a period running.
+    /// returns whether that record held a period. The call takes no time, so it also returns
+    /// `true` for a period whose end has passed since the item was last given to the gate.
     pub fn end(&mut self, vault: VaultId, item: ItemId) -> bool {
         self.items.remove(&(vault, item)).is_some_and(|seen| seen.period.is_some())
     }
