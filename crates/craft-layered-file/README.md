@@ -40,18 +40,20 @@ holds one, naming the line.
 
 ## Composing and reading back
 
-`compose(scope, base, section, device, markers)` returns the file the device writes. A base or
-section that does not end with a line break gets one, except a base that is only a byte order
-mark, which stays in front of the begin marker. The markers use `\r\n` when the base or the section
-does. It refuses a base or section with a marker-shaped line, a section for a scope
+`compose(scope, base, section, device, markers)` returns the file the device writes. For
+`MachineSpecific` and `Synced` that is the base, unchanged. For `SharedBase`, a base or section that
+does not end with a line break gets one, except a base that is only a byte order mark, which stays
+in front of the begin marker, and the markers use `\r\n` when the base or the section does.
+`compose` refuses a base or section with a marker-shaped line, a section for a scope
 without sections, and a file larger than `MAX_FILE_BYTES` (1 MiB).
 
 `read_file` reads a file back into the text before the section, the section and the text after it.
 A shared-base file holds at most one section, the device's own. These stop the read with a
 `Damaged` value that names the line: a marker in a file of another scope, a marker of another
 device or of another version, an unreadable marker, a second section, and a begin or end marker
-without its pair. A program writes nothing to a damaged file. A byte order mark at the start of
-the file stays in the text before the section.
+without its pair. A program writes nothing to a damaged file, and `Conflict::resolve` refuses every
+choice for one with `ResolveError::FileDamaged` until the user repairs or deletes it. A byte
+order mark at the start of the file stays in the text before the section.
 
 `local_edit` compares the file with the base and section of the last write. An edit inside the
 section is `LocalEdit::Section` with the new section text. An edit elsewhere is
@@ -114,9 +116,16 @@ and `>>>>>>> theirs` lines, and `Conflict::resolve` turns a choice into a `Resol
 | `KeepBoth` | `Sections`: an empty shared base (a byte order mark when either text starts with one) with each device's text, without its markers and that mark, as its section; needs the file on disk and a change from another device |
 
 The texts are whole files, markers included. `Conflict::resolve` takes the file's scope and this
-device, and every text a resolution keeps must read back with `read_file` for them. A resolution
-that writes uses `Conflict::expect` with `write_checked`, so a file that changed again while the
-user chose is a new conflict.
+device, and the file on disk and every text a resolution keeps must read back with `read_file` for
+them. A resolution that writes uses `Conflict::expect` with `write_checked`, so a file that changed
+again while the user chose is a new conflict. `Adopt` and `Unmanage` write no file: read the file
+again before carrying one out, and call `assess` again when it no longer holds what
+`Conflict::expect` says.
+
+A program that stops after a write and before it records the new text and hash calls `assess` with
+the old ones when it starts again. When the item already holds the file's text, the result is
+`Converged`, and the caller only records the text and its hash. Every other result is handled as
+in the table above.
 
 ## Three-way diff
 

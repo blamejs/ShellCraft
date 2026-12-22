@@ -82,6 +82,10 @@ pub enum Choice {
 }
 
 /// What the caller does to carry out a [`Choice`], from [`Conflict::resolve`].
+///
+/// [`Resolution::Adopt`] and [`Resolution::Unmanage`] write no file, so no checked write finds a
+/// file that changed while the user chose. Before carrying one out, the caller reads the file
+/// again and assesses it anew when it no longer holds what [`Conflict::expect`] says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Resolution {
@@ -109,8 +113,11 @@ pub enum Resolution {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResolveError {
-    /// The text to keep does not read as a file of its scope for this device: a marker in a
-    /// scope without sections, or damaged markers.
+    /// The file on disk does not read as a file of its scope for this device: a marker in a scope
+    /// without sections, or damaged markers. No choice applies until the user repairs or deletes
+    /// the file and the caller assesses it again.
+    FileDamaged(Damaged),
+    /// The item's text or the merged text does not read as a file of its scope for this device.
     Damaged(Damaged),
     /// The merged text still holds a conflict mark line ([`MINE_MARK`] or [`THEIRS_MARK`]).
     UnresolvedConflict {
@@ -121,8 +128,8 @@ pub enum ResolveError {
     NeedsTwoDevices,
     /// Keep both needs the file on this device, which is missing.
     FileMissing,
-    /// The text to write, or a device's file that keep both composes, is larger than
-    /// [`MAX_FILE_BYTES`].
+    /// The file on disk, the text to write, or a device's file that keep both composes, is larger
+    /// than [`MAX_FILE_BYTES`].
     TooLarge,
     /// Keep both could not compose a device's file.
     Compose(ComposeError),
@@ -165,8 +172,8 @@ impl Conflict {
         self.theirs_device.as_ref()
     }
 
-    /// What the file must still hold when a resolution writes it: the text this conflict saw, or
-    /// no file. A file that changed again since then is a new conflict.
+    /// What the file must still hold when a resolution is carried out: the text this conflict saw,
+    /// or no file. A file that changed again since then is a new conflict.
     pub fn expect(&self) -> Expect {
         match &self.mine {
             Some(text) => Expect::Hash(ContentHash::of(text.as_bytes())),
@@ -188,7 +195,9 @@ impl Conflict {
 
     /// What to do for `choice`, for a file of `scope` on this `device`. The texts are whole
     /// files, markers included. Every text the resolution keeps must read as a file of `scope`
-    /// for `device` ([`read_file`]), and a merged text must hold no conflict mark line.
+    /// for `device` ([`read_file`]), and a merged text must hold no conflict mark line. The file
+    /// on disk, when there is one, must read back too, whatever the choice, so nothing is written
+    /// over a file whose markers are damaged ([`ResolveError::FileDamaged`]).
     pub fn resolve(&self, choice: Choice, scope: Scope, device: &DeviceId, markers: &Markers) -> Result<Resolution, ResolveError> {
         let read = |text: &str| -> Result<Parts, ResolveError> {
             if text.len() > MAX_FILE_BYTES {
@@ -196,14 +205,12 @@ impl Conflict {
             }
             read_file(scope, text, device, markers).map_err(ResolveError::Damaged)
         };
+        let mine_parts = self.mine.as_deref().map(read).transpose().map_err(|e| match e {
+            ResolveError::Damaged(d) => ResolveError::FileDamaged(d),
+            other => other,
+        })?;
         match choice {
-            Choice::KeepMine => Ok(match &self.mine {
-                Some(text) => {
-                    read(text)?;
-                    Resolution::Adopt(text.clone())
-                }
-                None => Resolution::Unmanage,
-            }),
+            Choice::KeepMine => Ok(self.mine.clone().map_or(Resolution::Unmanage, Resolution::Adopt)),
             Choice::TakeTheirs => {
                 read(&self.theirs)?;
                 Ok(Resolution::Write(self.theirs.clone()))
@@ -218,9 +225,9 @@ impl Conflict {
                 Ok(Resolution::Write(text))
             }
             Choice::KeepBoth => {
-                let mine = self.mine.as_deref().ok_or(ResolveError::FileMissing)?;
+                let mine = mine_parts.ok_or(ResolveError::FileMissing)?;
                 let theirs_device = self.theirs_device.clone().filter(|d| d != device).ok_or(ResolveError::NeedsTwoDevices)?;
-                let (mine_bom, mine_body) = body(read(mine)?);
+                let (mine_bom, mine_body) = body(mine);
                 let (theirs_bom, theirs_body) = body(read(&self.theirs)?);
                 let base = if mine_bom || theirs_bom { BOM.to_string() } else { String::new() };
                 let (mine, theirs) = ((device.clone(), mine_body), (theirs_device, theirs_body));
@@ -252,6 +259,7 @@ fn body(parts: Parts) -> (bool, String) {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::FileDamaged(d) => write!(f, "the file on disk is damaged: {d}"),
             Self::Damaged(d) => d.fmt(f),
             Self::Compose(e) => e.fmt(f),
             Self::UnresolvedConflict { line } => write!(f, "line {line} is a conflict mark; settle the conflict first"),

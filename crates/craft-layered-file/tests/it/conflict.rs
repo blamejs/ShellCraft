@@ -56,6 +56,21 @@ fn shared_base_files_resolve_with_their_markers_and_keep_both_drops_them() {
 }
 
 #[test]
+fn no_choice_writes_over_a_damaged_file() {
+    let (m, me) = (md(), device("me"));
+    let written = compose(Scope::SharedBase, "base\n", "s\n", &me, &m).unwrap();
+    let damaged = written.replace(&format!("{}\n", m.end(&me)), "");
+    let c = review(assess(&written, Some(&damaged), &written, Some(device("other"))));
+    for choice in [Choice::KeepMine, Choice::TakeTheirs, Choice::Merge(written.clone()), Choice::KeepBoth] {
+        let refused = c.resolve(choice.clone(), Scope::SharedBase, &me, &m);
+        assert!(
+            matches!(refused, Err(ResolveError::FileDamaged(ref d)) if d.kind == DamageKind::BeginWithoutEnd && d.line == 2),
+            "{choice:?}: {refused:?}"
+        );
+    }
+}
+
+#[test]
 fn a_deleted_file_is_kept_deleted_or_written_again_only_by_choice() {
     let (m, me) = (md(), device("me"));
     let c = review(assess("a\n", None, "a\n", None));
