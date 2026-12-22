@@ -1,5 +1,7 @@
 mod body;
 mod entry;
+#[cfg(test)]
+mod format;
 mod front;
 mod gate;
 mod hostile;

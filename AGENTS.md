@@ -292,10 +292,11 @@ as needing a new translation.
 
 Every format ShellCraft writes has a row in `FORMATS` in `crates/shellcraft-formats/src/lib.rs`,
 added by the pull request that first writes the format. The row holds the format's name, the crate
-that writes it, how a file records its version (a JSON `format` tag, a TOML key, magic bytes or
-SQLite's `user_version`) and the version this build writes. Code that writes a format takes its tag,
-key or magic bytes and its version from the row. A format's tag is `shellcraft-<name>-` followed by
-the version.
+that writes it, how a file records its version (a JSON `format` tag, a TOML key, magic bytes,
+SQLite's `user_version` or a table of a SQLite database) and the version this build writes. Code that
+writes a format takes its tag, key, magic bytes or table and its version from the row.
+`apps/shellcraft-vault-worker` must not link `shellcraft-formats`, so it holds its own, and one of its
+tests compares them with the row. A format's tag is `shellcraft-<name>-` followed by the version.
 
 Each version from 1 to the current one has fixtures in `tests/fixtures/<name>/v<N>/` in the crate
 that writes the format, and a test in that crate opens each fixture with the current build. A pull
@@ -307,7 +308,8 @@ earlier versions.
 - a row's name is not lowercase ASCII letters and digits in groups joined by single dashes or ends
   with a group of digits only, two rows have the same name, the version is 0, the owner is not a
   `shellcraft-<name>` workspace member, a tag prefix is not `shellcraft-<name>-`, a key is not a bare
-  TOML key, or magic bytes are empty or start with another row's magic bytes;
+  TOML key, a version table's name holds anything but ASCII letters, digits and underscores or starts
+  with a digit, or magic bytes are empty or start with another row's magic bytes;
 - the crate that writes a format has no `tests/fixtures/<name>/v<N>/` folder with a file in it for a
   version from 1 to the current one, or holds anything else in `tests/fixtures/<name>/`;
 - another crate holds a `tests/fixtures/<name>/v<N>/` folder for a format without a row or for a
@@ -323,9 +325,9 @@ literals that start on such a line. The tag scan decodes escapes in cooked strin
 The fixture and tag scans leave out `xtask` and the `craft-<name>` crates, the folders of other
 packages, Cargo's output folders, symbolic links, and names that start with a dot. The step finds a
 format written without a row only through its tag, so a format whose version is in a TOML key,
-magic bytes or SQLite's `user_version` and that has no row is not found. It does not check that the
-fixture tests exist or that a raised version has code for the earlier ones, and it finds a tag only
-when a single string literal holds the whole tag.
+magic bytes, SQLite's `user_version` or a SQLite table and that has no row is not found. It does not
+check that the fixture tests exist or that a raised version has code for the earlier ones, and it
+finds a tag only when a single string literal holds the whole tag.
 
 ### Checks
 

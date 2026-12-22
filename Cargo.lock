@@ -5832,6 +5832,7 @@ dependencies = [
  "futures-core",
  "js-sys",
  "rusqlite",
+ "shellcraft-formats",
  "wasm-bindgen",
  "worker",
 ]

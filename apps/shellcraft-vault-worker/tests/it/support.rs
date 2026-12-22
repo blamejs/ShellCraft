@@ -57,6 +57,12 @@ impl Sqlite {
         stmt.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
     }
 
+    /// The statement that makes each table, by table name.
+    pub fn schema(&self) -> Vec<(String, String)> {
+        let mut stmt = self.conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name").unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
     /// Runs `sql` directly.
     pub fn execute(&self, sql: &str) {
         self.conn.execute_batch(sql).unwrap();

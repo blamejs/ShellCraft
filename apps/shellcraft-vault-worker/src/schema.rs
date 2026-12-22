@@ -6,6 +6,10 @@
 //! write to tables it does not know. [`status`] reads the schema without writing, so a request
 //! to a vault that was never created leaves its database empty.
 //!
+//! The database is the format `vault-database` in the `shellcraft-formats` registry. The Worker does
+//! not link that crate, so a test compares the table and the number of [`MIGRATIONS`] with the row,
+//! and another opens a database of each version from `tests/fixtures/vault-database/`.
+//!
 //! | Table | Columns |
 //! |-------|---------|
 //! | `vault` | one row: the vault id, and the log head's length and hash |
@@ -21,7 +25,8 @@ use craft_vault_relay::StoreError;
 
 use crate::db::{Database, Param};
 
-/// The migrations, in order. Each is a list of statements. A new migration is added at the end;
+/// The migrations, in order. Each is a list of statements. A new migration is added at the end,
+/// with the version in the `shellcraft-formats` row raised by one and a fixture of the new version;
 /// a migration that has been deployed is never changed.
 pub const MIGRATIONS: &[&[&str]] = &[&[
     "CREATE TABLE vault (id INTEGER PRIMARY KEY CHECK (id = 0), vault BLOB NOT NULL, head_len INTEGER NOT NULL, head_hash BLOB NOT NULL)",
