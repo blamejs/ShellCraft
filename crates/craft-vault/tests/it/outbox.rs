@@ -68,6 +68,86 @@ fn a_batch_refused_because_another_device_wrote_first_is_signed_again_after_the_
 }
 
 #[test]
+fn a_device_add_that_another_device_sent_first_can_be_discarded_so_later_writes_go_out() {
+    let (a, b, mut log) = two_devices();
+    let c = Device::new(3);
+    let add_c = c.add(0);
+    let mut outbox = Outbox::default();
+    for draft in [add_c.clone(), add_c.clone(), item(1, b"x")] {
+        outbox.push(draft).unwrap();
+    }
+    // The second add of one device in the outbox ends the batch.
+    assert_eq!(outbox.batch(&log, &no_wraps(), b.id, &b.key, BatchLimits::default()).unwrap().len(), 1);
+
+    let by_a = sign_next(&log, &a, &add_c);
+    log.accept(&by_a).unwrap();
+    for _ in 0..2 {
+        let refused = outbox.batch(&log, &no_wraps(), b.id, &b.key, BatchLimits::default());
+        assert_eq!(refused, Err(OutboxError::Refused(LogError::DeviceAlreadyAdded(c.id))));
+        assert_eq!(outbox.discard_oldest(), Some(add_c.clone()));
+    }
+    let batch = outbox.batch(&log, &no_wraps(), b.id, &b.key, BatchLimits::default()).unwrap();
+    assert_eq!(log.accept(&batch[0]), Ok(Accepted::Appended));
+    assert_eq!(outbox.bytes(), batch[0].to_bytes().len());
+}
+
+#[test]
+fn a_recovery_key_the_log_would_refuse_is_refused_and_can_be_discarded() {
+    let (a, _, mut log) = two_devices();
+    let recovery = WrapSecretKey::from_seed(&[0xEE; 32]);
+    let late = EntryDraft::recovery_key(recovery.public_key(), 0);
+    let mut outbox = Outbox::default();
+    outbox.push(item(1, b"x")).unwrap();
+    outbox.push(late.clone()).unwrap();
+    outbox.push(item(2, b"x")).unwrap();
+    // The vault already holds two entries, so the batch ends before the recovery key.
+    let batch = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()).unwrap();
+    assert_eq!(batch.len(), 1);
+    log.accept(&batch[0]).unwrap();
+    outbox.acknowledge(1).unwrap();
+
+    let refused = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default());
+    assert_eq!(refused, Err(OutboxError::Refused(LogError::RecoveryKeyNotAtCreation)));
+    assert_eq!(outbox.discard_oldest(), Some(late));
+    let batch = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()).unwrap();
+    assert_eq!(log.accept(&batch[0]), Ok(Accepted::Appended));
+}
+
+#[test]
+fn a_vault_can_be_created_with_its_recovery_key_from_one_batch() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    let mut log = Log::new(VAULT, a.id, a.key.verifying_key());
+    let recovery = WrapSecretKey::from_seed(&[0xEE; 32]);
+    let mut outbox = Outbox::default();
+    outbox.push(a.add(0)).unwrap();
+    outbox.push(EntryDraft::recovery_key(recovery.public_key(), 0)).unwrap();
+    // A device whose wrap key is the recovery key set earlier in the same batch ends the batch.
+    outbox.push(EntryDraft::device_add(b.id, &b.key.verifying_key(), recovery.public_key(), 0)).unwrap();
+    let batch = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()).unwrap();
+    assert_eq!(batch.len(), 2);
+    for entry in &batch {
+        assert_eq!(log.accept(entry), Ok(Accepted::Appended));
+    }
+    outbox.acknowledge(2).unwrap();
+    assert_eq!(log.recovery_key(), Some(recovery.public_key()));
+    let refused = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default());
+    assert_eq!(refused, Err(OutboxError::Refused(LogError::KeyAlreadyAdded)));
+}
+
+#[test]
+fn a_draft_that_cannot_be_the_first_entry_of_an_empty_log_is_refused() {
+    let a = Device::new(1);
+    let b = Device::new(2);
+    let log = Log::new(VAULT, a.id, a.key.verifying_key());
+    let refused = Err(OutboxError::Refused(LogError::BadFirstEntry));
+    for draft in [item(1, b"x"), b.add(0), EntryDraft::recovery_key(b.wrap.public_key(), 0)] {
+        let mut outbox = Outbox::default();
+        outbox.push(draft).unwrap();
+        assert_eq!(outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()), refused);
+    }
+}
+
+#[test]
 fn a_batch_stops_at_its_entry_and_byte_bounds_but_always_holds_one_entry() {
     let (a, _, log) = two_devices();
     let mut outbox = Outbox::default();
@@ -315,6 +395,24 @@ fn a_device_add_earlier_in_the_outbox_makes_a_later_draft_stale() {
     let sent = v.send(&mut outbox);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].added_device().map(|(d, _)| d), Some(c.id));
+    assert_eq!(v.batch(&outbox), Err(OutboxError::StaleWraps(ITEM)));
+
+    let wrap_set = v.wrap(2);
+    outbox.replace_wrap_set(0, wrap_set).unwrap();
+    let sent = v.send(&mut outbox);
+    assert!(check_wraps(&v.log, &sent[0], v.store.wraps(ITEM, wrap_set)).is_ok());
+}
+
+#[test]
+fn a_write_behind_a_device_add_sent_elsewhere_first_goes_out_after_the_discard_and_a_new_wrap() {
+    let mut v = wrapped();
+    let c = Device::new(3);
+    let mut outbox = Outbox::default();
+    outbox.push(c.add(0)).unwrap();
+    outbox.push(v.draft(1, b"wrapped before c joined")).unwrap();
+    v.add_elsewhere(&Device::new(2), &c);
+    assert_eq!(v.batch(&outbox), Err(OutboxError::Refused(LogError::DeviceAlreadyAdded(c.id))));
+    outbox.discard_oldest();
     assert_eq!(v.batch(&outbox), Err(OutboxError::StaleWraps(ITEM)));
 
     let wrap_set = v.wrap(2);

@@ -205,10 +205,12 @@ pub struct EntryDraft {
 impl EntryDraft {
     /// A new version of `item`, with the writer's Lamport `counter`, the hash of its key-wrap set
     /// and its sealed `body`, written at `time_ms`.
-    pub fn item(item: ItemId, counter: u64, wrap_set: EntryHash, body: Vec<u8>, time_ms: u64) -> Result<Self, DraftError> {
+    pub fn item(item: ItemId, counter: u64, wrap_set: EntryHash, mut body: Vec<u8>, time_ms: u64) -> Result<Self, DraftError> {
         if body.len() > MAX_BODY {
             return Err(DraftError::BodyTooLarge(body.len()));
         }
+        // An outbox counts the body's length, so the draft keeps no spare capacity.
+        body.shrink_to_fit();
         Ok(Self { kind: EntryKind::Item, time_ms, item, counter, wrap_set, body })
     }
 
