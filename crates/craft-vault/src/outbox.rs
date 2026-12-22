@@ -142,8 +142,14 @@ pub struct StaleDraft {
 /// Before the caller acts on a stale draft, it compares the draft's scope with the item's current
 /// scope. When the item was narrowed after the draft was sealed, the caller does not wrap the
 /// draft's item key again, which would give access to devices that the current scope leaves out,
-/// and discards the draft with [`Outbox::discard_oldest`] once `batch` returns
-/// [`OutboxError::StaleWraps`] for it.
+/// and removes the draft with [`Outbox::discard_item`] once `batch` returns
+/// [`OutboxError::StaleWraps`], which means that the draft is the oldest one held. That call
+/// removes every held draft of the item, so the item's later drafts go with it: they carry counters
+/// that follow the removed one, and without it
+/// [`ItemVersions::apply`](crate::ItemVersions::apply) can refuse them on every device. The caller
+/// seals those it still wants again, with the basis and counter of
+/// [`ItemVersions::basis`](crate::ItemVersions::basis) and
+/// [`ItemVersions::next_counter`](crate::ItemVersions::next_counter).
 ///
 /// When a send ends without an answer, the back end may have accepted some of the batch. The
 /// caller keeps the batch, accepts the back end's new entries into the log, and acknowledges the
@@ -305,12 +311,23 @@ impl Outbox {
         Ok(())
     }
 
-    /// Removes the oldest draft without sending it and returns it, for a draft that
-    /// [`Outbox::batch`] refused or whose wrap set a narrowing deleted.
+    /// Removes the oldest draft without sending it and returns it, for a device add or a recovery
+    /// key that [`Outbox::batch`] refused. For an item version, use [`Outbox::discard_item`].
     pub fn discard_oldest(&mut self) -> Option<EntryDraft> {
         let draft = self.drafts.pop_front()?;
         self.bytes -= draft.entry_len();
         Some(draft)
+    }
+
+    /// Removes every held version of `item` without sending it and returns them, oldest first.
+    /// The other drafts keep their order. The caller acknowledges what a back end accepted of the
+    /// last batch before this call, as before [`Outbox::batch`].
+    pub fn discard_item(&mut self, item: ItemId) -> Vec<EntryDraft> {
+        let (removed, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.drafts).into_iter().partition(|draft| draft.kind() == EntryKind::Item && draft.item_id() == item);
+        self.drafts = kept.into();
+        self.bytes -= removed.iter().map(EntryDraft::entry_len).sum::<usize>();
+        removed
     }
 }
 

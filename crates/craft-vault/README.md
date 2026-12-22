@@ -100,8 +100,11 @@ not hold leaves out every device of its scope.
 Before the caller acts on a stale draft, it compares the draft's scope with the item's current
 scope. When the item was narrowed after the draft was sealed, the caller does not restore the
 draft's wrap set or wrap its item key again, which would give access to devices that the current
-scope leaves out. It removes the draft with `Outbox::discard_oldest` once `batch` returns
-`StaleWraps` for it.
+scope leaves out. Once `batch` returns `StaleWraps`, which means that the draft is the oldest one
+held, the caller removes it with `Outbox::discard_item`. That call removes every held draft of the
+item, so the item's later drafts go with it. Their counters follow the removed one, and without it
+`ItemVersions::apply` can refuse them on every device (see Merging versions). The caller seals those
+it still wants again, with the basis and counter that `ItemVersions` gives.
 
 For a stale draft scoped to `AllDevices` whose item was not narrowed since, the caller wraps the item key again with
 `wrap_to_scope`, keeps the records with `WrapStore::insert`, and passes the hash it returns to
@@ -162,6 +165,23 @@ the whole set, which prevents anyone from opening that version from the store. `
 deletes every wrap set the store holds for an item. Versions sealed under the vault key have no
 wrap records and still open with the vault key.
 
+The caller deletes the sets only after `ItemVersions::apply` has accepted the narrower version from
+the log. On a device that the narrower scope keeps, it first stores that version's own wraps and
+opens it with `open_item`. If it deleted the old sets sooner, the store could hold no records that
+open the item. A device that the narrower scope leaves out has no wrap for the new version, so it
+deletes its sets without opening it.
+
+When the deletion is interrupted, the caller runs it again. `remove_recipient` also deletes the sets
+of versions that were written after the narrower one and give the recipient access again. When the
+store holds such a set, the caller calls `WrapStore::restore_removed` instead, with the wrap-set hash
+from the entry of each version that the narrowing removes, including a version that another device
+wrote without seeing the narrower one.
+
+A version that another device wrote at the same time stays current beside the narrower one, and the
+deletion removes its wrap set too when it names a removed recipient. To keep the content, the caller
+opens such a version and writes it again with the narrower scope, and waits with the deletion until
+the new version meets the same conditions: applied from the log, wraps stored, and opened.
+
 The store remembers each set it deleted records from, 48 bytes per set. `insert` refuses those sets,
 including copies fetched later. A caller that has not loaded every set for the item uses
 `WrapStore::restore_removed` to mark each set the narrowing removes before or instead of loading
@@ -193,6 +213,8 @@ is not an item entry, holds another item or is not in the log; a body that is no
 entry that is not later in the log than the versions already applied; a counter of zero, or one not
 higher than the same device's earlier version or than every version the basis names; and a counter
 more than one past every version applied before it, which no writer could have taken from the log.
+It also refuses a log that does not hold the last version applied; a caller that replaces its log
+with another one starts a new `ItemVersions` and applies the item's versions from the start.
 A refused version changes nothing. Naming a version that has not been applied yet has no effect, so
 a version written later stays current.
 
@@ -201,10 +223,18 @@ versions written after a narrowing left the device out. Every device that holds 
 refuses the same versions and keeps the same current versions. A current version that this device
 cannot open stays current; the caller shows the item as not readable on this device.
 
+Any device in the vault can write a version of any item, including an item whose scope leaves the
+device out, and that version replaces the versions its basis names on every device. `apply` does not
+check the version's wraps or whether its writer held the item key, because devices outside the scope
+cannot check them and would keep other current versions. `open_item` refuses such a version when its
+wraps or its content do not check. The replaced versions stay in the log, and a device that can open
+one of them can write its content again as a new version.
+
 `ItemVersions::basis` and `ItemVersions::next_counter` give the basis and counter for this device's
 next version; writing with that basis replaces every current version and ends a conflict. When
 the device's outbox already holds a version of the item, the caller passes that version's counter
-to `next_counter`, which returns one more than the higher of it and every counter applied.
+to `next_counter`, which returns one more than the higher of it and every counter applied. A version
+sealed that way can be refused on every device when the held one is dropped instead of sent.
 
 The caller maps each item kind to a `MergeRule`, and `ItemVersions::resolve` applies it:
 

@@ -8,7 +8,7 @@ use std::fmt;
 use crate::codec::{DecodeError, Reader};
 use crate::entry::{DeviceId, Entry, EntryKind, ItemId};
 use crate::item::read_item_header;
-use crate::log::{Log, MAX_DEVICES};
+use crate::log::{Log, MAX_DEVICES, Position};
 
 /// The most versions a [`Basis`] names: one current version for each of [`MAX_DEVICES`] devices.
 pub const MAX_BASIS: usize = MAX_DEVICES;
@@ -184,13 +184,13 @@ pub struct ItemVersions {
     current: BTreeMap<VersionId, u64>,
     latest: BTreeMap<DeviceId, u64>,
     max_counter: u64,
-    last_sequence: Option<u64>,
+    last: Option<Position>,
 }
 
 impl ItemVersions {
     /// A tracker for `item` with no version applied.
     pub fn new(item: ItemId) -> Self {
-        Self { item, current: BTreeMap::new(), latest: BTreeMap::new(), max_counter: 0, last_sequence: None }
+        Self { item, current: BTreeMap::new(), latest: BTreeMap::new(), max_counter: 0, last: None }
     }
 
     /// The item it tracks.
@@ -206,6 +206,9 @@ impl ItemVersions {
     /// from versions earlier in the log, so the caller applies every version of the item in log
     /// order, those this device cannot open included. A refused version changes nothing, and
     /// every device refuses the same versions.
+    ///
+    /// `log` must also hold the last version applied. A caller that replaces its log with another
+    /// one starts a new tracker and applies the item's versions from the start.
     pub fn apply(&mut self, log: &Log, entry: &Entry) -> Result<(), MergeError> {
         let header = entry.header();
         if header.kind != EntryKind::Item {
@@ -217,8 +220,11 @@ impl ItemVersions {
         if header.vault != log.vault() || log.hash_at(header.sequence) != Some(entry.hash()) {
             return Err(MergeError::NotInLog);
         }
+        if self.last.is_some_and(|last| log.hash_at(last.sequence) != Some(last.hash)) {
+            return Err(MergeError::OtherLog);
+        }
         let basis = read_item_header(entry.body()).map_err(MergeError::Body)?.basis;
-        if self.last_sequence.is_some_and(|last| header.sequence <= last) {
+        if self.last.is_some_and(|last| header.sequence <= last.sequence) {
             return Err(MergeError::OutOfOrder);
         }
         if self.latest.get(&header.device).is_some_and(|&c| header.counter <= c) || header.counter == 0 {
@@ -237,7 +243,7 @@ impl ItemVersions {
         self.current.insert(VersionId::of(entry), header.sequence);
         self.latest.insert(header.device, header.counter);
         self.max_counter = self.max_counter.max(header.counter);
-        self.last_sequence = Some(header.sequence);
+        self.last = Some(Position { sequence: header.sequence, hash: entry.hash() });
         Ok(())
     }
 
@@ -263,6 +269,11 @@ impl ItemVersions {
     /// The Lamport counter for the next version this device writes: one more than the highest
     /// counter applied and than `pending`, the counter of this device's latest version of the item
     /// that waits in its outbox, if any. It fails when that counter would pass `u64::MAX`.
+    ///
+    /// When the pending version never goes out, [`Self::apply`] can refuse a version sealed after
+    /// it, because its counter can skip ahead. A caller that drops the pending one removes the
+    /// later ones with it, with [`Outbox::discard_item`](crate::Outbox::discard_item), and seals
+    /// those it still wants again.
     pub fn next_counter(&self, pending: Option<u64>) -> Result<u64, MergeError> {
         self.max_counter.max(pending.unwrap_or(0)).checked_add(1).ok_or(MergeError::CounterExhausted)
     }
@@ -289,6 +300,9 @@ pub enum MergeError {
     OtherItem,
     /// The log does not hold the entry.
     NotInLog,
+    /// The log does not hold the last version applied: the tracker's versions come from another
+    /// log, or from one that held more entries.
+    OtherLog,
     /// The entry's body is not a sealed item in the form the seal functions write.
     Body(DecodeError),
     /// The entry is not later in the log than the versions already applied.
@@ -313,6 +327,7 @@ impl fmt::Display for MergeError {
             Self::NotAnItem => f.write_str("the entry is not an item"),
             Self::OtherItem => f.write_str("the entry holds another item"),
             Self::NotInLog => f.write_str("the log does not hold the entry"),
+            Self::OtherLog => f.write_str("the log does not hold the versions already applied"),
             Self::Body(e) => write!(f, "the entry's sealed item is malformed: {e}"),
             Self::OutOfOrder => f.write_str("the entry is not after the versions already applied"),
             Self::CounterNotIncreasing => f.write_str("the counter is not higher than the device's earlier version of the item"),

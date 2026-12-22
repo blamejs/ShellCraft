@@ -252,6 +252,22 @@ fn a_refused_version_changes_nothing() {
 }
 
 #[test]
+fn a_tracker_refuses_versions_from_a_log_that_does_not_hold_the_last_one_it_applied() {
+    let (mut v, mut fork) = (vault(), vault());
+    let mut t = ItemVersions::new(ITEM);
+    write(&mut v, &mut t, 1, 1, &[]);
+    // The fork holds another version at the sequence of the applied one, then a version whose
+    // sequence, counter and basis would all pass.
+    write_item(&mut fork, ITEM, 2, 1, &[]);
+    let next = write_item(&mut fork, ITEM, 2, 2, &[(1, 1)]);
+    let before = t.clone();
+    assert_eq!(t.apply(&fork.log, &next), Err(MergeError::OtherLog));
+    assert_eq!(t, before);
+    write(&mut v, &mut t, 2, 2, &[(1, 1)]);
+    assert_eq!(resolved_ids(t.resolve(MergeRule::KeepBoth)), vec![id(2, 2)]);
+}
+
+#[test]
 fn a_basis_names_at_most_max_basis_versions() {
     let full = (0..MAX_BASIS as u64).map(|c| id(1, c));
     assert!(Basis::new(full).is_ok());

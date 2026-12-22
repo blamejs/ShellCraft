@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use craft_vault::{
-    Accepted, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError, MAX_BODY,
-    MAX_DEVICES, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps,
-    open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
+    Accepted, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, ItemVersions, Log,
+    LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey,
+    WrapStore, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -537,6 +537,38 @@ fn a_draft_that_cannot_open_an_empty_log_is_refused_before_its_wraps_are_checked
     let draft = v.draft(1, b"x");
     outbox.push(draft).unwrap();
     assert_eq!(outbox.stale(&empty, &no_wraps()), [StaleDraft { index: 2, item: ITEM, missing: ids(&[&v.a]) }]);
+}
+
+#[test]
+fn discarding_an_item_removes_its_later_drafts_whose_counters_every_device_would_refuse() {
+    let mut v = wrapped();
+    let mut outbox = Outbox::default();
+    let narrowed = v.draft(1, b"written before a narrowing");
+    let later = v.draft(2, b"written after it");
+    let other = item(7, b"x");
+    for draft in [&narrowed, &other, &later] {
+        outbox.push(draft.clone()).unwrap();
+    }
+    v.store.restore_removed(ITEM, narrowed.wrap_set());
+    assert_eq!(v.batch(&outbox), Err(OutboxError::StaleWraps(ITEM)));
+
+    // What the later draft would become if only the first one were removed.
+    let mut alone = v.a_log.clone();
+    let skipping = sign_next(&alone, &v.a, &later);
+    alone.accept(&skipping).unwrap();
+    assert_eq!(ItemVersions::new(ITEM).apply(&alone, &skipping), Err(MergeError::CounterSkipsAhead));
+
+    assert_eq!(outbox.discard_item(ITEM), [narrowed, later]);
+    assert_eq!(outbox.drafts().collect::<Vec<_>>(), [&other]);
+    assert_eq!(outbox.bytes(), other.entry_len());
+    assert!(outbox.discard_item(ITEM).is_empty());
+
+    let mut versions = ItemVersions::new(ITEM);
+    v.key = ItemKey::generate(&mut TestRng::new(10));
+    let again = v.draft(versions.next_counter(None).unwrap(), b"written after it");
+    outbox.push(again).unwrap();
+    let sent = v.send(&mut outbox);
+    assert_eq!(versions.apply(&v.log, &sent[1]), Ok(()));
 }
 
 #[test]
