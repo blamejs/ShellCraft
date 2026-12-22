@@ -273,6 +273,11 @@ pub struct Finding {
 
 /// Every token shape in `text`, in order. `bare` allows an assigned value outside quotes.
 pub fn scan(text: &[u8], bare: bool) -> Vec<Finding> {
+    scan_with(text, bare, &mut BareRun::default())
+}
+
+/// [`scan`], with `run` holding the value outside quotes it read last. `run` starts empty.
+fn scan_with(text: &[u8], bare: bool, run: &mut BareRun) -> Vec<Finding> {
     let mut found = Vec::new();
     let mut at = 0;
     while let Some(&b) = text.get(at) {
@@ -293,7 +298,7 @@ pub fn scan(text: &[u8], bare: bool) -> Vec<Finding> {
         if is_name_byte(b) && !at.checked_sub(1).and_then(|i| text.get(i)).is_some_and(|b| is_name_byte(*b)) {
             let end = at + run_len(text, at, is_name_byte);
             // A value that starts with a key or token is reported as that key or token.
-            if let Some((value_start, value_end, word)) = assignment(text, at, end, bare)
+            if let Some((value_start, value_end, word)) = assignment(text, at, end, bare, run)
                 && token_at(text, value_start).is_none()
             {
                 found.push((at, format!("high-entropy value assigned to {}", printed_name(text.get(at..end).unwrap_or_default(), word))));
@@ -401,8 +406,9 @@ fn json_web_token(text: &[u8], at: usize) -> Option<(usize, String)> {
 
 /// The range of the value assigned to the name at `start..end`, when the name holds one of
 /// [`SECRET_WORDS`] and the value looks random, and the secret word the name holds. `bare` allows a
-/// value outside quotes, and so does a name at the start of a string.
-fn assignment(text: &[u8], start: usize, end: usize, bare: bool) -> Option<(usize, usize, &'static str)> {
+/// value outside quotes, and so does a name at the start of a string. `run` holds the value outside
+/// quotes the scan read last.
+fn assignment(text: &[u8], start: usize, end: usize, bare: bool, run: &mut BareRun) -> Option<(usize, usize, &'static str)> {
     // A name in quotes, as a JSON key is, or as an index is in `config["api_key"] = "..."`.
     let opening = start.checked_sub(1).and_then(|i| text.get(i)).copied().filter(|b| is_quote(*b));
     let quoted_name = opening.is_some() && text.get(end).copied() == opening;
@@ -436,44 +442,81 @@ fn assignment(text: &[u8], start: usize, end: usize, bare: bool) -> Option<(usiz
             // as in `client_secret: <value>`, or a type, as in `api_key: string = "..."`. A string
             // literal after the type, or a value that stands outside quotes after the colon, counts
             // when it looks random.
-            if let Some((value_start, value_end)) = typed.and_then(|(next, _)| value_at(text, next, false)) {
+            if let Some((value_start, value_end)) = typed.and_then(|(next, _)| value_at(text, next, false, run)) {
                 return Some((value_start, value_end, word));
             }
         } else {
             (at, wrapped) = typed?;
         }
     }
-    let (value_start, value_end) = value_at(text, at, bare && !wrapped)?;
+    let (value_start, value_end) = value_at(text, at, bare && !wrapped, run)?;
     Some((value_start, value_end, word))
 }
 
 /// The range of the value that starts at `at`, a string literal or with `bare` a value outside
 /// quotes, when it looks random. A string literal may open and close with one quote or with three,
-/// as TOML and Python strings do, and in three quotes the value may sit on a line of its own.
-fn value_at(text: &[u8], at: usize, bare: bool) -> Option<(usize, usize)> {
+/// as TOML and Python strings do, and in three quotes the value may sit on a line of its own. A
+/// value outside quotes is read into `run`.
+fn value_at(text: &[u8], at: usize, bare: bool, run: &mut BareRun) -> Option<(usize, usize)> {
     let mut at = string_start(text, at);
-    let quote = text.get(at).copied().filter(|b| is_quote(*b));
-    let mut quotes = 0;
-    if let Some(q) = quote {
-        quotes = if text.get(at..).is_some_and(|rest| rest.starts_with(&[q, q, q])) { 3 } else { 1 };
-        at += quotes;
-        if quotes == 3 {
-            at = skip_line_break(text, at);
+    let Some(quote) = text.get(at).copied().filter(|b| is_quote(*b)) else {
+        if !bare {
+            return None;
         }
-    } else if !bare {
-        return None;
+        let value_start = skip_scheme(text, at);
+        run.move_to(text, value_start);
+        let closed = text.get(run.end).is_none_or(|b| BARE_VALUE_ENDS.contains(b));
+        return (closed && run.bytes.look_random()).then_some((value_start, run.end));
+    };
+    let quotes = if text.get(at..).is_some_and(|rest| rest.starts_with(&[quote; 3])) { 3 } else { 1 };
+    at += quotes;
+    if quotes == 3 {
+        at = skip_line_break(text, at);
     }
     let value_start = skip_scheme(text, at);
-    let in_value = |b: u8| is_value_byte(b) || (quote.is_some() && QUOTED_VALUE_EXTRA.contains(&b));
-    let value_end = value_start + run_len(text, value_start, in_value);
-    let closed = match quote {
-        Some(q) => {
-            let close = if quotes == 3 { skip_line_break(text, value_end) } else { value_end };
-            text.get(close..close + quotes).is_some_and(|close| close.iter().all(|b| *b == q))
-        }
-        None => text.get(value_end).is_none_or(|b| BARE_VALUE_ENDS.contains(b)),
-    };
+    let value_end = value_start + run_len(text, value_start, |b| is_value_byte(b) || QUOTED_VALUE_EXTRA.contains(&b));
+    let close = if quotes == 3 { skip_line_break(text, value_end) } else { value_end };
+    let closed = text.get(close..close + quotes).is_some_and(|close| close.iter().all(|b| *b == quote));
     (closed && looks_random(text.get(value_start..value_end)?)).then_some((value_start, value_end))
+}
+
+/// The value outside quotes that the scan read last. In `password=password=...` the value of each
+/// name runs to the same end, so for the next name the scan takes the bytes before its value off the
+/// counts and does not read the rest of the run again.
+#[derive(Default)]
+struct BareRun {
+    /// Where the value starts.
+    start: usize,
+    /// Where the run of value bytes ends.
+    end: usize,
+    /// The bytes of the value.
+    bytes: ByteCounts,
+    /// How many bytes the scan has added to or taken off the counts.
+    #[cfg(test)]
+    counted: usize,
+}
+
+impl BareRun {
+    /// Makes this the value that starts at `start`.
+    fn move_to(&mut self, text: &[u8], start: usize) {
+        if (self.start..self.end).contains(&start) {
+            let passed = text.get(self.start..start).unwrap_or_default();
+            passed.iter().for_each(|b| self.bytes.remove(*b));
+            #[cfg(test)]
+            {
+                self.counted += passed.len();
+            }
+        } else {
+            self.end = start + run_len(text, start, is_value_byte);
+            let value = text.get(start..self.end).unwrap_or_default();
+            self.bytes = ByteCounts::of(value);
+            #[cfg(test)]
+            {
+                self.counted += value.len();
+            }
+        }
+        self.start = start;
+    }
 }
 
 /// Where the value after a type that starts at `at` and the `=` after it starts, as in
@@ -514,47 +557,81 @@ fn secret_word(name: &[u8]) -> Option<&'static str> {
     (!ending).then_some(*found)
 }
 
-/// Whether an assigned value looks random: at least [`MIN_HEX_VALUE`] hexadecimal digits, with `-`
-/// between them as in a UUID, that hold a digit and a letter with an entropy of at least
-/// [`MIN_HEX_ENTROPY`]; at least [`MIN_VALUE`] characters that mix uppercase letters, lowercase
-/// letters and digits with an entropy of at least [`MIN_ENTROPY`]; or at least
-/// [`MIN_ONE_CASE_VALUE`] digits and letters of one case, with both, and an entropy of at least
-/// [`MIN_ONE_CASE_ENTROPY`].
+/// Whether an assigned value looks random, as [`ByteCounts::look_random`] judges it.
 fn looks_random(value: &[u8]) -> bool {
-    let digit = value.iter().any(u8::is_ascii_digit);
-    let upper = value.iter().any(u8::is_ascii_uppercase);
-    let lower = value.iter().any(u8::is_ascii_lowercase);
-    if value.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-') {
-        let hex = || value.iter().copied().filter(u8::is_ascii_hexdigit);
-        let letter = value.iter().any(u8::is_ascii_alphabetic);
-        if hex().count() >= MIN_HEX_VALUE && digit && letter && entropy(hex()) >= MIN_HEX_ENTROPY {
-            return true;
-        }
-    }
-    if upper && lower {
-        return value.len() >= MIN_VALUE && digit && entropy(value.iter().copied()) >= MIN_ENTROPY;
-    }
-    let one_case = value.iter().all(u8::is_ascii_alphanumeric) && (upper || lower);
-    one_case && digit && value.len() >= MIN_ONE_CASE_VALUE && entropy(value.iter().copied()) >= MIN_ONE_CASE_ENTROPY
+    value.len() >= MIN_VALUE && ByteCounts::of(value).look_random()
 }
 
-/// The Shannon entropy of `bytes`, in bits per byte.
-fn entropy(bytes: impl Iterator<Item = u8>) -> f64 {
-    let mut counts = [0usize; 256];
-    let mut len = 0usize;
-    for b in bytes {
-        counts[usize::from(b)] += 1;
-        len += 1;
+/// How often a value holds each byte.
+struct ByteCounts {
+    counts: [usize; 256],
+    /// How many bytes the value holds.
+    len: usize,
+}
+
+impl Default for ByteCounts {
+    fn default() -> Self {
+        Self { counts: [0; 256], len: 0 }
     }
-    let len = len as f64;
-    counts
-        .iter()
-        .filter(|c| **c > 0)
-        .map(|c| {
-            let p = *c as f64 / len;
-            -p * p.log2()
-        })
-        .sum()
+}
+
+impl ByteCounts {
+    fn of(value: &[u8]) -> Self {
+        let mut bytes = Self { len: value.len(), ..Self::default() };
+        value.iter().for_each(|b| bytes.counts[usize::from(*b)] += 1);
+        bytes
+    }
+
+    /// Takes one `b` off the counts, which hold it.
+    fn remove(&mut self, b: u8) {
+        self.counts[usize::from(b)] -= 1;
+        self.len -= 1;
+    }
+
+    /// How many of the value's bytes pass `test`.
+    fn count(&self, test: impl Fn(&u8) -> bool) -> usize {
+        (0..=u8::MAX).zip(&self.counts).filter(|(b, _)| test(b)).map(|(_, count)| count).sum()
+    }
+
+    /// Whether the bytes look random: at least [`MIN_HEX_VALUE`] hexadecimal digits, with `-`
+    /// between them as in a UUID, that hold a digit and a letter with an entropy of at least
+    /// [`MIN_HEX_ENTROPY`]; at least [`MIN_VALUE`] characters that mix uppercase letters, lowercase
+    /// letters and digits with an entropy of at least [`MIN_ENTROPY`]; or at least
+    /// [`MIN_ONE_CASE_VALUE`] digits and letters of one case, with both, and an entropy of at least
+    /// [`MIN_ONE_CASE_ENTROPY`].
+    fn look_random(&self) -> bool {
+        let len = self.len;
+        if len < MIN_VALUE {
+            return false;
+        }
+        let digits = self.count(u8::is_ascii_digit);
+        let upper = self.count(u8::is_ascii_uppercase);
+        let lower = self.count(u8::is_ascii_lowercase);
+        if digits == 0 || upper + lower == 0 {
+            return false;
+        }
+        let hex = self.count(u8::is_ascii_hexdigit);
+        if hex >= MIN_HEX_VALUE && hex + self.count(|b| *b == b'-') == len && self.entropy(u8::is_ascii_hexdigit) >= MIN_HEX_ENTROPY {
+            return true;
+        }
+        if upper > 0 && lower > 0 {
+            return self.entropy(|_| true) >= MIN_ENTROPY;
+        }
+        digits + upper + lower == len && len >= MIN_ONE_CASE_VALUE && self.entropy(|_| true) >= MIN_ONE_CASE_ENTROPY
+    }
+
+    /// The Shannon entropy of the bytes that pass `test`, in bits per byte.
+    fn entropy(&self, test: impl Fn(&u8) -> bool) -> f64 {
+        let len = self.count(&test) as f64;
+        (0..=u8::MAX)
+            .zip(&self.counts)
+            .filter(|(b, count)| **count > 0 && test(b))
+            .map(|(_, count)| {
+                let p = *count as f64 / len;
+                -p * p.log2()
+            })
+            .sum()
+    }
 }
 
 /// Where the quote of a string literal that starts at `at` is, past a prefix such as `r#`, `b` or
@@ -965,6 +1042,20 @@ mod tests {
         assert_eq!(scan(format!("let token = {value};").as_bytes(), false), []);
         // A value on the next line counts only as a string literal.
         assert_eq!(scan(format!("TOKEN=\n{value}").as_bytes(), true), []);
+    }
+
+    #[test]
+    fn counts_the_bytes_of_repeated_assignments_once() {
+        let names = "password=".repeat(2000);
+        // Only the last name's value looks random: the values before it hold `=` and one case.
+        let value = random(40, 45, LOWER_DIGITS);
+        for (text, findings) in [(names.clone(), 0), (format!("{names}{value}\ntoken={value}\n"), 2), (format!("{names}{value}.json"), 0)] {
+            let mut run = BareRun::default();
+            let found = scan_with(text.as_bytes(), true, &mut run);
+            assert_eq!(found.len(), findings, "{found:?}");
+            // Each byte is added to the counts once and taken off them once at most.
+            assert!(run.counted <= 2 * text.len(), "counted {} bytes of a text of {}", run.counted, text.len());
+        }
     }
 
     #[test]
