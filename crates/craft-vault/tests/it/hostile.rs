@@ -3,8 +3,8 @@
 
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vault::{
-    Basis, Class, DeviceId, Entry, EntryDraft, Holder, ItemContext, ItemId, ItemKey, Log, MAX_BASIS, Opener, Scope, SignedHead, VersionId,
-    WrapRecord, Writer, open_item, read_item_header, seal_wrapped, wrap_set_hash, wrap_to_scope,
+    Basis, Class, DeviceId, Entry, EntryDraft, Holder, ItemContext, ItemId, ItemKey, MAX_BASIS, Opener, Scope, SignedHead, VersionId, WrapRecord,
+    Writer, open_item, read_item_header, seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -44,15 +44,13 @@ fn entries_survive_hostile_input() {
     let a = Device::new(1);
     let (log, _) = new_log(&a);
     let seed = sign_next(&log, &a, &item(1, b"sealed body")).to_bytes();
-    let first_key = a.key.verifying_key();
-    let first_device = a.id;
+    assert!(log.clone().accept(&Entry::from_bytes(&seed).unwrap()).is_ok());
     hammer(&HammerConfig::new("craft-vault entry", 2_000), &seed, move |bytes| {
         if let Ok(entry) = Entry::from_bytes(bytes) {
             assert_eq!(Entry::from_bytes(&entry.to_bytes()).as_ref(), Ok(&entry));
-            let mut log = Log::new(VAULT, first_device, first_key);
-            let before = log.len();
-            if log.accept(&entry).is_err() {
-                assert_eq!(log.len(), before);
+            let mut fed = log.clone();
+            if fed.accept(&entry).is_err() {
+                assert_eq!(fed.head(), log.head());
             }
         }
     });

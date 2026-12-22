@@ -205,10 +205,12 @@ pub struct EntryDraft {
 impl EntryDraft {
     /// A new version of `item`, with the writer's Lamport `counter`, the hash of its key-wrap set
     /// and its sealed `body`, written at `time_ms`.
-    pub fn item(item: ItemId, counter: u64, wrap_set: EntryHash, body: Vec<u8>, time_ms: u64) -> Result<Self, DraftError> {
+    pub fn item(item: ItemId, counter: u64, wrap_set: EntryHash, mut body: Vec<u8>, time_ms: u64) -> Result<Self, DraftError> {
         if body.len() > MAX_BODY {
             return Err(DraftError::BodyTooLarge(body.len()));
         }
+        // An outbox counts the body's length, so the draft keeps no spare capacity.
+        body.shrink_to_fit();
         Ok(Self { kind: EntryKind::Item, time_ms, item, counter, wrap_set, body })
     }
 
@@ -259,12 +261,15 @@ impl EntryDraft {
         self.wrap_set = wrap_set;
     }
 
-    /// The device a device-add draft adds, or `None` for another kind or a malformed body.
-    pub(crate) fn added_device(&self) -> Option<DeviceId> {
-        if self.kind != EntryKind::DeviceAdd || self.body.len() != DEVICE_ADD_BODY_LEN {
-            return None;
-        }
-        Some(DeviceId(self.body.get(..16)?.try_into().ok()?))
+    /// The device a device-add draft adds, its public key and the bytes of its wrap key, or `None`
+    /// for another kind or a malformed body.
+    pub(crate) fn added_keys(&self) -> Option<(DeviceId, [u8; 32], &[u8])> {
+        read_device_add(self.kind, &self.body)
+    }
+
+    /// Whether a field that only an item uses is set, which a log refuses for other kinds.
+    pub(crate) fn has_item_fields(&self) -> bool {
+        self.item != ItemId::default() || self.counter != 0 || self.wrap_set != EntryHash::ZERO
     }
 
     /// The length of the entry this draft signs into, in bytes.
@@ -304,6 +309,16 @@ impl EntryDraft {
         r.finish()?;
         Ok(Self { kind, time_ms, item, counter, wrap_set, body })
     }
+}
+
+/// Splits a device-add body into the device's id, its public key and the bytes of its wrap key.
+fn read_device_add(kind: EntryKind, body: &[u8]) -> Option<(DeviceId, [u8; 32], &[u8])> {
+    if kind != EntryKind::DeviceAdd || body.len() != DEVICE_ADD_BODY_LEN {
+        return None;
+    }
+    let (id, rest) = body.split_at_checked(16)?;
+    let (key, wrap_key) = rest.split_at_checked(32)?;
+    Some((DeviceId(id.try_into().ok()?), key.try_into().ok()?, wrap_key))
 }
 
 fn read_body(r: &mut Reader<'_>, len: u32) -> Result<Vec<u8>, DecodeError> {
@@ -383,20 +398,13 @@ impl Entry {
     /// The device and public key a device-add entry adds, or `None` for another kind or a
     /// malformed body.
     pub fn added_device(&self) -> Option<(DeviceId, [u8; 32])> {
-        if self.header.kind != EntryKind::DeviceAdd || self.body.len() != DEVICE_ADD_BODY_LEN {
-            return None;
-        }
-        let (id, rest) = self.body.split_at(16);
-        Some((DeviceId(id.try_into().ok()?), rest.get(..32)?.try_into().ok()?))
+        read_device_add(self.header.kind, &self.body).map(|(device, key, _)| (device, key))
     }
 
     /// The bytes of the wrap key a device-add entry adds, or `None` for another kind or a
     /// malformed body. The log checks that they are a valid key.
     pub fn added_wrap_key(&self) -> Option<&[u8]> {
-        if self.header.kind != EntryKind::DeviceAdd || self.body.len() != DEVICE_ADD_BODY_LEN {
-            return None;
-        }
-        self.body.get(16 + 32..)
+        read_device_add(self.header.kind, &self.body).map(|(_, _, wrap_key)| wrap_key)
     }
 
     /// The draft the entry was signed from.

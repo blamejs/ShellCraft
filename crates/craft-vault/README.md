@@ -40,23 +40,30 @@ the heads of one vault, and refuses a head or a log of another. `HeadBook::recor
 checks a head against the device's key in the log and keeps the newest one from each device. A
 head that names a later entry replaces the kept one; a head that names the same entry replaces it
 when its time is later, or when the kept head's time is more than 5 minutes ahead of this device's
-clock, so a device whose clock ran ahead can confirm views again once it is corrected. The book
-stores heads stamped more than 5 minutes ahead beside a kept head of the same entry whose time
-is at most 5 minutes ahead, so a copy of an old head that arrives again does not undo a correction.
-It stores up to 16 such heads per device (`MAX_DEFERRED_HEADS`), in whichever order they arrive,
-and drops the one with the earliest time past that count. Each head stamped ahead counts once it
+clock, so a device whose clock ran ahead can confirm views again once it is corrected. A head for the
+same entry whose time is that far ahead does not replace a kept head whose time is not. The book
+stores up to 16 such heads per device beside the kept one (`MAX_DEFERRED_HEADS`), in whichever order
+they arrive, and drops the one with the earliest time past that count. Each of them counts once it
 is at most 5 minutes ahead of this device's clock. When two
 heads of one device name different entries, in whichever order they arrive, the one that names the
 earlier entry must not have the later time; otherwise the head that arrives second is refused as
 `WentBack`. The check is skipped when that later time is more than 5 minutes ahead of this
 device's clock. Two heads of one device that name different entries at one sequence are refused as
-`Conflict`. `HeadBook::report` lists the devices whose head forks from the log, the devices ahead
+`Conflict`. When the head that names the earlier entry names one the log holds with a different
+hash, `record` returns `Forked`: the book keeps the later head and holds the earlier one as proof,
+so `HeadBook::report` lists the device as forked and its heads confirm nothing.
+
+The book keeps the key that verified each head. A head that verifies against a log
+holding another key for its device than the kept head's is refused as `KeyChanged`, and in
+`HeadBook::report` a kept head whose device the log holds with another key is a fork and confirms
+nothing. `HeadBook::report` lists the devices whose head forks from the log, the devices ahead
 of it, and the devices whose head is past what a back end shows, compares the back end's head with
 the log, and says whether another device's head confirms this device's view: it must name an entry
 the log holds with the same hash, be less than the given age old (`FRESH_HEAD_MS`, 24 hours, is the
 usual value), and be at most 5 minutes ahead of this device's clock. The entry may be any entry of
-the log, so a head confirms the entries up to the one it names. A vault with one device reports
-`SingleDevice`, and an empty log reports `Unconfirmed`.
+the log, so a head confirms the entries up to the one it names, which `HeadBook::get` returns. A
+vault with one device reports `SingleDevice`, unless the book keeps a head of another device: that log
+is an old copy or a fork, and reports `Unconfirmed`. An empty log reports `Unconfirmed` too.
 
 ## Outbox
 
@@ -66,18 +73,43 @@ oldest drafts, at most 32 entries and 1 MiB by default, as the entries that foll
 When a back end refuses a batch because another device appended first, the caller accepts the new
 entries into the log and calls `batch` again, which signs the same drafts after the new head. When
 a back end accepts entries, the caller accepts them into the log and calls `Outbox::acknowledge`.
+When a send ends without an answer, the back end may have accepted some of the batch. The caller
+keeps the batch, accepts the back end's new entries into the log, and acknowledges the entries of the
+batch that the log now holds (`Log::hash_at` returns the entry's hash at its sequence) before it calls
+`batch` again. Otherwise the same drafts are signed and sent a second time. Each accepted entry is
+acknowledged once, since `acknowledge` removes the oldest drafts by count.
+
+A batch ends before a device add or a recovery key that the log would refuse, for example an add of a
+device that another device added first, or a recovery key after the vault was created. When that is
+the oldest draft, `batch` returns `Refused` with the log's reason, and `Outbox::discard_oldest`
+removes the draft so that the ones after it can be sent. When the log is empty and the oldest draft
+is not the first device adding itself, the reason is `BadFirstEntry`: the caller keeps the drafts,
+accepts the vault's entries into the log, and calls `batch` again.
 
 `batch` also takes the device's `WrapStore`. An item whose scope is `AllDevices` and whose key is
 wrapped per device needs a wrap for every device added before its entry, so a draft wrapped before
 another device's add arrived, or before an earlier draft in the outbox that adds a device, is stale.
-`batch` ends before the first stale draft and returns `OutboxError::StaleWraps` when that is the
-oldest one, so it does not sign an entry that `check_wraps` would refuse for a missing device
-wrap. `Outbox::stale` lists the
-stale drafts with their index, item and the devices they leave out; a draft whose wrap set the
-store does not hold leaves out every device. The caller wraps the item key again with
+A device add that the log would refuse does not make the drafts after it stale. A draft scoped to a
+list of devices or to one device needs a wrap for each of them, so it is stale when the store does
+not hold its wrap set. Items under the vault key are never stale. `batch` ends before the first
+stale draft and returns `OutboxError::StaleWraps` when that is the oldest one, so it does not sign
+an entry that `check_wraps` would refuse for a missing device wrap. `Outbox::stale` lists the stale
+drafts with their index, item and the devices they leave out; a draft whose wrap set the store does
+not hold leaves out every device of its scope.
+
+Before the caller acts on a stale draft, it compares the draft's scope with the item's current
+scope. When the item was narrowed after the draft was sealed, the caller does not restore the
+draft's wrap set or wrap its item key again, which would give access to devices that the current
+scope leaves out. It removes the draft with `Outbox::discard_oldest` once `batch` returns
+`StaleWraps` for it.
+
+For a stale draft scoped to `AllDevices` whose item was not narrowed since, the caller wraps the item key again with
 `wrap_to_scope`, keeps the records with `WrapStore::insert`, and passes the hash it returns to
-`Outbox::replace_wrap_set`, which keeps the draft's place and body. Items under the vault key and
-items scoped to a list of devices or to one device are never stale.
+`Outbox::replace_wrap_set`, which keeps the draft's place and body. A caller that keeps the outbox
+across restarts also keeps the item key of every pending draft that is wrapped per device and
+scoped to `AllDevices`, stale or not, in the device's key store, never beside the drafts: `ItemKey::to_bytes`
+returns the key and `ItemKey::from_bytes` restores it. It also puts the pending drafts' wrap sets that
+no narrowing deleted back into the store before it calls `batch`.
 
 ## Item keys and sync scopes
 
@@ -89,8 +121,11 @@ versions the item version replaces (see Merging versions). A body moved to anoth
 or with a changed header, does not open.
 
 A `Scope` is `AllDevices`, `Devices` (1 to 16 device ids, written in ascending order) or
-`ThisDevice`, which must name the device that writes the item. The item key is protected in one of
-two ways:
+`ThisDevice`, which must name the device that writes the item. A `ThisDevice` item's entry goes
+into the log and the outbox like any other entry, so the chain that other devices sync has no gap.
+Its key is wrapped only to the writing device, and the caller keeps that wrap record on the device,
+so no other device and no back end can open the item. The item key is protected in one of two
+ways:
 
 - `seal_under_vault_key` seals the item key in the body under a key derived from the `VaultKey`.
   Its scope is always `AllDevices`, and its entry carries the zero wrap-set hash and no wrap
@@ -100,7 +135,8 @@ two ways:
   `WrapRecord` names the vault, item, generation, recipient and writer, holds the 1,274-byte wrap,
   and is signed by the writer, 1,409 bytes in all. The entry carries their `wrap_set_hash`, which
   does not depend on their order. The records are kept apart from the log in a `WrapStore`, which
-  holds one set per item version and finds it by the item and that hash.
+  holds the records of one vault, one set per item version, and finds a set by the item and that
+  hash. `WrapStore::insert` refuses a record for another vault or item.
 
 `wrap_to_scope` takes every recipient key from the log: device wrap keys from verified device-add
 entries, and the recovery key from the recovery-key entry the vault was created with. It refuses a writer whose signing
@@ -117,10 +153,21 @@ exactly when the scope leaves the device. An `AllDevices` item wrapped before a 
 lands ahead of its entry is missing that device's wrap; the outbox stops before such a draft (see
 Outbox).
 
-A narrowing gives the item a new generation with a new item key; `Scope::removed_by` lists the
-devices it leaves out, and `WrapStore::remove_recipient` deletes their records from every set of
-every generation. A set that loses a record no longer matches its entry, so the versions written
-before the narrowing are no longer readable from the store.
+A narrowing gives the item a new generation with a new item key. `Scope::removed_by` lists the
+recipients the narrowing removes: devices, and the recovery key when the new scope is `ThisDevice`
+and the old one is not. For each of them, `WrapStore::remove_recipient` deletes every set the store
+currently holds for the item that contains one of the recipient's records, across all key
+generations. A partial set would fail to match its entry's wrap-set hash. The store deletes
+the whole set, which prevents anyone from opening that version from the store. `WrapStore::remove_item`
+deletes every wrap set the store holds for an item. Versions sealed under the vault key have no
+wrap records and still open with the vault key.
+
+The store remembers each set it deleted records from, 48 bytes per set. `insert` refuses those sets,
+including copies fetched later. A caller that has not loaded every set for the item uses
+`WrapStore::restore_removed` to mark each set the narrowing removes before or instead of loading
+it, using the item and the wrap-set hash its entry carries. A caller that keeps the store across
+restarts saves `WrapStore::removed_sets` with the records and passes each one to
+`WrapStore::restore_removed` when it rebuilds the store.
 
 The caller passes the vault's epoch to the writer and the oldest accepted epoch to the opener, and
 `craft-keywrap` refuses wraps from an earlier epoch. Vault keys, item keys and opened content are
@@ -174,14 +221,19 @@ lookup and at most one insertion per field of each version.
 
 ## Byte forms
 
-`Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`. `WrapRecord` has
-both as well, and `read_item_header` reads a sealed body's header after checking the whole body's
-form; it refuses an unknown format version, class or key protection, a scope or basis that is not
-in its one written form, and a body under the vault key whose scope is not `AllDevices`. Integers are big
-endian. Each decoder reads one record, refuses trailing bytes, an unknown format version or entry
-kind, and a body over 64 KiB before reading it, and `Entry::from_bytes` refuses a body that does
-not match the header's body hash. Signatures are checked by the log and the head book, against
-keys they have verified.
+`Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`, and `WrapRecord` has
+both as well. Integers are big endian. Each of these decoders reads one record and refuses
+trailing bytes, an unknown format version or entry kind, and a body over 64 KiB before reading it,
+and `Entry::from_bytes` refuses a body that does not match the header's body hash. Signatures are
+checked by the log and the head book, against keys they have verified.
+
+`read_item_header` reads a sealed body's header. It refuses a body over 64 KiB before reading it,
+an unknown format version, class or key protection, a scope or basis that is not in its one written
+form, a body under the vault key whose scope is not `AllDevices`, and a body too short for its sealed key,
+nonce and tag. If the item key is sealed under the vault key, its 24-byte nonce and 48-byte sealed
+key follow the header. The content's 24-byte nonce comes next. The reader treats all bytes after
+the content nonce as ciphertext, including the 16-byte tag and any appended bytes. `open_item`
+authenticates the ciphertext and refuses a changed body.
 
 ## Tests
 

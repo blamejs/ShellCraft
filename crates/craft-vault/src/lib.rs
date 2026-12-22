@@ -39,9 +39,10 @@
 //!
 //! The crate does no I/O, reads no clock and takes its randomness from the caller: callers pass
 //! the time and a [`CryptoRng`], store the entries, drafts and wrap records in their byte forms,
-//! and talk to the back ends. Every decoder takes one record and refuses trailing bytes and bodies
-//! over [`MAX_BODY`] before reading them. Vault keys, item keys and opened content are zeroed when
-//! dropped.
+//! and talk to the back ends. Every record decoder takes one record and refuses trailing bytes and
+//! bodies over [`MAX_BODY`] before reading them. [`read_item_header`] also refuses a body over
+//! [`MAX_BODY`]. It reads the bytes after the content nonce as the ciphertext, which
+//! [`open_item`] authenticates. Vault keys, item keys and opened content are zeroed when dropped.
 //!
 //! # Thread model and costs
 //!

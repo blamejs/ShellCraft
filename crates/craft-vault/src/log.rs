@@ -7,7 +7,7 @@ use std::fmt;
 use craft_keywrap::PublicKey as WrapPublicKey;
 use ed25519_dalek::VerifyingKey;
 
-use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, ItemId, VaultId};
+use crate::entry::{DeviceId, Entry, EntryDraft, EntryHash, EntryKind, VaultId};
 
 /// The most devices a vault holds.
 pub const MAX_DEVICES: usize = 16;
@@ -119,31 +119,23 @@ impl std::error::Error for LogError {}
 /// supplies when it opens the log. It never takes a key from anywhere else: the wrap keys that
 /// item keys are wrapped to come from the same device-add entries, and the recovery key from the
 /// one recovery-key entry the log accepts: the vault's second entry, which only the first device
-/// can sign, since no other device is in the vault yet. It keeps the hash of every entry, 32 bytes each, so that it can tell a fork or a rollback at any
-/// sequence; it does not keep entry bodies, which the caller stores.
+/// can sign, since no other device is in the vault yet. It keeps the hash of every entry, 32 bytes
+/// each, so that it can tell a fork or a rollback at any sequence; it does not keep entry bodies,
+/// which the caller stores.
 #[derive(Clone, Debug)]
 pub struct Log {
     vault: VaultId,
     first_device: DeviceId,
     first_key: VerifyingKey,
-    devices: BTreeMap<DeviceId, DeviceKeys>,
-    recovery: Option<WrapPublicKey>,
+    keys: VaultKeys,
     hashes: Vec<EntryHash>,
-}
-
-/// A device's keys, from its verified device-add entry, and that entry's sequence.
-#[derive(Clone, Debug)]
-struct DeviceKeys {
-    signing: VerifyingKey,
-    wrap: WrapPublicKey,
-    added_at: u64,
 }
 
 impl Log {
     /// An empty log of `vault`, whose first entry must be `first_device` adding itself with
     /// `first_key`.
     pub fn new(vault: VaultId, first_device: DeviceId, first_key: VerifyingKey) -> Self {
-        Self { vault, first_device, first_key, devices: BTreeMap::new(), recovery: None, hashes: Vec::new() }
+        Self { vault, first_device, first_key, keys: VaultKeys::default(), hashes: Vec::new() }
     }
 
     /// The vault.
@@ -174,29 +166,29 @@ impl Log {
 
     /// The key of `device`, if a verified device-add entry added it.
     pub fn device_key(&self, device: DeviceId) -> Option<&VerifyingKey> {
-        self.devices.get(&device).map(|k| &k.signing)
+        self.keys.devices.get(&device).map(|k| &k.signing)
     }
 
     /// The key that item keys are wrapped to for `device`, if a verified device-add entry added
     /// it.
     pub fn device_wrap_key(&self, device: DeviceId) -> Option<&WrapPublicKey> {
-        self.devices.get(&device).map(|k| &k.wrap)
+        self.keys.devices.get(&device).map(|k| &k.wrap)
     }
 
     /// The sequence of the device-add entry that added `device`, if one did.
     pub fn device_added_at(&self, device: DeviceId) -> Option<u64> {
-        self.devices.get(&device).map(|k| k.added_at)
+        self.keys.devices.get(&device).map(|k| k.added_at)
     }
 
     /// The vault's recovery public key, set by the recovery-key entry at sequence 1, if the vault
     /// was created with one.
     pub fn recovery_key(&self) -> Option<&WrapPublicKey> {
-        self.recovery.as_ref()
+        self.keys.recovery.as_ref()
     }
 
     /// The devices in the vault, in id order.
     pub fn devices(&self) -> impl Iterator<Item = DeviceId> + '_ {
-        self.devices.keys().copied()
+        self.keys.devices()
     }
 
     /// The device that may sign the next entry with `key`: an enrolled device with that key, or,
@@ -238,10 +230,7 @@ impl Log {
             return Err(LogError::Fork { sequence: header.sequence });
         }
         let signer = if self.is_empty() {
-            if header.device != self.first_device
-                || header.kind != EntryKind::DeviceAdd
-                || entry.added_device() != Some((self.first_device, *self.first_key.as_bytes()))
-            {
+            if header.device != self.first_device || !self.may_open_with(entry.added_device()) {
                 return Err(LogError::BadFirstEntry);
             }
             self.first_key
@@ -251,63 +240,22 @@ impl Log {
         if !entry.signed_by(&signer) {
             return Err(LogError::BadSignature);
         }
-        match header.kind {
-            EntryKind::DeviceAdd => {
-                let (device, keys) = self.check_device_add(entry)?;
-                self.devices.insert(device, keys);
-            }
-            EntryKind::RecoveryKey => {
-                self.recovery = Some(self.check_recovery_key(entry)?);
-            }
-            EntryKind::Item => {}
+        if header.kind != EntryKind::Item {
+            self.keys.apply(header.sequence, &entry.to_draft())?;
         }
         self.hashes.push(entry.hash());
         Ok(Accepted::Appended)
     }
 
-    fn check_device_add(&self, entry: &Entry) -> Result<(DeviceId, DeviceKeys), LogError> {
-        let header = entry.header();
-        if header.item != ItemId::default() || header.counter != 0 || header.wrap_set != EntryHash::ZERO {
-            return Err(LogError::BadDeviceAdd);
-        }
-        let (device, key_bytes) = entry.added_device().ok_or(LogError::BadDeviceAdd)?;
-        let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| LogError::BadDeviceAdd)?;
-        if key.is_weak() {
-            return Err(LogError::BadDeviceAdd);
-        }
-        let wrap = entry.added_wrap_key().and_then(|b| WrapPublicKey::from_bytes(b).ok()).ok_or(LogError::BadDeviceAdd)?;
-        if self.devices.contains_key(&device) {
-            return Err(LogError::DeviceAlreadyAdded(device));
-        }
-        if self.devices.values().any(|k| k.signing == key) || self.wrap_key_held(&wrap) {
-            return Err(LogError::KeyAlreadyAdded);
-        }
-        if self.devices.len() >= MAX_DEVICES {
-            return Err(LogError::TooManyDevices);
-        }
-        Ok((device, DeviceKeys { signing: key, wrap, added_at: header.sequence }))
+    /// Whether `added`, the device and key an entry or a draft adds, is the first device with the
+    /// key the log was opened with, as in the first entry.
+    pub(crate) fn may_open_with(&self, added: Option<(DeviceId, [u8; 32])>) -> bool {
+        added == Some((self.first_device, *self.first_key.as_bytes()))
     }
 
-    fn check_recovery_key(&self, entry: &Entry) -> Result<WrapPublicKey, LogError> {
-        let header = entry.header();
-        // At sequence 1 the vault holds only the first device, so only the first device can sign
-        // this entry, and no later entry can change the recovery key.
-        if header.sequence != 1 {
-            return Err(LogError::RecoveryKeyNotAtCreation);
-        }
-        if header.item != ItemId::default() || header.counter != 0 || header.wrap_set != EntryHash::ZERO {
-            return Err(LogError::BadRecoveryKey);
-        }
-        let key = WrapPublicKey::from_bytes(entry.body()).map_err(|_| LogError::BadRecoveryKey)?;
-        if self.wrap_key_held(&key) {
-            return Err(LogError::KeyAlreadyAdded);
-        }
-        Ok(key)
-    }
-
-    /// Whether a device in the vault, or the recovery key, already has the wrap key `key`.
-    fn wrap_key_held(&self, key: &WrapPublicKey) -> bool {
-        self.devices.values().any(|k| &k.wrap == key) || self.recovery.as_ref() == Some(key)
+    /// The keys the vault holds.
+    pub(crate) fn keys(&self) -> &VaultKeys {
+        &self.keys
     }
 
     /// How a log whose head is `other` relates to this one. `None` stands for an empty log.
@@ -321,5 +269,84 @@ impl Log {
             Some(_) if other.sequence + 1 == self.len() => Comparison::Same,
             Some(_) => Comparison::Behind,
         }
+    }
+}
+
+/// The keys a vault holds after some prefix of its log: each device's and the recovery key.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VaultKeys {
+    devices: BTreeMap<DeviceId, DeviceKeys>,
+    recovery: Option<WrapPublicKey>,
+}
+
+/// A device's keys, from its verified device-add entry, and that entry's sequence.
+#[derive(Clone, Debug)]
+struct DeviceKeys {
+    signing: VerifyingKey,
+    wrap: WrapPublicKey,
+    added_at: u64,
+}
+
+impl VaultKeys {
+    /// The devices, in id order.
+    pub(crate) fn devices(&self) -> impl Iterator<Item = DeviceId> + '_ {
+        self.devices.keys().copied()
+    }
+
+    /// Adds the keys that `draft` sets as the entry at `sequence`, or returns why a log refuses
+    /// them and changes nothing. An item sets none.
+    pub(crate) fn apply(&mut self, sequence: u64, draft: &EntryDraft) -> Result<(), LogError> {
+        match draft.kind() {
+            EntryKind::DeviceAdd => {
+                let (device, keys) = self.check_device_add(sequence, draft)?;
+                self.devices.insert(device, keys);
+            }
+            EntryKind::RecoveryKey => self.recovery = Some(self.check_recovery_key(sequence, draft)?),
+            EntryKind::Item => {}
+        }
+        Ok(())
+    }
+
+    fn check_device_add(&self, sequence: u64, draft: &EntryDraft) -> Result<(DeviceId, DeviceKeys), LogError> {
+        if draft.has_item_fields() {
+            return Err(LogError::BadDeviceAdd);
+        }
+        let (device, key_bytes, wrap_bytes) = draft.added_keys().ok_or(LogError::BadDeviceAdd)?;
+        let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| LogError::BadDeviceAdd)?;
+        if key.is_weak() {
+            return Err(LogError::BadDeviceAdd);
+        }
+        let wrap = WrapPublicKey::from_bytes(wrap_bytes).map_err(|_| LogError::BadDeviceAdd)?;
+        if self.devices.contains_key(&device) {
+            return Err(LogError::DeviceAlreadyAdded(device));
+        }
+        if self.devices.values().any(|k| k.signing == key) || self.wrap_key_held(&wrap) {
+            return Err(LogError::KeyAlreadyAdded);
+        }
+        if self.devices.len() >= MAX_DEVICES {
+            return Err(LogError::TooManyDevices);
+        }
+        Ok((device, DeviceKeys { signing: key, wrap, added_at: sequence }))
+    }
+
+    fn check_recovery_key(&self, sequence: u64, draft: &EntryDraft) -> Result<WrapPublicKey, LogError> {
+        // At sequence 1 the vault holds only the first device, so only the first device can sign
+        // this entry, and no later entry can change the recovery key.
+        if sequence != 1 {
+            return Err(LogError::RecoveryKeyNotAtCreation);
+        }
+        if draft.has_item_fields() {
+            return Err(LogError::BadRecoveryKey);
+        }
+        let key = WrapPublicKey::from_bytes(draft.body()).map_err(|_| LogError::BadRecoveryKey)?;
+        if self.wrap_key_held(&key) {
+            return Err(LogError::KeyAlreadyAdded);
+        }
+        Ok(key)
+    }
+
+    /// Whether a device in the vault, or the recovery key, already has the wrap key `key`.
+    fn wrap_key_held(&self, key: &WrapPublicKey) -> bool {
+        self.devices.values().any(|k| &k.wrap == key) || self.recovery.as_ref() == Some(key)
     }
 }

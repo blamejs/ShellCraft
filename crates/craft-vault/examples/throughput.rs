@@ -17,9 +17,8 @@ use craft_vault::{
 
 const ENTRIES: usize = 10_000;
 
-/// The most body bytes one size's pass holds in one collection of entries, so that the largest
-/// body size measures fewer entries instead of holding gigabytes.
-const PASS_BYTES: usize = 128 * 1024 * 1024;
+/// The entries held in memory at once: 16 MiB of bodies at the largest size, in each of three forms.
+const CHUNK: usize = 256;
 
 fn per_op(total: Duration, count: usize) -> String {
     format!("{:.2} µs", total.as_secs_f64() * 1e6 / count as f64)
@@ -48,37 +47,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for size in [256usize, 4096, MAX_BODY] {
         let draft = EntryDraft::item(ItemId([7; 16]), 1, EntryHash([9; 32]), vec![0x5A; size], 0)?;
-        let count = ENTRIES.min(PASS_BYTES / size);
-        let start = Instant::now();
-        let mut batch = Vec::with_capacity(count);
-        let mut scratch = log.clone();
-        for i in 0..count {
-            let (device, key) = &devices[i % devices.len()];
-            let entry = sign_next(&scratch, *device, key, &draft);
-            scratch.accept(&entry)?;
-            batch.push(entry);
-        }
-        let sign_and_accept = start.elapsed();
+        let (mut sign_and_accept, mut decode, mut accept) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let (mut scratch, mut fresh) = (log.clone(), log.clone());
+        for first in (0..ENTRIES).step_by(CHUNK) {
+            let start = Instant::now();
+            let mut batch = Vec::with_capacity(CHUNK);
+            for i in first..ENTRIES.min(first + CHUNK) {
+                let (device, key) = &devices[i % devices.len()];
+                let entry = sign_next(&scratch, *device, key, &draft);
+                scratch.accept(&entry)?;
+                batch.push(entry);
+            }
+            sign_and_accept += start.elapsed();
 
-        let bytes: Vec<Vec<u8>> = batch.iter().map(Entry::to_bytes).collect();
-        drop(batch);
-        let start = Instant::now();
-        let decoded: Vec<Entry> = bytes.iter().map(|b| Entry::from_bytes(b)).collect::<Result<_, _>>()?;
-        let decode = start.elapsed();
-        drop(bytes);
+            let bytes: Vec<Vec<u8>> = batch.iter().map(Entry::to_bytes).collect();
+            let start = Instant::now();
+            let decoded: Vec<Entry> = bytes.iter().map(|b| Entry::from_bytes(b)).collect::<Result<_, _>>()?;
+            decode += start.elapsed();
 
-        let mut fresh = log.clone();
-        let start = Instant::now();
-        for entry in &decoded {
-            fresh.accept(entry)?;
+            let start = Instant::now();
+            for entry in &decoded {
+                fresh.accept(entry)?;
+            }
+            accept += start.elapsed();
         }
-        let accept = start.elapsed();
         println!(
             "body {size} B: sign and accept {} per entry, decode {} per entry, accept (verify) {} per entry, {} entries",
-            per_op(sign_and_accept, count),
-            per_op(decode, count),
-            per_op(accept, count),
-            count
+            per_op(sign_and_accept, ENTRIES),
+            per_op(decode, ENTRIES),
+            per_op(accept, ENTRIES),
+            ENTRIES
         );
     }
 
@@ -105,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let rounds = 1_000;
     for _ in 0..rounds {
-        std::hint::black_box(outbox.batch(&log, &WrapStore::new(), *first, first_key, BatchLimits::default())?);
+        std::hint::black_box(outbox.batch(&log, &WrapStore::new(vault), *first, first_key, BatchLimits::default())?);
     }
     println!("outbox: one batch of 32 entries of 4 KiB {} each", per_op(start.elapsed(), rounds));
 
@@ -156,8 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         per_op(start.elapsed(), rounds)
     );
 
-    let mut store = WrapStore::new();
-    let wrap_set = store.insert(item, wraps);
+    let mut store = WrapStore::new(vault);
+    let wrap_set = store.insert(item, wraps)?;
     let mut outbox = Outbox::default();
     for counter in 0..64 {
         outbox.push(EntryDraft::item(item, counter + 2, wrap_set, entry.body().to_vec(), 0)?)?;
