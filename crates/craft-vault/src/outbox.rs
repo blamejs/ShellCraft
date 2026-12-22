@@ -88,6 +88,12 @@ impl std::error::Error for OutboxError {}
 /// the caller fetches and accepts the new entries into the log and calls `batch` again, which
 /// signs the same drafts after the new head. When a back end accepts the first entries of a
 /// batch, the caller accepts them into the log and removes them with [`Outbox::acknowledge`].
+///
+/// When a send ends without an answer, the back end may have accepted some of the batch. The
+/// caller keeps the batch, accepts the back end's new entries into the log, and acknowledges the
+/// entries of the batch that the log now holds ([`Log::hash_at`] returns the entry's hash at its
+/// sequence) before it calls `batch` again. Otherwise the same drafts are signed and sent a
+/// second time.
 #[derive(Clone, Debug, Default)]
 pub struct Outbox {
     drafts: VecDeque<EntryDraft>,
@@ -166,7 +172,8 @@ impl Outbox {
         Ok(entries)
     }
 
-    /// Removes the `count` oldest drafts, which a back end has accepted.
+    /// Removes the `count` oldest drafts, which a back end has accepted. Each accepted entry is
+    /// acknowledged once: a second call for the same entries removes the drafts after them.
     pub fn acknowledge(&mut self, count: usize) -> Result<(), OutboxError> {
         if count > self.drafts.len() {
             return Err(OutboxError::AcknowledgedTooMany { acknowledged: count, held: self.drafts.len() });

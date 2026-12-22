@@ -38,7 +38,11 @@ heads of one device name different entries, in whichever order they arrive, the 
 earlier entry must not have the later time; otherwise the head that arrives second is refused as
 `WentBack`. The check is skipped when that later time is more than 5 minutes ahead of this
 device's clock. Two heads of one device that name different entries at one sequence are refused as
-`Conflict`. The book keeps the key that verified each head. A head that verifies against a log
+`Conflict`. When the head that names the earlier entry names one the log holds with a different
+hash, `record` returns `Forked`: the book keeps the later head and holds the earlier one as proof,
+so `HeadBook::report` lists the device as forked and its heads confirm nothing.
+
+The book keeps the key that verified each head. A head that verifies against a log
 holding another key for its device than the kept head's is refused as `KeyChanged`, and in
 `HeadBook::report` a kept head whose device the log holds with another key is a fork and confirms
 nothing. `HeadBook::report` lists the devices whose head forks from the log, the devices ahead
@@ -46,8 +50,8 @@ of it, and the devices whose head is past what a back end shows, compares the ba
 the log, and says whether another device's head confirms this device's view: it must name an entry
 the log holds with the same hash, be less than the given age old (`FRESH_HEAD_MS`, 24 hours, is the
 usual value), and be at most 5 minutes ahead of this device's clock. The entry may be any entry of
-the log, so a head confirms the entries up to the one it names. A vault with one device reports
-`SingleDevice`, and an empty log reports `Unconfirmed`.
+the log, so a head confirms the entries up to the one it names, which `HeadBook::get` returns. A
+vault with one device reports `SingleDevice`, and an empty log reports `Unconfirmed`.
 
 ## Outbox
 
@@ -57,6 +61,11 @@ oldest drafts, at most 32 entries and 1 MiB by default, as the entries that foll
 When a back end refuses a batch because another device appended first, the caller accepts the new
 entries into the log and calls `batch` again, which signs the same drafts after the new head. When
 a back end accepts entries, the caller accepts them into the log and calls `Outbox::acknowledge`.
+When a send ends without an answer, the back end may have accepted some of the batch. The caller
+keeps the batch, accepts the back end's new entries into the log, and acknowledges the entries of the
+batch that the log now holds (`Log::hash_at` returns the entry's hash at its sequence) before it calls
+`batch` again. Otherwise the same drafts are signed and sent a second time. Each accepted entry is
+acknowledged once, since `acknowledge` removes the oldest drafts by count.
 
 ## Byte forms
 

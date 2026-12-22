@@ -215,6 +215,31 @@ fn two_heads_of_one_device_that_name_different_entries_at_one_sequence_are_a_con
     assert_eq!(book.get(b.id).unwrap().position(), log.head().unwrap());
 }
 
+#[test]
+fn an_earlier_head_that_differs_from_the_log_is_a_fork_in_either_arrival_order() {
+    let (a, b, log, entries) = two_devices();
+    let rival = Position { sequence: 3, hash: EntryHash([1; 32]) };
+    let earlier = SignedHead::sign(VAULT, b.id, rival, NOW - HOUR, &b.key);
+    assert_ne!(entries[3].hash(), rival.hash);
+
+    let matching = head_of(&b, &log, NOW - 1);
+    for (first, second) in [(matching, earlier), (earlier, matching)] {
+        let mut book = book_with(&log, first);
+        assert_eq!(record(&mut book, &log, second), Ok(Recorded::Forked));
+        // The later head stays the kept one, so it still shows what a back end withholds.
+        let r = report(&book, &log, &a, Some(Some(Position { sequence: 3, hash: entries[3].hash() })));
+        assert_eq!(r.forked, vec![b.id]);
+        assert_eq!(r.withheld_from, vec![b.id]);
+        assert!(matches!(r.view, ViewCheck::Unconfirmed { .. }));
+
+        // A newer head that matches the log does not clear the fork.
+        assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW)), Ok(Recorded::Kept));
+        let r = report(&book, &log, &a, None);
+        assert_eq!(r.forked, vec![b.id]);
+        assert!(matches!(r.view, ViewCheck::Unconfirmed { .. }));
+    }
+}
+
 fn book_with(log: &Log, head: SignedHead) -> HeadBook {
     let mut book = HeadBook::new(VAULT);
     record(&mut book, log, head).unwrap();
