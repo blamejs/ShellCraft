@@ -1,14 +1,29 @@
 //! Every parser in the crate, run on damaged copies of valid input.
 
-use craft_project_id::{AbsPath, CommitId, DotGit, PathStyle, RelPath, locate, normalize_remote, parse_gitfile};
+use craft_project_id::{
+    AbsPath, CommitId, DotGit, PathStyle, RelPath, WorktreeFiles, git_dir_path, locate, normalize_remote, parse_gitfile, worktree_link,
+};
 use craft_testkit::hostile::{HammerConfig, hammer};
+
+use crate::git_host::git_host;
 
 #[test]
 fn remote_urls() {
-    for seed in ["https://user:pw@Example.com:8443/team/app.git", "git@[2001:db8::1]:~alice/app.git", "ssh://git@host/~/a/b/"] {
+    for seed in [
+        "https://user:pw@Example.com:8443/team/app.git",
+        "git@[2001:db8::1]:~alice/app.git",
+        "ssh://git@host/~/a/b/",
+        "ssh://[2001:db8::1]:22/a@[b/c",
+        "ssh://git@[one.example]@two.example/a@[three.example]/b",
+        "git@[one.example]@two.example:a@[three.example]:b",
+    ] {
         hammer(&HammerConfig::new("remote url", 2_000), seed.as_bytes(), |data| {
-            if let Ok(url) = normalize_remote(&String::from_utf8_lossy(data)) {
+            let text = String::from_utf8_lossy(data);
+            if let Ok(url) = normalize_remote(&text) {
                 assert!(!url.host().is_empty() && !url.path().is_empty());
+                if let Some(host) = git_host(&text) {
+                    assert_eq!(url.host(), host, "{text}");
+                }
             }
         });
     }
@@ -51,21 +66,37 @@ fn relative_paths() {
 fn git_files() {
     hammer(&HammerConfig::new("git file", 2_000), b"gitdir: ../app/.git/worktrees/x\r\n", |data| {
         let _ = parse_gitfile(data);
-        if let Ok(root) = AbsPath::parse("/src/x", PathStyle::Posix) {
-            let _ = locate(&root, DotGit::File(data), Some(data));
+        for (root, style) in [("/src/x", PathStyle::Posix), (r"C:\src\x", PathStyle::Windows)] {
+            if let Ok(root) = AbsPath::parse(root, style)
+                && let Ok(git_dir) = git_dir_path(&root, DotGit::File(data))
+                && let Ok(dirs) = locate(&root, &git_dir, None)
+            {
+                assert_eq!(dirs.common_dir(), &git_dir);
+                assert!(!dirs.is_linked_worktree());
+            }
         }
     });
 }
 
 #[test]
-fn commondir_files() {
-    hammer(&HammerConfig::new("commondir file", 2_000), b"../..\r\n", |data| {
-        if let Ok(root) = AbsPath::parse("/src/x", PathStyle::Posix)
-            && let Ok(dirs) = locate(&root, DotGit::Directory, Some(data))
-        {
-            assert_eq!(Ok(dirs.git_dir()), root.resolve(".git").as_ref());
-        }
-    });
+fn worktree_files() {
+    for (seed, is_commondir) in [(b"../..\r\n".as_slice(), true), (b"/src/x/.git\n", false), (b"../../../../x/.git\n", false)] {
+        hammer(&HammerConfig::new("worktree file", 2_000), seed, move |data| {
+            let root = AbsPath::parse("/src/x", PathStyle::Posix).unwrap();
+            let git_dir = AbsPath::parse("/src/app/.git/worktrees/x", PathStyle::Posix).unwrap();
+            let files = if is_commondir {
+                WorktreeFiles { commondir: Some(data), gitdir: Some(b"/src/x/.git") }
+            } else {
+                WorktreeFiles { commondir: Some(b"../.."), gitdir: Some(data) }
+            };
+            if let Ok(link) = worktree_link(&git_dir, files)
+                && let Ok(dirs) = locate(&root, &git_dir, link.as_ref())
+            {
+                assert!(dirs.is_linked_worktree());
+                assert_eq!(dirs.common_dir().to_string(), "/src/app/.git");
+            }
+        });
+    }
 }
 
 #[test]

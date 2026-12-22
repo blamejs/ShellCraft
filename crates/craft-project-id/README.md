@@ -5,8 +5,8 @@ repository is recognized in any folder, on any machine, in POSIX and Windows pat
 linked worktree and in a fresh clone.
 
 The crate holds the rules only. It reads no files and runs no Git command: the caller reads the
-remote URLs, walks the history for root commits and reads a folder's `.git` entry, and passes what
-it read to these functions. Every function runs on the caller's thread, starts no thread and takes
+remote URLs, walks the history for root commits, reads a folder's `.git` entry and canonicalizes its
+paths, and passes what it read to these functions. Every function runs on the caller's thread, starts no thread and takes
 no lock. Building or extending a `RootSet` or an `Identity` sorts its input, which takes
 O(n log n) time; every other function takes time linear in the size of its input or less.
 
@@ -37,6 +37,12 @@ decode escapes in the host under the same rule, as Git's HTTP client does
 (`https://h%6Fst.example/app` names `host.example`), but not in the port, so
 `https://host.example:%34%34%33/app` returns `UrlError::Port`. The host of the `scp` form is not
 decoded, so an escape in it returns `UrlError::Host`.
+
+Git reads the host of an SSH URL, a Git URL and the `scp` form from the first `@[` that a `]`
+follows, wherever it is in the URL. These forms return `UrlError::Host` when the user name holds an
+`@`, `[` or `]`, and when the path holds such an `@[` and no `user@[address]` comes before it. An
+HTTP or HTTPS URL whose user name or password holds an unescaped `@` also returns `UrlError::Host`,
+as Git's HTTP client refuses it.
 
 The scheme, the user name and any password are dropped, so `https://host/team/app.git`,
 `git@host:team/app` and `ssh://git@host:22/team/app/` give the same `RemoteUrl`. In the `scp` form
@@ -76,14 +82,46 @@ agrees. When to ask the user is for the caller to decide.
 
 ## Worktrees
 
-`locate` takes a folder, what its `.git` entry is (`DotGit::Directory`, or `DotGit::File` with the
-file's contents) and the contents of the Git directory's `commondir` file, if there is one. It
-returns the folder's Git directory and its common Git directory. A linked worktree has its own Git
-directory and shares the common directory with its main clone, so the common directory is the key
-for anything kept once per clone. A submodule has a `.git` file but no `commondir` file, and is not
-a linked worktree. Only the line feeds and carriage returns at the end of either file are removed,
-and a relative path in it is resolved against the folder that holds the file, as Git reads them.
-Files over 8 KiB are refused.
+The caller finds a folder's Git directories in these steps:
+
+1. Canonicalize the folder's path (`std::fs::canonicalize`) and parse it with `AbsPath::parse`.
+2. Pass it to `git_dir_path` with what its `.git` entry is: `DotGit::Directory`, or `DotGit::File`
+   with the file's contents. The result is the path the entry names.
+3. Canonicalize that path, read the `commondir` and `gitdir` files in it, if they exist, and pass
+   their contents (`WorktreeFiles`) to `worktree_link`. The result is `None` without a `commondir`
+   file, and otherwise a `WorktreeLink` with the common Git directory and the folder that holds the
+   worktree's `.git` file.
+4. Canonicalize both paths of the `WorktreeLink`, if there is one. The folder is not a linked worktree
+   when one of them does not exist. Canonicalize the folder and not its `.git` file, since a `.git`
+   that is a link to another worktree's `.git` file has that file's canonical path.
+5. Pass the folder, the Git directory and the `WorktreeLink` to `locate`, which returns the Git
+   directory, the common Git directory and a `GitDirKind`.
+
+The crate compares paths as text, so the results are right only for canonical paths. A path in
+one of the files with a `..` after a name (`link/../app`) returns `GitDirError::ParentAfterName`,
+since the file system follows a link in that name before it reads the `..`. The paths Git writes,
+such as `../..` and `../app/.git/worktrees/fix`, have each `..` before the first name.
+
+| `GitDirKind` | When |
+|--------------|------|
+| `Main` | the Git directory is the folder's own `.git` directory |
+| `LinkedWorktree` | the Git directory is directly under `<common>/worktrees`, and its `gitdir` file names the folder's `.git` |
+| `Separate` | the Git directory is elsewhere and has no `commondir` file: a submodule, a clone made with `--separate-git-dir`, or a `.git` that is a link |
+
+A linked worktree has its own Git directory and shares the common directory with its main clone, so
+for `Main` and `LinkedWorktree` the common directory is the key for anything kept once per clone. A
+folder can name any directory in its `.git` file, and nothing in a `Separate` Git directory shows
+that it belongs to the folder, so add the folder to the key there. Use the text of the paths
+(`to_string`) as the key: `AbsPath` compares Windows paths without letter case, and two folders in a
+case-sensitive Windows folder can differ in case alone. `locate` compares the names of the canonical
+paths with their letter case. A folder with a `commondir` file
+that is not a linked worktree returns `GitDirError::NotInWorktrees` or `GitDirError::NotLinkedBack`,
+and has no key. A worktree that was moved without `git worktree move` has no valid link until Git or
+`git worktree repair` updates its `gitdir` file.
+
+Only the line feeds and carriage returns at the end of each file are removed, and a relative path in
+it is resolved against the folder that holds the file, as Git reads them. Files over 8 KiB are
+refused.
 
 ## Paths
 
@@ -118,7 +156,9 @@ trailing dot or space, and device names such as `CON`, `COM1` and `LPT²`).
 
 `tests/it/hostile.rs` runs every parser on damaged copies of valid input with
 `craft_testkit::hostile`. The fuzz targets in `fuzz/` cover the URL and path parsers, the commit id
-parsers, and the `.git` file reader. They need a nightly toolchain and run from the crate's folder:
+parsers, and the readers of the `.git`, `commondir` and `gitdir` files. The hostile-input test and the
+`remote_url` target also check that the host of an SSH URL, a Git URL and the `scp` form is the one
+Git reads. The fuzz targets need a nightly toolchain and run from the crate's folder:
 
 ```sh
 cargo +nightly fuzz run remote_url

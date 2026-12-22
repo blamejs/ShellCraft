@@ -68,7 +68,9 @@ pub enum UrlError {
     /// The host holds a character other than ASCII letters, digits, `-`, `.` and `_`, the text
     /// in brackets is not an IPv6 address, a `%XX` escape in the host (or in the port of an SSH or
     /// Git URL) decodes to a byte other than those, or one in the user name or password of an SSH or
-    /// Git URL decodes to `/`, `@`, `:`, `[`, `]` or a control character.
+    /// Git URL decodes to `/`, `@`, `:`, `[`, `]` or a control character. Also returned when the user
+    /// name holds an `@`, when the user name of an SSH or Git URL or of the `scp` form holds a `[` or
+    /// `]`, and when Git would read the host of such a URL from a later `@[`.
     Host,
     /// The port is not a number from 1 to 65535.
     Port,
@@ -112,6 +114,10 @@ impl std::error::Error for UrlError {}
 ///
 /// In the `scp` form `host:team/app` and `host:/team/app` give the same path, as hosting services
 /// serve both forms from one repository; a path that starts with `~` keeps it.
+///
+/// Git reads the host of an SSH URL, a Git URL and the `scp` form from the first `@[` that a `]`
+/// follows, wherever it is in the URL. A URL whose host this function would read from another
+/// place, or whose user name holds an `@`, returns [`UrlError::Host`].
 ///
 /// ```
 /// use craft_project_id::normalize_remote;
@@ -164,7 +170,13 @@ fn with_scheme(scheme: &str, rest: &str) -> Result<RemoteUrl, UrlError> {
     };
     let (user, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
     let is_http = matches!(scheme, "http" | "https");
-    if !is_http {
+    if is_http {
+        // Git's HTTP client ends the user name at the first `@`.
+        if user.contains('@') {
+            return Err(UrlError::Host);
+        }
+    } else {
+        check_user_delimiters(user)?;
         check_user_escapes(user)?;
     }
     // Most hosts hold no escape, and those are read without a decoded copy.
@@ -175,8 +187,26 @@ fn with_scheme(scheme: &str, rest: &str) -> Result<RemoteUrl, UrlError> {
     } else {
         host_and_port(&decode_authority(host_port)?)?
     };
-    let path = repository_path(&percent_decode(path, is_http)?)?;
+    let path = percent_decode(path, is_http)?;
+    // `user@[address]` holds the first `@[`, so Git does not look for one in the path.
+    let bracketed_after_user = host_port.starts_with('[') && host_port.len() < authority.len();
+    if !is_http && !bracketed_after_user && bracketed_host(&path).is_some() {
+        return Err(UrlError::Host);
+    }
+    let path = repository_path(&path)?;
     Ok(RemoteUrl { host, port: port.filter(|&p| p != default_port), path })
+}
+
+/// The text before the first `@[` and the text after it, when a `]` follows. Git reads the host of
+/// an SSH URL, a Git URL and the `scp` form from there, wherever it is in the URL.
+fn bracketed_host(text: &str) -> Option<(&str, &str)> {
+    text.split_once("@[").filter(|(_, rest)| rest.contains(']'))
+}
+
+/// Checks that the user name and password of an SSH or Git URL, or of the `scp` form, hold no `@`,
+/// `[` or `]`, which Git or its SSH client may read as the start or the end of the host.
+fn check_user_delimiters(user: &str) -> Result<(), UrlError> {
+    if user.contains(['@', '[', ']']) { Err(UrlError::Host) } else { Ok(()) }
 }
 
 /// Decodes a URL path's valid `%XX` escapes. HTTP paths keep escaped `/` as `%2F`; SSH and Git
@@ -283,33 +313,55 @@ fn ipv6_host(address: &str) -> Option<String> {
 
 /// The `[user@]host:path` form.
 fn scp_form(text: &str) -> Result<RemoteUrl, UrlError> {
-    // `user@[host]:path`: the user comes off before the brackets are read.
-    let bracketed = match text.split_once("@[") {
-        Some((user, rest)) if !user.contains(['/', ':', '[']) => Some(rest),
-        _ => text.strip_prefix('['),
+    let (before_colon, after_colon) = text.split_once(':').ok_or(UrlError::LocalPath)?;
+    if before_colon.contains('/') {
+        return Err(UrlError::LocalPath);
+    }
+    // A Windows drive such as `C:\repo` or `C:/repo`.
+    if before_colon.len() == 1 && before_colon.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(UrlError::LocalPath);
+    }
+    let bracketed = match bracketed_host(text) {
+        // `user@[host]:path`: the user comes off before the brackets are read.
+        Some((user, rest)) => {
+            check_user_delimiters(user)?;
+            // This `@[` is in the path, after the `:` that ends the host.
+            if user.contains(':') {
+                return Err(UrlError::Host);
+            }
+            Some((Some(user), rest))
+        }
+        // When an `@[` with no `]` follows, Git does not read the brackets at the start, and ends the
+        // host at the first `:` even inside them.
+        None if text.starts_with('[') && text.contains("@[") && !before_colon.contains(']') => return Err(UrlError::Host),
+        None => text.strip_prefix('[').map(|rest| (None, rest)),
     };
-    let (host_part, path) = if let Some(inner) = bracketed {
+    let (host_part, path) = if let Some((outer_user, inner)) = bracketed {
         // `[host]:path`, with an IPv6 address or a `host:port` in the brackets.
         let (inside, after) = inner.split_once(']').ok_or(UrlError::Host)?;
-        let path = after.strip_prefix(':').ok_or(UrlError::LocalPath)?;
-        let inside = inside.rsplit_once('@').map_or(inside, |(_, h)| h);
+        let path = after.strip_prefix(':').ok_or(UrlError::Host)?;
+        // `[user@host]:path` holds the user in the brackets instead of before them.
+        let inside = match inside.rsplit_once('@') {
+            Some(_) if outer_user.is_some() => return Err(UrlError::Host),
+            Some((user, host)) => {
+                check_user_delimiters(user)?;
+                host
+            }
+            None => inside,
+        };
         if let Some(host) = ipv6_host(inside) {
             return finish_scp(host, None, path);
         }
         (inside, path)
     } else {
-        let colon = text.find(':').ok_or(UrlError::LocalPath)?;
-        if text.find('/').is_some_and(|slash| slash < colon) {
-            return Err(UrlError::LocalPath);
-        }
-        let (host_part, path) = text.split_at(colon);
-        let path = path.strip_prefix(':').unwrap_or(path);
-        // A Windows drive such as `C:\repo` or `C:/repo`.
-        if host_part.len() == 1 && host_part.chars().all(|c| c.is_ascii_alphabetic()) {
-            return Err(UrlError::LocalPath);
-        }
-        let host_part = host_part.rsplit_once('@').map_or(host_part, |(_, h)| h);
-        (host_part, path)
+        let host_part = match before_colon.rsplit_once('@') {
+            Some((user, host)) => {
+                check_user_delimiters(user)?;
+                host
+            }
+            None => before_colon,
+        };
+        (host_part, after_colon)
     };
     let (host, port) = host_and_port(host_part)?;
     finish_scp(host, port, path)

@@ -1,3 +1,4 @@
+mod git_host;
 mod gitdir;
 mod hostile;
 mod identity;

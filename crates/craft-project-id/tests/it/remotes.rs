@@ -108,6 +108,60 @@ fn escaped_delimiters_in_an_ssh_or_git_user_name_are_refused() {
 }
 
 #[test]
+fn delimiters_in_a_user_name_are_refused() {
+    for user in ["git@[other.example]", "[other.example]", "[2001:db8::2]", "a@b", "a]b", "a[b"] {
+        for scheme in ["ssh", "git+ssh", "ssh+git", "git"] {
+            let url = format!("{scheme}://{user}@host.example/team/app");
+            assert_eq!(normalize_remote(&url), Err(UrlError::Host), "{url}");
+        }
+        let scp = format!("{user}@host.example:team/app");
+        assert_eq!(normalize_remote(&scp), Err(UrlError::Host), "{scp}");
+        let in_brackets = format!("[{user}@host.example]:team/app");
+        assert_eq!(normalize_remote(&in_brackets), Err(UrlError::Host), "{in_brackets}");
+    }
+    for scp in ["a@[b@host.example]:team/app", "a@b@[host.example]:team/app", "[a@[host.example]:team/app"] {
+        assert_eq!(normalize_remote(scp), Err(UrlError::Host), "{scp}");
+    }
+    // Git reads a `/` before the first `:` as part of a local path.
+    assert_eq!(normalize_remote("[u/x@host.example]:team/app"), Err(UrlError::LocalPath));
+    // HTTP and HTTPS read the host after the first `@`, wherever a bracket is.
+    let https = normalize_remote("https://user:p[w]@host.example/team/app").unwrap();
+    assert_eq!(https.host(), "host.example");
+    assert_eq!(normalize_remote("https://a@b@host.example/team/app"), Err(UrlError::Host));
+}
+
+#[test]
+fn a_bracketed_host_later_in_the_url_is_refused_where_git_reads_it() {
+    for url in [
+        "ssh://host.example/a@[other.example]/app",
+        "ssh://git@host.example/a@[other.example]/app",
+        "git://host.example/a@[other.example]/app",
+        "ssh://host.example/a%40%5Bother.example%5D/app",
+        "ssh://[2001:db8::1]/a@[other.example]/app",
+        "host.example:a@[other.example]:app",
+        "git@host.example:a@[other.example]:app",
+        "user:x@[other.example]:app",
+        "[2001:db8::1]:team/a@[b",
+    ] {
+        assert_eq!(normalize_remote(url), Err(UrlError::Host), "{url}");
+    }
+    // Git reads the first `@[`, and only when a `]` follows. HTTP URLs do not follow this rule.
+    for (url, host) in [
+        ("ssh://git@[2001:db8::1]/a@[b]/app", "[2001:db8::1]"),
+        ("git@[2001:db8::1]:a@[b]/app", "[2001:db8::1]"),
+        ("git@[host.example]:a@[b]/app", "host.example"),
+        ("ssh://host.example/a@[b/app", "host.example"),
+        ("host.example:a@[b/app", "host.example"),
+        ("[host.example]:a@[b/app", "host.example"),
+        ("https://host.example/a@[b]/app", "host.example"),
+    ] {
+        assert_eq!(normalize_remote(url).unwrap().host(), host, "{url}");
+    }
+    // A Windows path is a local path whatever its names hold.
+    assert_eq!(normalize_remote(r"C:\work\a@[b]:c"), Err(UrlError::LocalPath));
+}
+
+#[test]
 fn escaped_delimiters_in_a_host_are_refused() {
     for escape in ["%2F", "%2f", "%40", "%3A", "%5B", "%5D", "%25", "%3F", "%23", "%5C", "%00", "%0A", "%20", "%7F", "%C3%A9"] {
         for scheme in ["ssh", "git+ssh", "ssh+git", "git", "http", "https"] {

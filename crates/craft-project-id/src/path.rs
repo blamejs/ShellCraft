@@ -26,7 +26,7 @@ impl PathStyle {
         if cfg!(windows) { Self::Windows } else { Self::Posix }
     }
 
-    fn is_separator(self, c: char) -> bool {
+    pub(crate) fn is_separator(self, c: char) -> bool {
         c == '/' || (self == Self::Windows && c == '\\')
     }
 }
@@ -234,6 +234,11 @@ impl AbsPath {
     /// `self`. In the Windows style a path that starts with one separator starts at the drive or
     /// share of `self`, and a path such as `D:dir` is refused. A result longer than
     /// [`MAX_PATH_BYTES`] when written out is refused.
+    ///
+    /// Each `..` removes the name before it as text. The file system follows a link in that name
+    /// first, so the result can name another directory when a name before a `..` is a link.
+    /// [`git_dir_path`](crate::git_dir_path) and [`worktree_link`](crate::worktree_link) refuse such
+    /// a path.
     pub fn resolve(&self, text: &str) -> Result<AbsPath, PathError> {
         check_text(text)?;
         match AbsPath::parse(text, self.style) {

@@ -5,7 +5,10 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use craft_project_id::{AbsPath, CommitId, DotGit, Identity, PathStyle, RelPath, RootSet, StoredPath, locate, normalize_remote};
+use craft_project_id::{
+    AbsPath, CommitId, DotGit, Identity, PathStyle, RelPath, RootSet, StoredPath, WorktreeFiles, git_dir_path, locate, normalize_remote,
+    worktree_link,
+};
 
 fn bench(name: &str, iterations: u32, mut f: impl FnMut()) {
     for _ in 0..iterations / 10 {
@@ -78,6 +81,11 @@ fn main() {
         let _ = black_box(black_box(&other_root).join(black_box(&rel)));
     });
     bench("locate, linked worktree", 200_000, || {
-        let _ = black_box(locate(black_box(&root), DotGit::File(b"gitdir: /home/dev/src/app/.git/worktrees/x\n"), Some(b"../..\n")));
+        if let Ok(git_dir) = git_dir_path(black_box(&root), DotGit::File(b"gitdir: /home/dev/src/main/.git/worktrees/x\n")) {
+            let files = WorktreeFiles { commondir: Some(b"../..\n"), gitdir: Some(b"/home/dev/src/app/.git\n") };
+            if let Ok(link) = worktree_link(&git_dir, files) {
+                let _ = black_box(locate(black_box(&root), &git_dir, link.as_ref()));
+            }
+        }
     });
 }

@@ -6,16 +6,18 @@
 //! [`Identity::compare`] for the cases where one side has no remote or no known roots.
 //!
 //! The crate holds the rules only. It reads no files and runs no Git command: the caller reads
-//! the remote URLs, walks the history for root commits and reads the `.git` file of a folder, and
-//! passes what it read to these functions.
+//! the remote URLs, walks the history for root commits, reads the `.git` file of a folder and
+//! canonicalizes its paths, and passes what it read to these functions.
 //!
 //! - [`normalize_remote`] turns the `https`, `ssh://`, `git://` and `scp`-style forms of a remote
 //!   URL into one [`RemoteUrl`], without the user name, the password, the default port, the host's
 //!   letter case or a trailing `.git`.
 //! - [`RootSet`] is a sorted set of [`CommitId`]s, and [`RootRecord`] keeps the default branch tip
 //!   a walk reached, so the next walk covers only the new commits.
-//! - [`locate`] finds a folder's Git directory and common Git directory from its `.git` entry. A
-//!   linked worktree and its main clone share the common directory.
+//! - [`git_dir_path`], [`worktree_link`] and [`locate`] find a folder's Git directory and common Git
+//!   directory from its `.git` entry. A linked worktree and its main clone share the common
+//!   directory, and a folder counts as a linked worktree only when the Git directory names it in
+//!   return.
 //! - [`AbsPath`] parses absolute paths in [`PathStyle::Posix`] and [`PathStyle::Windows`] form,
 //!   and [`RelPath`] and [`StoredPath`] record a path relative to a project root so that it
 //!   resolves under the project's folder on another machine.
@@ -30,7 +32,9 @@ mod path;
 mod roots;
 mod url;
 
-pub use gitdir::{DotGit, GitDirError, GitDirs, MAX_GITFILE_BYTES, locate, parse_gitfile};
+pub use gitdir::{
+    DotGit, GitDirError, GitDirKind, GitDirs, MAX_GITFILE_BYTES, WorktreeFiles, WorktreeLink, git_dir_path, locate, parse_gitfile, worktree_link,
+};
 pub use identity::{Identity, Match};
 pub use path::{AbsPath, MAX_PATH_BYTES, PathError, PathStyle, RelPath, StoredPath};
 pub use roots::{CommitId, CommitIdError, RootRecord, RootSet, WalkPlan};
