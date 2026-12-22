@@ -86,17 +86,27 @@ accepts the vault's entries into the log, and calls `batch` again.
 `batch` also takes the device's `WrapStore`. An item whose scope is `AllDevices` and whose key is
 wrapped per device needs a wrap for every device added before its entry, so a draft wrapped before
 another device's add arrived, or before an earlier draft in the outbox that adds a device, is stale.
-`batch` ends before the first stale draft and returns `OutboxError::StaleWraps` when that is the
-oldest one, so it does not sign an entry that `check_wraps` would refuse for a missing device
-wrap. `Outbox::stale` lists the
-stale drafts with their index, item and the devices they leave out; a draft whose wrap set the
-store does not hold leaves out every device. The caller wraps the item key again with
+A device add that the log would refuse does not make the drafts after it stale. A draft scoped to a
+list of devices or to one device needs a wrap for each of them, so it is stale when the store does
+not hold its wrap set. Items under the vault key are never stale. `batch` ends before the first
+stale draft and returns `OutboxError::StaleWraps` when that is the oldest one, so it does not sign
+an entry that `check_wraps` would refuse for a missing device wrap. `Outbox::stale` lists the stale
+drafts with their index, item and the devices they leave out; a draft whose wrap set the store does
+not hold leaves out every device of its scope.
+
+Before the caller acts on a stale draft, it compares the draft's scope with the item's current
+scope. When the item was narrowed after the draft was sealed, the caller does not restore the
+draft's wrap set or wrap its item key again, which would give access to devices that the current
+scope leaves out. It removes the draft with `Outbox::discard_oldest` once `batch` returns
+`StaleWraps` for it.
+
+For a stale draft scoped to `AllDevices` whose item was not narrowed since, the caller wraps the item key again with
 `wrap_to_scope`, keeps the records with `WrapStore::insert`, and passes the hash it returns to
 `Outbox::replace_wrap_set`, which keeps the draft's place and body. A caller that keeps the outbox
 across restarts also keeps the item key of every pending draft that is wrapped per device and
 scoped to `AllDevices`, stale or not, in the device's key store, never beside the drafts: `ItemKey::to_bytes`
-returns the key and `ItemKey::from_bytes` restores it. Items under the vault key and items scoped to a list of devices or to
-one device are never stale.
+returns the key and `ItemKey::from_bytes` restores it. It also puts the pending drafts' wrap sets that
+no narrowing deleted back into the store before it calls `batch`.
 
 ## Item keys and sync scopes
 

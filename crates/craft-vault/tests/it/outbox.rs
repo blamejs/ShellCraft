@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use craft_vault::{
-    Accepted, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError, MAX_BODY, Opener,
-    Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps, open_item,
-    seal_under_vault_key, seal_wrapped, wrap_to_scope,
+    Accepted, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, Log, LogError, MAX_BODY,
+    MAX_DEVICES, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps,
+    open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -442,7 +442,7 @@ fn a_draft_whose_wraps_the_store_does_not_hold_is_stale_for_every_device() {
 }
 
 #[test]
-fn items_under_the_vault_key_or_scoped_to_listed_devices_are_never_stale() {
+fn a_device_add_does_not_make_items_under_the_vault_key_or_scoped_to_listed_devices_stale() {
     let mut v = wrapped();
     let mut outbox = Outbox::default();
     let vault_key = VaultKey::from_bytes(&[0x77; 32]);
@@ -464,6 +464,79 @@ fn items_under_the_vault_key_or_scoped_to_listed_devices_are_never_stale() {
     for entry in &sent {
         assert!(check_wraps(&v.log, entry, v.store.wraps(ITEM, entry.header().wrap_set)).is_ok());
     }
+}
+
+#[test]
+fn a_draft_with_a_narrow_scope_is_held_back_when_the_store_does_not_hold_its_wraps() {
+    let mut v = wrapped();
+    for scope in [Scope::Devices(ids(&[&v.a, &v.b])), Scope::ThisDevice(v.a.id)] {
+        let context = ItemContext { vault: VAULT, item: ITEM, counter: 1 };
+        let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &v.key, b"x").unwrap();
+        let writer = Writer { log: &v.a_log, device: v.a.id, signing_key: &v.a.key, epoch: 0 };
+        let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, ITEM, 0, &scope, &v.key).unwrap();
+        let wrap_set = v.store.insert(ITEM, wraps).unwrap();
+        let mut outbox = Outbox::default();
+        outbox.push(EntryDraft::item(ITEM, 1, wrap_set, body, 0).unwrap()).unwrap();
+        outbox.push(item(2, b"next")).unwrap();
+        assert_eq!(v.batch(&outbox).unwrap().len(), 2);
+
+        let missing = match &scope {
+            Scope::Devices(list) => list.clone(),
+            _ => ids(&[&v.a]),
+        };
+        let stale = [StaleDraft { index: 0, item: ITEM, missing }];
+        assert_eq!(outbox.stale(&v.a_log, &no_wraps()), stale);
+        let unrestored = outbox.batch(&v.a_log, &no_wraps(), v.a.id, &v.a.key, BatchLimits::default());
+        assert_eq!(unrestored, Err(OutboxError::StaleWraps(ITEM)));
+
+        // Removing a recipient, as a narrowing does, deletes the draft's whole wrap set.
+        let removed = if scope == Scope::ThisDevice(v.a.id) { v.a.id } else { v.b.id };
+        assert_eq!(v.store.remove_recipient(ITEM, Recipient::Device(removed)), 1);
+        assert_eq!(outbox.stale(&v.a_log, &v.store), stale);
+        assert_eq!(v.batch(&outbox), Err(OutboxError::StaleWraps(ITEM)));
+        assert!(outbox.discard_oldest().is_some());
+        assert_eq!(v.batch(&outbox).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_device_add_the_log_would_refuse_does_not_make_a_later_draft_stale() {
+    let mut v = wrapped();
+    let (a, limit) = (Device::new(1), u8::try_from(MAX_DEVICES).unwrap());
+    for n in 3..=limit {
+        v.add_elsewhere(&a, &Device::new(n));
+    }
+    assert_eq!(v.a_log.devices().count(), MAX_DEVICES);
+    let mut outbox = Outbox::default();
+    outbox.push(Device::new(limit + 1).add(0)).unwrap();
+    let draft = v.draft(1, b"x");
+    outbox.push(draft).unwrap();
+    assert!(outbox.stale(&v.a_log, &v.store).is_empty());
+    assert_eq!(v.batch(&outbox), Err(OutboxError::Refused(LogError::TooManyDevices)));
+    assert!(outbox.discard_oldest().is_some());
+    assert_eq!(v.batch(&outbox).unwrap().len(), 1);
+}
+
+#[test]
+fn a_draft_that_cannot_open_an_empty_log_is_refused_before_its_wraps_are_checked() {
+    let mut v = wrapped();
+    let empty = Log::new(VAULT, v.a.id, v.a.key.verifying_key());
+    let scope = Scope::ThisDevice(v.a.id);
+    let context = ItemContext { vault: VAULT, item: ITEM, counter: 1 };
+    let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &v.key, b"x").unwrap();
+    let mut outbox = Outbox::default();
+    outbox.push(EntryDraft::item(ITEM, 1, EntryHash([1; 32]), body, 0).unwrap()).unwrap();
+    let refused = outbox.batch(&empty, &no_wraps(), v.a.id, &v.a.key, BatchLimits::default());
+    assert_eq!(refused, Err(OutboxError::Refused(LogError::BadFirstEntry)));
+    assert!(outbox.stale(&empty, &no_wraps()).is_empty());
+
+    // The add of device 3 cannot be the first entry, so only a's add counts for the draft after both.
+    let mut outbox = Outbox::default();
+    outbox.push(Device::new(3).add(0)).unwrap();
+    outbox.push(v.a.add(0)).unwrap();
+    let draft = v.draft(1, b"x");
+    outbox.push(draft).unwrap();
+    assert_eq!(outbox.stale(&empty, &no_wraps()), [StaleDraft { index: 2, item: ITEM, missing: ids(&[&v.a]) }]);
 }
 
 #[test]

@@ -67,9 +67,9 @@ pub enum OutboxError {
     },
     /// The log is full, so no entry can follow its head.
     LogFull,
-    /// The oldest draft is a version of this item whose scope is all enrolled devices, and its
-    /// wraps leave out a device that will be in the vault before it, so `check_wraps` would
-    /// refuse it. [`Outbox::stale`] lists the devices.
+    /// The oldest draft is a version of this item whose key is wrapped per device, and its wraps
+    /// leave out a device of its scope, so `check_wraps` would refuse it. [`Outbox::stale`] lists
+    /// the devices.
     StaleWraps(ItemId),
     /// The outbox holds no draft at this index.
     NoDraft {
@@ -95,7 +95,7 @@ impl fmt::Display for OutboxError {
             Self::NotEnrolled(_) => f.write_str("the device is not in the vault with this key"),
             Self::AcknowledgedTooMany { acknowledged, held } => write!(f, "{acknowledged} writes were acknowledged, but the outbox holds {held}"),
             Self::LogFull => f.write_str("the log holds the most entries it can"),
-            Self::StaleWraps(_) => f.write_str("the oldest write's item key is not wrapped to every device in the vault"),
+            Self::StaleWraps(_) => f.write_str("the oldest write's item key is not wrapped to every device of the item's scope"),
             Self::NoDraft { index, held } => write!(f, "the outbox holds {held} writes, so it has none at index {index}"),
             Self::NotAnItem(index) => write!(f, "the write at index {index} is not an item"),
             Self::Refused(reason) => write!(f, "the log would refuse the oldest write: {reason}"),
@@ -105,7 +105,7 @@ impl fmt::Display for OutboxError {
 
 impl std::error::Error for OutboxError {}
 
-/// A held draft whose item key is not wrapped to every device the vault will hold before it.
+/// A held draft whose item key is not wrapped to every device of the item's scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaleDraft {
     /// The draft's place in the outbox, 0 for the oldest.
@@ -134,6 +134,16 @@ pub struct StaleDraft {
 /// never beside the drafts
 /// ([`ItemKey::to_bytes`](crate::ItemKey::to_bytes)), and restores it with
 /// [`ItemKey::from_bytes`](crate::ItemKey::from_bytes).
+///
+/// A draft with a narrower scope is stale only when the store does not hold its wrap set. After a
+/// restart, the caller puts the drafts' wrap sets that no narrowing deleted back into the store
+/// before it calls `batch`.
+///
+/// Before the caller acts on a stale draft, it compares the draft's scope with the item's current
+/// scope. When the item was narrowed after the draft was sealed, the caller does not wrap the
+/// draft's item key again, which would give access to devices that the current scope leaves out,
+/// and discards the draft with [`Outbox::discard_oldest`] once `batch` returns
+/// [`OutboxError::StaleWraps`] for it.
 ///
 /// When a send ends without an answer, the back end may have accepted some of the batch. The
 /// caller keeps the batch, accepts the back end's new entries into the log, and acknowledges the
@@ -217,6 +227,9 @@ impl Outbox {
             if !entries.is_empty() && bytes + len > limits.max_bytes {
                 break;
             }
+            if sequence == 0 && !may_open(log, draft) {
+                return Err(OutboxError::Refused(LogError::BadFirstEntry));
+            }
             if !missing_wraps(draft, keys.devices(), wraps).is_empty() {
                 if entries.is_empty() {
                     return Err(OutboxError::StaleWraps(draft.item_id()));
@@ -224,10 +237,7 @@ impl Outbox {
                 break;
             }
             let entry = Entry::sign(log.vault(), sequence, previous, device, key, draft);
-            if log.is_empty() && entries.is_empty() && !log.may_open_with(&entry) {
-                return Err(OutboxError::Refused(LogError::BadFirstEntry));
-            }
-            match keys.apply(&entry) {
+            match keys.apply(sequence, draft) {
                 Ok(()) => {}
                 Err(reason) if entries.is_empty() => return Err(OutboxError::Refused(reason)),
                 Err(_) => break,
@@ -243,21 +253,30 @@ impl Outbox {
         Ok(entries)
     }
 
-    /// The held drafts, oldest first, whose item key is not wrapped to every device the vault
-    /// will hold before them if they are sent after `log`'s head: an item whose scope is all
-    /// enrolled devices and whose key is wrapped per device, whose wrap set in `wraps` leaves out
-    /// a device that `log` holds or that an earlier draft adds. A draft whose wrap set `wraps`
-    /// does not hold leaves out every such device. Other drafts are never stale: a device-list
-    /// scope names only devices that were in the vault when it was wrapped.
+    /// The held drafts, oldest first, whose item key is wrapped per device and whose wrap set in
+    /// `wraps` leaves out a device of the item's scope. For a scope of all enrolled devices, those
+    /// are the devices the vault will hold before the draft if the drafts are sent after `log`'s
+    /// head: each one that `log` holds or that an earlier draft adds. A draft whose wrap set
+    /// `wraps` does not hold leaves out every device of its scope.
+    ///
+    /// A draft that the log would refuse, with [`OutboxError::Refused`] from `batch`, is not
+    /// listed, adds nothing and takes no sequence, because it does not go out before the drafts
+    /// after it.
     pub fn stale(&self, log: &Log, wraps: &WrapStore) -> Vec<StaleDraft> {
-        let mut devices: BTreeSet<DeviceId> = log.devices().collect();
+        let mut keys = log.keys().clone();
+        let mut sequence = log.len();
         let mut stale = Vec::new();
         for (index, draft) in self.drafts.iter().enumerate() {
-            let missing = missing_wraps(draft, devices.iter().copied(), wraps);
+            if sequence == 0 && !may_open(log, draft) {
+                continue;
+            }
+            let missing = missing_wraps(draft, keys.devices(), wraps);
             if !missing.is_empty() {
                 stale.push(StaleDraft { index, item: draft.item_id(), missing });
             }
-            devices.extend(draft.added_device());
+            if keys.apply(sequence, draft).is_ok() {
+                sequence = sequence.saturating_add(1);
+            }
         }
         stale
     }
@@ -287,7 +306,7 @@ impl Outbox {
     }
 
     /// Removes the oldest draft without sending it and returns it, for a draft that
-    /// [`Outbox::batch`] refused.
+    /// [`Outbox::batch`] refused or whose wrap set a narrowing deleted.
     pub fn discard_oldest(&mut self) -> Option<EntryDraft> {
         let draft = self.drafts.pop_front()?;
         self.bytes -= draft.entry_len();
@@ -295,17 +314,27 @@ impl Outbox {
     }
 }
 
-/// The devices of `devices` that `draft` needs a wrap for and has none: empty unless the draft is
-/// an item whose scope is all enrolled devices and whose key is wrapped per device. `devices` is
-/// every device added before the draft's entry, which `check_wraps` requires a wrap for.
+/// Whether `draft` can be the first entry of `log`: the first device adding itself.
+fn may_open(log: &Log, draft: &EntryDraft) -> bool {
+    log.may_open_with(draft.added_keys().map(|(device, key, _)| (device, key)))
+}
+
+/// The devices that `draft` needs a wrap for and has none: empty unless the draft is an item whose
+/// key is wrapped per device. An item scoped to all enrolled devices needs one for each of
+/// `devices`, every device added before the draft's entry, and an item with a narrower scope needs
+/// one for each device its scope names.
 fn missing_wraps(draft: &EntryDraft, devices: impl Iterator<Item = DeviceId>, wraps: &WrapStore) -> BTreeSet<DeviceId> {
     if draft.kind() != EntryKind::Item {
         return BTreeSet::new();
     }
-    match read_item_header(draft.body()) {
-        Ok(header) if header.protection == Protection::Wrapped && header.scope == Scope::AllDevices => {}
+    let needed: BTreeSet<DeviceId> = match read_item_header(draft.body()) {
+        Ok(header) if header.protection == Protection::Wrapped => match header.scope {
+            Scope::AllDevices => devices.collect(),
+            Scope::Devices(list) => list,
+            Scope::ThisDevice(device) => BTreeSet::from([device]),
+        },
         _ => return BTreeSet::new(),
-    }
+    };
     let covered: BTreeSet<DeviceId> = wraps
         .wraps(draft.item_id(), draft.wrap_set())
         .iter()
@@ -314,5 +343,5 @@ fn missing_wraps(draft: &EntryDraft, devices: impl Iterator<Item = DeviceId>, wr
             Recipient::Recovery => None,
         })
         .collect();
-    devices.filter(|d| !covered.contains(d)).collect()
+    needed.difference(&covered).copied().collect()
 }
