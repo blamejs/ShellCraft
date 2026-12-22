@@ -251,13 +251,14 @@ standard error of each one go to `bench/<crate>.<target>.txt` in Cargo's target 
 unless `CARGO_TARGET_DIR` or `build.target-dir` in the Cargo configuration names another), and
 `bench/report.json` there records the set, the host's operating system, architecture and CPU count,
 the commit, and each benchmark's status and run time. When a benchmark fails to build, the build's
-output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. The report
-names the host by the value of
-`BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative to the
-workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull request
-that adds such a benchmark adds its row there. `cargo xtask bench` fails when a row names a bench
-target the workspace does not have or a set lists a row twice. No benchmark exists in either set
-yet, so both write a report with no benchmarks and say so.
+output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. Before the first
+build, the run removes the report and the files of its benchmarks that an earlier run left in the
+folder, and stops with an error when one of them cannot be removed. The report names the host by the
+value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
+to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
+request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
+row names a bench target the workspace does not have or a set lists a row twice. No benchmark exists
+in either set yet, so both write a report with no benchmarks and say so.
 
 CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
 `cargo xtask bench --platform` on each operating system it measures and list the results in its
