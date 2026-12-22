@@ -15,6 +15,10 @@ const MAX_ITEMS: usize = 64;
 /// Parameters the flow sets itself, which an extra parameter cannot replace.
 const RESERVED: [&str; 7] = ["response_type", "client_id", "redirect_uri", "scope", "state", "code_challenge", "code_challenge_method"];
 
+/// Fields of the token request's body, which the token endpoint's query cannot repeat (RFC 6749
+/// section 3.2).
+const TOKEN_FIELDS: [&str; 5] = ["grant_type", "code", "redirect_uri", "client_id", "code_verifier"];
+
 /// A provider's authorization and token endpoints, client id, scopes, and any extra parameters
 /// its authorization request needs. Both endpoints must be `https` URLs without a fragment, with
 /// characters outside RFC 3986 percent-encoded.
@@ -34,15 +38,18 @@ impl Endpoints {
     /// endpoint's own query nor an extra parameter may hold a parameter the flow sets itself
     /// (`response_type`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge` or
     /// `code_challenge_method`), and no parameter may appear twice. An extra parameter must have a
-    /// name and value without control characters.
+    /// name and value without control characters. The token endpoint's query may not hold a field
+    /// the token request sends in its body.
     pub fn new(authorize_url: &str, token_url: &str, client_id: &str, scopes: &[&str], extra: &[(&str, &str)]) -> Result<Self, Error> {
         check_url(authorize_url, Field::AuthorizeUrl)?;
-        let query = authorize_url.split_once('?').map_or("", |(_, query)| query);
-        let present: Vec<String> = form_urlencoded::parse(query.as_bytes()).map(|(name, _)| name.into_owned()).collect();
+        let present = query_names(authorize_url);
         if present.iter().any(|name| RESERVED.contains(&name.as_str())) {
             return Err(Error::Invalid(Field::AuthorizeUrl));
         }
         check_url(token_url, Field::TokenUrl)?;
+        if query_names(token_url).iter().any(|name| TOKEN_FIELDS.contains(&name.as_str())) {
+            return Err(Error::Invalid(Field::TokenUrl));
+        }
         if !all_in(client_id, MAX_VALUE, is_vschar) {
             return Err(Error::Invalid(Field::ClientId));
         }
@@ -91,6 +98,12 @@ impl Endpoints {
     pub(crate) fn extra(&self) -> &[(String, String)] {
         &self.extra
     }
+}
+
+/// The decoded parameter names of a URL's query.
+fn query_names(url: &str) -> Vec<String> {
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    form_urlencoded::parse(query.as_bytes()).map(|(name, _)| name.into_owned()).collect()
 }
 
 /// An `https` URL with a usable host and optional port, no fragment, no user information, and

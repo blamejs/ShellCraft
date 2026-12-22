@@ -56,7 +56,8 @@ data the caller supplies; the crate holds no provider data.
   user information. The endpoints are `https`. A redirect URI is `https`, or `http` on `127.0.0.1`
   or `[::1]` with a port.
 - The authorization endpoint's own query and the extra parameters may not hold a parameter the
-  flow sets, and no parameter may appear twice.
+  flow sets, and no parameter may appear twice. The token endpoint's query may not hold a field the
+  token request sends in its body.
 - A pasted input longer than 8 KiB, or with control characters or non-ASCII after trimming, is
   refused, as is a redirect that repeats `code`, `state` or `error`. A code must be at most 4096
   bytes of the `VSCHAR` characters of

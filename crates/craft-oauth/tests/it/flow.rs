@@ -158,7 +158,7 @@ fn error_code(code: &str) -> craft_oauth::ErrorCode {
 #[test]
 fn provider_data_outside_the_rules_is_refused() {
     let invalid = |field| Err(Error::Invalid(field));
-    let cases: [(&str, &str, &str, &[&str], &[(&str, &str)], Result<(), Error>); 17] = [
+    let cases: [(&str, &str, &str, &[&str], &[(&str, &str)], Result<(), Error>); 20] = [
         ("https://auth.example/a?scope=x", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
         ("https://auth.example/a?tenant=a", TOKEN, CLIENT, &[], &[("tenant", "b")], invalid(Field::ExtraParam)),
         ("http://auth.example/a", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
@@ -169,6 +169,9 @@ fn provider_data_outside_the_rules_is_refused() {
         (AUTHORIZE, "https://[invalid]/token", CLIENT, &[], &[], invalid(Field::TokenUrl)),
         (AUTHORIZE, "https://auth.example:abc/token", CLIENT, &[], &[], invalid(Field::TokenUrl)),
         ("https://auth.example:8443/authorize", TOKEN, CLIENT, &[], &[], Ok(())),
+        (AUTHORIZE, "https://auth.example/token?tenant=a", CLIENT, &[], &[], Ok(())),
+        (AUTHORIZE, "https://auth.example/token?tenant=a&client_id=x", CLIENT, &[], &[], invalid(Field::TokenUrl)),
+        (AUTHORIZE, "https://auth.example/token?code%5Fverifier=x", CLIENT, &[], &[], invalid(Field::TokenUrl)),
         (AUTHORIZE, "https://auth.example/t t", CLIENT, &[], &[], invalid(Field::TokenUrl)),
         (AUTHORIZE, TOKEN, "", &[], &[], invalid(Field::ClientId)),
         (AUTHORIZE, TOKEN, CLIENT, &["two words"], &[], invalid(Field::Scope)),
