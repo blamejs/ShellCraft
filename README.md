@@ -19,10 +19,12 @@ cargo xtask ci
 | Step | What it checks |
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
+| `egui-fork` | checks the pinned egui fork, craft-libs, and `winit` revisions in resolved packages and unused patches, and checks that resolved packages include at most one version of `windows` |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
 | `secrets` | no file Git tracks or would add holds a key or token with a known prefix, a JSON Web Token, a private-key header, a random-looking password in a URL or a high-entropy value assigned to a name such as `api_key` |
+| `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources; `AGENTS.md` › Save formats lists the formats it does not find |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `wasm` step needs the target:
@@ -32,6 +34,12 @@ of each step to `<file>` as JSON.
 
 `cargo xtask version` prints the workspace version, and `cargo xtask version set <version>` changes
 it in `Cargo.toml` and `Cargo.lock`.
+
+`cargo xtask bench` runs the end-to-end benchmarks and `cargo xtask bench --platform` the
+benchmarks for the operating system it runs on; `--quick` makes a short run. The output of each
+benchmark and a `report.json` with the host and the commit go to `bench/` in Cargo's target folder,
+or to the folder `--out <dir>` names. Neither set has a benchmark yet, so both write a report with
+no benchmarks. `AGENTS.md` describes the benchmarks.
 
 `cargo xtask` builds with `--locked`, so it stops when `Cargo.lock` does not match `Cargo.toml`.
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
