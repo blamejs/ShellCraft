@@ -1,0 +1,1085 @@
+use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
+
+use craft::egui::{self, Align, Color32, Frame, Key, Layout, RichText, ScrollArea, Stroke, Ui, vec2};
+use craft::theme::{AppSizes, Mode, ModeChoice, SizeTokens, SpaceTokens, Status, StatusColors, StrokeTokens, ThemeDef};
+use craft::ui::runtime::{
+    env::{Env, Label, RootEnv, Word},
+    frame::{self, FrameInput},
+};
+use craft::ui::style::rgba_color;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Screen {
+    Terminal,
+    Accounts,
+    Hosts,
+    Agent,
+    Palette,
+    Settings,
+    Tools,
+}
+
+impl Screen {
+    const NAVIGATION: [Self; 5] = [Self::Terminal, Self::Agent, Self::Accounts, Self::Hosts, Self::Settings];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "terminal" => Some(Self::Terminal),
+            "accounts" => Some(Self::Accounts),
+            "hosts" => Some(Self::Hosts),
+            "agent" => Some(Self::Agent),
+            "palette" => Some(Self::Palette),
+            "settings" => Some(Self::Settings),
+            "tools" => Some(Self::Tools),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Terminal => "Terminal",
+            Self::Accounts => "Accounts",
+            Self::Hosts => "Hosts and lanes",
+            Self::Agent => "Agent session",
+            Self::Palette => "Command palette",
+            Self::Settings => "Settings",
+            Self::Tools => "Tools",
+        }
+    }
+}
+
+enum PaletteAction {
+    Screen(Screen),
+    Tab(usize),
+    Host(&'static str),
+}
+
+pub struct Preview {
+    screen: Screen,
+    settings: &'static str,
+    tab: usize,
+    host: &'static str,
+    focus_screen: bool,
+    root: RootEnv,
+    theme: Arc<ThemeDef>,
+    applied_mode: Option<ModeChoice>,
+    status_colors: Option<Status<StatusColors>>,
+    palette: bool,
+    focus_palette: bool,
+    palette_return_focus: Option<egui::Id>,
+    filter: String,
+    vault_filter: String,
+    vault_kind: &'static str,
+    notifications: bool,
+    sample_notice: bool,
+    show_tools_in_capture: bool,
+    capture: Option<SyncSender<Arc<egui::ColorImage>>>,
+    capture_frames: u8,
+    logo: egui::TextureHandle,
+}
+
+const PROJECT: &str = "vectorcraft";
+const OTHER_PROJECTS: [&str; 2] = ["craft-libs", "shellcraft"];
+const TABS: [&str; 4] = ["cargo test (build host)", "vectorcraft-b: git", "Agent session", "craft-libs"];
+const HOSTS: [(&str, &str); 5] =
+    [("cargo-build", "Online"), ("mac", "This device"), ("mac2", "Online"), ("windows", "Online"), ("windows3", "Offline")];
+const SETTINGS: [&str; 8] = ["General", "Appearance", "Keys and shortcuts", "Profiles", "Vault", "Accounts", "Hosts", "Privacy"];
+const VAULT_FILTERS: [(&str, &str); 4] = [("All", ""), ("SSH hosts", "SSH host"), ("Keys", "SSH key"), ("API keys", "API key")];
+const ACCOUNTS: [(&str, Option<f32>, &str); 6] = [
+    ("Claude 1", Some(0.0), "0% left"),
+    ("Claude 2", Some(0.62), "62% left"),
+    ("Claude 3", Some(0.82), "82% left"),
+    ("Codex 1", Some(0.29), "29% left"),
+    ("Codex 2", Some(0.91), "91% left"),
+    ("Gemini 1", None, "No reading yet"),
+];
+
+const BUILD_TRANSCRIPT: &str = concat!(
+    "$ git log --oneline -3\n",
+    "a41c9e2 SVG import: nested use keeps its transforms\n",
+    "7d03b18 Type: baseline shift follows the font size\n",
+    "c92e6f0 Layers: drag a sublayer into a closed group\n\n",
+    "$ cargo fmt --all -- --check\n\n",
+    "$ cargo test -p vectorcraft-engine --test import_fuzz\n",
+    "   Compiling vectorcraft-geom v0.14.0\n",
+    "   Compiling vectorcraft-text v0.14.0\n",
+    "   Compiling vectorcraft-engine v0.14.0\n",
+    "    Building [=================>       ] 412/538\n",
+    "     Running tests/import_fuzz.rs\n\n",
+    "running 24 tests\n",
+    "test ai_header_only ... ok\n",
+    "test eps_truncated_prolog ... ok\n",
+    "test pdf_empty_xref ... ok\n",
+    "test svg_deep_group_nesting ... ok\n",
+    "test svg_nested_use_depth ... ok",
+);
+
+const GIT_TRANSCRIPT: &str = concat!(
+    "$ git pull --ff-only\n",
+    "Updating c92e6f0..7d03b18\n",
+    "Fast-forward\n",
+    " crates/text/src/shape.rs | 18 ++++++++++++--\n",
+    " 1 file changed, 12 insertions(+), 6 deletions(-)\n\n",
+    "$ git status\n",
+    "On branch main\n",
+    "Your branch is up to date with 'upstream/main'.\n\n",
+    "Changes not staged for commit:\n",
+    "    modified: crates/engine/src/import/svg.rs\n",
+    "    modified: crates/ui-egui/src/panels/layers.rs\n\n",
+    "Untracked files:\n",
+    "    crates/engine/tests/fixtures/nested-use.svg\n\n",
+    "$",
+);
+
+fn text(words: &Env, key: &'static str) -> std::borrow::Cow<'static, str> {
+    words.view().resolve(&Label::Word(Word::plain(key))).into()
+}
+
+/// The resolved size tokens the screens lay out with, kept in egui's memory beside the style they belong to.
+#[derive(Clone, Copy, Default)]
+struct Metrics {
+    size: SizeTokens,
+    space: SpaceTokens,
+    stroke: StrokeTokens,
+    /// The font size of the app's name.
+    title: f32,
+}
+
+impl Metrics {
+    fn id() -> egui::Id {
+        egui::Id::unique("shellcraft-metrics")
+    }
+
+    fn of(ctx: &egui::Context) -> Self {
+        ctx.data(|data| data.get_temp(Self::id())).unwrap_or_default()
+    }
+}
+
+fn action(ui: &mut Ui, words: &Env, label: &'static str, enabled: bool) -> bool {
+    let response = ui.add_enabled(enabled, egui::Button::new(text(words, label)));
+    if !enabled {
+        response.on_disabled_hover_text(text(words, "Unavailable in this preview"));
+        return false;
+    }
+    response.clicked()
+}
+
+fn actions(ui: &mut Ui, words: &Env, labels: &[&'static str]) {
+    ui.horizontal_wrapped(|ui| {
+        for &label in labels {
+            let _ = action(ui, words, label, false);
+        }
+    });
+}
+
+fn meter(ui: &mut Ui, label: impl Into<egui::WidgetText>, value: f32) {
+    let height = 2.0 * Metrics::of(ui.ctx()).size.groove;
+    let label = ui.label(label);
+    ui.add(egui::ProgressBar::new(value).desired_height(height)).labelled_by(label.id);
+}
+
+fn card(ui: &mut Ui, title: impl Into<RichText>, show: impl FnOnce(&mut Ui)) {
+    let title = title.into();
+    let space = Metrics::of(ui.ctx()).space;
+    ui.push_id(title.text().to_owned(), |ui| {
+        Frame::group(ui.style()).fill(ui.visuals().window_fill()).inner_margin(space.pad.dialog).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading(title);
+            ui.add_space(space.gap.stack);
+            show(ui);
+        });
+    });
+}
+
+impl Preview {
+    pub fn new(
+        screen: Screen,
+        capture: Option<SyncSender<Arc<egui::ColorImage>>>,
+        logo: egui::TextureHandle,
+        theme: Arc<ThemeDef>,
+        sizes: Arc<AppSizes>,
+    ) -> Self {
+        let mut root = RootEnv::new().mode(ModeChoice::Dark).library_theme(Arc::clone(&theme));
+        root.sizes = sizes;
+        Self {
+            screen: if matches!(screen, Screen::Palette | Screen::Tools) { Screen::Terminal } else { screen },
+            settings: "Vault",
+            tab: if screen == Screen::Agent { 2 } else { 0 },
+            host: "cargo-build",
+            focus_screen: false,
+            root,
+            theme,
+            applied_mode: None,
+            status_colors: None,
+            palette: screen == Screen::Palette,
+            focus_palette: screen == Screen::Palette,
+            palette_return_focus: None,
+            filter: if screen == Screen::Palette { "run".into() } else { String::new() },
+            vault_filter: String::new(),
+            vault_kind: "",
+            notifications: false,
+            sample_notice: true,
+            show_tools_in_capture: screen == Screen::Tools,
+            capture,
+            capture_frames: 0,
+            logo,
+        }
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        self.tab = index;
+        self.change_screen(if index == 2 { Screen::Agent } else { Screen::Terminal });
+    }
+
+    fn open_screen(&mut self, screen: Screen) {
+        match screen {
+            Screen::Agent => self.select_tab(2),
+            Screen::Terminal if self.tab == 2 => self.select_tab(0),
+            screen => self.change_screen(screen),
+        }
+    }
+
+    fn change_screen(&mut self, screen: Screen) {
+        self.focus_screen |= self.screen != screen;
+        self.screen = screen;
+    }
+
+    fn open_host(&mut self, host: &'static str) {
+        self.host = host;
+        self.open_screen(Screen::Hosts);
+    }
+
+    fn open_palette(&mut self, ctx: &egui::Context, return_focus: Option<egui::Id>) {
+        egui::Popup::close_all(ctx);
+        self.palette = true;
+        self.focus_palette = true;
+        self.palette_return_focus = return_focus;
+    }
+
+    fn close_palette(&mut self, ctx: &egui::Context) {
+        self.palette = false;
+        if let Some(id) = self.palette_return_focus.take() {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+        } else {
+            self.focus_screen = true;
+        }
+    }
+
+    fn theme_button(&mut self, ui: &mut Ui, words: &Env) {
+        let light = self.root.mode == ModeChoice::Light;
+        if action(ui, words, if light { "Dark theme" } else { "Light theme" }, true) {
+            self.root.mode = if light { ModeChoice::Dark } else { ModeChoice::Light };
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn chrome(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        let Metrics { size, space, title, .. } = Metrics::of(ui.ctx());
+        ui.horizontal_wrapped(|ui| {
+            ui.image((self.logo.id(), egui::Vec2::splat(size.control.md)));
+            ui.label(RichText::new(text(words, "ShellCraft")).size(title).strong());
+            ui.add_space(space.gap.section);
+            ui.menu_button(PROJECT, |ui| {
+                if ui.selectable_label(true, PROJECT).clicked() {
+                    ui.close();
+                }
+                actions(ui, words, &OTHER_PROJECTS);
+                let _ = action(ui, words, "Add project", false);
+            });
+            let tools = ui.button(text(words, "Tools"));
+            let menu = egui::Popup::menu(&tools);
+            let menu = if self.show_tools_in_capture { menu.open(true) } else { menu };
+            menu.show(|ui| {
+                for screen in Screen::NAVIGATION {
+                    if action(ui, words, screen.label(), true) {
+                        self.open_screen(screen);
+                        ui.close();
+                    }
+                }
+                for (label, page) in [("Vault", "Vault"), ("Project profiles", "Profiles")] {
+                    if action(ui, words, label, true) {
+                        self.settings = page;
+                        self.open_screen(Screen::Settings);
+                        ui.close();
+                    }
+                }
+                if action(ui, words, "Command palette", true) {
+                    self.open_palette(ui.ctx(), Some(tools.id));
+                    ui.close();
+                }
+                ui.separator();
+                for label in [
+                    "New terminal",
+                    "New agent tab",
+                    "Connect to host",
+                    "Split right",
+                    "Split down",
+                    "Find in terminal",
+                    "Command history",
+                    "Session journal",
+                    "Chat bridge",
+                    "Remote board",
+                    "Pair a device",
+                ] {
+                    let _ = action(ui, words, label, false);
+                }
+            });
+            ui.add_space((ui.available_width() - 900.0).min(150.0).max(space.gap.item));
+            let search = ui.add_sized(
+                [(ui.available_width() * 0.36).clamp(155.0, 360.0), size.button],
+                egui::Button::new(text(words, "Search commands, sessions, hosts")),
+            );
+            if search.clicked() {
+                self.open_palette(ui.ctx(), Some(search.id));
+            }
+            ui.weak(if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl+K" });
+            ui.horizontal_wrapped(|ui| {
+                if action(ui, words, "Claude 2 · 62% left", true) {
+                    self.open_screen(Screen::Accounts);
+                }
+                if action(ui, words, "Build host · Swap rising", true) {
+                    self.open_host("cargo-build");
+                }
+                if action(ui, words, "Notifications", true) {
+                    self.notifications = true;
+                }
+                if action(ui, words, "Settings", true) {
+                    self.open_screen(Screen::Settings);
+                }
+            });
+            if self.focus_screen {
+                tools.request_focus();
+                self.focus_screen = false;
+            }
+        });
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        let Metrics { size, space, .. } = Metrics::of(ui.ctx());
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.label(RichText::new(text(words, "Projects")).strong().weak());
+            ui.horizontal(|ui| {
+                ui.strong(PROJECT);
+                ui.weak(text(words, "3 rules"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, "4 sessions")));
+            });
+            for name in OTHER_PROJECTS {
+                let _ = action(ui, words, name, false);
+            }
+            let _ = action(ui, words, "Add project", false);
+            ui.add_space(space.gap.section);
+            ui.label(RichText::new(text(words, "Sessions in VectorCraft")).strong().weak());
+            for (index, label, state) in [
+                (0, "cargo test on build host", "Running"),
+                (1, "vectorcraft-b: git", "Idle"),
+                (2, "Claude 2: fix issue 4412", "Waiting for you"),
+                (3, "craft-libs", "Idle"),
+            ] {
+                if ui.selectable_label(self.tab == index, text(words, label)).clicked() {
+                    self.select_tab(index);
+                }
+                ui.indent((label, "status"), |ui| ui.weak(text(words, state)));
+            }
+            ui.add_space(space.gap.section);
+            ui.label(RichText::new(text(words, "Hosts")).strong().weak());
+            for (name, state) in HOSTS {
+                ui.horizontal(|ui| {
+                    if ui.button(name).clicked() {
+                        self.open_host(name);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, state)));
+                });
+            }
+            ui.add_space(space.gap.section);
+            ui.label(RichText::new(text(words, "Accounts")).strong().weak());
+            for (name, value, label) in ACCOUNTS {
+                let quota = ui
+                    .horizontal(|ui| {
+                        if ui.button(name).clicked() {
+                            self.open_screen(Screen::Accounts);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.colored_label(self.quota_color(ui, value), text(words, label)))
+                            .inner
+                    })
+                    .inner;
+                if let Some(value) = value {
+                    let bar = egui::ProgressBar::new(value).desired_height(2.0 * size.groove).fill(self.quota_color(ui, Some(value)));
+                    ui.add(bar).labelled_by(quota.id);
+                }
+                if value == Some(0.0) {
+                    ui.colored_label(ui.visuals().error_fg_color, text(words, "Limit reached, resets 19:00"));
+                }
+            }
+        });
+    }
+
+    fn quota_color(&self, ui: &Ui, value: Option<f32>) -> Color32 {
+        self.status_colors.map_or_else(
+            || ui.visuals().text_color(),
+            |colors| match value {
+                Some(0.0) => rgba_color(colors.bad.fg),
+                Some(value) if value < 0.35 => rgba_color(colors.warn.fg),
+                Some(_) => rgba_color(colors.good.fg),
+                None => ui.visuals().weak_text_color(),
+            },
+        )
+    }
+
+    fn terminal(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in TABS.iter().enumerate() {
+                if ui.selectable_label(self.tab == index, text(words, label)).clicked() {
+                    self.select_tab(index);
+                }
+            }
+            actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
+        });
+        ui.separator();
+        let size = ui.available_size();
+        let width = size.x - ui.spacing().item_spacing.x;
+        ui.horizontal_top(|ui| {
+            for (index, pane_width) in [width * 0.6, width * 0.4].into_iter().enumerate() {
+                ui.allocate_ui_with_layout(vec2(pane_width, size.y), Layout::top_down(Align::Min), |ui| {
+                    self.terminal_pane(ui, words, index, size.y);
+                });
+            }
+        });
+    }
+
+    fn terminal_pane(&self, ui: &mut Ui, words: &Env, index: usize, height: f32) {
+        let building = index == 0 && self.tab == 0;
+        let (host, path, branch, sample) = if building {
+            ("cargo-build", "~/lanes/vc-4412", "fix/issue-4412", BUILD_TRANSCRIPT)
+        } else {
+            match (index, self.tab) {
+                (0, 1) => (
+                    "mac",
+                    "~/src/vectorcraft-b",
+                    "fix/issue-4412",
+                    "$ git status --short --branch\n## fix/issue-4412\n M crates/engine/src/import/svg.rs",
+                ),
+                (0, 3) => ("mac", "~/src/craft-libs", "main", "$ cargo check --workspace\n\n    Checking craft-ui\n    Finished dev profile"),
+                _ => ("mac", "~/src/vectorcraft", "main", GIT_TRANSCRIPT),
+            }
+        };
+        let Metrics { size, space, stroke: line, .. } = Metrics::of(ui.ctx());
+        let pad = space.pad.regular;
+        let stroke = if building { Stroke::new(line.thin, ui.visuals().selection.bg_fill) } else { ui.visuals().window_stroke };
+        Frame::group(ui.style()).fill(ui.visuals().code_bg_color).stroke(stroke).inner_margin(pad).show(ui, |ui| {
+            ui.set_min_size(vec2(ui.available_width(), height - 2.0 * (pad + stroke.width)));
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(host);
+                if building {
+                    ui.weak(text(words, "Shared host"));
+                }
+                ui.monospace(path);
+                ui.monospace(branch);
+                actions(ui, words, &["Stop", "Split", "Pane options"]);
+            });
+            ui.separator();
+            let transcript = (ui.available_height() - size.control.md - pad).max(size.control.md);
+            ScrollArea::vertical().id_salt((self.tab, index)).max_height(transcript).show(ui, |ui| {
+                ui.colored_label(ui.visuals().hyperlink_color, RichText::new(format!("{host} {path} ({branch})")).monospace());
+                let success = self.quota_color(ui, Some(1.0));
+                for line in sample.split('\n') {
+                    let color = if line.contains(" ... ok") || line.trim_start().starts_with("Compiling") {
+                        success
+                    } else if line.trim_start().starts_with("modified:") {
+                        ui.visuals().error_fg_color
+                    } else if line.trim_start().starts_with("Building") {
+                        ui.visuals().hyperlink_color
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.colored_label(color, RichText::new(line).monospace());
+                }
+            });
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if building {
+                        ui.label(text(words, "Exit: running"));
+                        ui.weak(text(words, "2 min 14 s · 8 jobs"));
+                        ui.colored_label(ui.visuals().warn_fg_color, text(words, "Memory 71% · Swap rising"));
+                    } else {
+                        ui.label(text(words, "Exit 0"));
+                        ui.weak(text(words, "0.04 s · 2 changed, 1 untracked"));
+                    }
+                });
+                if building {
+                    ui.add(egui::ProgressBar::new(0.77).desired_height(size.groove));
+                }
+            });
+        });
+    }
+
+    fn accounts(&self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        ui.heading(text(words, "Accounts and usage"));
+        ui.weak(text(words, "Sample usage · Last poll 14:46"));
+        actions(ui, words, &["Add account", "Add provider", "Refresh"]);
+        ui.columns(2, |cols| {
+            let [left, right] = cols else { return };
+            for (provider, choices, entries) in
+                [("Anthropic", "In order", &ACCOUNTS[..3]), ("OpenAI", "Balanced", &ACCOUNTS[3..5]), ("Google", "First account only", &ACCOUNTS[5..])]
+            {
+                card(left, provider, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(text(words, "Rotation"));
+                        ui.add_enabled_ui(false, |ui| {
+                            egui::ComboBox::from_id_salt(provider).selected_text(text(words, choices)).show_ui(ui, |ui| {
+                                for label in ["In order", "Balanced", "First account only"] {
+                                    ui.label(text(words, label));
+                                }
+                            });
+                        });
+                    });
+                    for &(name, value, label) in entries {
+                        ui.push_id(name, |ui| {
+                            ui.strong(name);
+                            if let Some(value) = value {
+                                ui.columns(2, |meters| {
+                                    meter(&mut meters[0], format!("{} · {}", text(words, "5-hour limit"), text(words, label)), value);
+                                    meter(&mut meters[1], format!("{} · {}", text(words, "Weekly limit"), text(words, "59% left")), 0.59);
+                                });
+                                if value == 0.0 {
+                                    ui.colored_label(ui.visuals().error_fg_color, text(words, "Limit reached · Resets 19:00"));
+                                } else {
+                                    ui.weak(text(words, "Available"));
+                                }
+                            } else {
+                                ui.weak(text(words, label));
+                            }
+                            actions(ui, words, &["Account options", "Open session"]);
+                        });
+                    }
+                    let _ = action(ui, words, "Add provider account", false);
+                });
+            }
+            card(right, text(words, "Upcoming resets"), |ui| {
+                ui.label("19:00 · Claude 1, Claude 2");
+                ui.label(format!("{} 03:00 · Codex 2", text(words, "Sunday")));
+                ui.label(format!("{} 09:00 · {}", text(words, "Tuesday"), text(words, "Weekly reset")));
+            });
+            card(right, text(words, "Project pins"), |ui| {
+                for (project, account, fallback) in [
+                    (PROJECT, "Claude 2", "Claude 1, Codex 1"),
+                    ("craft-libs", "Codex 1", "Codex 2"),
+                    ("shellcraft", "Claude 1", "Claude 2, Gemini 1"),
+                ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(project);
+                        ui.label(account);
+                        ui.weak(fallback);
+                        let _ = action(ui, words, "Pin account", false);
+                    });
+                }
+                actions(ui, words, &["Default account", "Fallback order"]);
+            });
+            card(right, text(words, "Sessions by account"), |ui| {
+                for session in ["Claude 2 · Fix issue 4412", "Claude 2 · Docs", "Codex 1 · Review", "Codex 2 · Craft Libs"] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(text(words, session));
+                        let _ = action(ui, words, "Open", false);
+                    });
+                }
+            });
+        });
+    }
+
+    fn hosts(&self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        ui.heading(text(words, "Hosts and lanes"));
+        if self.host != "cargo-build" {
+            card(ui, self.host, |ui| {
+                if let Some((_, state)) = HOSTS.iter().find(|(host, _)| *host == self.host) {
+                    ui.label(text(words, state));
+                }
+                actions(ui, words, &["Connect to host", "Open lane"]);
+            });
+        }
+        card(ui, "cargo-build", |ui| {
+            ui.weak(text(words, "Shared build host · Ubuntu 24.04 · Online"));
+            ui.columns(4, |cols| {
+                for (col, (label, amount, value)) in cols.iter_mut().zip([
+                    ("Load", "11.2 / 16", 0.70),
+                    ("Memory", "45.1 / 62.8 GiB", 0.72),
+                    ("Swap", "1.2 / 8.0 GiB", 0.15),
+                    ("Disk", "812 / 1024 GiB", 0.79),
+                ]) {
+                    let metric = col.strong(text(words, label));
+                    col.label(amount);
+                    col.add(egui::ProgressBar::new(value)).labelled_by(metric.id);
+                }
+            });
+            ui.colored_label(ui.visuals().warn_fg_color, text(words, "Memory available is under 20% while swap rises."));
+            actions(ui, words, &["Show processes", "Refresh", "Add host"]);
+        });
+        ui.columns(2, |cols| {
+            let [left, right] = cols else { return };
+            card(left, text(words, "Cargo jobs by lane folder"), |ui| {
+                for (folder, machine, job, resource) in [
+                    ("~/lanes/vc-4412", "mac", "cargo test", "640% CPU · 6.1 GiB"),
+                    ("~/lanes/vc-4398", "mac2", "cargo clippy", "380% CPU · 3.4 GiB"),
+                    ("~/lanes/cl-4401", "windows", "cargo xtask ci", "410% CPU · 7.9 GiB"),
+                    ("~/lanes/sc-12", "mac", "cargo check --workspace", "120% CPU · 1.8 GiB"),
+                ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(folder);
+                        ui.label(machine);
+                        ui.monospace(job);
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(resource);
+                        let _ = action(ui, words, "Stop job", false);
+                    });
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace("~/lanes/vc-4377");
+                    ui.weak(text(words, "Run ended 13:20"));
+                    let _ = action(ui, words, "Remove folders", false);
+                });
+            });
+            card(right, text(words, "Machines"), |ui| {
+                for (name, label) in [("mac", "This device"), ("mac2", "Online"), ("windows", "Online"), ("windows3", "Offline")] {
+                    ui.horizontal(|ui| {
+                        ui.strong(name);
+                        ui.label(text(words, label));
+                    });
+                }
+                actions(ui, words, &["Open lane", "Claim lane", "Release claim"]);
+            });
+        });
+    }
+
+    fn agent(&self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        ui.heading(text(words, "Agent session"));
+        ui.label("Claude 2 · ~/src/vectorcraft-b · fix/issue-4412");
+        actions(ui, words, &["Hand off", "Session options"]);
+        ui.columns(2, |cols| {
+            let [left, right] = cols else { return };
+            card(left, text(words, "Conversation"), |ui| {
+                ui.label(text(words, "Fix the SVG import so nested use elements keep their transform."));
+                ui.label(text(words, "The importer drops the transform on the second level of use."));
+                ui.separator();
+                ui.strong(text(words, "Ran on build host · Exit 101"));
+                ui.monospace("cargo test -p vectorcraft-engine svg_nested_use");
+                actions(ui, words, &["View output", "View diff"]);
+                ui.separator();
+                ui.label(text(words, "Claude 1 reached its limit. This sample session continues on Claude 2."));
+                actions(ui, words, &["Account details", "Keep on Claude 2"]);
+                ui.separator();
+                ui.strong(text(words, "Running on build host"));
+                ui.monospace("cargo test -p vectorcraft-engine --test import_fuzz");
+                ui.add(egui::ProgressBar::new(0.77));
+                ui.separator();
+                ui.strong(text(words, "Approve this command?"));
+                ui.monospace("git push -u origin fix/issue-4412");
+                actions(ui, words, &["Approve once", "Always for this project", "Deny"]);
+                let mut sample = String::new();
+                ui.add_enabled(false, egui::TextEdit::multiline(&mut sample).hint_text(text(words, "Message the agent")));
+                actions(ui, words, &["Attach", "Send"]);
+            });
+            card(right, text(words, "This session"), |ui| {
+                ui.label("Claude 2");
+                meter(ui, text(words, "62% left"), 0.62);
+                meter(ui, text(words, "Weekly · 59% left"), 0.59);
+                ui.weak(text(words, "Claude 1 resets at 19:00"));
+                ui.label(text(words, "Rules in force"));
+                ui.monospace(format!("AGENTS.md · CLAUDE.md · {}", text(words, "Project profile")));
+                ui.label(text(words, "Recent commands"));
+                ui.monospace("cargo test -p vectorcraft-engine");
+            });
+        });
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        ui.heading(text(words, self.settings));
+        match self.settings {
+            "Vault" => self.vault(ui),
+            "Profiles" => project_profile(ui, words),
+            "Appearance" => {
+                self.theme_button(ui, words);
+                actions(ui, words, &["Interface font", "Terminal font", "Font size"]);
+            }
+            "Keys and shortcuts" => actions(ui, words, &["Search shortcuts", "Edit shortcut", "Reset shortcuts"]),
+            "Accounts" => self.accounts(ui),
+            "Hosts" => self.hosts(ui),
+            "Privacy" => actions(ui, words, &["Clear session history", "Export local data", "Diagnostic reports"]),
+            _ => actions(ui, words, &["Default shell", "Default working folder", "Restore tabs on launch"]),
+        }
+    }
+
+    fn vault(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        let size = Metrics::of(ui.ctx()).size;
+        ui.columns(2, |cols| {
+            let [left, right] = cols else { return };
+            card(left, text(words, "Vault sync"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(text(words, "Sample cloud vault"));
+                    ui.weak(text(words, "Synced 14:45 · 142 items · 3 devices"));
+                });
+                actions(ui, words, &["Lock now", "Sync now", "Recovery key"]);
+            });
+            card(left, text(words, "Items"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let filter = egui::TextEdit::singleline(&mut self.vault_filter).desired_width(size.length.field.sm);
+                    ui.add(filter.hint_text(text(words, "Filter items")));
+                    for (label, kind) in VAULT_FILTERS {
+                        if ui.selectable_label(self.vault_kind == kind, text(words, label)).clicked() {
+                            self.vault_kind = kind;
+                        }
+                    }
+                    let _ = action(ui, words, "Add item", false);
+                });
+                let query = self.vault_filter.to_ascii_lowercase();
+                egui::Grid::new("vault-items").striped(true).min_row_height(size.control.md).show(ui, |ui| {
+                    for label in ["Name", "Type", "Details", "Actions"] {
+                        ui.strong(text(words, label));
+                    }
+                    ui.end_row();
+                    for (name, kind, detail) in [
+                        ("cargo-build", "SSH host", "Shared build host"),
+                        ("build-host", "SSH key", "Ed25519"),
+                        ("build-host-monitor", "SSH key", "Read-only metrics"),
+                        ("github-deploy", "SSH key", "Ed25519"),
+                        ("Anthropic API", "API key", "••••••••3f9a"),
+                        ("OpenAI API", "API key", "••••••••b21c"),
+                        ("Gemini API", "API key", "••••••••7Qe0"),
+                    ] {
+                        if (self.vault_kind.is_empty() || self.vault_kind == kind) && name.to_ascii_lowercase().contains(&query) {
+                            ui.label(name);
+                            ui.label(text(words, kind));
+                            ui.monospace(text(words, detail));
+                            ui.horizontal(|ui| {
+                                for label in ["Show", "Copy"] {
+                                    let button = egui::Button::new(text(words, label)).wrap_mode(egui::TextWrapMode::Extend);
+                                    ui.add_enabled(false, button).on_disabled_hover_text(text(words, "Unavailable in this preview"));
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+            card(left, text(words, "Devices"), |ui| {
+                for (host, state) in &HOSTS[1..] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(*host);
+                        ui.weak(text(words, state));
+                        let _ = action(ui, words, "Remove device", false);
+                    });
+                }
+                actions(ui, words, &["Enroll a device", "Lock with the screen", "Auto-lock: 15 minutes"]);
+            });
+            project_profile(right, words);
+            card(right, text(words, "Synced with each device"), |ui| {
+                ui.label(text(words, "Login sessions"));
+                ui.label(text(words, "Project memory"));
+            });
+        });
+    }
+
+    fn command_palette(&mut self, ctx: &egui::Context) {
+        let words = &Env::of_root(ctx);
+        let mut selection = None;
+        let screen = ctx.content_rect().size();
+        let Metrics { size, space, .. } = Metrics::of(ctx);
+        let dialog = egui::Modal::new(egui::Id::unique("command-palette")).show(ctx, |ui| {
+            ui.set_width(size.dialog.least.min((screen.x - space.inset.screen).max(0.0)));
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(text(words, "Command palette"));
+                if ui.button(text(words, "Close")).clicked() {
+                    ui.close();
+                }
+            });
+            let field = egui::TextEdit::singleline(&mut self.filter).desired_width(f32::INFINITY).hint_text(text(words, "Search commands"));
+            let input = ui.add(field);
+            if self.focus_palette {
+                input.request_focus();
+                self.focus_palette = false;
+            }
+            ui.separator();
+            ScrollArea::vertical().max_height(screen.y * 0.65).show(ui, |ui| {
+                let query = self.filter.to_ascii_lowercase();
+                for (label, command) in [
+                    ("Run on build host: tests of changed crates", None),
+                    ("Run on build host: clippy on changed crates", None),
+                    ("Run on build host: cargo xtask ci", None),
+                    ("Run on build host: fmt check", None),
+                    ("New agent tab with project account", None),
+                    ("Switch to cargo test (build host)", Some(PaletteAction::Tab(0))),
+                    ("Switch to agent session", Some(PaletteAction::Tab(2))),
+                    ("Remove host folders of ended run", None),
+                    ("Split pane right", None),
+                    ("Split pane down", None),
+                    ("Open settings", Some(PaletteAction::Screen(Screen::Settings))),
+                    ("Open accounts", Some(PaletteAction::Screen(Screen::Accounts))),
+                    ("Open hosts and lanes", Some(PaletteAction::Screen(Screen::Hosts))),
+                ] {
+                    if label.to_ascii_lowercase().contains(&query) && action(ui, words, label, command.is_some()) {
+                        selection = command;
+                    }
+                }
+                for (index, label) in TABS.iter().enumerate().skip(1) {
+                    if label.to_ascii_lowercase().contains(&query) && action(ui, words, label, true) {
+                        selection = Some(PaletteAction::Tab(index));
+                    }
+                }
+                for (host, _) in HOSTS {
+                    if host.contains(&query) && ui.button(host).clicked() {
+                        selection = Some(PaletteAction::Host(host));
+                    }
+                }
+            });
+        });
+        if dialog.should_close() || selection.is_some() {
+            self.close_palette(ctx);
+        }
+        match selection {
+            Some(PaletteAction::Screen(screen)) => self.open_screen(screen),
+            Some(PaletteAction::Tab(index)) => self.select_tab(index),
+            Some(PaletteAction::Host(host)) => self.open_host(host),
+            None => {}
+        }
+    }
+}
+
+fn project_profile(ui: &mut Ui, words: &Env) {
+    card(ui, text(words, "Project profile"), |ui| {
+        ui.strong(PROJECT);
+        ui.label(text(words, "Rules files"));
+        for file in ["AGENTS.md".into(), "CLAUDE.md".into(), text(words, "Project rules")] {
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(file);
+                ui.weak(text(words, "Healthy"));
+                let _ = action(ui, words, "Remove rules file", false);
+            });
+        }
+        let _ = action(ui, words, "Add rules file", false);
+        ui.label(text(words, "Environment"));
+        let row = Metrics::of(ui.ctx()).size.control.md;
+        egui::Grid::new("profile-env").min_row_height(row).show(ui, |ui| {
+            for (name, value) in
+                [("CRAFT_FONTS_DIR", "../craft-fonts"), ("CARGO_BUILD_JOBS", "4"), ("RUST_BACKTRACE", "1"), ("ANTHROPIC_API_KEY", "••••••••")]
+            {
+                ui.monospace(name);
+                ui.monospace(value);
+                let _ = action(ui, words, "Remove variable", false);
+                ui.end_row();
+            }
+        });
+        let _ = action(ui, words, "Add variable", false);
+        ui.separator();
+        actions(ui, words, &["Default host: cargo-build", "Default account: Claude 2", "Fallback order"]);
+        ui.weak("1. Claude 1 · 2. Codex 1");
+        actions(ui, words, &["Add fallback account", "Save profile", "Discard"]);
+    });
+}
+
+impl eframe::App for Preview {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
+        let _ = frame::take_output(ctx);
+        frame::set_input(ctx, FrameInput::new(self.root.clone()));
+        if self.applied_mode == Some(self.root.mode) {
+            return;
+        }
+        let appearance = self.root.appearance(ctx);
+        let tokens = craft::theme::resolve_sized(&self.theme, appearance, None, &self.root.sizes).tokens;
+        let (colors, typography) = (tokens.color, tokens.typography);
+        let metrics = Metrics { size: tokens.size, space: tokens.space, stroke: tokens.stroke, title: typography.body_large.size };
+        self.status_colors = Some(colors.status);
+        let theme = if appearance.mode == Mode::Light { egui::Theme::Light } else { egui::Theme::Dark };
+        ctx.set_theme(theme);
+        ctx.style_mut_of(theme, |style| {
+            let visuals = &mut style.visuals;
+            visuals.panel_fill = rgba_color(colors.surface.background);
+            visuals.window_fill = rgba_color(colors.surface.panel);
+            visuals.extreme_bg_color = rgba_color(colors.surface.sunken);
+            visuals.faint_bg_color = rgba_color(colors.surface.chrome);
+            visuals.code_bg_color = rgba_color(colors.data.scope);
+            visuals.selection.bg_fill = rgba_color(colors.accent.strong);
+            visuals.selection.stroke.color = rgba_color(colors.text.on_strong);
+            visuals.hyperlink_color = rgba_color(colors.accent.text);
+            visuals.warn_fg_color = rgba_color(colors.status.warn.fg);
+            visuals.error_fg_color = rgba_color(colors.status.bad.fg);
+            visuals.window_stroke.color = rgba_color(colors.line.border);
+            visuals.weak_text_color = Some(rgba_color(colors.text.muted));
+            for (widgets, fill) in [
+                (&mut visuals.widgets.noninteractive, colors.surface.background),
+                (&mut visuals.widgets.inactive, colors.surface.control),
+                (&mut visuals.widgets.hovered, colors.state.hover),
+                (&mut visuals.widgets.active, colors.state.pressed),
+                (&mut visuals.widgets.open, colors.state.selected),
+            ] {
+                widgets.bg_fill = rgba_color(fill);
+                widgets.weak_bg_fill = rgba_color(fill);
+                widgets.fg_stroke.color = rgba_color(colors.text.normal);
+                widgets.bg_stroke.color = rgba_color(colors.line.border);
+            }
+            for (role, token) in [
+                (egui::TextStyle::Small, typography.caption),
+                (egui::TextStyle::Body, typography.body),
+                (egui::TextStyle::Button, typography.label),
+                (egui::TextStyle::Heading, typography.heading),
+                (egui::TextStyle::Monospace, typography.mono),
+            ] {
+                if let Some(font) = style.text_styles.get_mut(&role) {
+                    font.size = token.size;
+                }
+            }
+            style.spacing.item_spacing = vec2(metrics.space.gap.inline, metrics.space.gap.row);
+            style.spacing.interact_size.y = metrics.size.control.md;
+        });
+        ctx.data_mut(|data| data.insert_temp(Metrics::id(), metrics));
+        self.applied_mode = Some(self.root.mode);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::K)) {
+            if self.palette {
+                self.close_palette(&ctx);
+            } else {
+                let return_focus = if egui::Popup::is_any_open(&ctx) { None } else { ctx.memory(|memory| memory.focused()) };
+                self.open_palette(&ctx, return_focus);
+            }
+        }
+
+        let Metrics { size, space, .. } = Metrics::of(&ctx);
+        let chrome_frame = Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(space.pad.control).stroke(ui.visuals().window_stroke);
+        egui::Panel::top("chrome").frame(chrome_frame).show(ui, |ui| self.chrome(ui));
+        egui::Panel::bottom("status").frame(chrome_frame).show(ui, |ui| {
+            let words = &Env::of(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(text(words, "UI preview"));
+                ui.label(text(words, "Sample data"));
+                ui.separator();
+                let page = ui.label(text(words, self.screen.label()));
+                ctx.accesskit_node_builder(page.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                ui.separator();
+                ui.monospace(PROJECT);
+                ui.weak(text(words, "3 rules"));
+                ui.label(text(words, "Host: cargo-build"));
+                ui.weak(text(words, "Online"));
+                ui.label(text(words, "Claude 2 · 62% left"));
+                ui.colored_label(ui.visuals().warn_fg_color, text(words, "Coordination: 2 urgent"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, "Backends unavailable")));
+            });
+        });
+        if matches!(self.screen, Screen::Terminal | Screen::Agent) {
+            egui::Panel::left("projects").exact_size(size.dock.column).frame(chrome_frame).show(ui, |ui| self.sidebar(ui));
+        }
+        if self.screen == Screen::Settings {
+            egui::Panel::left("settings-nav").exact_size(size.popup_min).frame(chrome_frame).show(ui, |ui| {
+                let words = &Env::of(ui);
+                ui.heading(text(words, "Settings"));
+                ui.add_space(space.gap.item);
+                for page in SETTINGS {
+                    let button = egui::Button::selectable(self.settings == page, text(words, page));
+                    if ui.add_sized([ui.available_width(), size.button], button).clicked() {
+                        self.settings = page;
+                    }
+                }
+            });
+        }
+        egui::CentralPanel::default().show(ui, |ui| match self.screen {
+            Screen::Terminal => self.terminal(ui),
+            screen => {
+                ScrollArea::vertical()
+                    .id_salt(screen.label())
+                    .show(ui, |ui| match screen {
+                        Screen::Accounts => self.accounts(ui),
+                        Screen::Hosts => self.hosts(ui),
+                        Screen::Agent => self.agent(ui),
+                        Screen::Settings => self.settings(ui),
+                        Screen::Terminal | Screen::Palette | Screen::Tools => {}
+                    })
+                    .inner
+            }
+        });
+
+        if self.palette {
+            self.command_palette(&ctx);
+        }
+        if self.sample_notice && self.screen == Screen::Terminal && !self.palette && !self.show_tools_in_capture {
+            let inset = space.inset.screen;
+            let offset = [-inset, -(inset + 2.0 * size.control.md)];
+            let notice = egui::Area::new(egui::Id::unique("sample-usage-notice")).anchor(egui::Align2::RIGHT_BOTTOM, offset);
+            notice.show(&ctx, |ui| {
+                ui.set_max_width(size.float.width);
+                let words = &Env::of(ui);
+                card(ui, text(words, "Codex 2 is usable again"), |ui| {
+                    ui.weak(text(words, "Sample notification · 14:20"));
+                    ui.label(text(words, "5-hour usage reset early. Weekly quota has 82% left."));
+                    ui.horizontal_wrapped(|ui| {
+                        if action(ui, words, "Account details", true) {
+                            self.open_screen(Screen::Accounts);
+                        }
+                        if action(ui, words, "Dismiss", true) {
+                            self.sample_notice = false;
+                        }
+                    });
+                });
+            });
+        }
+        if self.notifications {
+            let words = &Env::of_root(&ctx);
+            egui::Window::new(text(words, "Notifications")).open(&mut self.notifications).show(&ctx, |ui| {
+                ui.label(text(words, "No live notifications in this preview."));
+            });
+        }
+        if self.focus_screen {
+            ctx.request_repaint();
+        }
+        if self.capture.is_some() && self.capture_frames < 3 {
+            ctx.request_repaint();
+            self.capture_frames += 1;
+        } else if let Some(send) = self.capture.take() {
+            let close = ctx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = send.try_send(image);
+                close.send_viewport_cmd(egui::ViewportCommand::Close);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The egui text sizes, spacing and layout sizes the preview applies under the size overrides `sizes`.
+    fn applied(sizes: &str) -> Vec<f32> {
+        let ctx = egui::Context::default();
+        let logo = ctx.load_texture("logo", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
+        let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json")).unwrap().theme);
+        let sizes = Arc::new(AppSizes::parse(sizes.as_bytes()).unwrap());
+        let mut preview = Preview::new(Screen::Terminal, None, logo, theme, sizes);
+        eframe::App::raw_input_hook(&mut preview, &ctx, &mut egui::RawInput::default());
+        let style = ctx.style_of(egui::Theme::Dark);
+        let mut values: Vec<f32> = style.text_styles.values().map(|font| font.size).collect();
+        values.extend([style.spacing.item_spacing.x, style.spacing.item_spacing.y, style.spacing.interact_size.y]);
+        values.push(Metrics::of(&ctx).space.pad.regular);
+        values
+    }
+
+    #[test]
+    fn text_and_spacing_follow_the_size_tokens() {
+        let base = applied("{}");
+        let larger = applied(
+            r#"{"all": {
+                "typography.caption.size": 14, "typography.body.size": 16, "typography.label.size": 16,
+                "typography.heading.size": 20, "typography.mono.size": 16, "space.gap.inline": 30, "space.gap.row": 30,
+                "size.control.md": 30, "space.pad.regular": 30
+            }}"#,
+        );
+        assert!(base.iter().zip(&larger).all(|(base, larger)| larger > base), "{base:?} {larger:?}");
+    }
+}

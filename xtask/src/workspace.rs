@@ -10,7 +10,7 @@ pub fn members(root: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The output of `cargo metadata --no-deps --format-version 1`.
-fn metadata(root: &Path) -> Result<Vec<u8>, String> {
+pub fn metadata(root: &Path) -> Result<Vec<u8>, String> {
     metadata_with(root, &["--no-deps"])
 }
 
