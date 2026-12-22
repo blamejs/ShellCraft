@@ -37,7 +37,7 @@
 //! second byte. The step reads each file whole, and a file larger than [`MAX_FILE_BYTES`] is a
 //! problem, as are a tracked file a sparse checkout left off the disk, a file reached through a
 //! folder link that leads out of the repository, and a path that is neither a regular file nor a
-//! symbolic link.
+//! symbolic link. The step stops at 1000 problems and says so.
 //!
 //! It runs on the calling thread, reads one file at a time into a buffer it reuses, and looks at
 //! each byte a fixed number of times.
@@ -52,6 +52,10 @@ use crate::workspace;
 
 /// The largest file the step reads. A larger one is a problem.
 pub const MAX_FILE_BYTES: u64 = 64 << 20;
+
+/// How many problems the step lists. It stops reading there, so the list stays small whatever the
+/// files hold.
+const MAX_PROBLEMS: usize = 1000;
 
 /// The words a secret's name holds, matched in lowercase after `_`, `-` and `.` are removed from
 /// the name. `passw` stands for password and passwd.
@@ -265,13 +269,16 @@ fn is_userinfo_byte(b: u8) -> bool {
 /// A token shape in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
+    /// The byte it starts at.
+    pub at: usize,
     /// The line it starts on, from 1.
     pub line: usize,
     /// What it looks like, without the value itself.
     pub what: String,
 }
 
-/// Every token shape in `text`, in order. `bare` allows an assigned value outside quotes.
+/// The token shapes in `text`, in order, the first [`MAX_PROBLEMS`] at most. `bare` allows an
+/// assigned value outside quotes.
 pub fn scan(text: &[u8], bare: bool) -> Vec<Finding> {
     scan_with(text, bare, &mut BareRun::default())
 }
@@ -280,7 +287,9 @@ pub fn scan(text: &[u8], bare: bool) -> Vec<Finding> {
 fn scan_with(text: &[u8], bare: bool, run: &mut BareRun) -> Vec<Finding> {
     let mut found = Vec::new();
     let mut at = 0;
-    while let Some(&b) = text.get(at) {
+    while found.len() < MAX_PROBLEMS
+        && let Some(&b) = text.get(at)
+    {
         if STARTS[usize::from(b)]
             && let Some((end, what)) = token_at(text, at)
         {
@@ -705,7 +714,7 @@ fn with_lines(text: &[u8], found: Vec<(usize, String)>) -> Vec<Finding> {
         .map(|(at, what)| {
             line += text.get(counted..at).unwrap_or_default().iter().filter(|b| **b == b'\n').count();
             counted = at;
-            Finding { line, what }
+            Finding { at, line, what }
         })
         .collect()
 }
@@ -727,9 +736,11 @@ fn file_findings(text: &[u8], bare: bool, wide: &mut Vec<u8>) -> Vec<Finding> {
     if text.contains(&0) {
         for (offset, big_endian) in [(0, false), (0, true), (1, false), (1, true)] {
             utf16_ascii(text, offset, big_endian, wide);
-            found.extend(scan(wide, bare));
+            // The byte of the file that holds the character: two readings that find the same token
+            // find it at the same byte. Both stay when they count different lines before it.
+            found.extend(scan(wide, bare).into_iter().map(|f| Finding { at: offset + 2 * f.at + usize::from(big_endian), ..f }));
         }
-        found.sort_by(|a, b| (a.line, &a.what).cmp(&(b.line, &b.what)));
+        found.sort_by(|a, b| (a.at, a.line, &a.what).cmp(&(b.at, b.line, &b.what)));
         found.dedup();
     }
     found
@@ -817,7 +828,7 @@ impl Reader {
 }
 
 /// Reads each of `files` (as [`layers::git_files`] lists them for `root`), at most `limit` bytes
-/// each: how many it read, and the problems.
+/// each: how many it read, and the problems. It stops at [`MAX_PROBLEMS`].
 fn check_files(root: &Path, files: &[GitFile], limit: u64) -> Result<(usize, Vec<String>), String> {
     let real_root = std::fs::canonicalize(root).map_err(|e| format!("read {}: {e}", root.display()))?;
     let mut reader = Reader { real_root, limit, folder: None, text: Vec::new() };
@@ -835,6 +846,10 @@ fn check_files(root: &Path, files: &[GitFile], limit: u64) -> Result<(usize, Vec
             Ok(false) => {}
             Err(problem) => problems.push(format!("{}: {problem}", file.path)),
         }
+        if problems.len() >= MAX_PROBLEMS {
+            problems.truncate(MAX_PROBLEMS);
+            break;
+        }
     }
     Ok((read, problems))
 }
@@ -849,7 +864,9 @@ pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
         println!("secrets: {read} {} read, no token shape found", if read == 1 { "file" } else { "files" });
         Ok(())
     } else {
-        Err(format!("secrets: {} {}:\n  {}", problems.len(), if problems.len() == 1 { "problem" } else { "problems" }, problems.join("\n  ")))
+        let stopped = if problems.len() == MAX_PROBLEMS { " (the check stops there, so there may be more)" } else { "" };
+        let noun = if problems.len() == 1 { "problem" } else { "problems" };
+        Err(format!("secrets: {} {noun}{stopped}:\n  {}", problems.len(), problems.join("\n  ")))
     }
 }
 
@@ -1157,5 +1174,33 @@ mod tests {
             assert_eq!(found.len(), 1, "{found:?}");
             assert!(found[0].what.contains("ghp_"), "{found:?}");
         }
+    }
+
+    #[test]
+    fn reports_each_utf16_token_on_a_line_once() {
+        let tokens = [46, 47].map(|seed| format!("{}{}", ["gh", "p_"].concat(), random(36, seed, BASE62)));
+        let line = format!("one\n{} {}\n", tokens[0], tokens[1]);
+        for big_endian in [false, true] {
+            let text: Vec<u8> = line.encode_utf16().flat_map(|u| if big_endian { u.to_be_bytes() } else { u.to_le_bytes() }).collect();
+            let found = file_findings(&text, false, &mut Vec::new());
+            assert_eq!(found.iter().map(|f| f.line).collect::<Vec<_>>(), [2, 2], "{found:?}");
+        }
+    }
+
+    #[test]
+    fn stops_at_the_most_problems_it_lists() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let dir = std::env::temp_dir().join(format!("xtask-secrets-many-{}-{nanos}", std::process::id()));
+        let _cleanup = TempDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = format!("{}{}\n", ["gh", "p_"].concat(), random(36, 48, BASE62));
+        let files = ["a.txt", "b.txt", "c.txt"].map(|path| {
+            std::fs::write(dir.join(path), line.repeat(MAX_PROBLEMS - 1)).unwrap();
+            GitFile { path: path.to_owned(), link: false, tracked: true, sparse: false, submodule: false }
+        });
+        let (read, problems) = check_files(&dir, &files, MAX_FILE_BYTES).unwrap();
+        assert_eq!((read, problems.len()), (2, MAX_PROBLEMS));
+        // One file's list is cut as it is built.
+        assert_eq!(scan(line.repeat(MAX_PROBLEMS + 1).as_bytes(), false).len(), MAX_PROBLEMS);
     }
 }
