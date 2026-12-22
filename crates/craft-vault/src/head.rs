@@ -196,7 +196,8 @@ pub enum ViewCheck {
     },
     /// The vault holds only this device, so no other device's head can confirm the view; only
     /// the back ends' heads are compared. An empty log, which has no device yet, is
-    /// [`ViewCheck::Unconfirmed`].
+    /// [`ViewCheck::Unconfirmed`], and so is a log that holds only this device while the book
+    /// keeps a head of another one: that log is an old copy or a fork.
     SingleDevice,
 }
 
@@ -270,7 +271,8 @@ impl HeadBook {
     /// about the order. A head that names a later entry than the kept one replaces it. A head
     /// that names the same entry replaces it when its time is later, or when the kept head's time
     /// is more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, so a device that corrects a clock that
-    /// ran ahead can confirm views again.
+    /// ran ahead can confirm views again. A copy with a time that far ahead does not replace a
+    /// kept head for the same entry whose time is not.
     ///
     /// The head that names the earlier entry is compared with `log` too, in whichever order the
     /// two arrive. When `log` holds a different hash at its sequence, the book keeps the head that
@@ -307,7 +309,7 @@ impl HeadBook {
             };
             match order {
                 Ordering::Equal if head.position.hash != kept.position.hash => return Err(HeadError::Conflict(head.device)),
-                Ordering::Equal if head.time_ms <= kept.time_ms && !from_future(kept) => return Ok(Recorded::Older),
+                Ordering::Equal if !from_future(kept) && (head.time_ms <= kept.time_ms || from_future(&head)) => return Ok(Recorded::Older),
                 Ordering::Equal => {}
                 Ordering::Less | Ordering::Greater if lower.time_ms > higher.time_ms && !from_future(lower) => {
                     return Err(HeadError::WentBack(head.device));
@@ -377,7 +379,8 @@ impl HeadBook {
                 confirmed = Some((head.device, age));
             }
         }
-        report.view = if !log.is_empty() && log.devices().all(|d| d == own) {
+        let other_seen = same_vault && self.heads.keys().any(|d| *d != own);
+        report.view = if !log.is_empty() && !other_seen && log.devices().all(|d| d == own) {
             ViewCheck::SingleDevice
         } else if let Some((device, age_ms)) = confirmed {
             ViewCheck::Confirmed { device, age_ms }

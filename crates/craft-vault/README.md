@@ -33,7 +33,8 @@ the heads of one vault, and refuses a head or a log of another. `HeadBook::recor
 checks a head against the device's key in the log and keeps the newest one from each device. A
 head that names a later entry replaces the kept one; a head that names the same entry replaces it
 when its time is later, or when the kept head's time is more than 5 minutes ahead of this device's
-clock, so a device whose clock ran ahead can confirm views again once it is corrected. When two
+clock, so a device whose clock ran ahead can confirm views again once it is corrected. A head for the
+same entry whose time is that far ahead does not replace a kept head whose time is not. When two
 heads of one device name different entries, in whichever order they arrive, the one that names the
 earlier entry must not have the later time; otherwise the head that arrives second is refused as
 `WentBack`. The check is skipped when that later time is more than 5 minutes ahead of this
@@ -51,7 +52,8 @@ the log, and says whether another device's head confirms this device's view: it 
 the log holds with the same hash, be less than the given age old (`FRESH_HEAD_MS`, 24 hours, is the
 usual value), and be at most 5 minutes ahead of this device's clock. The entry may be any entry of
 the log, so a head confirms the entries up to the one it names, which `HeadBook::get` returns. A
-vault with one device reports `SingleDevice`, and an empty log reports `Unconfirmed`.
+vault with one device reports `SingleDevice`, unless the book keeps a head of another device: that log
+is an old copy or a fork, and reports `Unconfirmed`. An empty log reports `Unconfirmed` too.
 
 ## Outbox
 

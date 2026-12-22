@@ -96,6 +96,14 @@ fn a_vault_with_one_device_reports_that_no_other_device_can_confirm() {
 }
 
 #[test]
+fn a_log_from_before_a_known_device_was_added_is_not_a_single_device_vault() {
+    let (a, b, log, _) = two_devices();
+    let book = book_with(&log, head_of(&b, &log, NOW));
+    let (old, _) = new_log(&a);
+    assert_eq!(report(&book, &old, &a, None).view, ViewCheck::Unconfirmed { newest_age_ms: None });
+}
+
+#[test]
 fn an_empty_log_leaves_the_view_unconfirmed() {
     let a = Device::new(1);
     let log = Log::new(VAULT, a.id, a.key.verifying_key());
@@ -202,6 +210,9 @@ fn a_device_that_corrects_a_clock_that_ran_ahead_confirms_views_again() {
     record(&mut book, &log, head_of(&b, &log, NOW + year)).unwrap();
     assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Unconfirmed { newest_age_ms: None });
     assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW)), Ok(Recorded::Kept));
+    assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    // A late copy of the head from the fast clock does not undo that.
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
     assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
 }
 
