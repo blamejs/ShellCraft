@@ -10,6 +10,9 @@ all-features = true
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable. craft-i18n and craft-update (directly and through the sigstore crates) bring it in; remove this entry when both stop using chrono." },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained, not vulnerable. zbus 5 brings it in, through accesskit_unix (eframe) and craft-platform; remove this entry when they move to zbus 6 and zvariant is no longer in Cargo.lock." },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained, not vulnerable. zbus 5 brings it in, through accesskit_unix (eframe) and craft-platform; remove this entry when they move to zbus 6 and zbus_names is no longer in Cargo.lock." },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained, not vulnerable. zbus 5 brings it in through zvariant, for accesskit_unix (eframe) and craft-platform; remove this entry when they move to zbus 6 and zvariant_derive is no longer in Cargo.lock." },
 ]
 
 [licenses]
