@@ -151,6 +151,17 @@ fn timeouts_and_conflicts_are_retried_and_the_retry_header_is_followed() {
 }
 
 #[test]
+fn the_retry_header_does_not_hide_a_rejected_credential_a_limit_or_a_missing_file() {
+    for value in ["true", "false"] {
+        let header = ("x-should-retry", value);
+        assert_eq!(classify(401, &[header], "{}"), CallError::Unauthorized, "{value}");
+        assert_eq!(limit(classify(429, &[header, ("retry-after", "5")], RATE_LIMIT)).kind(), LimitKind::Brief, "{value}");
+        assert_eq!(limit(classify(429, &[header], SPEND_CAP)).kind(), LimitKind::Lasting, "{value}");
+        assert!(matches!(classify(404, &[header], FILE_GONE), CallError::FileGone { .. }), "{value}");
+    }
+}
+
+#[test]
 fn an_invalid_request_keeps_the_provider_message_without_secrets() {
     let CallError::Invalid { status, message } = classify(400, &[], INVALID) else { panic!("not invalid") };
     assert_eq!(status, Some(400));
