@@ -93,8 +93,8 @@ the maintainer.
   repository root needs an extension or a folder, even when it has a row.
 - User-visible text names no other terminal app: the string literals and doc comments of Rust
   sources outside test code, the `description` and `keywords` of each `Cargo.toml`, and every line
-  of the other text files, Markdown included. Test code is the items under `#[cfg(test)]`, a file
-  under `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
+  of the other text files, Markdown included. Test code is the items under `#[cfg(test)]`, a file or
+  an item under `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
   `tests_*.rs` or `*_tests.rs`. A file with a NUL byte in its first 8,000 bytes, a file that starts
   with a UTF-16 byte order mark, and the `Cargo.lock` files that Cargo writes are not read, and any
   other file larger than 8 MiB fails the check. The names are `NAMES` in `xtask/src/scan.rs`.

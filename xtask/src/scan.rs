@@ -10,7 +10,7 @@
 //! - `brands`: user-visible text names no other terminal app ([`NAMES`]). The check reads the string
 //!   literals and doc comments of Rust sources outside test code, the values of `description` and
 //!   `keywords` fields in each `Cargo.toml` (every line of one that does not parse), and every line
-//!   of the other text files. Test code is the items under `#[cfg(test)]`, a file under
+//!   of the other text files. Test code is the items under `#[cfg(test)]`, a file or an item under
 //!   `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
 //!   `tests_*.rs` or `*_tests.rs`. A file with a NUL byte in its first [`BINARY_PROBE_BYTES`] bytes,
 //!   a file that starts with a UTF-16 byte order mark, and a `Cargo.lock` are not read, and any other
@@ -42,15 +42,21 @@ pub const BINARY_PROBE_BYTES: usize = 8000;
 /// The largest file `brands` reads: 8 MiB.
 pub const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 
+/// The most names `brands` keeps and prints; it counts the names after them.
+const MAX_LISTED_HITS: usize = 1000;
+
+/// The most characters of a string literal or a line that `brands` keeps and prints with a name.
+const MAX_CONTEXT_CHARS: usize = 100;
+
 /// Marks a line that may name another terminal app.
 pub const MARKER: &str = "brand-ok";
 
 /// Other terminal apps' names, lower case. Each one matches as a whole word in any letter case: a
 /// letter, a digit or `_` next to it makes it part of another word. The words of a name with a
 /// space match with any run of white space between them, a line break included. In a manifest,
-/// Markdown or another text file, the words must be on the same line or on two lines next to each
-/// other, so an empty line between them ends the match. In a parsed manifest, both words must be
-/// in the same value.
+/// Markdown, a Rust doc comment or another text file, the words must be on the same line or on two
+/// lines next to each other, so an empty line between them ends the match. In a parsed manifest, both
+/// words must be in the same value.
 ///
 /// The list leaves out names that ShellCraft's own text uses in another sense: `kitty` (a keyboard
 /// protocol), `xterm` (a `TERM` value), `tmux` (a program ShellCraft drives), and crate names and
@@ -124,18 +130,27 @@ fn license_file(listed: &BTreeSet<&str>, root: &Path, path: &str) -> bool {
     listed.contains(path) && regular_file(root, path)
 }
 
+/// The text of the attribution document `file` below `root`, which must be in `listed`, the
+/// repository's files, and a [`regular_file`]. A document behind a symbolic link is an error.
+fn document(listed: &BTreeSet<&str>, root: &Path, file: &str) -> Result<String, String> {
+    if !license_file(listed, root, file) {
+        return Err(format!("assets: {file} is not a regular file that Git tracks or would add"));
+    }
+    assets::read_document(root, file, POLICY.max_document_bytes).map_err(|e| e.to_string())
+}
+
 /// `cargo xtask assets`.
 pub fn assets(root: &Path, log: &mut StepLog) -> Result<(), String> {
     log.command("cargo xtask assets");
     let listing = list(root)?;
-    let md = assets::read_document(root, POLICY.attribution_file, POLICY.max_document_bytes).map_err(|e| e.to_string())?;
+    let listed: BTreeSet<&str> = listing.files.iter().map(String::as_str).collect();
+    let md = document(&listed, root, POLICY.attribution_file)?;
     let mut binary = Vec::new();
     for path in listing.files.iter().filter(|p| !assets::is_asset(&POLICY, p)) {
         if is_binary(&head(root, path)?) {
             binary.push(path.clone());
         }
     }
-    let listed: BTreeSet<&str> = listing.files.iter().map(String::as_str).collect();
     let (count, problems) = check_assets(&listing.files, &binary, &md, |p| license_file(&listed, root, p))?;
     if !problems.is_empty() {
         return Err(format!("assets: {} problems:\n  {}", problems.len(), problems.join("\n  ")));
@@ -227,23 +242,47 @@ pub fn brands(root: &Path, log: &mut StepLog) -> Result<(), String> {
     log.command("cargo xtask brands");
     let listing = list(root)?;
     let mut scanned = 0;
-    let mut hits = Vec::new();
+    let mut hits = Hits::default();
     for path in &listing.files {
         let Some(kind) = kind_of(path) else { continue };
         let Some(text) = read_text(root, path, MAX_TEXT_BYTES)? else { continue };
         scanned += 1;
-        hits.extend(scan(path, kind, &text));
+        hits.add(scan(path, kind, &text));
     }
-    if hits.is_empty() {
+    if hits.count == 0 {
         println!("brands: {scanned} files name no other terminal app in user-visible text");
         return Ok(());
     }
-    let lines: Vec<String> = hits.iter().map(ToString::to_string).collect();
     Err(format!(
         "brands: {} names of other terminal apps in user-visible text. Describe the feature in our own words; a format identifier that the code matches goes on a line with a `{MARKER}` comment:\n  {}",
-        hits.len(),
-        lines.join("\n  ")
+        hits.count,
+        hits.lines().join("\n  ")
     ))
+}
+
+/// The names found in the files read so far: the first [`MAX_LISTED_HITS`] of them and how many
+/// there are.
+#[derive(Debug, Default)]
+struct Hits {
+    listed: Vec<Hit>,
+    count: usize,
+}
+
+impl Hits {
+    fn add(&mut self, found: Vec<Hit>) {
+        self.count += found.len();
+        self.listed.extend(found.into_iter().take(MAX_LISTED_HITS.saturating_sub(self.listed.len())));
+    }
+
+    /// One line for each listed name, and a last line with the number of the others.
+    fn lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.listed.iter().map(ToString::to_string).collect();
+        let others = self.count.saturating_sub(self.listed.len());
+        if others > 0 {
+            lines.push(format!("and {others} more"));
+        }
+        lines
+    }
 }
 
 /// The text of the file `path` below `root`, or `None` for a binary file or UTF-16 text that starts
@@ -274,11 +313,12 @@ fn read_text(root: &Path, path: &str, max_bytes: u64) -> Result<Option<String>, 
 pub struct Hit {
     /// The file's repository path.
     pub path: String,
-    /// The line, from 1: the first line of a string literal.
+    /// The line, from 1: the first line of a string literal, or the first line that holds the name in
+    /// other text, doc comments included.
     pub line: usize,
     /// The name, as [`NAMES`] writes it.
     pub name: &'static str,
-    /// The string literal or the line that holds it.
+    /// The string literal or the line that holds it, cut after [`MAX_CONTEXT_CHARS`] characters.
     pub context: String,
 }
 
@@ -286,10 +326,6 @@ impl fmt::Display for Hit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // A control character, such as a line break or an escape sequence's ESC, prints as a space.
         let context: String = self.context.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-        let context = match context.char_indices().nth(100) {
-            Some((end, _)) => format!("{}…", context.get(..end).unwrap_or_default()),
-            None => context,
-        };
         write!(f, "{}:{}: `{}` in \"{}\"", self.path, self.line, self.name, context)
     }
 }
@@ -302,7 +338,15 @@ pub fn scan(path: &str, kind: Kind, text: &str) -> Vec<Hit> {
         Kind::Markdown => line_hits(text, false, |_| true),
         Kind::Text => line_hits(text, true, |_| true),
     };
-    found.into_iter().map(|(line, name, context)| Hit { path: path.to_owned(), line, name, context }).collect()
+    found.into_iter().map(|(line, name, context)| Hit { path: path.to_owned(), line, name, context: cut(&context) }).collect()
+}
+
+/// `context` up to its first [`MAX_CONTEXT_CHARS`] characters, with `…` after them when it is longer.
+fn cut(context: &str) -> String {
+    match context.char_indices().nth(MAX_CONTEXT_CHARS) {
+        Some((end, _)) => format!("{}…", context.get(..end).unwrap_or_default()),
+        None => context.to_owned(),
+    }
 }
 
 /// The [`NAMES`] that `text` holds as whole words, in any letter case and with any run of white
@@ -431,9 +475,11 @@ fn manifest_value_hits(value: &toml_edit::Value, text: &str, newlines: &[usize],
     }
 }
 
-/// `(first line, name, text)` for each name in a string literal or a doc comment of the Rust source
-/// `src` outside test code. A string literal on one line, the only literal of any kind on that line, is
-/// passed over when a comment on the line holds [`MARKER`].
+/// `(line, name, text)` for each name in a string literal or a doc comment of the Rust source `src`
+/// outside test code. A name in a string literal has the literal's first line and its text. A doc
+/// comment is Markdown and reads as [`line_hits`] reads a Markdown file, so an empty line between the
+/// words of a name ends the match. A string literal on one line, the only literal of any kind on that
+/// line, is passed over when a comment on the line holds [`MARKER`].
 fn rust_hits(src: &str) -> Vec<(usize, &'static str, String)> {
     let text = rust_text(src);
     let mut per_line: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
@@ -452,8 +498,13 @@ fn rust_hits(src: &str) -> Vec<(usize, &'static str, String)> {
     }
     let mut out = Vec::new();
     for literal in &text.literals {
+        if !literal.string {
+            // The first line of the text is line `first` of the source.
+            out.extend(line_hits(&literal.text, false, |_| true).into_iter().map(|(line, name, context)| (literal.first + line - 1, name, context)));
+            continue;
+        }
         let alone = literal.first == literal.last && per_line.get(&literal.first) == Some(&1);
-        if literal.string && alone && text.marked.contains(&literal.first) {
+        if alone && text.marked.contains(&literal.first) {
             continue;
         }
         out.extend(names_in(&literal.text).into_iter().map(|name| (literal.first, name, literal.text.clone())));
@@ -537,8 +588,11 @@ struct Pending {
 
 /// The string literals and doc comments of the Rust source `src` outside items under
 /// `#[cfg(test)]`, and the lines of its comments that hold [`MARKER`]. A source with
-/// `#![cfg(test)]` outside any item has none. Both test attributes take effect only outside other
-/// attributes.
+/// `#![cfg(test)]` outside any item has none, and neither does an item with `#![cfg(test)]` directly
+/// inside its `{ … }`, such as an inline module or a function: its doc comments and attributes, the
+/// code before the `{` and everything up to the matching `}` are test code. A `#![cfg(test)]` directly
+/// inside the brackets or braces of a macro call has no effect. Both test attributes take effect only
+/// outside other attributes.
 ///
 /// The item under `#[cfg(test)]` usually ends at its first `{ … }` block, at a `;` at its level, or
 /// at the `}`, `)` or `]` that closes the list holding it. A block followed by `else` continues the
@@ -579,7 +633,8 @@ struct Pending {
 ///
 /// An outer doc comment (`///`, `/** … */`) and a string in an outer attribute belong to the item
 /// after them. The scan reads them only when that item is outside `#[cfg(test)]`. Consecutive `///`
-/// lines read as one text, and so do consecutive `//!` lines.
+/// lines read as one text, and so do consecutive `//!` lines. A block doc comment reads without the
+/// `*` that starts each of its lines ([`without_stars`]).
 fn rust_text(src: &str) -> RustText {
     let b = src.as_bytes();
     let mut out = RustText::default();
@@ -613,6 +668,11 @@ fn rust_text(src: &str) -> RustText {
     // open. They return to these values at its `]`, so the item after it is read as if the attribute
     // were not there.
     let mut before_attr = (false, None::<u8>, None::<(usize, usize, bool)>, false);
+    // The index in `out.literals` where the item or statement the scan is in starts, and for each
+    // open `{`, innermost last, the index of the item that holds it and whether the `{` can hold an
+    // inner attribute of that item. The `{` of a macro call cannot.
+    let (mut item_start, mut braces) = (0usize, Vec::<(usize, bool)>::new());
+    let mut lookahead = Lookahead::default();
     while let Some(&c) = b.get(i) {
         let mut token = Some(c);
         let skip = test_depth.is_some() || pending.is_some();
@@ -653,6 +713,7 @@ fn rust_text(src: &str) -> RustText {
                         _ => out.literals.push(Literal { first: line, last: line, text: text.to_owned(), string: false }),
                     }
                     inner_doc = Some(line);
+                    item_start = out.literals.len();
                 } else if comment.starts_with("///") && !comment.starts_with("////") && !skip {
                     match docs.last_mut() {
                         Some(last) if line_doc == Some(line - 1) => {
@@ -693,10 +754,11 @@ fn rust_text(src: &str) -> RustText {
                     }
                 }
                 if doc && !skip {
-                    let text = src.get(start + 3..i.saturating_sub(2).max(start + 3)).unwrap_or_default().to_owned();
+                    let text = without_stars(src.get(start + 3..i.saturating_sub(2).max(start + 3)).unwrap_or_default());
                     let literal = Literal { first, last: line, text, string: false };
                     if inner {
                         out.literals.push(literal);
+                        item_start = out.literals.len();
                     } else {
                         docs.push(literal);
                         line_doc = None;
@@ -716,6 +778,10 @@ fn rust_text(src: &str) -> RustText {
                         line_doc = None;
                     } else {
                         out.literals.push(literal);
+                        // A string in an inner attribute belongs to the item that holds the attribute.
+                        if in_attr.is_some() {
+                            item_start = out.literals.len();
+                        }
                     }
                 } else {
                     out.test_strings.push((first, line));
@@ -739,8 +805,21 @@ fn rust_text(src: &str) -> RustText {
             b'#' if in_attr.is_none() && depth == 0 && nest == 0 && matches!(test_attribute(b, i), Some((true, _))) => {
                 return RustText::default();
             }
-            b'#' if in_attr.is_none() && matches!(test_attribute(b, i), Some((false, _))) => {
-                if pending.is_none() {
+            b'#' if in_attr.is_none()
+                && test_attribute(b, i).is_some_and(|(inner, _)| {
+                    !inner || (!skip && open.last() != Some(&b'(') && open.last() != Some(&b'[') && braces.last().is_some_and(|&(_, holds)| holds))
+                }) =>
+            {
+                let (inner, end) = test_attribute(b, i).unwrap_or((false, i + 1));
+                if inner {
+                    // The item that holds this `{`, such as a module or a function, is test code from
+                    // its first doc comment or attribute to the matching `}`.
+                    let start = braces.last().map_or(out.literals.len(), |&(start, _)| start);
+                    let above = out.literals.drain(start.min(out.literals.len())..).filter(|literal| literal.string);
+                    out.test_strings.extend(above.map(|literal| (literal.first, literal.last)));
+                    test_depth = Some(depth.saturating_sub(1));
+                    test_arrow = false;
+                } else if pending.is_none() {
                     let generic = previous_token == Some(b'<') || generics.last() == Some(&(depth, nest, 1));
                     let parameter = matches!(previous_token, Some(b'|' | b',')) && closure_list == Some((depth, nest));
                     let field = matches!(previous_token, Some(b'{' | b',')) && open.last() == Some(&b'{') && !where_open && !generic && !parameter;
@@ -769,7 +848,6 @@ fn rust_text(src: &str) -> RustText {
                 }
                 // The doc comments and attribute strings above belong to the test item.
                 out.test_strings.extend(docs.drain(..).filter(|literal| literal.string).map(|literal| (literal.first, literal.last)));
-                let end = test_attribute(b, i).map_or(i + 1, |(_, end)| end);
                 // A comment inside the attribute can hold the marker for its line.
                 for (n, part) in src.get(i..end).unwrap_or_default().split('\n').enumerate() {
                     if part.contains(MARKER) {
@@ -841,12 +919,19 @@ fn rust_text(src: &str) -> RustText {
                     }
                 };
                 open.push(kind);
+                braces.push((item_start, previous_token != Some(b'!')));
+                item_start = out.literals.len();
                 where_open = false;
                 depth += 1;
                 i += 1;
             }
             b'}' => {
                 open.pop();
+                // A block inside brackets, or followed by `>` or `,` as in `Foo<{ 1 }, u8>`, is part of
+                // its item. Any other block ends the item or statement before the next one.
+                let held = braces.pop().map_or(0, |(start, _)| start);
+                let goes_on = matches!(open.last(), Some(b'(' | b'[')) || matches!(next_code_byte(b, i + 1), Some(b'>' | b','));
+                item_start = if goes_on { held } else { out.literals.len() };
                 depth = depth.saturating_sub(1);
                 generics.retain(|&(d, _, _)| d <= depth);
                 closure_list = closure_list.filter(|&(d, _)| d <= depth);
@@ -866,9 +951,9 @@ fn rust_text(src: &str) -> RustText {
                         Some(b'.') => b.get(next + 1) != Some(&b'.'),
                         _ => false,
                     };
-                    let arm_goes_on =
-                        test_arrow && !matches!(b.get(next), None | Some(b',' | b'}' | b')' | b']' | b';' | b'#')) && !reaches_arm_arrow(src, i + 1);
-                    if is_else || postfix || arm_goes_on || (!test_arrow && reaches_arm_arrow(src, i + 1)) {
+                    let ends = matches!(b.get(next), None | Some(b',' | b'}' | b')' | b']' | b';' | b'#'));
+                    let arrow = !ends && lookahead.reaches_arm_arrow(src, i + 1, (depth, nest));
+                    if is_else || postfix || (test_arrow && !ends && !arrow) || (!test_arrow && arrow) {
                         pending = Some(Pending {
                             depth,
                             nest,
@@ -911,6 +996,9 @@ fn rust_text(src: &str) -> RustText {
                 }
                 where_open = false;
                 closure_list = closure_list.filter(|&list| list != (depth, nest));
+                if !matches!(open.last(), Some(b'(' | b'[')) {
+                    item_start = out.literals.len();
+                }
                 i += 1;
             }
             b',' => {
@@ -1211,6 +1299,9 @@ fn rust_text(src: &str) -> RustText {
                             line_doc = None;
                         } else {
                             out.literals.push(literal);
+                            if in_attr.is_some() {
+                                item_start = out.literals.len();
+                            }
                         }
                     } else {
                         out.test_strings.push((first, line));
@@ -1490,14 +1581,62 @@ fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
     Some((inner, j))
 }
 
+/// The text of a block doc comment without the `*` that starts each of its lines. The first line does
+/// not need one, and lines of white space at the start and the end do not count. The stars go only when
+/// each other line has one at the same column with only spaces and tabs before it, so a Markdown list
+/// below unstarred text keeps its bullets. The lines keep their numbers.
+fn without_stars(text: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let written = |line: &&str| !line.trim().is_empty();
+    let below = lines.get_mut(1..).unwrap_or_default();
+    let (Some(first), Some(last)) = (below.iter().position(written), below.iter().rposition(written)) else {
+        return text.to_owned();
+    };
+    let below = below.get_mut(first..=last).unwrap_or_default();
+    let column = |line: &str| line.find(|c: char| !matches!(c, ' ' | '\t')).filter(|&at| line.as_bytes().get(at) == Some(&b'*'));
+    let Some(at) = below.first().and_then(|line| column(line)) else {
+        return text.to_owned();
+    };
+    if below.iter().any(|line| column(line) != Some(at)) {
+        return text.to_owned();
+    }
+    for line in below {
+        *line = line.get(at + 1..).unwrap_or_default();
+    }
+    lines.join("\n")
+}
+
+/// The last answer of [`reaches_arm_arrow`]: the index its scan started at, the index it stopped at,
+/// the bracket level (the brace depth and the `(` and `[` nesting) of both, and the answer.
+///
+/// The answer is the same from each block between the two indexes at that level, so the scan of an arm
+/// with many blocks reads the code after them once.
+#[derive(Debug, Default)]
+struct Lookahead {
+    last: Option<(usize, usize, (usize, usize), bool)>,
+}
+
+impl Lookahead {
+    /// [`reaches_arm_arrow`] from `i`, just after a block at the bracket level `level`.
+    fn reaches_arm_arrow(&mut self, src: &str, i: usize, level: (usize, usize)) -> bool {
+        if let Some((_, _, _, reaches)) = self.last.filter(|&(start, end, at, _)| at == level && (start..=end).contains(&i)) {
+            return reaches;
+        }
+        let (reaches, end) = reaches_arm_arrow(src, i);
+        self.last = Some((i, end, level, reaches));
+        reaches
+    }
+}
+
 /// Whether the code from `i`, just after a block, reaches a match arm's `=>` before a `,`, a `;`, an
-/// attribute or the end of the enclosing brackets. Brackets opened after `i`, strings, raw strings,
+/// attribute or the end of the enclosing brackets, and the index where the search stops: at that
+/// token or bracket, or at the end of `src`. Brackets opened after `i`, strings, raw strings,
 /// char literals and comments are skipped. A block in a guard (`n if { n == 0 } => …`) is followed
 /// by such a `=>`. A `,` inside generic arguments does not end the search. A `<` opens generic
 /// arguments after `::`, where no operand comes before it (the qualified path
 /// `<S as T<u8, u16>>::OK`), and inside other generic arguments at their own bracket depth; any other
 /// `<` is a comparison or a shift.
-fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
+fn reaches_arm_arrow(src: &str, mut i: usize) -> (bool, usize) {
     let b = src.as_bytes();
     // The open brackets, and for each open `<` of generic arguments, innermost last, the bracket
     // depth it opened at.
@@ -1507,7 +1646,7 @@ fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
     loop {
         i = skip_trivia(b, i);
         let Some(&c) = b.get(i) else {
-            return false;
+            return (false, i);
         };
         match c {
             b'(' | b'[' | b'{' => {
@@ -1517,7 +1656,7 @@ fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
             }
             b')' | b']' | b'}' => {
                 if nest == 0 {
-                    return false;
+                    return (false, i);
                 }
                 nest -= 1;
                 // A `<` left open inside the brackets closes with them.
@@ -1525,9 +1664,9 @@ fn reaches_arm_arrow(src: &str, mut i: usize) -> bool {
                 operand = true;
                 i += 1;
             }
-            b',' if nest == 0 && angles.is_empty() => return false,
-            b';' | b'#' if nest == 0 => return false,
-            b'=' if nest == 0 && angles.is_empty() && b.get(i + 1) == Some(&b'>') => return true,
+            b',' if nest == 0 && angles.is_empty() => return (false, i),
+            b';' | b'#' if nest == 0 => return (false, i),
+            b'=' if nest == 0 && angles.is_empty() && b.get(i + 1) == Some(&b'>') => return (true, i),
             b':' if b.get(i + 1) == Some(&b':') => {
                 i += 2;
                 operand = false;
@@ -1692,10 +1831,12 @@ mod tests {
         let listed: BTreeSet<&str> = ["a/text.txt", "a/missing.txt"].into_iter().collect();
         let licenses =
             (license_file(&listed, &root, "a/text.txt"), license_file(&listed, &root, "a/early.dat"), license_file(&listed, &root, "a/missing.txt"));
+        let documents = (document(&listed, &root, "a/text.txt"), document(&listed, &root, "a/early.dat"));
         #[cfg(unix)]
         let link = {
             std::os::unix::fs::symlink(root.join("a"), root.join("b")).unwrap();
-            (regular_file(&root, "b/text.txt"), regular_file(&root, "b"))
+            let through = document(&["b/text.txt"].into_iter().collect(), &root, "b/text.txt");
+            (regular_file(&root, "b/text.txt"), regular_file(&root, "b"), through.is_ok())
         };
         drop(dir);
         assert!(!root.exists(), "the test folder is removed");
@@ -1706,8 +1847,10 @@ mod tests {
         assert_eq!(large_binary.unwrap(), None, "a binary file larger than the limit is passed over, not an error");
         assert!(too_large.unwrap_err().contains("larger than 4 bytes"));
         assert_eq!(files, (true, false, false), "a folder and a missing path are not license files");
+        assert_eq!(documents.0.unwrap(), "plain text\n");
+        assert!(documents.1.is_err(), "the attribution document must be a listed file");
         #[cfg(unix)]
-        assert_eq!(link, (false, false), "a path through a symbolic link is not a license file");
+        assert_eq!(link, (false, false, false), "a path through a symbolic link is not a license file or an attribution document");
     }
 
     #[test]
@@ -1811,6 +1954,73 @@ const AFTER: &str = "cmux";
         assert!(rust(marked).is_empty(), "a comment inside the attribute can hold the marker");
         let shared = "const V: [&str; 2] = [#[cfg(test)] \"a\", \"iTerm2\"]; // brand-ok\n";
         assert_eq!(rust(shared), [(1, "iterm2")], "a string in test code counts toward the literals on its line");
+    }
+
+    #[test]
+    fn an_inner_test_attribute_covers_the_item_that_holds_it() {
+        for src in [
+            "mod m { #![cfg(test)] const A: &str = \"Ghostty\"; }\nconst B: &str = \"Tilix\";\n",
+            "mod m { #![allow(unused)] #![cfg(test)] fn f() { g({ \"Ghostty\" }) } const A: &str = \"Konsole\"; }\nconst B: &str = \"Tilix\";\n",
+            "/// Reads Ghostty.\n#[doc = \"Konsole\"]\nmod m {\n//! Wraps Guake.\n#![cfg(test)]\n}\nconst B: &str = \"Tilix\";\n",
+            "fn f(a: [u8; { \"Konsole\".len() }]) -> u8 { #![cfg(test)] g(\"Ghostty\") }\nconst B: &str = \"Tilix\";\n",
+            "impl T<{ \"Konsole\".len() }, u8> for S { #![cfg(test)] const A: &str = \"Ghostty\"; }\nconst B: &str = \"Tilix\";\n",
+            "mod a { mod m { #![cfg(test)] const A: &str = \"Ghostty\"; }\nconst B: &str = \"Tilix\"; }\n",
+        ] {
+            assert_eq!(rust(src), [(src.lines().count(), "tilix")], "{src}");
+        }
+        for src in [
+            "//! Tilix\nmod m { #![cfg(test)] }\n",
+            "const A: &str = \"Tilix\"; mod m { #![cfg(test)] }\n",
+            "fn f() { g(\"Tilix\") } mod m { #![cfg(test)] }\n",
+            "mod a { /*! Tilix */ mod m { #![cfg(test)] } }\n",
+            "mod a { #![doc = \"Tilix\"] mod m { #![cfg(test)] } }\n",
+            "mod a { #![doc = r\"Tilix\"] mod m { #![cfg(test)] } }\n",
+            "m! { #![cfg(test)] const A: &str = \"Tilix\"; }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "tilix")], "the text before the item, or in a macro call, is not test code: {src}");
+        }
+        let shared = "mod m { #![cfg(test)] const A: &str = \"a\"; } const B: &str = \"iTerm2\"; // brand-ok\n";
+        assert_eq!(rust(shared), [(1, "iterm2")], "a string in it counts toward the literals on its line");
+        let above = "#[doc = \"a\"] mod m { #![cfg(test)] } const B: &str = \"iTerm2\"; // brand-ok\n";
+        assert_eq!(rust(above), [(1, "iterm2")], "and so does a string in an attribute above it");
+    }
+
+    #[test]
+    fn a_block_doc_comment_reads_without_its_stars() {
+        assert_eq!(rust("/**\n * Imports Windows\n * Terminal profiles.\n */\nstruct A;\n"), [(2, "windows terminal")]);
+        assert_eq!(rust("/*! Imports Windows\r\n  * Terminal profiles. */\r\n"), [(1, "windows terminal")], "an inner one with CRLF line breaks");
+        assert!(rust("/**\n * Imports from Windows\n *\n * Terminal profiles\n */\nstruct A;\n").is_empty(), "an empty line ends the match");
+        assert!(rust("/// Imports from Windows\n///\n/// Terminal profiles\nstruct A;\n").is_empty(), "and so it does between `///` lines");
+        let list = "/**\nRuns on:\n* Windows\n* Terminal servers\n*/\nstruct A;\n";
+        assert!(rust(list).is_empty(), "the bullets of a list below unstarred text stay");
+        assert!(rust("/**\n   * Windows\n * A Terminal\n */\nstruct A;\n").is_empty(), "and so do stars at different columns");
+    }
+
+    #[test]
+    fn a_long_test_arm_is_scanned_for_its_end_once() {
+        let src = "{ true } && { true } && { true } => 0";
+        let blocks: Vec<usize> = src.match_indices('}').map(|(i, _)| i + 1).collect();
+        let mut lookahead = Lookahead::default();
+        assert!(blocks.iter().all(|&i| lookahead.reaches_arm_arrow(src, i, (1, 0))));
+        assert_eq!(lookahead.last.map(|(start, ..)| start), blocks.first().copied(), "the first scan answers for the blocks after it");
+        let arrow = src.find("=>").unwrap();
+        assert!(!lookahead.reaches_arm_arrow(src, arrow + 2, (1, 0)), "the code after the arrow is a new scan");
+        lookahead.reaches_arm_arrow(src, blocks[0], (1, 0));
+        lookahead.reaches_arm_arrow(src, blocks[1], (2, 0));
+        assert_eq!(lookahead.last.map(|(start, ..)| start), Some(blocks[1]), "and so is a block at another bracket level");
+    }
+
+    #[test]
+    fn a_failed_check_keeps_a_bounded_list_of_names() {
+        let long = format!("const A: &str = \"Ghostty {}\";\n", "x".repeat(4 * MAX_CONTEXT_CHARS));
+        let found = scan("a.rs", Kind::Rust, &long);
+        assert_eq!(found[0].context.chars().count(), MAX_CONTEXT_CHARS + 1, "the text is cut and ends with `…`");
+        let mut hits = Hits::default();
+        for _ in 0..MAX_LISTED_HITS + 2 {
+            hits.add(found.clone());
+        }
+        assert_eq!((hits.listed.len(), hits.count), (MAX_LISTED_HITS, MAX_LISTED_HITS + 2));
+        assert_eq!(hits.lines().last().map(String::as_str), Some("and 2 more"));
     }
 
     #[test]
