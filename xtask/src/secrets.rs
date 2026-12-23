@@ -27,9 +27,13 @@
 //!   entropy of at least 3.0 bits per character; at least 20 characters that mix uppercase
 //!   letters, lowercase letters and digits with an entropy of at least 3.5; or at least 32 digits
 //!   and letters of one case, with both, and an entropy of at least 4.0. A type may stand between
-//!   the name and the value (`NAME: &str = "..."`), and `Bearer` or `Basic` before the value. In
-//!   Rust, TOML and JSON files the value is a string literal, unless the name starts a string. A
-//!   value on a later line than the `=` or `:` before it is read only as a string literal.
+//!   the name and the value (`NAME: &str = "..."`), `Bearer` or `Basic` before the value, and one
+//!   of [`CONSTRUCTORS`] around a string literal (`Some(String::from("..."))`). A backslash may come
+//!   before each quote, as in JSON inside a string literal. In Rust, TOML and JSON files the value is
+//!   a string literal, unless the name starts a string. A value on a later line than the `=` or `:`
+//!   before it is read only as a string literal. A value outside quotes is not reported when a
+//!   backtick ends it and a `:` or a space comes before it, because it can be the name of a type, or
+//!   when a backslash outside a string or two in a string end it, because it can be part of a path.
 //!
 //! A problem names the file, the line and the shape, never the value. It names a secret by its
 //! name, or by the secret word the name holds when the name or a part of it is long, a part looks
@@ -97,14 +101,25 @@ const QUOTED_VALUE_EXTRA: &[u8] = b"!#$%&*?@^~";
 /// that looks random, is printed as the secret word it holds.
 const MAX_PRINTED_PART: usize = 32;
 
-/// The longest name the step reads as a secret's name, after `_`, `-` and `.` are removed.
+/// How much of a name the step looks for a secret word in, after `_`, `-` and `.` are removed: of a
+/// longer name, its last characters.
 const MAX_NAME: usize = 64;
 
 /// The longest type the step reads between a name and its value, as in `NAME: &str = "..."`.
 const MAX_TYPE: usize = 64;
 
-/// The bytes that end an assigned value outside quotes.
-const BARE_VALUE_ENDS: &[u8] = b" \t\r\n;,#)}]&\"'";
+/// The longest constructor the step reads between a name and the string literal it holds, as in
+/// `Some(String::from("..."))`.
+const MAX_CONSTRUCTOR: usize = 64;
+
+/// The constructors that hold a value as it is. The string in another call, as in
+/// `keyring.get("...")` or `PathBuf::from("...")`, can be the name of an entry or a path.
+const CONSTRUCTORS: &[&str] =
+    &["Some", "Ok", "String::from", "Secret::new", "SecretString::new", "SecretString::from", "HeaderValue::from_static", "HeaderValue::from_str"];
+
+/// The bytes that end an assigned value outside quotes. A backslash ends one only in a string, where
+/// it starts an escape, such as the `\r\n` after a header.
+const BARE_VALUE_ENDS: &[u8] = b" \t\r\n;,#)}]&\"'`\\";
 
 /// The extensions of the files in which an assigned value is a string literal.
 const LITERAL_VALUE_EXTENSIONS: &[&str] = &["rs", "toml", "lock", "json"];
@@ -142,14 +157,9 @@ struct Prefixed {
 const PREFIXED: &[Prefixed] = &[
     Prefixed { what: "access key id", prefixes: &["AKIA", "ASIA", "ABIA", "ACCA"], body: is_upper_or_digit, min: 16, exact: true, holds: anything },
     Prefixed { what: "API key", prefixes: &["AIza"], body: is_base64url, min: 35, exact: true, holds: anything },
-    Prefixed {
-        what: "access token",
-        prefixes: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_"],
-        body: is_alphanumeric,
-        min: 36,
-        exact: true,
-        holds: anything,
-    },
+    Prefixed { what: "access token", prefixes: &["ghp_", "gho_", "ghu_", "ghr_"], body: is_alphanumeric, min: 36, exact: true, holds: anything },
+    // The run ends at the first dot of a JSON Web Token.
+    Prefixed { what: "access token", prefixes: &["ghs_"], body: is_base64url, min: 36, exact: false, holds: installation_token },
     Prefixed { what: "fine-grained access token", prefixes: &["github_pat_"], body: is_word_byte, min: 82, exact: false, holds: anything },
     Prefixed { what: "personal access token", prefixes: &["glpat-"], body: is_base64url, min: 20, exact: false, holds: a_digit_or_uppercase },
     Prefixed { what: "access token", prefixes: &["hf_"], body: is_alphanumeric, min: 34, exact: true, holds: mixed_case },
@@ -223,6 +233,11 @@ fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
+/// A byte between two parts of a name.
+fn is_separator(b: u8) -> bool {
+    matches!(b, b'_' | b'-' | b'.')
+}
+
 /// A byte of an assigned value: a letter, a digit, `+`, `/`, `=`, `_` or `-`.
 fn is_value_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
@@ -231,6 +246,11 @@ fn is_value_byte(b: u8) -> bool {
 /// A byte of a type between a name and its value, as in `NAME: &'static str = "..."`.
 fn is_type_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'&' | b'\'' | b'<' | b'>' | b':' | b'[' | b']' | b' ')
+}
+
+/// A byte of a constructor before a string literal, as in `Some(String::from("..."))`.
+fn is_constructor_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'(')
 }
 
 fn is_quote(b: u8) -> bool {
@@ -259,6 +279,16 @@ fn mixed_case(bytes: &[u8]) -> bool {
 
 fn mixed_case_and_digit(bytes: &[u8]) -> bool {
     mixed_case(bytes) && bytes.iter().any(u8::is_ascii_digit)
+}
+
+/// The body of an app's installation token: 36 letters and digits, or the app's id, `_` and a JSON
+/// Web Token.
+fn installation_token(bytes: &[u8]) -> bool {
+    let word = run_len(bytes, 0, is_alphanumeric);
+    match bytes.get(word..).unwrap_or_default() {
+        [b'_', token @ ..] => word > 0 && token.starts_with(JWT_START),
+        _ => word == 36,
+    }
 }
 
 /// A byte of the user and password in a URL: a letter, a digit, or one of `-._~%!$&'()*+,;=`.
@@ -369,21 +399,31 @@ fn url_password(text: &[u8], at: usize) -> Option<(usize, usize)> {
 }
 
 /// How a problem names the secret's `name`: the name itself, or the secret word it holds when it is
-/// longer than twice [`MAX_NAME`], a part of it is longer than [`MAX_PRINTED_PART`] or looks random,
-/// or it holds a key or token, so a value that runs into the name is not printed.
+/// longer than twice [`MAX_NAME`], a part of it is longer than [`MAX_PRINTED_PART`], one part or
+/// several next to each other look random, or it holds a key or token, so a value that runs into the
+/// name is not printed.
 fn printed_name(name: &[u8], word: &str) -> String {
     let is_token = |text: &[u8]| token_at(text, 0).is_some();
-    let long_or_random = |part: &[u8]| part.len() > MAX_PRINTED_PART || looks_random(part);
-    let mut parts = name.split(|b| matches!(b, b'_' | b'-' | b'.'));
+    let mut parts = name.split(|b| is_separator(*b));
     // The length comes first, so a name of many `-` is not checked at each byte.
     if name.len() > 2 * MAX_NAME
-        || parts.any(|part| long_or_random(part) || is_token(part))
+        || parts.any(|part| part.len() > MAX_PRINTED_PART || is_token(part))
+        || holds_random_parts(name)
         || (0..name.len()).any(|at| name.get(at..).is_some_and(is_token))
     {
         format!("a name holding {word}")
     } else {
         String::from_utf8_lossy(name).into_owned()
     }
+}
+
+/// Whether one part of `name`, or several next to each other with the separators between them, look
+/// random, as a UUID does.
+fn holds_random_parts(name: &[u8]) -> bool {
+    let separator_at = |i: usize| name.get(i).is_none_or(|b| is_separator(*b));
+    (0..name.len())
+        .filter(|start| start.checked_sub(1).is_none_or(separator_at))
+        .any(|start| (start + MIN_VALUE..=name.len()).filter(|end| separator_at(*end)).any(|end| name.get(start..end).is_some_and(looks_random)))
 }
 
 /// The private-key header whose label starts at `from`, after `-----BEGIN `.
@@ -427,8 +467,11 @@ fn json_web_token(text: &[u8], at: usize) -> Option<(usize, String)> {
 fn assignment(text: &[u8], start: usize, end: usize, bare: bool, run: &mut BareRun) -> Option<(usize, usize, &'static str)> {
     // A name in quotes, as a JSON key is, or as an index is in `config["api_key"] = "..."`.
     let opening = start.checked_sub(1).and_then(|i| text.get(i)).copied().filter(|b| is_quote(*b));
-    let quoted_name = opening.is_some() && text.get(end).copied() == opening;
-    let mut after = if quoted_name { end + 1 } else { end };
+    // The quotes hold a backslash each in JSON inside a string literal: `"{\"api_key\":\"...\"}"`.
+    let escaped = opening.is_some() && start.checked_sub(2).and_then(|i| text.get(i)) == Some(&b'\\');
+    let closing = if escaped && text.get(end) == Some(&b'\\') { end + 1 } else { end };
+    let quoted_name = opening.is_some() && text.get(closing).copied() == opening;
+    let mut after = if quoted_name { closing + 1 } else { end };
     let index = quoted_name && text.get(after) == Some(&b']');
     if index {
         after += 1;
@@ -466,15 +509,28 @@ fn assignment(text: &[u8], start: usize, end: usize, bare: bool, run: &mut BareR
         }
     }
     let (value_start, value_end) = value_at(text, at, bare && !wrapped, run)?;
-    Some((value_start, value_end, word))
+    let quoted = text.get(string_start(text, at)).is_some_and(|b| is_quote(*b));
+    let other = !quoted
+        && match text.get(value_end) {
+            // In inline code, the word after a colon or a space can be the name of a type:
+            // `token: Sha256TokenHeader`.
+            Some(b'`') => value_start == at && at.checked_sub(1).and_then(|i| text.get(i)) != Some(&b'='),
+            // Outside a string a backslash, and in a string two of them, are part of a path or of a
+            // user's name.
+            Some(b'\\') => opening.is_none() || quoted_name || text.get(value_end + 1) == Some(&b'\\'),
+            _ => false,
+        };
+    (!other).then_some((value_start, value_end, word))
 }
 
 /// The range of the value that starts at `at`, a string literal or with `bare` a value outside
 /// quotes, when it looks random. A string literal may open and close with one quote or with three,
-/// as TOML and Python strings do, and in three quotes the value may sit on a line of its own. A
-/// value outside quotes is read into `run`.
+/// as TOML and Python strings do, and in three quotes the value may sit on a line of its own. In
+/// JSON inside a string literal, a backslash comes before each quote. A value outside quotes is read
+/// into `run`.
 fn value_at(text: &[u8], at: usize, bare: bool, run: &mut BareRun) -> Option<(usize, usize)> {
     let mut at = string_start(text, at);
+    let escaped = at.checked_sub(1).and_then(|i| text.get(i)) == Some(&b'\\');
     let Some(quote) = text.get(at).copied().filter(|b| is_quote(*b)) else {
         if !bare {
             return None;
@@ -491,7 +547,11 @@ fn value_at(text: &[u8], at: usize, bare: bool, run: &mut BareRun) -> Option<(us
     }
     let value_start = skip_scheme(text, at);
     let value_end = value_start + run_len(text, value_start, |b| is_value_byte(b) || QUOTED_VALUE_EXTRA.contains(&b));
-    let close = if quotes == 3 { skip_line_break(text, value_end) } else { value_end };
+    let close = match quotes {
+        3 => skip_line_break(text, value_end),
+        _ if escaped && text.get(value_end) == Some(&b'\\') => value_end + 1,
+        _ => value_end,
+    };
     let closed = text.get(close..close + quotes).is_some_and(|close| close.iter().all(|b| *b == quote));
     (closed && looks_random(text.get(value_start..value_end)?)).then_some((value_start, value_end))
 }
@@ -546,23 +606,28 @@ fn typed_value(text: &[u8], at: usize) -> Option<(usize, bool)> {
     Some(skip_to_value(text, at + ty + 1))
 }
 
-/// The first of [`SECRET_WORDS`] that `name` holds, when its last part is none of
-/// [`NOT_SECRET_ENDINGS`].
+/// The first of [`SECRET_WORDS`] that `name`, or the last [`MAX_NAME`] characters of a longer one,
+/// holds, when its last part is none of [`NOT_SECRET_ENDINGS`].
 fn secret_word(name: &[u8]) -> Option<&'static str> {
+    let mut passed = name.iter().filter(|b| !is_separator(**b)).count().saturating_sub(MAX_NAME);
     let mut word = [0; MAX_NAME];
     // Whether each byte of `word` starts a part of the name.
     let mut starts = [false; MAX_NAME];
     let mut len = 0;
     let mut previous: Option<u8> = None;
     for &b in name {
-        if matches!(b, b'_' | b'-' | b'.') {
+        if is_separator(b) {
             previous = None;
             continue;
         }
-        let (slot, start) = (word.get_mut(len)?, starts.get_mut(len)?);
-        *slot = b.to_ascii_lowercase();
-        *start = previous.is_none_or(|p| p.is_ascii_lowercase() && b.is_ascii_uppercase());
+        let part_start = previous.is_none_or(|p| p.is_ascii_lowercase() && b.is_ascii_uppercase());
         previous = Some(b);
+        if passed > 0 {
+            passed -= 1;
+            continue;
+        }
+        *word.get_mut(len)? = b.to_ascii_lowercase();
+        *starts.get_mut(len)? = part_start;
         len += 1;
     }
     let word_bytes = word.get(..len)?;
@@ -650,13 +715,27 @@ impl ByteCounts {
     }
 }
 
-/// Where the quote of a string literal that starts at `at` is, past a prefix such as `r#`, `b` or
-/// `f`, or `at` when there is no prefix.
+/// Where the quote of a string literal that starts at `at` is, past one of [`CONSTRUCTORS`] such as
+/// `String::from(`, a prefix such as `r#`, `b` or `f`, and a backslash before the quote, or `at` when
+/// no string literal starts there.
 fn string_start(text: &[u8], at: usize) -> usize {
+    let rest = text.get(at..).unwrap_or_default();
+    let head = rest.get(..rest.iter().take(MAX_CONSTRUCTOR).take_while(|b| is_constructor_byte(**b)).count()).unwrap_or_default();
+    let open = head.iter().rposition(|b| *b == b'(').filter(|open| {
+        let path = head.get(..*open).unwrap_or_default();
+        CONSTRUCTORS.iter().any(|c| path.strip_suffix(c.as_bytes()).is_some_and(|before| !before.last().is_some_and(|b| is_word_byte(*b))))
+    });
+    let from = at + open.map_or(0, |open| open + 1);
     let letters =
-        text.get(at..).unwrap_or_default().iter().take(2).take_while(|b| matches!(b.to_ascii_lowercase(), b'b' | b'f' | b'r' | b'u')).count();
-    let quote = at + letters + run_len(text, at + letters, |b| b == b'#');
-    if letters > 0 && text.get(quote).is_some_and(|b| is_quote(*b)) { quote } else { at }
+        text.get(from..).unwrap_or_default().iter().take(2).take_while(|b| matches!(b.to_ascii_lowercase(), b'b' | b'f' | b'r' | b'u')).count();
+    let mut quote = from + letters;
+    if letters > 0 {
+        quote += run_len(text, quote, |b| b == b'#');
+    }
+    if text.get(quote) == Some(&b'\\') {
+        quote += 1;
+    }
+    if text.get(quote).is_some_and(|b| is_quote(*b)) { quote } else { at }
 }
 
 /// Whether a value starts at `at`: a string literal, or with `bare` a value byte.
@@ -955,6 +1034,17 @@ mod tests {
                 format!("{jwt_start}{}.{jwt_start}{}.{}", random(30, 15, BASE64URL), random(60, 16, BASE64URL), random(43, 17, BASE64URL)),
                 "JSON Web Token",
             ),
+            // An installation token that holds the app's id and a JSON Web Token.
+            (
+                format!(
+                    "{}123456_{jwt_start}{}.{jwt_start}{}.{}",
+                    ["gh", "s_"].concat(),
+                    random(30, 51, BASE64URL),
+                    random(300, 52, BASE64URL),
+                    random(86, 53, BASE64URL)
+                ),
+                "ghs_",
+            ),
             (["-----BEGIN ", "RSA PRIVATE KEY", "-----"].concat(), "RSA PRIVATE KEY"),
             (["-----BEGIN ", "OPENSSH PRIVATE KEY", "-----"].concat(), "OPENSSH PRIVATE KEY"),
             (["-----BEGIN ", "ENCRYPTED PRIVATE KEY", "-----"].concat(), "ENCRYPTED PRIVATE KEY"),
@@ -1000,6 +1090,17 @@ mod tests {
             format!("if password == \"{value}\""),
             format!("api_key::{value}"),
             format!("password: str = {value}"),
+            // A call that holds no string literal, calls that take a name or a path, types in inline
+            // code, a path outside quotes, and a long name that ends in `id`.
+            format!("password = decrypt({value})"),
+            "let credential = keyring.get(\"App/Profiles/DefaultEntry2\");".to_owned(),
+            "let credentials = PathBuf::from(\"/etc/App/Profiles2/Default\");".to_owned(),
+            "/// Set `authorization: Sha256AuthorizationHeader` first.".to_owned(),
+            "Use `type AccessToken = OAuth2AccessTokenResponse`.".to_owned(),
+            "private_key=Certificates2024ProductionEast\\server.pem".to_owned(),
+            "let line = \"private_key=Certificates2024ProductionEast\\\\server.pem\";".to_owned(),
+            format!("spring.security.oauth2.client.registration.azure-active-directory.secret-id={value}"),
+            format!("{}Installation_token_format_and_length_since_2026", ["gh", "s_"].concat()),
         ];
         for line in &lines {
             for bare in [false, true] {
@@ -1058,6 +1159,25 @@ mod tests {
             // A key inside the name that is too short to look random on its own.
             (format!("prod_{}{}_token = \"{value}\"", ["AK", "IA"].concat(), random(16, 49, UPPER_DIGITS)), false, "a name holding token"),
             (format!("prod_{}{}_token = \"{value}\"", ["sk", "_live_"].concat(), random(24, 50, LOWER_DIGITS)), false, "a name holding token"),
+            // An escape or a closing backtick after a value outside quotes.
+            (format!("let header = \"Authorization: Bearer {value}\\r\\n\";"), false, "Authorization"),
+            (format!("Run it with `API_TOKEN={value}`."), true, "API_TOKEN"),
+            (format!("Send `Authorization: Bearer {value}`."), true, "Authorization"),
+            // JSON inside a string literal.
+            (format!("let body = \"{{\\\"api_key\\\":\\\"{value}\\\"}}\";"), false, "api_key"),
+            (format!("body = '{{\\\"password\\\": \\\"{value}\\\"}}'"), true, "password"),
+            // A UUID inside the name.
+            (format!("run --secret-{}-{}-{}={hex}", random(8, 54, HEX), random(12, 55, HEX), random(12, 56, HEX)), true, "a name holding secret"),
+            // A string literal in a constructor.
+            (format!("let api_key = String::from(\"{value}\");"), false, "api_key"),
+            (format!("Config {{ client_secret: Some(String::from(\"{value}\")) }}"), false, "client_secret"),
+            (format!("const TOKEN: HeaderValue = HeaderValue::from_static(r#\"{value}\"#);"), false, "TOKEN"),
+            // More than 64 letters before the end of the name.
+            (
+                format!("spring.security.oauth2.client.registration.azure-active-directory.client-secret={value}"),
+                true,
+                "spring.security.oauth2.client.registration.azure-active-directory.client-secret",
+            ),
             // TOML's and Python's strings in three quotes.
             (format!("password = \"\"\"{value}\"\"\""), false, "password"),
             (format!("password = '''{value}'''"), false, "password"),
