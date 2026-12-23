@@ -22,8 +22,9 @@ pub const FRESH_HEAD_MS: u64 = 24 * 60 * 60 * 1000;
 /// confirm anything.
 pub const FUTURE_SKEW_MS: u64 = 5 * 60 * 1000;
 
-/// The most differing heads a [`HeadBook`] holds for each device as proof of its forks: 8. A device
-/// that needs one more is listed as forked for every log.
+/// The most differing heads a [`HeadBook`] holds for each device as proof of its forks, one for each
+/// sequence: 8. A device with a differing head at one more sequence is listed as forked for every
+/// log.
 pub const MAX_FORK_PROOFS: usize = 8;
 
 const HEAD_SIGNATURE_CONTEXT: &[u8] = b"craft-vault head signature v1\0";
@@ -213,8 +214,9 @@ pub enum ViewCheck {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadReport {
     /// Other devices whose head, or another head held as proof of a fork, names an entry this log
-    /// holds with a different hash, whose heads [`HeadBook::record`] found to be a fork from every
-    /// log, or whose head was verified with another key than the one this log holds for the device.
+    /// holds with a different hash, that signed heads for two different entries at one sequence or
+    /// needed more proofs than [`MAX_FORK_PROOFS`], or whose head was verified with another key
+    /// than the one this log holds for the device.
     pub forked: Vec<DeviceId>,
     /// Other devices, not listed as forked, whose head is past this log's head; their entries can
     /// be fetched.
@@ -252,9 +254,9 @@ struct Kept {
 /// [`Fork::compare`] found a fork from stays one, whatever is compared after it.
 #[derive(Clone, Debug)]
 enum Fork {
-    /// Heads that named an entry a log held with a different hash, at most [`MAX_FORK_PROOFS`].
-    /// The device has forked from every log that holds another entry at the sequence of one of
-    /// them.
+    /// Heads that named an entry a log held with a different hash, one for each sequence and at
+    /// most [`MAX_FORK_PROOFS`]. The device has forked from every log that holds another entry at
+    /// the sequence of one of them.
     Proofs(Vec<SignedHead>),
     /// The device has forked from every log: it signed heads for two different entries at one
     /// sequence, or it needed more proofs than the book holds.
@@ -263,20 +265,18 @@ enum Fork {
 
 impl Fork {
     /// Compares `head` with the proofs held and with `log`. A proof that names another entry at the
-    /// same sequence makes the device forked from every log. Otherwise `head` is held as proof when
-    /// it differs from `log` and no proof held does: one proof is enough for all the logs it
-    /// differs from, and a log only appends, so that stays true.
+    /// same sequence makes the device forked from every log, and one that names the same entry
+    /// already covers `head`. Otherwise `head` is held as proof when it differs from `log`, also
+    /// when a proof held differs from `log` too: another log can hold the entry of that proof and
+    /// not the entry of `head`. A log only appends, so a proof that differs from it always does.
     fn compare(&mut self, log: &Log, head: &SignedHead) {
-        let conflicts = |p: &SignedHead| p.position.sequence == head.position.sequence && p.position.hash != head.position.hash;
-        if matches!(self, Self::Proofs(proofs) if proofs.iter().any(conflicts)) {
-            *self = Self::EveryLog;
-        }
-        if !differs(log, head) || self.differs_from(log) {
-            return;
-        }
-        match self {
-            Self::Proofs(proofs) if proofs.len() < MAX_FORK_PROOFS => proofs.push(*head),
-            Self::Proofs(_) | Self::EveryLog => *self = Self::EveryLog,
+        let Self::Proofs(proofs) = self else { return };
+        match proofs.iter().find(|proof| proof.position.sequence == head.position.sequence) {
+            Some(proof) if proof.position.hash == head.position.hash => {}
+            Some(_) => *self = Self::EveryLog,
+            None if !differs(log, head) => {}
+            None if proofs.len() < MAX_FORK_PROOFS => proofs.push(*head),
+            None => *self = Self::EveryLog,
         }
     }
 
@@ -336,13 +336,18 @@ impl HeadBook {
     /// differs names the earlier entry and the head is not refused, the book keeps the head that
     /// names the later entry and the result is [`Recorded::Forked`].
     ///
-    /// The book holds the differing head as proof when no proof it holds for the device differs
-    /// from `log`, so one proof is enough while the caller has one log. It holds up to
-    /// [`MAX_FORK_PROOFS`] for each device and never replaces one: a device that needs one more is
-    /// listed as forked for every log. What the book knows about forks lasts as long as the book:
-    /// [`Self::get`] returns the kept head only, and a new book starts without it. The comparison
-    /// uses the entries `log` holds at that time: a head whose entry `log` does not reach yet is
-    /// compared again only while it is the kept head.
+    /// The book holds each head that differs from `log` as proof, one for each sequence, and
+    /// [`Self::report`] compares every one of them with the log it is given. A head that differed
+    /// from the log it was recorded with is therefore a fork in any other log that holds a
+    /// different hash at its sequence. The book holds up to [`MAX_FORK_PROOFS`] for each device
+    /// and never replaces one: a device with a differing head at one more sequence is listed as
+    /// forked for every log, the log its heads follow included.
+    ///
+    /// The comparison uses the entries `log` holds at that time. A head that matches `log`, or
+    /// whose entry `log` does not reach yet, is not held as proof, and is compared with other logs
+    /// and with later entries only while it is the kept head. What the book knows about forks lasts
+    /// as long as the book: [`Self::get`] returns the kept head only, and a new book starts without
+    /// it.
     ///
     /// The book keeps the key that verified each head. When the head verifies against `log`'s key
     /// for the device but that key is not the one kept with the device's head, the head is

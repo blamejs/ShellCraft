@@ -417,6 +417,49 @@ fn a_device_stays_forked_from_every_log_its_heads_differed_from() {
     assert_forked(&book, &log, &a, &b);
 }
 
+#[test]
+fn a_second_head_that_differs_from_one_log_proves_a_fork_from_another_log_too() {
+    let (a, b, log, entries) = two_devices();
+    // `checked` leaves the log at entry 2 and `other` at entry 3, so the head at 2 differs from
+    // `checked` only and the head at 3 from both.
+    let checked = branch_of(&entries, &a, 2, 5);
+    let other = branch_of(&entries, &a, 3, 5);
+    let (at_2, at_3) = (head_at(&b, &log, 2, NOW - 2), head_at(&b, &log, 3, NOW - 1));
+    let newest = head_at(&b, &other, 4, NOW);
+    for heads in [[at_2, at_3, newest], [at_2, newest, at_3]] {
+        let mut book = HeadBook::new(VAULT);
+        for head in heads {
+            record(&mut book, &checked, head).unwrap();
+        }
+        assert_eq!(book.get(b.id), Some(&newest));
+        assert_forked(&book, &checked, &a, &b);
+        assert_forked(&book, &other, &a, &b);
+    }
+}
+
+#[test]
+fn a_device_with_more_differing_heads_than_the_book_holds_is_a_fork_in_every_log() {
+    let (a, b, mut log, mut entries) = two_devices();
+    while log.len() < MAX_FORK_PROOFS as u64 + 3 {
+        let next = sign_next(&log, &a, &item(1, b"more"));
+        append(&mut log, &mut entries, next);
+    }
+    let branch = branch_of(&entries, &a, 2, entries.len() as u8);
+    let mut book = HeadBook::new(VAULT);
+    let last = log.len() - 1;
+    for sequence in 2..last {
+        // A second head for the same entry needs no room of its own.
+        for _ in 0..2 {
+            record(&mut book, &branch, head_at(&b, &log, sequence, NOW - 1)).unwrap();
+        }
+    }
+    assert_forked(&book, &branch, &a, &b);
+    assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 1 });
+    assert_eq!(record(&mut book, &branch, head_at(&b, &log, last, NOW)), Ok(Recorded::Forked));
+    assert_forked(&book, &branch, &a, &b);
+    assert_forked(&book, &log, &a, &b);
+}
+
 fn book_with(log: &Log, head: SignedHead) -> HeadBook {
     let mut book = HeadBook::new(VAULT);
     record(&mut book, log, head).unwrap();
