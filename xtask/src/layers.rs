@@ -1360,7 +1360,7 @@ pub struct GitFile {
 
 /// The files under `dir` that move with the crate: the tracked ones, and the untracked ones that
 /// `.gitignore` does not exclude, from `git ls-files` run in `dir`.
-fn git_files(dir: &Path, output_dirs: &[PathBuf]) -> Result<Vec<GitFile>, String> {
+pub fn git_files(dir: &Path, output_dirs: &[PathBuf]) -> Result<Vec<GitFile>, String> {
     let run = |args: &[&str]| -> Result<Vec<u8>, String> {
         let label = format!("git ls-files {}", args.join(" "));
         let out = std::process::Command::new("git")
