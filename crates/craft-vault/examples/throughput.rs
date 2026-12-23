@@ -273,6 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         device: devices[1].0,
         key: devices[1].1.verifying_key(),
         head: checkpoint.position(),
+        key_entries: craft_vault::KeyEntryList::of(&scratch),
     };
     let start = Instant::now();
     let mut verified = None;
