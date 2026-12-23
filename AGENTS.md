@@ -139,6 +139,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
 | `craft-keywrap` | L1 |
+| `craft-project-id` | L0 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
