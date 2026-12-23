@@ -180,8 +180,9 @@ already unwrapped and kept.
 
 The caller deletes the sets only after `ItemVersions::apply` has accepted the narrower version from
 the log. On a device that the narrower scope keeps, it first stores that version's own wraps and
-opens it with `open_item`. If it deleted the old sets sooner, the store could hold no records that
-open the item. A device that the narrower scope leaves out has no wrap for the new version, so it
+opens it with `open_item`. A secret whose rule is `Presence` or `Grace` needs a `Grant` for that
+version's entry from the `PresenceGate`, and opens with `open_secret`. If the caller deleted the old
+sets sooner, the store could hold no records that open the item. A device that the narrower scope leaves out has no wrap for the new version, so it
 deletes its sets without opening it.
 
 When the deletion is interrupted, the caller runs it again. `remove_recipient` also deletes the sets
