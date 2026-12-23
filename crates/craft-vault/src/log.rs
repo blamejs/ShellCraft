@@ -234,6 +234,10 @@ impl Log {
     /// [`crate::Checkpoint::verify_with_log`], the log must also reach the head that device's log
     /// had, when it is after the checkpoint, and every position after the checkpoint that log still
     /// expected, and it keeps the enrollment's list when that log had one.
+    ///
+    /// [`crate::HeadBook::report`] does not list a device as forked for the new log when the only
+    /// proofs of its fork are heads before the checkpoint, at sequences the new log holds no hash
+    /// for.
     pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint) -> Self {
         checkpoint.log().clone()
     }
@@ -666,6 +670,13 @@ impl Log {
     }
 }
 
+/// Whether `key` is a point of the prime-order subgroup other than the identity, as every key made
+/// from a secret key is.
+pub(crate) fn is_usable_key(key: &VerifyingKey) -> bool {
+    // The identity is in the prime-order subgroup, so small order is checked too.
+    !key.is_weak() && key.to_edwards().is_torsion_free()
+}
+
 /// Checks the delete `draft` as the entry at `sequence`: no counter or wrap-set hash, and a body
 /// that names a sequence from 1 up to the entry's own, so it deletes at least the item's first
 /// possible version and nothing after itself.
@@ -722,8 +733,7 @@ impl VaultKeys {
         }
         let (device, key_bytes, wrap_bytes) = draft.added_keys().ok_or(LogError::BadDeviceAdd)?;
         let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| LogError::BadDeviceAdd)?;
-        // The identity is in the prime-order subgroup, so small order is checked too.
-        if key.is_weak() || !key.to_edwards().is_torsion_free() {
+        if !is_usable_key(&key) {
             return Err(LogError::BadDeviceAdd);
         }
         let wrap = WrapPublicKey::from_bytes(wrap_bytes).map_err(|_| LogError::BadDeviceAdd)?;

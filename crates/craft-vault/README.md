@@ -318,7 +318,9 @@ the checkpoint, with the same sequences and hashes; otherwise `verify` returns t
 that differs as `Fork`. The holder of a stolen device key, the enrolling device's included, therefore
 cannot add a device in a checkpoint's key entries. A key entry that
 adds the enrolling device must add it with the enrollment's key, and no other device may have that
-key. The enrolling device must have signed, checked with the enrollment's key, and at least
+key. That key must be a point of the prime-order subgroup other than the identity, as in a device-add
+entry; otherwise `verify` returns `EnrollerKey`. The enrolling device must have signed, checked with
+the enrollment's key, and at least
 `MIN_CHECKPOINT_SIGNERS` (2) different devices must have signed in all, each other one a device the
 key entries add. The result is a `VerifiedCheckpoint`.
 
@@ -341,7 +343,9 @@ and open fetched current versions with valid bodies, wraps and keys. `Log::accep
 Other entries before the checkpoint are refused as `BeforeStart`. `Log::compare` reports a head
 before the start as behind unless its hash conflicts with a recorded hash. `HeadBook::report`
 reports those conflicts as forks; a head before the start never confirms the view or counts as
-ahead. For a checkpoint from `Checkpoint::verify`, the entry the log takes at the enrolling
+ahead. A device whose fork is proved only by heads before the start, at sequences the new log holds
+no hash for, is not listed as forked for the new log. For a checkpoint from `Checkpoint::verify`, the
+entry the log takes at the enrolling
 device's head must have the head's hash, and `Log::holds` tells when the log has reached it. Up to
 that head, the log takes a device-add or recovery-key entry only when the enrollment lists it, and at
 each sequence the list names it takes only a device-add or recovery-key entry with the listed hash; it
