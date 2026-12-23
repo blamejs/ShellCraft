@@ -46,10 +46,7 @@ impl Endpoints {
         if present.iter().any(|name| RESERVED.contains(&name.as_str())) {
             return Err(Error::Invalid(Field::AuthorizeUrl));
         }
-        check_url(token_url, Field::TokenUrl)?;
-        if query_names(token_url).iter().any(|name| TOKEN_FIELDS.contains(&name.as_str())) {
-            return Err(Error::Invalid(Field::TokenUrl));
-        }
+        check_token_url(token_url)?;
         if !all_in(client_id, MAX_VALUE, is_vschar) {
             return Err(Error::Invalid(Field::ClientId));
         }
@@ -104,6 +101,16 @@ impl Endpoints {
 fn query_names(url: &str) -> Vec<String> {
     let query = url.split_once('?').map_or("", |(_, query)| query);
     form_urlencoded::parse(query.as_bytes()).map(|(name, _)| name.into_owned()).collect()
+}
+
+/// A token endpoint: a URL [`check_url`] accepts whose query holds no field the token request sends
+/// in its body.
+pub(crate) fn check_token_url(url: &str) -> Result<(), Error> {
+    check_url(url, Field::TokenUrl)?;
+    if query_names(url).iter().any(|name| TOKEN_FIELDS.contains(&name.as_str())) {
+        return Err(Error::Invalid(Field::TokenUrl));
+    }
+    Ok(())
 }
 
 /// An `https` URL with a usable host and optional port, no fragment, no user information, and

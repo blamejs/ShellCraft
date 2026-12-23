@@ -13,11 +13,12 @@ use hyper::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use hyper::{Method, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto, version};
 use zeroize::Zeroizing;
 
-use crate::endpoints::{check_url, split_authority};
+use crate::endpoints::{check_token_url, split_authority};
 use crate::error::{Error, Field};
 use crate::token::{MAX_TOKEN_RESPONSE, TokenRequest, Tokens, parse_token_response};
 
@@ -107,7 +108,8 @@ impl TokenClient {
     /// with [`Error::TooLarge`], as soon as its `Content-Length` or the bytes read so far exceed
     /// the limit. When `deadline` completes first, the exchange stops, the connection closes and
     /// the call fails with [`Error::Timeout`]; pass `tokio::time::sleep(duration)` for a time
-    /// limit. A deadline that has already completed fails the call before any connection is made.
+    /// limit. A deadline that has already completed fails the call before any connection is made, and
+    /// one seen to complete before the TLS handshake ends fails it before the request is sent.
     /// Dropping the returned future closes the connection.
     ///
     /// Each call sends the request at most once. When it fails without an answer that
@@ -123,17 +125,18 @@ impl TokenClient {
     pub async fn send(&self, request: &TokenRequest, deadline: impl Future<Output = ()>) -> Result<Tokens, Error> {
         let target = self.target(request.url())?;
         let mut deadline = pin!(deadline);
-        // A deadline that has already completed ends the call before the exchange is first polled.
-        tokio::select! {
+        // The deadline is polled first here, so one that has completed opens no connection, and one
+        // seen to complete before the TLS handshake ends stops the call before the request is sent.
+        let tls = tokio::select! {
             biased;
             () = &mut deadline => return Err(Error::Timeout),
-            () = std::future::ready(()) => {}
-        }
-        let exchange = self.exchange(&target, request);
-        // The exchange is polled first, so an answer that is complete when the deadline passes is kept.
+            tls = self.connect(&target) => tls?,
+        };
+        // The exchange is polled first here, so an answer that is complete when the deadline passes
+        // is kept.
         tokio::select! {
             biased;
-            result = exchange => result,
+            result = exchange(tls, &target, request) => result,
             () = &mut deadline => Err(Error::Timeout),
         }
     }
@@ -148,7 +151,7 @@ impl TokenClient {
     }
 
     fn target<'a>(&self, url: &'a str) -> Result<Target<'a>, Error> {
-        check_url(url, Field::TokenUrl)?;
+        check_token_url(url)?;
         let rest = url.strip_prefix("https://").ok_or(Error::Invalid(Field::TokenUrl))?;
         let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
         let (name, port) = split_authority(authority).ok_or(Error::Invalid(Field::TokenUrl))?;
@@ -161,43 +164,44 @@ impl TokenClient {
         Ok(Target { name, port: port.unwrap_or(443), authority, path })
     }
 
-    async fn exchange(&self, target: &Target<'_>, request: &TokenRequest) -> Result<Tokens, Error> {
-        let http = hyper::Request::builder()
-            .method(Method::POST)
-            .uri(target.path.clone())
-            .header(HOST, target.authority)
-            .header(CONTENT_TYPE, request.content_type())
-            .header(ACCEPT, "application/json")
-            .body(Full::new(SecretBytes::new(request.expose_body().as_bytes())))
-            .map_err(|_| Error::Invalid(Field::TokenUrl))?;
+    /// Opens the connection to `target` and checks the server's certificate.
+    async fn connect(&self, target: &Target<'_>) -> Result<TlsStream<TcpStream>, Error> {
         let name = ServerName::try_from(target.name.to_owned()).map_err(|_| Error::Invalid(Field::TokenUrl))?;
-
         let tcp = TcpStream::connect((target.name, target.port)).await.map_err(|_| Error::Connect)?;
         // The request goes out in one write. A failure here only costs latency.
         let _ = tcp.set_nodelay(true);
-        let tls = tokio_rustls::TlsConnector::from(Arc::clone(&self.config)).connect(name, tcp).await.map_err(|_| Error::Tls)?;
-        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-            .max_buf_size(MAX_TOKEN_RESPONSE)
-            .handshake(TokioIo::new(tls))
-            .await
-            .map_err(|_| Error::Http)?;
+        tokio_rustls::TlsConnector::from(Arc::clone(&self.config)).connect(name, tcp).await.map_err(|_| Error::Tls)
+    }
+}
 
-        let exchange = async move {
-            let response = sender.send_request(http).await.map_err(|_| Error::Http)?;
-            read(response).await
-        };
-        // The connection is driven here rather than on a task of its own, so dropping this future
-        // closes it. Once it ends, the exchange still reads what it delivered.
-        let mut exchange = pin!(exchange);
-        let mut connection = pin!(connection);
-        let mut open = true;
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut exchange => return result,
-                // The exchange reads every failure from the response and its body.
-                _ = &mut connection, if open => open = false,
-            }
+/// Posts `request` over the connection and reads the answer.
+async fn exchange(tls: TlsStream<TcpStream>, target: &Target<'_>, request: &TokenRequest) -> Result<Tokens, Error> {
+    let http = hyper::Request::builder()
+        .method(Method::POST)
+        .uri(target.path.clone())
+        .header(HOST, target.authority)
+        .header(CONTENT_TYPE, request.content_type())
+        .header(ACCEPT, "application/json")
+        .body(Full::new(SecretBytes::new(request.expose_body().as_bytes())))
+        .map_err(|_| Error::Invalid(Field::TokenUrl))?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::Builder::new().max_buf_size(MAX_TOKEN_RESPONSE).handshake(TokioIo::new(tls)).await.map_err(|_| Error::Http)?;
+
+    let exchange = async move {
+        let response = sender.send_request(http).await.map_err(|_| Error::Http)?;
+        read(response).await
+    };
+    // The connection is driven here rather than on a task of its own, so dropping this future
+    // closes it. Once it ends, the exchange still reads what it delivered.
+    let mut exchange = pin!(exchange);
+    let mut connection = pin!(connection);
+    let mut open = true;
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut exchange => return result,
+            // The exchange reads every failure from the response and its body.
+            _ = &mut connection, if open => open = false,
         }
     }
 }

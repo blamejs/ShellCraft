@@ -347,6 +347,7 @@ fn token_url_hosts_at_the_edges() {
         // A URL that is not a token endpoint is refused as one before its host is looked up in the list.
         "https://other.example/to<ken",
         "https://auth.example/token#f",
+        "https://auth.example/token?client_id=x",
     ] {
         assert_eq!(client.check_host(invalid), Err(Error::Invalid(Field::TokenUrl)), "{invalid}");
     }

@@ -1,17 +1,19 @@
 //! The HTTPS client against a local TLS server whose certificate is made for each test.
 
 use std::io::ErrorKind;
+use std::pin::pin;
 use std::sync::Arc;
 
 use craft_oauth::{AuthorizationFlow, Endpoints, Error, Field, MAX_TOKEN_RESPONSE, TokenClient, TokenRequest};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio_rustls::rustls::version::TLS12;
+use tokio_rustls::rustls::{DEFAULT_VERSIONS, ServerConfig, SupportedProtocolVersion};
 
 use crate::support::{CLIENT, param};
 
@@ -25,6 +27,10 @@ struct Pki {
 }
 
 fn pki() -> Pki {
+    pki_for(DEFAULT_VERSIONS)
+}
+
+fn pki_for(versions: &[&'static SupportedProtocolVersion]) -> Pki {
     let mut params = CertificateParams::new(Vec::new()).unwrap();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
@@ -32,7 +38,7 @@ fn pki() -> Pki {
     let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap().signed_by(&key, &ca).unwrap();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
     let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![leaf.der().clone()], key)
@@ -220,6 +226,41 @@ async fn a_certificate_outside_the_web_pki_is_refused() {
     let (tokens, received) = tokio::join!(client.send(&request, std::future::pending()), serve(listener, pki.acceptor.clone(), Vec::new(), None));
     assert_eq!(tokens.err(), Some(Error::Tls));
     assert!(received.is_none(), "the server read a request");
+}
+
+/// Sends a byte over a second local connection. The runtime polls its I/O to receive it, and so also
+/// sees the bytes that already wait on every other socket.
+async fn poll_io() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (near, far) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+    near.unwrap().write_all(b"x").await.unwrap();
+    far.unwrap().0.read_exact(&mut [0]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_deadline_that_passes_during_the_handshake_ends_the_call_before_the_request_is_sent() {
+    // In TLS 1.2 the server's message ends the handshake, so the server can finish its side while
+    // the client still has that message to read.
+    let pki = pki_for(&[&TLS12]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let request = request(listener.local_addr().unwrap().port());
+    let client = pki.client();
+    let (pass, passed) = oneshot::channel::<()>();
+    let mut call = pin!(client.send(&request, async {
+        let _ = passed.await;
+    }));
+    let accept = async { pki.acceptor.accept(listener.accept().await.unwrap().0).await.unwrap() };
+    let mut server = tokio::select! {
+        biased;
+        server = accept => server,
+        result = &mut call => panic!("the call ended during the handshake: {:?}", result.err()),
+    };
+    // The call is polled next with both the end of the handshake and the deadline ready.
+    poll_io().await;
+    pass.send(()).unwrap();
+    assert_eq!(call.await.err(), Some(Error::Timeout));
+    let sent = server.read(&mut [0; 16]).await;
+    assert!(!matches!(sent, Ok(1..)), "the client sent the request after the deadline");
 }
 
 #[tokio::test]
