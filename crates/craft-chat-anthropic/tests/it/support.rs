@@ -16,6 +16,8 @@ pub const SPEND_CAP: &str = include_str!("../fixtures/spend-cap.json");
 pub const FILE_GONE: &str = include_str!("../fixtures/file-gone.json");
 pub const INVALID: &str = include_str!("../fixtures/invalid.json");
 pub const OVERLOADED: &str = include_str!("../fixtures/overloaded.json");
+pub const UPLOADED: &str = include_str!("../fixtures/uploaded.json");
+pub const DELETED: &str = include_str!("../fixtures/deleted.json");
 
 pub fn wire() -> AnthropicWire {
     AnthropicWire::new(PROVIDER)

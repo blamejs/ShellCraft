@@ -175,7 +175,7 @@ fn known_zone(text: &str) -> bool {
 /// with optional fractional seconds, then `Z`, `z` or an offset `+hh:mm` or `-hh:mm`. This checks
 /// that layout and jiff checks the date, the time and the offset. Fractional digits past the
 /// ninth are dropped.
-fn rfc3339(text: &str) -> Option<Timestamp> {
+pub(crate) fn rfc3339(text: &str) -> Option<Timestamp> {
     let bytes = text.as_bytes();
     let digits = |from: usize, to: usize| bytes.get(from..to).is_some_and(|b| b.iter().all(u8::is_ascii_digit));
     let one_of = |at: usize, allowed: &[u8]| bytes.get(at).is_some_and(|b| allowed.contains(b));
@@ -220,7 +220,7 @@ fn rfc3339(text: &str) -> Option<Timestamp> {
 }
 
 /// `at` in whole milliseconds since the Unix epoch, rounded down.
-fn server_time(at: Timestamp) -> Option<ServerTime> {
+pub(crate) fn server_time(at: Timestamp) -> Option<ServerTime> {
     i64::try_from(at.as_nanosecond().div_euclid(1_000_000)).ok().map(ServerTime::from_unix_millis)
 }
 

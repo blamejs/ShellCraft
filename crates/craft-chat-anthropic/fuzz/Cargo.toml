@@ -30,6 +30,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "files"
+path = "fuzz_targets/files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "media_type"
 path = "fuzz_targets/media_type.rs"
 test = false
