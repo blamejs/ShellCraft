@@ -136,7 +136,7 @@ fn a_pruned_mark_stays_ended_when_an_older_copy_arrives() {
     let mut state = SyncedState::new();
     state.record_meter(&short, mark(300, 600, BlockKind::Usage));
     assert!(state.prune(t(700)));
-    assert!(matches!(state.meter_records().next(), Some((_, LimitRecord::End { .. }))));
+    assert!(matches!(state.meter_records().next(), Some((_, LimitRecord::Expired { .. }))));
     assert!(!state.prune(t(700)));
     assert!(!state.merge(&older));
     assert_eq!(state.limit(&meters, t(800)), None);
@@ -145,6 +145,78 @@ fn a_pruned_mark_stays_ended_when_an_older_copy_arrives() {
     same_reading.record_meter(&short, mark(300, 1500, BlockKind::Usage));
     assert!(state.merge(&same_reading));
     assert!(state.limit(&meters, t(800)).is_some());
+}
+
+#[test]
+fn a_pruned_mark_does_not_come_back_from_a_copy_that_still_holds_it() {
+    let short = meter("short");
+    let meters = [short.clone()];
+    let mut peer = SyncedState::new();
+    peer.record_account(mark(100, 600, BlockKind::Rate));
+    peer.record_meter(&short, mark(300, 700, BlockKind::Usage));
+    let mut state = peer.clone();
+    assert!(state.prune(t(700)));
+    let pruned = state.clone();
+    assert!(!state.merge(&peer), "a mark that was already pruned changed the state");
+    assert_eq!(state, pruned);
+    // The peer takes the pruned records once, and both copies then agree.
+    assert!(peer.merge(&state));
+    assert_eq!(peer, state);
+    assert!(!peer.merge(&state));
+    // A limit from a newer reading still takes effect, for the meter and for the account.
+    let mut newer = SyncedState::new();
+    newer.record_meter(&short, mark(701, 900, BlockKind::Rate));
+    assert!(state.merge(&newer));
+    assert_eq!(state.limit(&meters, t(800)).unwrap().until, t(900));
+    assert!(state.record_account(mark(702, 1000, BlockKind::Usage)));
+    assert_eq!(state.limit(&meters, t(800)).unwrap().until, t(1000));
+}
+
+#[test]
+fn copies_pruned_before_or_after_a_merge_agree_whatever_the_merge_order() {
+    // Every record that two stamps, two end times and both kinds give, on the account and on a
+    // meter, each also as pruned between the two end times.
+    let (short, now) = (meter("short"), t(600));
+    let mut records = Vec::new();
+    for stamp in [100, 200] {
+        records.push(end(stamp));
+        for until in [500, 900] {
+            records.extend([BlockKind::Rate, BlockKind::Usage].map(|kind| mark(stamp, until, kind)));
+        }
+    }
+    let copy = |record: LimitRecord| {
+        let mut state = SyncedState::new();
+        state.record_account(record);
+        state.record_meter(&short, record);
+        state
+    };
+    let pruned = |state: &SyncedState| {
+        let mut state = state.clone();
+        state.prune(now);
+        state
+    };
+    let merged = |a: &SyncedState, b: &SyncedState| {
+        let mut state = a.clone();
+        let changed = state.merge(b);
+        assert_eq!(changed, state != *a, "merging {b:?} into {a:?} misreported a change");
+        state
+    };
+    let plain: Vec<SyncedState> = records.iter().map(|record| copy(*record)).collect();
+    let copies: Vec<SyncedState> = plain.iter().cloned().chain(plain.iter().map(pruned)).collect();
+    for a in &copies {
+        assert_eq!(merged(a, a), *a);
+        // A copy that is pruned holds everything the copy held before.
+        assert_eq!(merged(&pruned(a), a), pruned(a));
+        for b in &copies {
+            let ab = merged(a, b);
+            assert_eq!(ab, merged(b, a));
+            assert_eq!(merged(&ab, b), ab);
+            assert_eq!(pruned(&ab), pruned(&merged(&pruned(a), b)), "pruning {a:?} before merging {b:?} changed the result");
+            for c in &copies {
+                assert_eq!(merged(&ab, c), merged(a, &merged(b, c)));
+            }
+        }
+    }
 }
 
 #[test]
