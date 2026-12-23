@@ -192,6 +192,33 @@ fn card(ui: &mut Ui, title: impl Into<RichText>, show: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// Shows `left` and `right` as two equal columns, or `right` under `left` where the columns would be narrower than
+/// their content. Stacked, they stay so until the window is widened: a filter that narrows the content of one does not
+/// move the other while the user types.
+fn split(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    let ctx = ui.ctx().clone();
+    let id = ui.make_persistent_id("split");
+    // The least column width the content takes, known once it has overflowed a column.
+    let least: f32 = ctx.data(|data| data.get_temp(id)).unwrap_or_default();
+    let beside = ui.available_width() >= 2.0 * least + ui.spacing().item_spacing.x;
+    ui.columns(if beside { 2 } else { 1 }, |cols| {
+        let Some(first) = cols.first_mut() else { return };
+        let width = first.available_width();
+        left(first);
+        if let Some(last) = cols.last_mut() {
+            right(last);
+        }
+        let widest = cols.iter().map(|col| col.min_rect().width()).fold(0.0, f32::max);
+        // Half a point allows for rounding.
+        if beside && widest > width + 0.5 {
+            ctx.data_mut(|data| data.insert_temp(id, widest));
+            // egui may decline the discard, and the repaint then shows the new layout.
+            ctx.request_discard("the content is wider than its column");
+            ctx.request_repaint();
+        }
+    });
+}
+
 impl Preview {
     pub fn new(
         screen: Screen,
@@ -718,8 +745,7 @@ impl Preview {
     fn vault(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         let size = Metrics::of(ui.ctx()).size;
-        ui.columns(2, |cols| {
-            let [left, right] = cols else { return };
+        let items = |left: &mut Ui| {
             card(left, text(words, "Vault sync"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(text(words, "Sample cloud vault"));
@@ -778,6 +804,8 @@ impl Preview {
                 }
                 actions(ui, words, &["Enroll a device", "Lock with the screen", "Auto-lock: 15 minutes"]);
             });
+        };
+        split(ui, items, |right| {
             project_profile(right, words);
             card(right, text(words, "Synced with each device"), |ui| {
                 ui.label(text(words, "Login sessions"));
@@ -791,7 +819,9 @@ impl Preview {
         let mut selection = None;
         let screen = ctx.content_rect().size();
         let Metrics { size, space, .. } = Metrics::of(ctx);
-        let dialog = egui::Modal::new(egui::Id::unique("command-palette")).show(ctx, |ui| {
+        let id = egui::Id::unique("command-palette");
+        let area = egui::Modal::default_area(id).accessible_name(text(words, "Command palette"));
+        let dialog = egui::Modal::new(id).area(area).show(ctx, |ui| {
             ui.set_width(size.dialog.least.min((screen.x - space.inset.screen).max(0.0)));
             ui.horizontal_wrapped(|ui| {
                 ui.heading(text(words, "Command palette"));
@@ -839,6 +869,7 @@ impl Preview {
                 }
             });
         });
+        ctx.accesskit_node_builder(id, |node| node.set_modal());
         if dialog.should_close() || selection.is_some() {
             self.close_palette(ctx);
         }
@@ -849,6 +880,12 @@ impl Preview {
             None => {}
         }
     }
+}
+
+/// Hides the node `id` and everything under it from assistive technology. egui keeps the pointer and the keyboard inside
+/// a modal, and what is behind it stays in the accessibility tree.
+fn hide_from_accessibility(ctx: &egui::Context, id: egui::Id) {
+    ctx.accesskit_node_builder(id, |node| node.set_hidden());
 }
 
 fn project_profile(ui: &mut Ui, words: &Env) {
@@ -1007,6 +1044,9 @@ impl eframe::App for Preview {
 
         if self.palette {
             self.command_palette(&ctx);
+            if self.palette {
+                hide_from_accessibility(&ctx, ui.unique_id());
+            }
         }
         if self.sample_notice && self.screen == Screen::Terminal && !self.palette && !self.show_tools_in_capture {
             let inset = space.inset.screen;
@@ -1031,9 +1071,14 @@ impl eframe::App for Preview {
         }
         if self.notifications {
             let words = &Env::of_root(&ctx);
-            egui::Window::new(text(words, "Notifications")).open(&mut self.notifications).show(&ctx, |ui| {
+            let window = egui::Window::new(text(words, "Notifications")).open(&mut self.notifications).show(&ctx, |ui| {
                 ui.label(text(words, "No live notifications in this preview."));
             });
+            if let Some(window) = window
+                && self.palette
+            {
+                hide_from_accessibility(&ctx, window.response.id);
+            }
         }
         if self.focus_screen {
             ctx.request_repaint();
@@ -1068,6 +1113,184 @@ mod tests {
         values.extend([style.spacing.item_spacing.x, style.spacing.item_spacing.y, style.spacing.interact_size.y]);
         values.push(Metrics::of(&ctx).space.pad.regular);
         values
+    }
+
+    /// The preview running without a window.
+    struct Stage {
+        ctx: egui::Context,
+        preview: Preview,
+    }
+
+    impl Stage {
+        fn new(screen: Screen) -> Self {
+            let ctx = egui::Context::default();
+            let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
+            craft::ui::install(&ctx, spec).unwrap();
+            ctx.enable_accesskit();
+            // A dialog fades in, which dims its colors.
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            let logo = ctx.load_texture("logo", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
+            let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json")).unwrap().theme);
+            let sizes = Arc::new(AppSizes::parse(include_bytes!("shellcraft-sizes.json")).unwrap());
+            Self { ctx, preview: Preview::new(screen, None, logo, theme, sizes) }
+        }
+
+        /// One frame in a window `width` wide and tall enough that no screen scrolls.
+        fn frame(&mut self, width: f32) -> Picture {
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 4000.0));
+            let mut input = egui::RawInput { screen_rect: Some(window), ..Default::default() };
+            eframe::App::raw_input_hook(&mut self.preview, &self.ctx, &mut input);
+            let mut output = self.ctx.run_ui(input, |ui| eframe::App::ui(&mut self.preview, ui, &mut eframe::Frame::_new_kittest()));
+            output.textures_delta.clear();
+            Picture {
+                boxes: output
+                    .shapes
+                    .into_iter()
+                    .filter_map(|clipped| if let egui::Shape::Rect(shape) = clipped.shape { Some(shape) } else { None })
+                    .collect(),
+                tree: output.platform_output.accesskit_update.unwrap(),
+                visuals: self.ctx.global_style().visuals.clone(),
+            }
+        }
+
+        /// The last of a few frames, for a layout that has settled.
+        fn settled(&mut self, width: f32) -> Picture {
+            for _ in 0..3 {
+                let _ = self.frame(width);
+            }
+            self.frame(width)
+        }
+    }
+
+    /// The rectangles a frame painted, its accessibility tree and the visuals it was drawn in.
+    struct Picture {
+        boxes: Vec<egui::epaint::RectShape>,
+        tree: egui::accesskit::TreeUpdate,
+        visuals: egui::Visuals,
+    }
+
+    impl Picture {
+        fn node(&self, id: egui::accesskit::NodeId) -> &egui::accesskit::Node {
+            &self.tree.nodes.iter().find(|(other, _)| *other == id).unwrap().1
+        }
+
+        /// The nodes from `id` down that a screen reader can come to: it skips a hidden node with everything under it.
+        fn read_from(&self, id: egui::accesskit::NodeId) -> Vec<egui::accesskit::NodeId> {
+            let mut found = Vec::new();
+            let mut next = vec![id];
+            while let Some(id) = next.pop() {
+                if !self.node(id).is_hidden() {
+                    found.push(id);
+                    next.extend(self.node(id).children());
+                }
+            }
+            found
+        }
+
+        fn read(&self) -> Vec<egui::accesskit::NodeId> {
+            self.read_from(self.tree.tree.as_ref().unwrap().root)
+        }
+
+        /// Whether a screen reader can come to the text `text`, as a label or as the name of a control.
+        fn reads(&self, text: &str) -> bool {
+            self.read().into_iter().any(|id| [self.node(id).label(), self.node(id).value()].contains(&Some(text)))
+        }
+
+        /// The outlines of the cards and terminal panes.
+        fn cards(&self) -> Vec<egui::Rect> {
+            let fills = [self.visuals.window_fill, self.visuals.code_bg_color];
+            let card = |shape: &&egui::epaint::RectShape| fills.contains(&shape.fill) && shape.stroke.width > 0.0;
+            self.boxes.iter().filter(card).map(|shape| shape.rect).collect()
+        }
+    }
+
+    /// Every screen with cards or panes side by side, by the name a failure is reported under.
+    fn column_screens() -> Vec<(String, Stage)> {
+        let screens = [Screen::Terminal, Screen::Accounts, Screen::Hosts, Screen::Agent];
+        let mut screens: Vec<_> = screens.map(|screen| (screen.label().to_owned(), Stage::new(screen))).into();
+        // The notice of the terminal screen floats over its panes.
+        screens[0].1.preview.sample_notice = false;
+        for page in ["Vault", "Accounts", "Hosts"] {
+            let mut stage = Stage::new(Screen::Settings);
+            stage.preview.settings = page;
+            screens.push((format!("Settings, {page}"), stage));
+        }
+        screens
+    }
+
+    #[test]
+    fn cards_never_overlap_or_leave_the_window() {
+        for (name, mut stage) in column_screens() {
+            let _ = stage.settled(1440.0);
+            // The first frame after each change of width counts: the window is resized by dragging its edge.
+            for width in [1440.0, 1100.0, 1000.0, 900.0, 1200.0, 1440.0] {
+                let cards = stage.frame(width).cards();
+                assert!(cards.len() > 1, "{name} at {width}");
+                for (index, card) in cards.iter().enumerate() {
+                    assert!(card.right() <= width, "{name} at {width}: {card:?}");
+                    for other in &cards[index + 1..] {
+                        assert!(!card.shrink(1.0).intersects(*other), "{name} at {width}: {card:?} {other:?}");
+                    }
+                }
+            }
+            let cards = stage.frame(1440.0).cards();
+            let beside = |a: &egui::Rect| cards.iter().any(|b| a.right() <= b.left() && a.y_range().contains(b.center().y));
+            assert!(cards.iter().any(beside), "{name}: no cards side by side in a wide window");
+        }
+    }
+
+    #[test]
+    fn the_command_palette_is_the_only_thing_read_while_it_is_open() {
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.notifications = true;
+        let closed = stage.settled(1440.0);
+        assert!(closed.reads("Settings") && closed.reads("No live notifications in this preview."));
+
+        stage.preview.palette = true;
+        stage.preview.focus_palette = true;
+        let open = stage.settled(1440.0);
+        let palette = open.read().into_iter().find(|id| open.node(*id).role() == egui::accesskit::Role::Dialog).unwrap();
+        assert_eq!(open.node(palette).label(), Some("Command palette"));
+        assert!(open.node(palette).is_modal());
+        let inside = open.read_from(palette);
+        assert!(inside.contains(&open.tree.focus));
+        for id in open.read() {
+            let node = open.node(id);
+            let text = node.label().or(node.value()).unwrap_or_default();
+            assert!(text.is_empty() || inside.contains(&id), "{node:?}");
+        }
+
+        stage.preview.palette = false;
+        assert!(stage.settled(1440.0).reads("Settings"));
+    }
+
+    #[test]
+    fn progress_fills_stand_out_from_their_track_in_both_themes() {
+        let contrast = |a: Color32, b: Color32| craft::theme::contrast_ratio(a.into(), b.into());
+        for mode in [ModeChoice::Dark, ModeChoice::Light] {
+            for screen in [Screen::Terminal, Screen::Accounts, Screen::Hosts, Screen::Agent] {
+                let mut stage = Stage::new(screen);
+                stage.preview.root.mode = mode;
+                let picture = stage.settled(1440.0);
+                let bars = picture.tree.nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::ProgressIndicator);
+                let bounds: Vec<_> = bars.filter_map(|(_, node)| node.bounds()).collect();
+                assert!(!bounds.is_empty(), "{}", screen.label());
+                for bar in bounds {
+                    let bar = egui::Rect::from_min_max(egui::pos2(bar.x0 as f32, bar.y0 as f32), egui::pos2(bar.x1 as f32, bar.y1 as f32));
+                    let at_bar = |shape: &&egui::epaint::RectShape| {
+                        shape.rect.min.distance(bar.min) < 1.0 && (shape.rect.height() - bar.height()).abs() < 1.0 && shape.fill.is_opaque()
+                    };
+                    let [track, fill] = picture.boxes.iter().filter(at_bar).map(|shape| shape.fill).collect::<Vec<_>>()[..] else {
+                        panic!("{}: a bar is a track and a fill", screen.label())
+                    };
+                    let ratio = contrast(fill, track);
+                    assert!(ratio >= 3.0, "{mode:?} {}: {fill:?} on {track:?} is {ratio}", screen.label());
+                }
+                // The same color is behind the text of a selected control.
+                let selection = &picture.visuals.selection;
+                assert!(contrast(selection.stroke.color, selection.bg_fill) >= 4.5, "{mode:?}");
+            }
+        }
     }
 
     #[test]
