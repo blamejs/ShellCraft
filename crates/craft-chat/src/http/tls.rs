@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore, crypto};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto};
 
 use super::{Connector, Endpoint, Io};
 use crate::credential::BoxFuture;
@@ -18,11 +18,12 @@ pub struct TlsConnector {
 }
 
 impl TlsConnector {
-    /// A connector with the safe default TLS versions of `rustls` and its `ring` cryptography.
-    /// Fails with [`Fault::Tls`] when that configuration cannot be built.
+    /// A connector with the safe default TLS versions of `rustls` and its `aws-lc-rs` cryptography.
+    /// It offers the server the post-quantum key exchange `X25519MLKEM768` first, then the classical
+    /// ones. Fails with [`Fault::Tls`] when that configuration cannot be built.
     pub fn new() -> Result<Self, Fault> {
         let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-        let mut config = ClientConfig::builder_with_provider(Arc::new(crypto::ring::default_provider()))
+        let mut config = ClientConfig::builder_with_provider(Arc::new(crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|_| Fault::Tls)?
             .with_root_certificates(roots)
