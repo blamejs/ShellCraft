@@ -70,7 +70,8 @@ pub enum LogError {
     /// The signature does not verify against the signing device's key.
     BadSignature,
     /// A device-add entry's body is not a device id, a usable Ed25519 public key and a valid wrap
-    /// key, or it sets an item, a counter or a wrap-set hash.
+    /// key, or it sets an item, a counter or a wrap-set hash. A usable key is a point of the
+    /// prime-order subgroup other than the identity, as every key made from a secret key is.
     BadDeviceAdd,
     /// A recovery-key entry's body is not a valid wrap key, or it sets an item, a counter or a
     /// wrap-set hash.
@@ -313,7 +314,8 @@ impl VaultKeys {
         }
         let (device, key_bytes, wrap_bytes) = draft.added_keys().ok_or(LogError::BadDeviceAdd)?;
         let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| LogError::BadDeviceAdd)?;
-        if key.is_weak() {
+        // The identity is in the prime-order subgroup, so small order is checked too.
+        if key.is_weak() || !key.to_edwards().is_torsion_free() {
             return Err(LogError::BadDeviceAdd);
         }
         let wrap = WrapPublicKey::from_bytes(wrap_bytes).map_err(|_| LogError::BadDeviceAdd)?;

@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 
-use craft_vault::{DeviceId, Entry, EntryDraft, EntryHash, ItemId, Log, SigningKey, VaultId, WrapSecretKey};
+use craft_vault::{DeviceId, Entry, EntryDraft, EntryHash, ItemId, Log, SIGNATURE_LEN, SigningKey, VaultId, VerifyingKey, WrapSecretKey};
 use rand_core::{TryCryptoRng, TryRng};
 
 /// A device of a test vault: its id, its signing key and its wrapping key pair.
@@ -37,6 +37,18 @@ pub fn new_log(first: &Device) -> (Log, Vec<Entry>) {
 pub fn sign_next(log: &Log, device: &Device, draft: &EntryDraft) -> Entry {
     let (sequence, previous) = log.head().map_or((0, EntryHash::ZERO), |h| (h.sequence + 1, h.hash));
     Entry::sign(log.vault(), sequence, previous, device.id, &device.key, draft)
+}
+
+/// The identity point as a key, and a signature by it that satisfies the plain verification
+/// equation for every message: `R` is the base point and `s` is 1.
+pub fn small_order_key_and_signature() -> (VerifyingKey, [u8; SIGNATURE_LEN]) {
+    let mut identity = [0; 32];
+    identity[0] = 1;
+    let mut signature = [0; SIGNATURE_LEN];
+    signature[..32].fill(0x66);
+    signature[0] = 0x58;
+    signature[32] = 1;
+    (VerifyingKey::from_bytes(&identity).unwrap(), signature)
 }
 
 /// Accepts `entry` into `log` and records it in `entries`.
