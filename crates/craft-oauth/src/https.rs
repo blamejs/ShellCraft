@@ -134,9 +134,8 @@ impl TokenClient {
     /// Checks a token endpoint as [`TokenClient::send`] does before it connects, without opening a
     /// connection. Fails with [`Error::Invalid`] for [`Field::TokenUrl`] when `token_url` is not a
     /// token endpoint [`crate::Endpoints::new`] accepts or its host is a DNS name that `rustls`
-    /// does not accept as a server name (a label longer than 63 bytes, for example), then with
-    /// [`Error::HostNotAllowed`] when its host is not on the allowlist, and with [`Error::Invalid`]
-    /// when the path and query of an allowed URL are not a request target HTTP allows.
+    /// does not accept as a server name (a label longer than 63 bytes, for example), and then with
+    /// [`Error::HostNotAllowed`] when its host is not on the allowlist.
     pub fn check_host(&self, token_url: &str) -> Result<(), Error> {
         self.target(token_url).map(|_| ())
     }

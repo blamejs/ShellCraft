@@ -29,7 +29,9 @@ data the caller supplies; the crate holds no provider data.
      spaces within the code are preserved. If a paste looks like a query string, such as one
      starting with `code=abc`, `check_pasted` parses it as a query when any of its `state`
      parameters matches the flow's `state`. Otherwise, it takes the text before the last `#`
-     as the code only if the text after that `#` matches the flow's `state`.
+     as the code only if the text after that `#` matches the flow's `state`. A paste that starts
+     with `http://` or `https://` is always read as a redirect URL when it has a `?` before any `#`.
+     Otherwise, the text before the last `#` is taken as the code under the same condition.
 5. `AuthorizationFlow::token_request` gives the token request: the token endpoint and the form body
    with `grant_type=authorization_code`, the code, the redirect URI, the client id and the code
    verifier ([RFC 7636 section 4.5](https://www.rfc-editor.org/rfc/rfc7636#section-4.5)).
@@ -77,8 +79,13 @@ instead of the web PKI roots. Release builds leave it off.
   it as the connection takes at once, after which the connection closes, so a page should stay
   within a few KiB. Dropping the `wait` future cancels the sign-in and closes the listener and
   every connection.
+- The endpoints and the redirect URI must be at most 2048 bytes long, with characters outside
+  [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986) percent-encoded, and may not have a fragment or
+  user information. The endpoints are `https`. A redirect URI is `https`, or `http` on `127.0.0.1`
+  or `[::1]` with a port.
 - The authorization endpoint's own query and the extra parameters may not hold a parameter the
-  flow sets, and no parameter may appear twice.
+  flow sets, and no parameter may appear twice. The token endpoint's query may not hold a field the
+  token request sends in its body.
 - A pasted input longer than 8 KiB, or with control characters or non-ASCII after trimming, is
   refused, as is a redirect that repeats `code`, `state` or `error`. A code must be at most 4096
   bytes of the `VSCHAR` characters of

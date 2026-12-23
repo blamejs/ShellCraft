@@ -145,6 +145,9 @@ pub fn parse_callback(head: &[u8], path: &str) -> Result<Option<Callback>, Error
 /// Reads what the user pasted, recognized in this order:
 ///
 /// 1. A URL (`http://` or `https://`): the `code`, `state` and `error` parameters of its query.
+///    A `?` after the first `#` is part of the fragment. When the URL has no query and the part
+///    after its last `#` is `state`, it is read as in 3 instead, so a code such as `https://abc`
+///    can be pasted with its `state`.
 /// 2. A query string: input that starts with `code=`, `state=` or `error=`, or holds one of them
 ///    after a `&`. When no `state` parameter in it is `state` but the part after its last `#` is,
 ///    the input is read as in 3 instead, so a code such as `code=abc` or `abc&error=d` can be
@@ -165,15 +168,17 @@ pub(crate) fn parse_pasted(input: &str, state: &State) -> Result<Callback, Error
     if !input.bytes().all(is_vschar) {
         return Err(Error::Malformed);
     }
-    if ["http://", "https://"].iter().any(|scheme| input.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))) {
-        let query = input.split_once('?').map_or("", |(_, query)| query);
-        return parse_query(before_fragment(query));
-    }
-    let names = ["code=", "state=", "error="];
     let joined = input.rsplit_once('#');
-    if names.iter().any(|name| input.starts_with(name) || input.contains(&format!("&{name}"))) {
+    let ends_in_state = || joined.is_some_and(|(_, given)| state.matches(given));
+    let names = ["code=", "state=", "error="];
+    if ["http://", "https://"].iter().any(|scheme| input.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))) {
+        let query = before_fragment(input).split_once('?').map(|(_, query)| query);
+        if query.is_some() || !ends_in_state() {
+            return parse_query(query.unwrap_or_default());
+        }
+    } else if names.iter().any(|name| input.starts_with(name) || input.contains(&format!("&{name}"))) {
         let query = before_fragment(input);
-        if !joined.is_some_and(|(_, given)| state.matches(given)) || holds_state(query, state) {
+        if !ends_in_state() || holds_state(query, state) {
             return parse_query(query);
         }
     }
