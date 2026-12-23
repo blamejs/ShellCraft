@@ -6,7 +6,8 @@
 //! `cargo bench --locked --package <crate> --bench <target>`. Its standard output and standard error
 //! are shown as it runs and are also written to `<out>/<crate>.<target>.txt`; `<out>/report.json`
 //! records each run. The output of a build that fails is kept in `<out>/<crate>.<target>.build.txt`,
-//! which the report names. With `--quick`, every benchmark gets `--quick` after `--`, which a
+//! which the report names. The files of these names that an earlier run left in `<out>` are removed
+//! before the first build. With `--quick`, every benchmark gets `--quick` after `--`, which a
 //! Criterion-style harness reads as a short run.
 //!
 //! The xtask runs one benchmark at a time. The main thread copies the child's standard output and a
@@ -133,20 +134,40 @@ fn out_dir(root: &Path, dir: &Path) -> Result<PathBuf, String> {
     Ok(root.join(dir))
 }
 
-/// Builds and runs each benchmark of `set` in turn, writes `<out>/report.json`, then writes a line
-/// per benchmark to `notices`, and fails when a benchmark failed. `cargo` gives the `cargo` command
-/// the build and the run add their arguments to. Each benchmark is built first, with `--no-run`;
-/// the build's output is held in memory and written to `<out>/<crate>.<target>.build.txt` only when
-/// the build fails. Its time is that of the second `cargo bench` command, which checks that the
-/// build is current and runs the benchmark.
+/// Removes the files that an earlier run left in `out`: the report at `report`, and the output and
+/// the build log of each benchmark of `set`. Fails when one of them cannot be removed. The report
+/// goes first, so that a report left in place still has the outputs it names.
+fn remove_earlier_results(out: &Path, report: &Path, set: &[Bench]) -> Result<(), String> {
+    let remove = |path: &Path| match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(format!("bench: {}: an earlier run's file cannot be removed: {e}", path.display())),
+        _ => Ok(()),
+    };
+    remove(report)?;
+    for bench in set {
+        remove(&out.join(run_log(bench)))?;
+        // A folder here is not an earlier run's log, and a build that passes needs no log.
+        let log = out.join(build_log(bench));
+        if !std::fs::symlink_metadata(&log).is_ok_and(|m| m.is_dir()) {
+            remove(&log)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the results of an earlier run from `out`, builds and runs each benchmark of `set` in
+/// turn, writes `<out>/report.json`, then writes a line per benchmark to `notices`, and fails when
+/// a benchmark failed. `cargo` gives the `cargo` command the build and the run add their arguments
+/// to. Each benchmark is built first, with `--no-run`; the build's output is held in memory and
+/// written to `<out>/<crate>.<target>.build.txt` only when the build fails. Its time is that of the
+/// second `cargo bench` command, which checks that the build is current and runs the benchmark.
 fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, notices: &mut impl Write, cargo: impl Fn() -> Command) -> Result<(), String> {
     let commit = commit(root);
     let host = host(std::env::var(HOST_LABEL).ok());
     std::fs::create_dir_all(out).map_err(|e| format!("bench: {}: {e}", out.display()))?;
+    let path = out.join("report.json");
+    remove_earlier_results(out, &path, set)?;
     let mut runs = Vec::with_capacity(set.len());
     for bench in set {
-        // Remove a build log that an earlier run wrote to the same folder.
-        let _ = std::fs::remove_file(out.join(build_log(bench)));
         let mut build = cargo();
         build.args(bench_args(bench, Phase::Build));
         if let Err(failure) = build_captured(build, &bench_label(bench, Phase::Build)) {
@@ -154,7 +175,7 @@ fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, notices: &
             runs.push(Run { bench: *bench, passed: false, seconds: None, output: None, build_output, error: Some(error) });
             continue;
         }
-        let output = format!("{}.{}.txt", bench.package, bench.target);
+        let output = run_log(bench);
         let phase = Phase::Run { quick: options.quick };
         let mut run = cargo();
         run.args(bench_args(bench, phase));
@@ -172,7 +193,6 @@ fn run_set(root: &Path, options: &Options, set: &[Bench], out: &Path, notices: &
         });
     }
     let report = report(options, &host, &commit, &runs);
-    let path = out.join("report.json");
     let text = serde_json::to_string_pretty(&report).map_err(|e| format!("bench: {e}"))?;
     std::fs::write(&path, format!("{text}\n")).map_err(|e| format!("bench: {}: {e}", path.display()))?;
     // The notices repeat what the report holds, so a failed write, for example to a closed
@@ -326,6 +346,11 @@ struct BuildFailure {
     message: String,
     started: bool,
     output: Vec<u8>,
+}
+
+/// The name of the file in the results folder that holds the output of `bench`'s run.
+fn run_log(bench: &Bench) -> String {
+    format!("{}.{}.txt", bench.package, bench.target)
 }
 
 /// The name of the file in the results folder that holds the output of `bench`'s failed build.
@@ -727,6 +752,49 @@ mod tests {
         let failure = result.unwrap_err();
         assert!(!failure.started, "{failure:?}");
         assert!(!exists);
+    }
+
+    /// The results of an earlier run are gone before the first command, those of the second benchmark
+    /// included, and a benchmark that fails to build leaves no output behind.
+    #[test]
+    fn a_failed_build_leaves_no_results_of_an_earlier_run() {
+        let out = temp_dir("earlier");
+        std::fs::create_dir_all(&out).unwrap();
+        let earlier = [out.join("report.json"), out.join(run_log(&A)), out.join(run_log(&B)), out.join(build_log(&B))];
+        for path in &earlier {
+            std::fs::write(path, "earlier").unwrap();
+        }
+        let left_at_start = std::cell::OnceCell::new();
+        let result = run_set(Path::new("."), &Options::default(), &[A, B], &out, &mut io::sink(), || {
+            left_at_start.get_or_init(|| earlier.iter().filter(|p| p.exists()).cloned().collect::<Vec<_>>());
+            Command::new(out.join("no-such-program"))
+        });
+        let outputs: Vec<bool> = [A, B].iter().map(|b| out.join(run_log(b)).exists()).collect();
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(out.join("report.json")).unwrap_or_default()).unwrap_or_default();
+        std::fs::remove_dir_all(&out).unwrap();
+        assert!(result.is_err());
+        assert_eq!(left_at_start.into_inner(), Some(Vec::new()));
+        assert_eq!(outputs, [false, false]);
+        assert_eq!(report["benchmarks"][0]["status"], "failed");
+    }
+
+    /// A folder where a benchmark's output goes stands for a file that cannot be removed.
+    #[test]
+    fn an_earlier_output_that_cannot_be_removed_stops_the_run_before_the_first_build() {
+        let out = temp_dir("kept");
+        let kept = out.join(run_log(&B));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(out.join("report.json"), "earlier").unwrap();
+        let started = std::cell::Cell::new(false);
+        let result = run_set(Path::new("."), &Options::default(), &[A, B], &out, &mut io::sink(), || {
+            started.set(true);
+            Command::new(out.join("no-such-program"))
+        });
+        let reported = out.join("report.json").exists();
+        std::fs::remove_dir_all(&out).unwrap();
+        let err = result.unwrap_err();
+        assert!(err.contains(&kept.display().to_string()), "{err}");
+        assert!(!started.get() && !reported);
     }
 
     #[test]
