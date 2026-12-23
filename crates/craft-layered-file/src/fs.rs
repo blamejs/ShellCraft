@@ -66,6 +66,9 @@ pub enum WriteOutcome {
 ///
 /// With [`Expect::Absent`], the file is created with [`ManagedFileFs::create_new`], so a file
 /// another program creates in the meantime is kept and returned as [`WriteOutcome::Changed`].
+/// [`WriteOutcome::Changed`] with [`Found::Missing`] then means that the path changed during the
+/// write but holds no file, for example because its symbolic link was removed or names another
+/// missing file; the first write can be tried again.
 /// With [`Expect::Hash`], the file is replaced with [`ManagedFileFs::replace`], which checks the
 /// hash once more just before the replacement. A write by another program that lands between
 /// that last check and the replacement is overwritten. A change made after the replacement is
@@ -113,9 +116,13 @@ impl RealFs {
     /// links (FAT and exFAT, for example) nothing is created and the call fails with
     /// [`io::ErrorKind::Unsupported`], also when the system denies the link with `EPERM`, the
     /// error Unix gives for such a volume. When the link fails for another reason, the call
-    /// fails with that error.
+    /// fails with that error. When `path` is a symbolic link to a missing file, it must still name
+    /// that file just before the temporary file is linked into place. When the link was replaced,
+    /// removed or names another file by then, nothing is created and the call fails with
+    /// [`io::ErrorKind::AlreadyExists`]. When the links form a loop by then, it fails with
+    /// [`io::ErrorKind::InvalidInput`].
     pub fn create_new_on(atomic: &dyn craft_atomic::AtomicFs, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        craft_atomic::write_new_custom(&Guarded::new(atomic, None), path, bytes)
+        craft_atomic::write_new_custom(&Guarded::new(atomic, path, None), path, bytes)
     }
 
     /// Replaces `path` with `bytes` through `atomic`, as [`ManagedFileFs::replace`] does with
@@ -130,7 +137,7 @@ impl RealFs {
         bytes: &[u8],
         expected: ContentHash,
     ) -> io::Result<Option<Found>> {
-        let guarded = Guarded::new(atomic, Some((path, expected)));
+        let guarded = Guarded::new(atomic, path, Some(expected));
         let written = craft_atomic::atomic_write_custom(&guarded, retry, path, bytes);
         match guarded.changed.into_inner() {
             Some(found) => Ok(Some(found)),
@@ -142,22 +149,24 @@ impl RealFs {
 /// The `AtomicFs` of a checked write. It refuses to create a file directly, so `craft-atomic`
 /// cannot fall back to copying the temporary file into a new target when linking it fails
 /// (temporary files are still created through `create_new_keeping`), and it checks the target
-/// before each rename.
+/// before each rename and before it links a new file into place.
 #[cfg(not(target_arch = "wasm32"))]
 struct Guarded<'a> {
     inner: &'a dyn craft_atomic::AtomicFs,
+    /// The caller's path, which can be a symbolic link to the file being written.
+    path: &'a Path,
     /// Why linking the temporary file into place failed.
     link_error: std::cell::RefCell<Option<io::Error>>,
-    /// The caller's path and the hash its file must still have, for a replacement.
-    replacing: Option<(&'a Path, ContentHash)>,
+    /// The hash the file must still have, for a replacement.
+    expected: Option<ContentHash>,
     /// What the path held when it was not what the caller expected.
     changed: std::cell::RefCell<Option<Found>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> Guarded<'a> {
-    fn new(inner: &'a dyn craft_atomic::AtomicFs, replacing: Option<(&'a Path, ContentHash)>) -> Self {
-        Self { inner, link_error: None.into(), replacing, changed: None.into() }
+    fn new(inner: &'a dyn craft_atomic::AtomicFs, path: &'a Path, expected: Option<ContentHash>) -> Self {
+        Self { inner, path, link_error: None.into(), expected, changed: None.into() }
     }
 }
 
@@ -187,9 +196,9 @@ impl craft_atomic::AtomicFs for Guarded<'_> {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        if let Some((path, expected)) = self.replacing {
-            let same_file = link_target(path)? == to;
-            let found = RealFs.read(path, MAX_FILE_BYTES as u64)?;
+        if let Some(expected) = self.expected {
+            let same_file = link_target(self.path)? == to;
+            let found = RealFs.read(self.path, MAX_FILE_BYTES as u64)?;
             if !same_file || !matches!(&found, Found::Bytes(b) if ContentHash::of(b) == expected) {
                 *self.changed.borrow_mut() = Some(found);
                 return Err(io::Error::other("the file changed before it was replaced"));
@@ -199,7 +208,12 @@ impl craft_atomic::AtomicFs for Guarded<'_> {
     }
 
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.inner.hard_link(from, to).map_err(|e| {
+        let linked = match link_target(self.path) {
+            Ok(target) if target == to => self.inner.hard_link(from, to),
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) => Err(e),
+        };
+        linked.map_err(|e| {
             let kind = e.kind();
             *self.link_error.borrow_mut() = Some(e);
             kind.into()
@@ -240,13 +254,19 @@ fn no_hard_links(e: &io::Error) -> bool {
 /// the file it replaces: `path` itself when it is not a link.
 #[cfg(not(target_arch = "wasm32"))]
 fn link_target(path: &Path) -> io::Result<std::path::PathBuf> {
+    let is_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
     let mut target = path.to_path_buf();
     // `craft-atomic` follows at most this many links.
     for _ in 0..40 {
-        if !std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_symlink()) {
+        if !is_link(&target) {
             return Ok(target);
         }
-        let next = std::fs::read_link(&target)?;
+        let next = match std::fs::read_link(&target) {
+            Ok(next) => next,
+            // Another program removed or replaced the link after the check above: look again.
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) || !is_link(&target) => continue,
+            Err(e) => return Err(e),
+        };
         target = target.parent().map(|dir| dir.join(&next)).unwrap_or(next);
     }
     Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: too many levels of symbolic links", path.display())))

@@ -376,6 +376,42 @@ fn a_link_to_a_missing_file_reads_as_missing_and_a_first_write_creates_its_targe
     assert!(!dir.0.join("missing").exists());
 }
 
+/// A link to a missing file is replaced by a file, repointed, removed or made to loop while the
+/// first write is flushed. The write creates nothing at the file the link named before.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_missing_file_that_changes_during_a_first_write_stops_it() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new("moved-dangling-link");
+    let (path, old) = (dir.0.join("rules.md"), dir.0.join("old.md"));
+    let replace = || std::fs::write(&path, b"edited\n").unwrap();
+    let repoint = || symlink("new.md", &path).unwrap();
+    let remove = || ();
+    let make_loop = || symlink("rules.md", &path).unwrap();
+    let cases: [(&str, &dyn Fn(), io::ErrorKind); 4] = [
+        ("replaced", &replace, io::ErrorKind::AlreadyExists),
+        ("repointed", &repoint, io::ErrorKind::AlreadyExists),
+        ("removed", &remove, io::ErrorKind::AlreadyExists),
+        ("loop", &make_loop, io::ErrorKind::InvalidInput),
+    ];
+    for (name, change, kind) in cases {
+        let _ = std::fs::remove_file(&path);
+        symlink("old.md", &path).unwrap();
+        let on_sync = || {
+            std::fs::remove_file(&path).unwrap();
+            change();
+        };
+        let err = RealFs::create_new_on(&Busy { on_sync: &on_sync, ..Busy::default() }, &path, b"ours\n").expect_err(name);
+        assert_eq!(err.kind(), kind, "{name}: {err}");
+        assert!(!old.exists(), "{name}: a file was created where the link pointed before");
+        let left = std::fs::read_dir(&dir.0).unwrap().filter(|e| e.as_ref().unwrap().path() != path).count();
+        assert_eq!(left, 0, "{name}: a file was left behind");
+        if name == "replaced" {
+            assert_eq!(std::fs::read(&path).unwrap(), b"edited\n");
+        }
+    }
+}
+
 /// A folder that cannot be opened is still a folder, not an unreadable file.
 #[cfg(unix)]
 #[test]

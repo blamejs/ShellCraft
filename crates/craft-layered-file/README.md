@@ -90,7 +90,12 @@ the file is opened with `O_NONBLOCK`, so a FIFO does not block the read.
 fails when a file already exists there. On a volume without hard links, such as FAT or exFAT, a
 first write creates nothing and fails with `io::ErrorKind::Unsupported`. On Unix, a link that the
 system denies with `EPERM` gives the same error, because such volumes report `EPERM` too. A link
-that fails for another reason keeps its own error.
+that fails for another reason keeps its own error. When the path is a symbolic link to a missing
+file, it is followed again just before the new file is linked into place. When the link was
+replaced, removed or names another file by then, nothing is created and `WriteOutcome::Changed`
+returns what the path holds. That is `Found::Missing` when it holds no file, and the first write
+can then be tried again. When the links form a loop by then, the write fails with
+`io::ErrorKind::InvalidInput`.
 
 A replacement reads the target again after the temporary file is written and flushed, before each
 attempt to rename it over the target, so a replacement whose first rename succeeds reads the file
