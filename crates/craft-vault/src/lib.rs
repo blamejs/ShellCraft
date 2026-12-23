@@ -36,6 +36,16 @@
 //!   caller's [`MergeRule`] for the item's kind: the last writer wins, both versions are kept and
 //!   the item is in conflict, or each field takes the value with the latest stamp
 //!   ([`merge_fields`]).
+//! - A delete entry ([`EntryDraft::delete`]) removes an item's versions below a bound, and a
+//!   deleted version's body and wraps can then go while its header and signature stay as a
+//!   [`Tombstone`]. A [`Checkpoint`] records the log at one entry: its key entries and every
+//!   item's tracker state. A device that joins verifies a checkpoint that the enrolling device
+//!   and at least one other device signed ([`Checkpoint::verify`], with its [`Enrollment`], which
+//!   lists the enrolling device's key entries in a [`KeyEntryList`]) and starts its log
+//!   ([`Log::from_checkpoint`]) and trackers ([`ItemVersions::from_checkpoint`]) from it. A device
+//!   behind a delete verifies one that at least [`MIN_CHECKPOINT_SIGNERS`] devices of its own log
+//!   signed ([`Checkpoint::verify_with_log`]) and takes tombstones with [`Log::accept_tombstone`].
+//!   Trackers never apply a tombstone, since it has no basis.
 //!
 //! The crate does no I/O, reads no clock and takes its randomness from the caller: callers pass
 //! the time and a [`CryptoRng`], store the entries, drafts and wrap records in their byte forms,
@@ -59,8 +69,16 @@
 //! one pass over the content. Applying a version removes at most [`MAX_BASIS`] versions from the
 //! current set, which holds at most one version per device, after reading at most 747 bytes of
 //! the sealed body. Merging fields costs one map lookup and at most one insertion per field of
-//! each version.
+//! each version. Applying a delete walks the current set once. Building a checkpoint copies each
+//! tracker's state and the key entries; its digest is one BLAKE3 hash of its byte form, and
+//! verifying it replays at most 17 key entries and checks at most 16 signatures; more signatures
+//! are refused before any is checked. Verifying it with a log also looks up each current version
+//! and copies the hash of each later entry the log holds. Accepting a tombstone costs one Ed25519
+//! verification, a few lookups per key entry and signer, and two map lookups in the checkpoint. The
+//! first one taken with a checkpoint the log has not reached also looks up and keeps the hash of
+//! each of its current versions; so does one taken after a tombstone with another such checkpoint.
 
+mod checkpoint;
 mod codec;
 mod entry;
 mod head;
@@ -69,10 +87,14 @@ mod log;
 mod merge;
 mod outbox;
 
+pub use checkpoint::{
+    CHECKPOINT_FORMAT_VERSION, CHECKPOINT_INTERVAL, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Enrollment,
+    KeyEntryList, MIN_CHECKPOINT_SIGNERS, VerifiedCheckpoint,
+};
 pub use codec::DecodeError;
 pub use entry::{
-    DEVICE_ADD_BODY_LEN, DRAFT_HEADER_LEN, DeviceId, DraftError, Entry, EntryDraft, EntryHash, EntryKind, FORMAT_VERSION, HEADER_LEN, Header, ItemId,
-    MAX_BODY, RECOVERY_KEY_BODY_LEN, SIGNATURE_LEN, VaultId, body_hash,
+    DELETE_BODY_LEN, DEVICE_ADD_BODY_LEN, DRAFT_HEADER_LEN, DeviceId, DraftError, Entry, EntryDraft, EntryHash, EntryKind, FORMAT_VERSION,
+    HEADER_LEN, Header, ItemId, MAX_BODY, RECOVERY_KEY_BODY_LEN, SIGNATURE_LEN, TOMBSTONE_LEN, Tombstone, VaultId, body_hash,
 };
 pub use head::{
     FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, HeadReport, MAX_DEFERRED_HEADS, MAX_FORK_PROOFS, Recorded, SignedHead, ViewCheck,

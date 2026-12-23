@@ -168,9 +168,9 @@ pub enum Scope {
     /// The listed devices: at least one, and at most [`MAX_DEVICES`].
     Devices(BTreeSet<DeviceId>),
     /// Only this device. The item's entry goes into the log and the outbox like any other, so the
-    /// chain other devices sync has no gap. Its key is wrapped only to this device, with no
-    /// recovery wrap, and the caller keeps that one wrap record on this device, so no other device
-    /// or back end can open the item.
+    /// chain other devices sync has no gap, and back ends store its sealed body and header. Its key
+    /// is wrapped only to this device, with no recovery wrap, and the caller keeps that one wrap
+    /// record on this device, so no other device or back end can open the item.
     ThisDevice(DeviceId),
 }
 
@@ -844,8 +844,8 @@ pub fn open_item(opener: &Opener<'_>, entry: &Entry, wraps: &[WrapRecord]) -> Re
 /// one vault. It holds sets the caller has checked with [`check_wraps`]; it does no I/O.
 ///
 /// The store remembers the item and hash of every set that [`Self::remove_recipient`] or
-/// [`Self::remove_item`] deleted records from, 48 bytes each, and refuses to take that set again.
-/// The removal and refusal cover the affected sets the store holds at the time of the call.
+/// [`Self::remove_item`] deleted records from and of every set given to [`Self::remove_set`],
+/// 48 bytes each, and refuses to take that set again. For the first two, the removal and refusal cover the affected sets the store holds at the time of the call.
 /// A caller that has not loaded every set for the item uses [`Self::restore_removed`] to mark
 /// each set the narrowing removes before or instead of loading it, using the item and the
 /// wrap-set hash its entry carries.
@@ -916,10 +916,20 @@ impl WrapStore {
         removed
     }
 
+    /// Deletes the records of the version of `item` whose entry carries `wrap_set`, as a delete
+    /// entry does for each version it removes while later versions of the item stay, and returns
+    /// how many it deleted. [`Self::insert`] refuses the set from then on, also when the store did
+    /// not hold it, so a copy fetched later does not bring it back. The zero hash, which a version
+    /// under the vault key carries, names no set. The caller removes a set only when no version it
+    /// keeps carries the same wrap-set hash.
+    pub fn remove_set(&mut self, item: ItemId, wrap_set: EntryHash) -> usize {
+        if wrap_set == EntryHash::ZERO { 0 } else { self.restore_removed(item, wrap_set) }
+    }
+
     /// Deletes every wrap set of `item` and returns how many records it deleted. Versions sealed
     /// with [`seal_wrapped`] can no longer be opened from the store; versions sealed with
-    /// [`seal_under_vault_key`] have no wrap records and still open with the vault key.
-    /// [`Self::insert`] refuses the deleted sets again.
+    /// [`seal_under_vault_key`] have no wrap records and still open with the vault key while their
+    /// bodies are available. [`Self::insert`] refuses the deleted sets again.
     pub fn remove_item(&mut self, item: ItemId) -> usize {
         let mut removed = 0;
         let pruned = &mut self.removed;

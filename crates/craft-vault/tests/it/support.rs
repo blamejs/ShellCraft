@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 
-use craft_vault::{DeviceId, Entry, EntryDraft, EntryHash, ItemId, Log, SIGNATURE_LEN, SigningKey, VaultId, VerifyingKey, WrapSecretKey};
+use craft_vault::{Accepted, DeviceId, Entry, EntryDraft, EntryHash, ItemId, Log, SIGNATURE_LEN, SigningKey, VaultId, VerifyingKey, WrapSecretKey};
 use rand_core::{TryCryptoRng, TryRng};
 
 /// A device of a test vault: its id, its signing key and its wrapping key pair.
@@ -51,9 +51,9 @@ pub fn small_order_key_and_signature() -> (VerifyingKey, [u8; SIGNATURE_LEN]) {
     (VerifyingKey::from_bytes(&identity).unwrap(), signature)
 }
 
-/// Accepts `entry` into `log` and records it in `entries`.
+/// Appends `entry` to `log` and records it in `entries`. An entry the log already holds fails.
 pub fn append(log: &mut Log, entries: &mut Vec<Entry>, entry: Entry) {
-    log.accept(&entry).unwrap();
+    assert_eq!(log.accept(&entry), Ok(Accepted::Appended));
     entries.push(entry);
 }
 

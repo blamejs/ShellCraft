@@ -372,6 +372,36 @@ fn narrowing_starts_a_generation_the_removed_device_cannot_open() {
 }
 
 #[test]
+fn removing_a_deleted_versions_set_leaves_the_others_and_refuses_a_copy() {
+    let mut v = vault();
+    let mut store = WrapStore::new(VAULT);
+    let scope = devices(&[&v.a, &v.b]);
+    let key = ItemKey::generate(&mut TestRng::new(1));
+    // The two generations take their randomness from different seeds, so the sets differ.
+    let (_, first_wraps) = write_scoped(&mut v, &scope, 0, &key, b"v1");
+    let (second, second_wraps) = write_scoped(&mut v, &scope, 1, &key, b"v2");
+    let first_set = store.insert(ITEM, first_wraps.clone()).unwrap();
+    let second_set = store.insert(ITEM, second_wraps).unwrap();
+    assert_eq!(store.len(), 6);
+
+    assert_eq!(store.remove_set(ITEM, first_set), 3);
+    assert_eq!(store.remove_set(ITEM, first_set), 0);
+    assert!(store.wraps(ITEM, first_set).is_empty());
+    assert_eq!(store.len(), 3);
+    assert_eq!(open_as(&v, &v.b, &second, store.wraps(ITEM, second_set)).unwrap(), b"v2");
+    assert_eq!(store.insert(ITEM, first_wraps.clone()), Err(ItemError::WrapSetRemoved));
+
+    // A store that never held the set refuses it too, and the zero hash of a version under the
+    // vault key names no set.
+    let mut late = WrapStore::new(VAULT);
+    assert_eq!(late.remove_set(ITEM, EntryHash::ZERO), 0);
+    assert_eq!(late.removed_sets().count(), 0);
+    assert_eq!(late.remove_set(ITEM, first_set), 0);
+    assert_eq!(late.removed_sets().collect::<Vec<_>>(), [(ITEM, first_set)]);
+    assert_eq!(late.insert(ITEM, first_wraps), Err(ItemError::WrapSetRemoved));
+}
+
+#[test]
 fn narrowing_to_one_device_removes_the_recovery_keys_wraps() {
     let mut v = vault();
     let mut store = WrapStore::new(VAULT);

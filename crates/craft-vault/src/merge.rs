@@ -5,10 +5,11 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::checkpoint::{ItemState, VerifiedCheckpoint};
 use crate::codec::{DecodeError, Reader};
-use crate::entry::{DeviceId, Entry, EntryKind, ItemId};
+use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, ItemId};
 use crate::item::read_item_header;
-use crate::log::{Log, MAX_DEVICES, Position};
+use crate::log::{Log, LogError, MAX_DEVICES, Position};
 
 /// The most versions a [`Basis`] names: one current version for each of [`MAX_DEVICES`] devices.
 pub const MAX_BASIS: usize = MAX_DEVICES;
@@ -46,10 +47,14 @@ pub struct Basis(BTreeSet<VersionId>);
 
 impl Basis {
     /// A basis naming `versions`. It refuses more than [`MAX_BASIS`] distinct versions.
+    /// It stops at the first distinct version past the limit.
     pub fn new(versions: impl IntoIterator<Item = VersionId>) -> Result<Self, MergeError> {
-        let set: BTreeSet<VersionId> = versions.into_iter().collect();
-        if set.len() > MAX_BASIS {
-            return Err(MergeError::TooManyReplaced(set.len()));
+        let mut set = BTreeSet::new();
+        for version in versions {
+            set.insert(version);
+            if set.len() > MAX_BASIS {
+                return Err(MergeError::TooManyReplaced(MAX_BASIS + 1));
+            }
         }
         Ok(Self(set))
     }
@@ -117,13 +122,16 @@ pub enum MergeRule {
     PerField,
 }
 
-/// A current version: its id and the log sequence of the entry that holds it.
+/// A current version: its id, the log sequence of the entry that holds it, and the hash of its
+/// key-wrap set, which finds its wraps in a [`crate::WrapStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Current {
     /// The version.
     pub id: VersionId,
     /// The sequence of its entry in the log.
     pub sequence: u64,
+    /// The wrap-set hash its entry carries; zero for an item key under the vault key.
+    pub wrap_set: EntryHash,
 }
 
 /// What a merge rule makes of an item's current versions.
@@ -178,19 +186,69 @@ pub fn merge_fields<K: Ord + Clone, V: Clone>(versions: &[BTreeMap<K, Stamped<V>
 /// when it cannot open some of them, for example after a narrowing that left it out. The tracker
 /// keeps at most one current version per device, so at most [`MAX_DEVICES`], and one counter per
 /// device; replaced versions stay only in the log.
+///
+/// A delete entry for the item removes the current versions earlier in the log than the sequence
+/// it names. Once a checkpoint that two devices signed holds the delete, a back end may serve
+/// those versions as tombstones, which carry no basis; a tracker therefore never applies a
+/// tombstone, and a device that reaches one starts its trackers from the checkpoint instead
+/// ([`ItemVersions::from_checkpoint`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemVersions {
     item: ItemId,
-    current: BTreeMap<VersionId, u64>,
+    current: BTreeMap<VersionId, (u64, EntryHash, EntryHash)>,
     latest: BTreeMap<DeviceId, u64>,
     max_counter: u64,
+    deleted_below: u64,
     last: Option<Position>,
 }
 
 impl ItemVersions {
     /// A tracker for `item` with no version applied.
     pub fn new(item: ItemId) -> Self {
-        Self { item, current: BTreeMap::new(), latest: BTreeMap::new(), max_counter: 0, last: None }
+        Self { item, current: BTreeMap::new(), latest: BTreeMap::new(), max_counter: 0, deleted_below: 0, last: None }
+    }
+
+    /// The tracker of `item` as `checkpoint` holds it, for a log that holds the checkpoint's head:
+    /// a log started from the checkpoint, or one that has reached it. For a log that has reached
+    /// it, the checkpoint is checked against the log as [`Log::accept_tombstone`] checks it: every
+    /// key entry must be the entry the log holds at its sequence, and at least
+    /// [`crate::MIN_CHECKPOINT_SIGNERS`] of the devices whose signatures counted must be devices
+    /// the log adds, each with the key its signature verified with. The item's current versions
+    /// must match any hash the log holds at their sequences. An item the checkpoint does
+    /// not hold starts with no version. The tracker applies only entries after the checkpoint, so a
+    /// log that started from a later checkpoint, and does not hold all of them, is refused.
+    pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint, log: &Log, item: ItemId) -> Result<Self, MergeError> {
+        let position = checkpoint.position();
+        if checkpoint.vault() != log.vault() || position.sequence < log.start() || !log.holds(position) {
+            return Err(MergeError::CheckpointNotInLog);
+        }
+        checkpoint.check_for(log).map_err(MergeError::CheckpointNotForLog)?;
+        let mut tracker = Self::new(item);
+        if let Some(state) = checkpoint.item_state(item) {
+            for &(sequence, hash, _) in state.current.values() {
+                log.check_known(Position { sequence, hash }).map_err(MergeError::CheckpointNotForLog)?;
+            }
+            tracker.current = state.current.clone();
+            tracker.latest = state.latest.clone();
+            tracker.max_counter = state.latest.values().copied().max().unwrap_or(0);
+            tracker.deleted_below = state.deleted_below;
+        }
+        tracker.last = Some(position);
+        Ok(tracker)
+    }
+
+    /// What a checkpoint records of the tracker, or `None` when it has applied nothing.
+    pub(crate) fn state(&self) -> Option<ItemState> {
+        if self.latest.is_empty() && self.deleted_below == 0 {
+            return None;
+        }
+        Some(ItemState { deleted_below: self.deleted_below, latest: self.latest.clone(), current: self.current.clone() })
+    }
+
+    /// The last entry applied, or the checkpoint's entry for a tracker that started from one and
+    /// has applied nothing since.
+    pub(crate) fn last(&self) -> Option<Position> {
+        self.last
     }
 
     /// The item it tracks.
@@ -198,20 +256,34 @@ impl ItemVersions {
         self.item
     }
 
-    /// Applies the version that `entry` holds, with the basis its sealed body's header names. The
-    /// entry must be an item entry for this item that `log` holds, with a body in the form the
-    /// seal functions write, later in the log than every version applied before, with a counter
-    /// higher than its writer's earlier versions of the item and than every version its basis
-    /// names, and at most one higher than every version applied before. A writer takes its counter
-    /// from versions earlier in the log, so the caller applies every version of the item in log
-    /// order, those this device cannot open included. A refused version changes nothing, and
-    /// every device refuses the same versions.
+    /// The highest sequence below which a delete entry applied to the tracker deleted the item's
+    /// versions, or 0 when none did.
+    pub fn deleted_below(&self) -> u64 {
+        self.deleted_below
+    }
+
+    /// Applies `entry`, an entry for this item that `log` holds, later in the log than every entry
+    /// applied before.
     ///
-    /// `log` must also hold the last version applied. A caller that replaces its log with another
-    /// one starts a new tracker and applies the item's versions from the start.
+    /// For an item version, it applies the version with the basis its sealed body's header names.
+    /// The body must be in the form the seal functions write, and the counter higher than its
+    /// writer's earlier versions of the item and than every version its basis names, and at most
+    /// one higher than every version applied before. A writer takes its counter from versions
+    /// earlier in the log, so the caller applies every version of the item in log order, those
+    /// this device cannot open included.
+    ///
+    /// For a delete entry, it removes the current versions whose entries are below the sequence
+    /// the delete names. The writers' counters stay, so a later version still takes a higher one.
+    ///
+    /// A refused entry changes nothing, and every device refuses the same entries.
+    ///
+    /// `log` must also hold the last entry applied, or, for a tracker that started from a
+    /// checkpoint and has applied nothing since, the checkpoint's entry. A caller that replaces its
+    /// log with another one starts a new tracker: with [`Self::from_checkpoint`] when the new log
+    /// started from a checkpoint, otherwise by applying the item's entries from the start.
     pub fn apply(&mut self, log: &Log, entry: &Entry) -> Result<(), MergeError> {
         let header = entry.header();
-        if header.kind != EntryKind::Item {
+        if !matches!(header.kind, EntryKind::Item | EntryKind::Delete) {
             return Err(MergeError::NotAnItem);
         }
         if header.item != self.item {
@@ -220,8 +292,20 @@ impl ItemVersions {
         if header.vault != log.vault() || log.hash_at(header.sequence) != Some(entry.hash()) {
             return Err(MergeError::NotInLog);
         }
-        if self.last.is_some_and(|last| log.hash_at(last.sequence) != Some(last.hash)) {
+        if self.last.is_some_and(|last| !log.holds(last)) {
             return Err(MergeError::OtherLog);
+        }
+        let position = Position { sequence: header.sequence, hash: entry.hash() };
+        if header.kind == EntryKind::Delete {
+            if self.last.is_some_and(|last| header.sequence <= last.sequence) {
+                return Err(MergeError::OutOfOrder);
+            }
+            // The log accepted the entry, so its body names a sequence from 1 up to its own.
+            let below = entry.deleted_below().ok_or(MergeError::NotAnItem)?;
+            self.current.retain(|_, &mut (sequence, _, _)| sequence >= below);
+            self.deleted_below = self.deleted_below.max(below);
+            self.last = Some(position);
+            return Ok(());
         }
         let basis = read_item_header(entry.body()).map_err(MergeError::Body)?.basis;
         if self.last.is_some_and(|last| header.sequence <= last.sequence) {
@@ -240,17 +324,17 @@ impl ItemVersions {
         for v in basis.versions() {
             self.current.remove(&v);
         }
-        self.current.insert(VersionId::of(entry), header.sequence);
+        self.current.insert(VersionId::of(entry), (header.sequence, entry.hash(), header.wrap_set));
         self.latest.insert(header.device, header.counter);
         self.max_counter = self.max_counter.max(header.counter);
-        self.last = Some(Position { sequence: header.sequence, hash: entry.hash() });
+        self.last = Some(position);
         Ok(())
     }
 
     /// The current versions: the higher counter first, and with equal counters the lower device
     /// id first, so the first is the one [`MergeRule::LastWriter`] picks.
     pub fn current(&self) -> Vec<Current> {
-        let mut list: Vec<Current> = self.current.iter().map(|(&id, &sequence)| Current { id, sequence }).collect();
+        let mut list: Vec<Current> = self.current.iter().map(|(&id, &(sequence, _, wrap_set))| Current { id, sequence, wrap_set }).collect();
         list.sort_by_key(|c| c.id.rank());
         list
     }
@@ -294,14 +378,15 @@ impl ItemVersions {
 /// Why a version could not be applied, or a basis or counter could not be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeError {
-    /// The entry is not an item entry.
+    /// The entry is neither an item version nor a delete.
     NotAnItem,
-    /// The entry holds a version of another item.
+    /// The entry is for another item.
     OtherItem,
     /// The log does not hold the entry.
     NotInLog,
-    /// The log does not hold the last version applied: the tracker's versions come from another
-    /// log, or from one that held more entries.
+    /// The log does not hold the last entry applied, or the entry of the checkpoint the tracker
+    /// started from: the tracker's versions come from another log, or from one that held more
+    /// entries.
     OtherLog,
     /// The entry's body is not a sealed item in the form the seal functions write.
     Body(DecodeError),
@@ -315,17 +400,25 @@ pub enum MergeError {
     /// The counter is more than one higher than every version applied before it, so its writer
     /// cannot have taken it from versions earlier in the log.
     CounterSkipsAhead,
-    /// A basis would name more than [`MAX_BASIS`] versions.
+    /// The basis exceeds [`MAX_BASIS`]. The count is the number of distinct versions seen when
+    /// the limit was passed. The basis names at least that many distinct versions.
     TooManyReplaced(usize),
     /// The next counter would pass `u64::MAX`.
     CounterExhausted,
+    /// The checkpoint is of another vault, the log does not hold its head, or the log started from
+    /// a later checkpoint.
+    CheckpointNotInLog,
+    /// The log holds the checkpoint's head but does not take the checkpoint: a key entry is not
+    /// the entry the log holds at its sequence, or too few of its signers are devices of the log.
+    /// The log's error.
+    CheckpointNotForLog(LogError),
 }
 
 impl fmt::Display for MergeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAnItem => f.write_str("the entry is not an item"),
-            Self::OtherItem => f.write_str("the entry holds another item"),
+            Self::NotAnItem => f.write_str("the entry is neither an item version nor a delete"),
+            Self::OtherItem => f.write_str("the entry is for another item"),
             Self::NotInLog => f.write_str("the log does not hold the entry"),
             Self::OtherLog => f.write_str("the log does not hold the versions already applied"),
             Self::Body(e) => write!(f, "the entry's sealed item is malformed: {e}"),
@@ -333,8 +426,10 @@ impl fmt::Display for MergeError {
             Self::CounterNotIncreasing => f.write_str("the counter is not higher than the device's earlier version of the item"),
             Self::CounterNotAfterBasis => f.write_str("the counter is not higher than a version the entry replaces"),
             Self::CounterSkipsAhead => f.write_str("the counter is more than one past every earlier version of the item"),
-            Self::TooManyReplaced(n) => write!(f, "the basis names {n} versions, more than {MAX_BASIS} allowed"),
+            Self::TooManyReplaced(n) => write!(f, "the basis names at least {n} versions, more than {MAX_BASIS} allowed"),
             Self::CounterExhausted => f.write_str("the item's counter cannot go higher"),
+            Self::CheckpointNotInLog => f.write_str("the log does not hold the checkpoint's head and the entries after it"),
+            Self::CheckpointNotForLog(e) => write!(f, "the log does not take the checkpoint: {e}"),
         }
     }
 }

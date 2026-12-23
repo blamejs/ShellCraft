@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use craft_vault::{
-    Accepted, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, ItemVersions, Log,
-    LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey,
-    WrapStore, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
+    Accepted, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, EntryKind, Holder, ItemContext, ItemError, ItemId, ItemKey, ItemVersions,
+    Log, LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey,
+    WrapSecretKey, WrapStore, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -111,6 +111,49 @@ fn a_recovery_key_the_log_would_refuse_is_refused_and_can_be_discarded() {
     assert_eq!(outbox.discard_oldest(), Some(late));
     let batch = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()).unwrap();
     assert_eq!(log.accept(&batch[0]), Ok(Accepted::Appended));
+}
+
+#[test]
+fn a_delete_goes_out_after_the_writes_before_it() {
+    let (a, _, mut log) = two_devices();
+    let version = item(1, b"x");
+    let entry = sign_next(&log, &a, &version);
+    log.accept(&entry).unwrap();
+    let mut outbox = Outbox::default();
+    let delete = EntryDraft::delete(version.item_id(), log.len(), 0);
+    for draft in [item(2, b"y"), delete.clone(), item(1, b"z")] {
+        outbox.push(draft).unwrap();
+    }
+    // Only the item's versions leave the outbox with it; the delete still goes out.
+    assert_eq!(outbox.discard_item(version.item_id()), [item(1, b"z")]);
+    let batch = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()).unwrap();
+    assert_eq!(batch.iter().map(|e| e.header().kind).collect::<Vec<_>>(), [EntryKind::Item, EntryKind::Delete]);
+    assert_eq!(batch[1].body(), delete.body());
+    for entry in &batch {
+        assert_eq!(log.accept(entry), Ok(Accepted::Appended));
+    }
+}
+
+#[test]
+fn a_delete_the_log_would_refuse_ends_the_batch_and_can_be_discarded() {
+    let (a, _, log) = two_devices();
+    let mut outbox = Outbox::default();
+    // At sequence 3 the bound is one too high.
+    let early = EntryDraft::delete(ItemId([1; 16]), log.len() + 2, 0);
+    for draft in [item(2, b"y"), early.clone(), item(3, b"z")] {
+        outbox.push(draft).unwrap();
+    }
+    let send = |outbox: &Outbox, log: &Log| outbox.batch(log, &no_wraps(), a.id, &a.key, BatchLimits::default());
+    let mut log = log;
+    let batch = send(&outbox, &log).unwrap();
+    assert_eq!(batch.len(), 1);
+    outbox.acknowledge(1).unwrap();
+    // Before the acknowledged write is in the log, the delete would be at sequence 2.
+    assert_eq!(send(&outbox, &log), Err(OutboxError::Refused(LogError::BadDelete)));
+    log.accept(&batch[0]).unwrap();
+    assert_eq!(send(&outbox, &log), Err(OutboxError::Refused(LogError::BadDelete)));
+    assert_eq!(outbox.discard_oldest(), Some(early));
+    assert_eq!(send(&outbox, &log).unwrap()[0].header().item, ItemId([3; 16]));
 }
 
 #[test]
