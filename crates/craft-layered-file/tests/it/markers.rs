@@ -7,8 +7,20 @@ fn markers_read_back_as_the_device_they_name() {
     for markers in [md(), hash()] {
         let id = device("d-01_AB");
         assert_eq!(markers.classify(&markers.begin(&id)), Some(MarkerLine::Begin(id.clone())));
-        assert_eq!(markers.classify(&format!("  {}\r\n", markers.end(&id))), Some(MarkerLine::End(id.clone())));
+        assert_eq!(markers.classify(&format!("{} \t\r\n", markers.end(&id))), Some(MarkerLine::End(id.clone())));
         assert_eq!(markers.classify("ordinary text"), None);
+    }
+}
+
+#[test]
+fn an_indented_line_is_a_marker_only_where_it_is_a_comment() {
+    let (m, h, id) = (md(), hash(), device("d1"));
+    for indent in ["  ", "\t", "\u{feff} "] {
+        assert_eq!(m.classify(&format!("{indent}{}", m.begin(&id))), Some(MarkerLine::Begin(id.clone())), "{indent:?}");
+        for line in [h.begin(&id), h.end(&id), "# app:v2 machine d1 begin".to_owned(), "## app: x".to_owned()] {
+            assert!(h.classify(&line).is_some(), "{line}");
+            assert_eq!(h.classify(&format!("{indent}{line}")), None, "{indent:?} {line}");
+        }
     }
 }
 
