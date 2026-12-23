@@ -9,6 +9,7 @@ mod formats;
 mod layers;
 mod licenses;
 mod release_ready;
+mod scan;
 mod secrets;
 mod version;
 mod wasm;
@@ -24,7 +25,7 @@ use craft_xtask::runner::{self, RunOptions, Step, StepLog, TestMode};
 const XTASK_PACKAGE: &str = "xtask";
 
 /// The steps of `cargo xtask ci`, in the order they run.
-const CI_STEPS: &[&str] = &["fmt", "egui-fork", "clippy", "test", "layers", "secrets", "licenses", "formats", "wasm"];
+const CI_STEPS: &[&str] = &["fmt", "egui-fork", "clippy", "test", "layers", "assets", "brands", "secrets", "licenses", "formats", "wasm"];
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -37,14 +38,17 @@ commands:
   clippy     cargo clippy --workspace --all-targets -- -D warnings
   test       the workspace tests, then the tests of this xtask package
   layers     the crate layers, the apps' banned dependencies and the manifest rules (AGENTS.md)
+  assets     every asset file has a row in ASSETS.md (AGENTS.md)
+  brands     user-visible text names no other terminal app (AGENTS.md)
   secrets    no file Git tracks or would add holds a token shape (AGENTS.md)
   licenses   deny.toml against the Craft license allowlist and source rules, then cargo deny
              --locked check advisories bans licenses sources (needs cargo-deny and the network)
   formats    the format registry, the fixtures of each format version and the format tags in the
              sources (AGENTS.md)
   wasm       cargo check --target wasm32-unknown-unknown for the crates that build for the web
-  ci         fmt, egui-fork, clippy, test, layers, secrets, licenses, formats and wasm in that order,
-             stopping at the first failure (wasm is left out while no crate builds for the web);
+  ci         fmt, egui-fork, clippy, test, layers, assets, brands, secrets, licenses, formats and
+             wasm in that order, stopping at the first failure (wasm is left out while no crate
+             builds for the web);
              `ci --report <file>` also writes the result of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
   release-ready
@@ -144,6 +148,8 @@ fn step<'a>(root: &'a Path, name: &str) -> Option<Step<'a>> {
         "clippy" => Step::new("clippy", move |log| clippy(root, log)),
         "test" => Step::new("test", move |log| test(root, log)),
         "layers" => Step::new("layers", move |log| layers::run(root, log)),
+        "assets" => Step::new("assets", move |log| scan::assets(root, log)),
+        "brands" => Step::new("brands", move |log| scan::brands(root, log)),
         "secrets" => Step::new("secrets", move |log| secrets::run(root, log)),
         "licenses" => Step::new("licenses", move |log| licenses::run(root, log)),
         "formats" => Step::new("formats", move |log| formats::run(root, log)),
@@ -200,7 +206,7 @@ mod tests {
 
     #[test]
     fn ci_leaves_the_wasm_step_out_only_with_no_crate_to_check() {
-        assert_eq!(ci_steps(&[]), ["fmt", "egui-fork", "clippy", "test", "layers", "secrets", "licenses", "formats"]);
+        assert_eq!(ci_steps(&[]), ["fmt", "egui-fork", "clippy", "test", "layers", "assets", "brands", "secrets", "licenses", "formats"]);
         assert_eq!(ci_steps(&["shellcraft-formats"]), CI_STEPS);
     }
 }

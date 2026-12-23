@@ -81,6 +81,30 @@ the maintainer.
 - `assets/`: the app icon and other files listed in `ASSETS.md`.
 - `docs/`: the documentation.
 
+### Assets and product names
+
+`cargo xtask assets` and `cargo xtask brands` read the files that Git tracks or would add.
+
+- Every asset file has a row in `ASSETS.md`. A file is an asset when its extension is on
+  `craft-xtask`'s asset list (images, icons, fonts, sound, video, documents and others) or when it
+  holds a NUL byte in its first 8,000 bytes, as a binary test fixture does. The first cell of the
+  row spells the file's path in backticks. A path in backticks that holds a `/` in the License cell
+  names a license file, which must be a file that Git tracks or would add. A binary file at the
+  repository root needs an extension or a folder, even when it has a row.
+- User-visible text names no other terminal app: the string literals and doc comments of Rust
+  sources outside test code, the `description` and `keywords` of each `Cargo.toml`, and every line
+  of the other text files, Markdown included. Test code is the items under `#[cfg(test)]`, a file
+  under `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
+  `tests_*.rs` or `*_tests.rs`. An item with `#![cfg(test)]` inside its braces is read as production
+  code: put `#[cfg(test)]` above the item instead. A file with a NUL byte in its first 8,000 bytes, a
+  file that starts with a UTF-16 byte order mark, and the `Cargo.lock` files that Cargo writes are
+  not read, and any other file larger than 8 MiB fails the check. The names are `NAMES` in
+  `xtask/src/scan.rs`.
+- A format identifier that the code must match, such as another app's settings key or file
+  extension, stays in a Rust source as a string literal on one line, the only literal of any kind
+  on that line, with a comment on the line that holds `brand-ok`. In a text file other than a manifest
+  or Markdown, a line that holds `brand-ok` is not checked.
+
 ### Layers
 
 Each crate belongs to one layer and depends only on crates in its own layer or a lower one.
@@ -114,6 +138,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat` | L0 |
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
+| `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
 | `shellcraft` | L6 |
@@ -251,13 +276,14 @@ standard error of each one go to `bench/<crate>.<target>.txt` in Cargo's target 
 unless `CARGO_TARGET_DIR` or `build.target-dir` in the Cargo configuration names another), and
 `bench/report.json` there records the set, the host's operating system, architecture and CPU count,
 the commit, and each benchmark's status and run time. When a benchmark fails to build, the build's
-output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. The report
-names the host by the value of
-`BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative to the
-workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull request
-that adds such a benchmark adds its row there. `cargo xtask bench` fails when a row names a bench
-target the workspace does not have or a set lists a row twice. No benchmark exists in either set
-yet, so both write a report with no benchmarks and say so.
+output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. Before the first
+build, the run removes the report and the files of its benchmarks that an earlier run left in the
+folder, and stops with an error when one of them cannot be removed. The report names the host by the
+value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
+to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
+request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
+row names a bench target the workspace does not have or a set lists a row twice. No benchmark exists
+in either set yet, so both write a report with no benchmarks and say so.
 
 CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
 `cargo xtask bench --platform` on each operating system it measures and list the results in its
@@ -374,6 +400,8 @@ failure:
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `assets` | every asset file has a row in `ASSETS.md` (see Assets and product names) |
+| `brands` | user-visible text names no other terminal app (see Assets and product names) |
 | `secrets` | no file Git tracks or would add holds a token shape (see below) |
 | `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
