@@ -263,7 +263,7 @@ fn readings_with(name: &str, value: &str) -> Vec<craft_chat::Reading> {
 }
 
 #[test]
-fn a_date_header_is_read_in_each_rfc_2822_form_and_a_malformed_one_gives_no_readings() {
+fn a_date_header_is_read_in_each_http_and_mail_form_and_a_malformed_one_gives_no_readings() {
     let date = ServerTime::from_unix_millis(1_796_205_600_000);
     for same in [
         "Wed, 02 Dec 2026 10:00:00 +0000",
@@ -276,6 +276,9 @@ fn a_date_header_is_read_in_each_rfc_2822_form_and_a_malformed_one_gives_no_read
         "Wed, 02 Dec 2026 10:00:00 Z",
         "Wed, 02 Dec 2026 10:00:00 A",
         "Wed, 02 Dec 2026 10:00:00 GMT (comment)",
+        "Wed, 02 Dec 2026 10:00:00 GMT(UTC) (comment)",
+        "Wednesday, 02-Dec-26 10:00:00 GMT",
+        "Wed Dec  2 10:00:00 2026",
         "02 Dec 2026 10:00:00 UT",
         "Wed, 2 Dec 2026 10:00:00 GMT",
         "  Wed, 02 Dec 2026 10:00:00 GMT  ",

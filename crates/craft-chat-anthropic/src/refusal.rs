@@ -54,11 +54,7 @@ use std::time::Duration;
 
 use craft_chat::{CallError, Fault, Limit, MeterId, Reading, ReadingSource, Refill, Reported, Response, ServerTime};
 use jiff::Timestamp;
-use jiff::fmt::rfc2822::DateTimeParser;
 use serde::Deserialize;
-
-/// Reads the RFC 2822 `date` header.
-static RFC2822: DateTimeParser = DateTimeParser::new();
 
 /// How long an account is left alone after a 429 that gives no `retry-after`.
 pub const NO_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -130,7 +126,7 @@ fn retry_after(response: &Response<'_>) -> Option<Duration> {
 
 /// The limit readings carried by a response's headers.
 pub fn readings(response: &Response<'_>) -> Vec<Reading> {
-    let Some(read_at) = response.header("date").and_then(|v| rfc2822(v.trim())).and_then(server_time) else {
+    let Some(read_at) = response.header("date").and_then(ServerTime::from_http_date) else {
         return Vec::new();
     };
     let source = if (200..300).contains(&response.status) { ReadingSource::CallResponse } else { ReadingSource::LimitError };
@@ -149,26 +145,6 @@ pub fn readings(response: &Response<'_>) -> Vec<Reading> {
             Reading::new(meter, Reported::Remaining { remaining, limit }, Refill::Continuous { full_in }, read_at, source).ok()
         })
         .collect()
-}
-
-/// `text` as an RFC 2822 date, or `None` when it does not parse, its offset is 24 hours or more,
-/// or its zone is a name other than `UT`, `GMT`, `Z`, `EST`, `EDT`, `CST`, `CDT`, `MST`, `MDT`,
-/// `PST`, `PDT` or a one-letter military zone (any case).
-fn rfc2822(text: &str) -> Option<Timestamp> {
-    let date = RFC2822.parse_zoned_datetime(text).ok()?;
-    (known_zone(text) && date.offset().seconds().abs() < 24 * 60 * 60).then(|| date.timestamp())
-}
-
-/// Whether the zone of `text`, its last word before any trailing comment, is a numeric offset or
-/// one of the names [`rfc2822`] lists. jiff reads every other alphabetic zone of three to five
-/// letters as UTC.
-fn known_zone(text: &str) -> bool {
-    let date = text.split('(').next().unwrap_or("");
-    let zone = date.split_ascii_whitespace().next_back().unwrap_or("");
-    let name = zone.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
-    name.is_empty()
-        || ["ut", "gmt", "z", "est", "edt", "cst", "cdt", "mst", "mdt", "pst", "pdt"].iter().any(|known| name.eq_ignore_ascii_case(known))
-        || (name.len() == 1 && !name.eq_ignore_ascii_case("j"))
 }
 
 /// `text` as an RFC 3339 date and time: `YYYY-MM-DD`, then `T`, `t` or a space, then `hh:mm:ss`
