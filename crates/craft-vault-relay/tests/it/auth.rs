@@ -2,7 +2,7 @@ use craft_vault_relay::auth::{MAX_AUTHORIZATION_LEN, MAX_BODY_LEN, MAX_SKEW_SECS
 use craft_vault_relay::{
     AuthError, Authorization, DeviceId, Endpoint, Environment, Request, Route, VaultId, Verifier, body_hash, check_body_len, sign, signed_message,
 };
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, SigningKey, Verifier as _, VerifyingKey};
 
 use crate::every_route;
 
@@ -89,6 +89,26 @@ fn a_request_signed_by_another_key_is_refused() -> Result<(), AuthError> {
     let auth = signed(&route, b"sealed", NOW, 1)?;
     let other = SigningKey::from_bytes(&[8; 32]).verifying_key();
     assert_eq!(verifier()?.check(&route, b"sealed", &auth, &other, NOW, 0), Err(AuthError::BadSignature));
+    Ok(())
+}
+
+#[test]
+fn a_signature_by_a_small_order_key_is_refused() -> Result<(), AuthError> {
+    let route = route();
+    let request = Request { environment: Environment::Staging, host: HOST, route: &route, body_hash: body_hash(b"sealed") };
+    // The identity point as the key: R = B, the base point, with s = 1 satisfies the plain
+    // verification equation for every message.
+    let mut identity = [0; 32];
+    identity[0] = 1;
+    let key = VerifyingKey::from_bytes(&identity).unwrap();
+    let mut signature = [0; 64];
+    signature[..32].fill(0x66);
+    signature[0] = 0x58;
+    signature[32] = 1;
+    let message = signed_message(&request, device(), NOW, 1)?;
+    assert!(key.verify(&message, &Signature::from_bytes(&signature)).is_ok(), "the plain check accepts it");
+    let auth = Authorization { device: device(), time: NOW, counter: 1, signature };
+    assert_eq!(verifier()?.check(&route, b"sealed", &auth, &key, NOW, 0), Err(AuthError::BadSignature));
     Ok(())
 }
 
