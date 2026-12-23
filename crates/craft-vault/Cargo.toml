@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 blake3 = { version = "1.8.2", default-features = false, features = ["std"] }
-ed25519-dalek = "3.0.0"
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 
 [dev-dependencies]
 craft-testkit = { workspace = true }

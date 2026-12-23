@@ -18,10 +18,10 @@ its previous hash.
 learns when it joins the vault. The first entry must be that device adding itself. After that,
 `Log::accept` adds an entry only when its sequence is the log's length, its previous hash is the
 head's hash, and its signature verifies against the key of a device that a verified device-add
-entry added. A device-add entry must name a new device id and a new, usable key, and a vault holds
-at most 16 devices. An entry the log already holds is reported as `AlreadyHeld`; a different entry
-at a held sequence is a fork. The log keeps 32 bytes per entry, the entry hashes, and not the
-bodies.
+entry added. A device-add entry must name a new device id and a new, usable key, which is a point of
+the prime-order subgroup other than the identity, and a vault holds at most 16 devices. An entry the
+log already holds is reported as `AlreadyHeld`; a different entry at a held sequence is a fork. The
+log keeps 32 bytes per entry, the entry hashes, and not the bodies.
 
 `Log::compare` tells how another log's head relates to this one: the same, ahead, behind (a back
 end that shows it has rolled back or is withholding entries), or forked.

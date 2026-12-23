@@ -1,9 +1,10 @@
 use craft_vault::{
-    Comparison, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, Position, Recorded, SignedHead,
-    VaultId, ViewCheck,
+    Comparison, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, Position, Recorded, SIGNATURE_LEN,
+    SignedHead, VaultId, ViewCheck,
 };
+use ed25519_dalek::{Signature, Verifier as _};
 
-use crate::support::{Device, VAULT, append, item, new_log, sign_next};
+use crate::support::{Device, VAULT, append, item, new_log, sign_next, small_order_key_and_signature};
 
 const NOW: u64 = 1_800_000_000_000;
 const HOUR: u64 = 60 * 60 * 1000;
@@ -44,6 +45,18 @@ fn a_head_reads_back_and_verifies_only_against_its_device() {
     assert_eq!(read, head);
     assert!(read.signed_by(&b.key.verifying_key()));
     assert!(!read.signed_by(&a.key.verifying_key()));
+}
+
+#[test]
+fn a_head_signed_with_a_small_order_key_does_not_verify() {
+    let (_, b, log, _) = two_devices();
+    let (weak, signature) = small_order_key_and_signature();
+    let mut bytes = head_of(&b, &log, NOW).to_bytes();
+    let signed_len = HEAD_LEN - SIGNATURE_LEN;
+    bytes[signed_len..].copy_from_slice(&signature);
+    let message = [b"craft-vault head signature v1\0", &bytes[..signed_len]].concat();
+    assert!(weak.verify(&message, &Signature::from_bytes(&signature)).is_ok(), "the plain check accepts it");
+    assert!(!SignedHead::from_bytes(&bytes).unwrap().signed_by(&weak));
 }
 
 #[test]

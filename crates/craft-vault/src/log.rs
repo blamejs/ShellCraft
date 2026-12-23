@@ -69,7 +69,8 @@ pub enum LogError {
     /// The signature does not verify against the signing device's key.
     BadSignature,
     /// A device-add entry's body is not a device id and a usable Ed25519 public key, or it sets
-    /// an item, a counter or a wrap-set hash.
+    /// an item, a counter or a wrap-set hash. A usable key is a point of the prime-order subgroup
+    /// other than the identity, as every key made from a secret key is.
     BadDeviceAdd,
     /// A device-add entry adds a device id that is already in the vault.
     DeviceAlreadyAdded(DeviceId),
@@ -237,7 +238,8 @@ impl Log {
         }
         let (device, key_bytes) = entry.added_device().ok_or(LogError::BadDeviceAdd)?;
         let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| LogError::BadDeviceAdd)?;
-        if key.is_weak() {
+        // The identity is in the prime-order subgroup, so small order is checked too.
+        if key.is_weak() || !key.to_edwards().is_torsion_free() {
             return Err(LogError::BadDeviceAdd);
         }
         if devices.contains_key(&device) {
