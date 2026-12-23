@@ -45,12 +45,15 @@ device's clock. A head that names another entry than the kept head at one sequen
 `WentBack`. When either names an entry the log holds with a different hash, `HeadBook::report` lists
 the device as forked for that log from then on, whatever is recorded later, and its heads confirm
 nothing. When the differing head is the one that names the earlier entry and the head is not refused,
-`record` returns `Forked` and the book keeps the head that names the later entry. The book holds a
-differing head as proof when no proof it holds for the device differs from the log, so a caller with
-one log needs one proof per device. It holds up to 8 per device (`MAX_FORK_PROOFS`) and never
-replaces one. A device that needs one more, or that signs a head for another entry at the sequence of
-a proof, is listed as forked for every log. A new book starts without what another one knew about
-forks.
+`record` returns `Forked` and the book keeps the head that names the later entry. The book holds each
+differing head as proof, one for each sequence, and `HeadBook::report` compares every one of them with
+the log it is given, so a head that differed from the log it was recorded with is also a fork in any
+other log that holds a different hash at its sequence. A head that matches the log, or whose entry the
+log does not reach yet, is not held as proof, and is compared with other logs only while it is the kept
+head. The book holds up to 8 proofs per device (`MAX_FORK_PROOFS`) and never replaces one. A device
+with a differing head at one more sequence, or that signs a head for another entry at the sequence of a
+proof, is listed as forked for every log, the log its heads follow included. A new book starts without
+what another one knew about forks.
 
 The book keeps the key that verified each head. A head that verifies against a log
 holding another key for its device than the kept head's is refused as `KeyChanged`, and in
