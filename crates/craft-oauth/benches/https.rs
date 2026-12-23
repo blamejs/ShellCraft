@@ -1,9 +1,9 @@
 //! Time per token request sent by `TokenClient` to a local TLS server, printed as microseconds.
 //!
 //! Run with `cargo bench -p craft-oauth --bench https`. Each request opens a connection, runs a
-//! TLS 1.3 handshake with an ECDSA P-256 certificate, posts the token request and reads a
-//! 145-byte answer. The server runs on the same single-threaded runtime, so the time covers both
-//! sides of the exchange.
+//! TLS 1.3 handshake with the `X25519MLKEM768` key exchange and an ECDSA P-256 certificate, posts
+//! the token request and reads a 145-byte answer. The server runs on the same single-threaded
+//! runtime, so the time covers both sides of the exchange.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 const ROUNDS: u32 = 500;
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
     let key = KeyPair::generate()?;
     let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()])?.signed_by(&key, &ca)?;
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![leaf.der().clone()], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())))?;

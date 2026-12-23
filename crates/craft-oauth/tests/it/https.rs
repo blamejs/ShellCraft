@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio_rustls::rustls::version::TLS12;
 use tokio_rustls::rustls::{DEFAULT_VERSIONS, ServerConfig, SupportedProtocolVersion};
@@ -31,13 +31,17 @@ fn pki() -> Pki {
 }
 
 fn pki_for(versions: &[&'static SupportedProtocolVersion]) -> Pki {
+    pki_with(aws_lc_rs::default_provider(), versions)
+}
+
+fn pki_with(provider: CryptoProvider, versions: &[&'static SupportedProtocolVersion]) -> Pki {
     let mut params = CertificateParams::new(Vec::new()).unwrap();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
     let key = KeyPair::generate().unwrap();
     let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap().signed_by(&key, &ca).unwrap();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
@@ -137,6 +141,20 @@ async fn a_token_request_is_posted_over_tls_and_its_answer_read() {
     assert!(head.contains("\r\nhost: 127.0.0.1:"), "{head}");
     assert_eq!(param(&received.body, "code").as_deref(), Some(CODE));
     assert!(param(&received.body, "code_verifier").is_some_and(|verifier| verifier.len() == 43), "{}", received.body);
+}
+
+#[tokio::test]
+async fn a_server_that_accepts_only_a_post_quantum_or_only_a_classical_key_exchange_answers() {
+    for group in [aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::X25519] {
+        let pki = pki_with(CryptoProvider { kx_groups: vec![group], ..aws_lc_rs::default_provider() }, DEFAULT_VERSIONS);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = request(listener.local_addr().unwrap().port());
+        let answer = reply("200 OK", "", br#"{"access_token":"at-1","token_type":"Bearer"}"#);
+        let served = tokio::spawn(serve(listener, pki.acceptor.clone(), answer, None));
+        let tokens = pki.client().send(&request, std::future::pending()).await;
+        assert_eq!(tokens.err(), None, "a server that accepts only {:?}", group.name());
+        assert!(served.await.unwrap().is_some());
+    }
 }
 
 #[tokio::test]
