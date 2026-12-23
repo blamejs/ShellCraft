@@ -11,6 +11,7 @@ mod licenses;
 mod release_ready;
 mod version;
 mod wasm;
+mod worker_runtime;
 mod workspace;
 
 use std::ffi::OsString;
@@ -49,6 +50,13 @@ commands:
              count the pull requests merged into main since the previous alpha tag, or since the
              root commit while there is none; exits 0 at 50 or more after the first alpha, 1 when
              not ready and 2 on an error
+  worker-runtime
+             build the vault Worker with its test routes, run it in the local Workers runtime
+             (workerd, installed by npm ci) and drive its routes; needs Node.js 22.12 or later and
+             worker-build 0.9.0
+  worker-modules
+             the vault Worker's modules in its build/ folder exist and were built without the test
+             routes; wrangler.toml's build command runs it after worker-build
   bench      the end-to-end benchmarks, or with `--platform` this operating system's own
              benchmarks; `--quick` makes a short run, and the report goes to bench/ in the
              target folder (`bench --help` lists the options)
@@ -62,6 +70,8 @@ fn main() -> ExitCode {
         Some(Some("ci")) => root().and_then(|root| ci(&root, rest)),
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
         Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
+        Some(Some("worker-runtime")) => root().and_then(|root| worker_runtime(&root, rest)),
+        Some(Some("worker-modules")) => root().and_then(|root| worker_modules(&root, rest)),
         Some(Some("release-ready")) => return release_ready::main(rest),
         Some(Some("bench")) => root().and_then(|root| bench::run(&root, rest)),
         Some(Some("-h" | "--help" | "help")) | None => {
@@ -118,6 +128,23 @@ fn single(root: &Path, name: &str, args: &[OsString]) -> Result<(), String> {
     }
     let mut steps: Vec<Step<'_>> = step(root, name).into_iter().collect();
     runner::run_steps(&mut steps, &RunOptions::default().with_title(name)).map(|_| ()).map_err(String::from)
+}
+
+/// `cargo xtask worker-runtime` ([`worker_runtime`]).
+fn worker_runtime(root: &Path, args: &[OsString]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err(format!("`cargo xtask worker-runtime` takes no arguments\n\n{USAGE}"));
+    }
+    let mut steps = [Step::new("worker-runtime", move |log| worker_runtime::run(root, log))];
+    runner::run_steps(&mut steps, &RunOptions::default().with_title("worker-runtime")).map(|_| ()).map_err(String::from)
+}
+
+/// `cargo xtask worker-modules` ([`worker_runtime::check_release_modules`]).
+fn worker_modules(root: &Path, args: &[OsString]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err(format!("`cargo xtask worker-modules` takes no arguments\n\n{USAGE}"));
+    }
+    worker_runtime::check_release_modules(root)
 }
 
 /// The steps of `ci` when the `wasm` step checks `wasm_crates`: every step in [`CI_STEPS`], without

@@ -4,8 +4,9 @@
 //! - Each row has a name made of lowercase ASCII letters and digits in groups joined by single
 //!   dashes, with a last group that is not all digits, a version of 1 or more, an owner that is a
 //!   `shellcraft-<name>` workspace member, and a marker that follows its rules: a tag prefix is
-//!   `shellcraft-<name>-`, a key is a bare TOML key, and magic bytes are not empty. No two rows
-//!   share a name, and no row's magic bytes start with another row's.
+//!   `shellcraft-<name>-`, a key is a bare TOML key, magic bytes are not empty, and a version
+//!   table's name is ASCII letters, digits and underscores and does not start with a digit. No
+//!   two rows share a name, and no row's magic bytes start with another row's.
 //! - The owner of each format holds `tests/fixtures/<name>/v<N>/` with a file in it for every
 //!   version from 1 to the current one, and `tests/fixtures/<name>/` holds nothing else except
 //!   names that start with a dot.
@@ -181,6 +182,14 @@ pub fn registry_problems(formats: &[Format], members: &[&str]) -> Vec<String> {
                 }
             }
             Marker::UserVersion => {}
+            Marker::VersionTable(table) => {
+                let named = table.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+                if !named || !table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    problems.push(format!(
+                        "`{name}`: its version table `{table}` is not ASCII letters, digits and underscores after a letter or underscore"
+                    ));
+                }
+            }
         }
     }
     problems
@@ -809,6 +818,7 @@ mod tests {
         Format { name: "config", owner: "shellcraft-engine", marker: Marker::Key("schema_version"), current: 1 },
         Format { name: "ui-state", owner: "shellcraft-engine", marker: Marker::Magic(b"SCUI"), current: 1 },
         Format { name: "usage", owner: "shellcraft-engine", marker: Marker::UserVersion, current: 3 },
+        Format { name: "relay", owner: "shellcraft-engine", marker: Marker::VersionTable("_schema_v2"), current: 1 },
     ];
 
     const MEMBERS: &[&str] = &["xtask", "shellcraft-formats", "shellcraft-engine", "craft-codec"];
@@ -970,6 +980,9 @@ mod tests {
             (row("cache", Marker::Magic(b"SCUI"), 1), "`cache` and `ui-state`"),
             (row("cache", Marker::Magic(b"SC"), 1), "`cache` and `ui-state`"),
             (row("cache", Marker::Magic(b"SCUIX"), 1), "`cache` and `ui-state`"),
+            (row("cache", Marker::VersionTable(""), 1), "its version table ``"),
+            (row("cache", Marker::VersionTable("2schema"), 1), "its version table `2schema`"),
+            (row("cache", Marker::VersionTable("schema version"), 1), "its version table `schema version`"),
         ] {
             let problems = with(bad);
             assert_eq!(problems.len(), 1, "{bad:?}: {problems:?}");

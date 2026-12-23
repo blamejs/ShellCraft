@@ -242,8 +242,9 @@ pub const MUST_NOT_LINK: &[App] = &[
     App {
         dir: "apps/shellcraft-vault-worker",
         targets: Web,
-        // `craft-vault` holds the vault's crypto.
-        banned: &[ShellcraftCrates { except: &[] }, Crate("craft-vault"), Crate("craft-keywrap"), Crate("craft-keystore"), Crate("tokio")],
+        // `craft-vault` holds the vault's crypto. `worker` links tokio without a runtime, for its
+        // I/O traits; every tokio runtime turns on `rt`.
+        banned: &[ShellcraftCrates { except: &[] }, Crate("craft-vault"), Crate("craft-keywrap"), Crate("craft-keystore"), Feature("tokio", "rt")],
         release_banned: &[],
     },
 ];
@@ -2860,6 +2861,15 @@ shellcraft-webgate v0.1.0 (/w/apps/shellcraft-webgate)||
         let problems =
             check_links("shellcraft-vault-worker", row("apps/shellcraft-vault-worker").banned, &linked(vault, "shellcraft-vault-worker").unwrap());
         assert_eq!(problems, ["`shellcraft-vault-worker` links `craft-vault`, which it must not link"]);
+        // `worker` links tokio for its I/O traits; tokio's runtime is what the Worker must not link.
+        let tokio = |features: &str| {
+            format!("shellcraft-vault-worker v0.1.0 (/w/apps/shellcraft-vault-worker)||\n└── worker v0.9.0||\n    └── tokio v1.54.1|{features}|\n")
+        };
+        let links = |tree: &str| {
+            check_links("shellcraft-vault-worker", row("apps/shellcraft-vault-worker").banned, &linked(tree, "shellcraft-vault-worker").unwrap())
+        };
+        assert_eq!(links(&tokio("")), Vec::<String>::new());
+        assert_eq!(links(&tokio("rt,rt-multi-thread")), ["`shellcraft-vault-worker` links `tokio` with its `rt` feature, which it must not link"]);
         // Another package with the app's name is linked like any other.
         let namesake = "shellcraft-webgate v0.1.0 (/w/apps/shellcraft-webgate)||\n└── shellcraft-webgate v0.0.9||\n";
         let problems = check_links("shellcraft-webgate", row("apps/shellcraft-webgate").banned, &linked(namesake, "shellcraft-webgate").unwrap());
