@@ -9,8 +9,11 @@ use craft_chat::{
     BoxFuture, CallError, CredentialHandle, Event, EventStream, EventStreamExt, Fault, LimitKind, Message, Options, Part, Provider, Request, Role,
     SessionKey, StopReason, Token, TokenUsage,
 };
+use rustls::NamedGroup;
+use rustls::server::Acceptor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
+use tokio_rustls::LazyConfigAcceptor;
 
 const HANDLE: CredentialHandle = CredentialHandle::new(7);
 
@@ -377,4 +380,21 @@ async fn the_tls_connector_reports_a_refused_port_and_a_server_without_tls() {
     let plain = connector.connect(&Endpoint::new("127.0.0.1", port)).await.err();
     assert_eq!(plain, Some(Fault::Tls));
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_tls_connector_offers_a_post_quantum_key_exchange_first_and_classical_ones_after() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The server reads the client's first message and closes the connection.
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let start = LazyConfigAcceptor::new(Acceptor::default(), socket).await.unwrap();
+        start.client_hello().named_groups().unwrap().to_vec()
+    });
+    let closed = TlsConnector::new().unwrap().connect(&Endpoint::new("127.0.0.1", port)).await.err();
+    assert_eq!(closed, Some(Fault::Tls));
+    let groups = server.await.unwrap();
+    assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768), "the client offered {groups:?}");
+    assert!(groups.contains(&NamedGroup::X25519), "the client offered {groups:?}");
 }
