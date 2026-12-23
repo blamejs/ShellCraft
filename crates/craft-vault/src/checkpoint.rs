@@ -72,9 +72,9 @@ impl KeyEntryList {
         self.0.iter().copied()
     }
 
-    /// Whether the list holds `position`.
-    pub(crate) fn contains(&self, position: Position) -> bool {
-        self.0.contains(&position)
+    /// The hash the list holds at `sequence`, if it names that sequence.
+    pub(crate) fn hash_at(&self, sequence: u64) -> Option<EntryHash> {
+        self.0.iter().find(|p| p.sequence == sequence).map(|p| p.hash)
     }
 }
 
@@ -188,11 +188,11 @@ impl Checkpoint {
     /// The checkpoint must be of the enrollment's vault. The device-add and recovery-key entries are
     /// replayed as the log would accept them, in a chain from the enrollment's first device adding
     /// itself with its key; entries at consecutive sequences must chain, and one at the checkpoint's
-    /// own sequence must have the checkpoint's hash. Every current version's entry hash must match any
-    /// key entry, checkpoint head or other current version at the same sequence, and every writer an
-    /// item's state names must be a device those entries add. More than [`MAX_DEVICES`] signatures
-    /// are refused before the key entries are replayed. The checkpoint must be at or before the
-    /// enrolling device's head, and a hash the checkpoint holds at the head's sequence must be the
+    /// own sequence must have the checkpoint's hash. No current version may be at a key entry's
+    /// sequence, and one at the sequence of the checkpoint's head or of another current version must
+    /// have the same entry hash. Every writer an item's state names must be a device those entries
+    /// add. More than [`MAX_DEVICES`] signatures are refused before the key entries are replayed.
+    /// The checkpoint must be at or before the enrolling device's head, and a hash the checkpoint holds at the head's sequence must be the
     /// head's hash. The enrollment's key-entry list may hold no entry after that head, and none at
     /// the head's sequence with another hash. The checkpoint's key entries must be exactly the
     /// entries that list holds up to the checkpoint, with the same sequences and hashes, so a
@@ -206,7 +206,7 @@ impl Checkpoint {
     /// The log [`Log::from_checkpoint`] starts from the result must reach the enrolling device's
     /// head: the entry it takes at the head's sequence must have the head's hash. Up to that head it
     /// takes a device-add or recovery-key entry only when the list holds it, and at each sequence
-    /// the list names it takes only the entry with the listed hash.
+    /// the list names it takes only a device-add or recovery-key entry with the listed hash.
     pub fn verify(&self, enrollment: &Enrollment, signatures: &[CheckpointSignature]) -> Result<VerifiedCheckpoint, CheckpointError> {
         if self.vault != enrollment.vault {
             return Err(CheckpointError::OtherVault);
@@ -340,7 +340,7 @@ impl Checkpoint {
     fn check_held(&self, log: &Log) -> Result<(), LogError> {
         for held in self.key_positions() {
             log.check_known(held)?;
-            log.check_listed(held)?;
+            log.check_listed(held, true)?;
             if held.sequence < log.len() && !log.holds(held) {
                 return Err(LogError::Fork { sequence: held.sequence });
             }
