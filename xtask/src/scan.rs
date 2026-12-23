@@ -10,11 +10,12 @@
 //! - `brands`: user-visible text names no other terminal app ([`NAMES`]). The check reads the string
 //!   literals and doc comments of Rust sources outside test code, the values of `description` and
 //!   `keywords` fields in each `Cargo.toml` (every line of one that does not parse), and every line
-//!   of the other text files. Test code is the items under `#[cfg(test)]`, a file or an item under
+//!   of the other text files. Test code is the items under `#[cfg(test)]`, a file under
 //!   `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
-//!   `tests_*.rs` or `*_tests.rs`. A file with a NUL byte in its first [`BINARY_PROBE_BYTES`] bytes,
-//!   a file that starts with a UTF-16 byte order mark, and a `Cargo.lock` are not read, and any other
-//!   file larger than [`MAX_TEXT_BYTES`] is an error.
+//!   `tests_*.rs` or `*_tests.rs`. An item with `#![cfg(test)]` inside its braces is read. A file with
+//!   a NUL byte in its first [`BINARY_PROBE_BYTES`] bytes, a file that starts with a UTF-16 byte order
+//!   mark, and a `Cargo.lock` are not read, and any other file larger than [`MAX_TEXT_BYTES`] is an
+//!   error.
 //!
 //! A format identifier that the code matches may keep such a name in a Rust source: a string literal
 //! on one line, the only literal of any kind on that line, with a comment on the line that holds [`MARKER`]. In a
@@ -588,11 +589,9 @@ struct Pending {
 
 /// The string literals and doc comments of the Rust source `src` outside items under
 /// `#[cfg(test)]`, and the lines of its comments that hold [`MARKER`]. A source with
-/// `#![cfg(test)]` outside any item has none, and neither does an item with `#![cfg(test)]` directly
-/// inside its `{ … }`, such as an inline module or a function: its doc comments and attributes, the
-/// code before the `{` and everything up to the matching `}` are test code. A `#![cfg(test)]` directly
-/// inside the brackets or braces of a macro call has no effect. Both test attributes take effect only
-/// outside other attributes.
+/// `#![cfg(test)]` outside any item has none. A `#![cfg(test)]` inside brackets or braces has no
+/// effect, so an inline module, a function or a block that holds one is read, and so is the input of
+/// a macro call. Both test attributes take effect only outside other attributes.
 ///
 /// The item under `#[cfg(test)]` usually ends at its first `{ … }` block, at a `;` at its level, or
 /// at the `}`, `)` or `]` that closes the list holding it. A block followed by `else` continues the
@@ -668,10 +667,6 @@ fn rust_text(src: &str) -> RustText {
     // open. They return to these values at its `]`, so the item after it is read as if the attribute
     // were not there.
     let mut before_attr = (false, None::<u8>, None::<(usize, usize, bool)>, false);
-    // The index in `out.literals` where the item or statement the scan is in starts, and for each
-    // open `{`, innermost last, the index of the item that holds it and whether the `{` can hold an
-    // inner attribute of that item. The `{` of a macro call cannot.
-    let (mut item_start, mut braces) = (0usize, Vec::<(usize, bool)>::new());
     let mut lookahead = Lookahead::default();
     while let Some(&c) = b.get(i) {
         let mut token = Some(c);
@@ -713,7 +708,6 @@ fn rust_text(src: &str) -> RustText {
                         _ => out.literals.push(Literal { first: line, last: line, text: text.to_owned(), string: false }),
                     }
                     inner_doc = Some(line);
-                    item_start = out.literals.len();
                 } else if comment.starts_with("///") && !comment.starts_with("////") && !skip {
                     match docs.last_mut() {
                         Some(last) if line_doc == Some(line - 1) => {
@@ -758,7 +752,6 @@ fn rust_text(src: &str) -> RustText {
                     let literal = Literal { first, last: line, text, string: false };
                     if inner {
                         out.literals.push(literal);
-                        item_start = out.literals.len();
                     } else {
                         docs.push(literal);
                         line_doc = None;
@@ -778,10 +771,6 @@ fn rust_text(src: &str) -> RustText {
                         line_doc = None;
                     } else {
                         out.literals.push(literal);
-                        // A string in an inner attribute belongs to the item that holds the attribute.
-                        if in_attr.is_some() {
-                            item_start = out.literals.len();
-                        }
                     }
                 } else {
                     out.test_strings.push((first, line));
@@ -805,21 +794,8 @@ fn rust_text(src: &str) -> RustText {
             b'#' if in_attr.is_none() && depth == 0 && nest == 0 && matches!(test_attribute(b, i), Some((true, _))) => {
                 return RustText::default();
             }
-            b'#' if in_attr.is_none()
-                && test_attribute(b, i).is_some_and(|(inner, _)| {
-                    !inner || (!skip && open.last() != Some(&b'(') && open.last() != Some(&b'[') && braces.last().is_some_and(|&(_, holds)| holds))
-                }) =>
-            {
-                let (inner, end) = test_attribute(b, i).unwrap_or((false, i + 1));
-                if inner {
-                    // The item that holds this `{`, such as a module or a function, is test code from
-                    // its first doc comment or attribute to the matching `}`.
-                    let start = braces.last().map_or(out.literals.len(), |&(start, _)| start);
-                    let above = out.literals.drain(start.min(out.literals.len())..).filter(|literal| literal.string);
-                    out.test_strings.extend(above.map(|literal| (literal.first, literal.last)));
-                    test_depth = Some(depth.saturating_sub(1));
-                    test_arrow = false;
-                } else if pending.is_none() {
+            b'#' if in_attr.is_none() && matches!(test_attribute(b, i), Some((false, _))) => {
+                if pending.is_none() {
                     let generic = previous_token == Some(b'<') || generics.last() == Some(&(depth, nest, 1));
                     let parameter = matches!(previous_token, Some(b'|' | b',')) && closure_list == Some((depth, nest));
                     let field = matches!(previous_token, Some(b'{' | b',')) && open.last() == Some(&b'{') && !where_open && !generic && !parameter;
@@ -848,6 +824,7 @@ fn rust_text(src: &str) -> RustText {
                 }
                 // The doc comments and attribute strings above belong to the test item.
                 out.test_strings.extend(docs.drain(..).filter(|literal| literal.string).map(|literal| (literal.first, literal.last)));
+                let end = test_attribute(b, i).map_or(i + 1, |(_, end)| end);
                 // A comment inside the attribute can hold the marker for its line.
                 for (n, part) in src.get(i..end).unwrap_or_default().split('\n').enumerate() {
                     if part.contains(MARKER) {
@@ -919,19 +896,12 @@ fn rust_text(src: &str) -> RustText {
                     }
                 };
                 open.push(kind);
-                braces.push((item_start, previous_token != Some(b'!')));
-                item_start = out.literals.len();
                 where_open = false;
                 depth += 1;
                 i += 1;
             }
             b'}' => {
                 open.pop();
-                // A block inside brackets, or followed by `>` or `,` as in `Foo<{ 1 }, u8>`, is part of
-                // its item. Any other block ends the item or statement before the next one.
-                let held = braces.pop().map_or(0, |(start, _)| start);
-                let goes_on = matches!(open.last(), Some(b'(' | b'[')) || matches!(next_code_byte(b, i + 1), Some(b'>' | b','));
-                item_start = if goes_on { held } else { out.literals.len() };
                 depth = depth.saturating_sub(1);
                 generics.retain(|&(d, _, _)| d <= depth);
                 closure_list = closure_list.filter(|&(d, _)| d <= depth);
@@ -996,9 +966,6 @@ fn rust_text(src: &str) -> RustText {
                 }
                 where_open = false;
                 closure_list = closure_list.filter(|&list| list != (depth, nest));
-                if !matches!(open.last(), Some(b'(' | b'[')) {
-                    item_start = out.literals.len();
-                }
                 i += 1;
             }
             b',' => {
@@ -1299,9 +1266,6 @@ fn rust_text(src: &str) -> RustText {
                             line_doc = None;
                         } else {
                             out.literals.push(literal);
-                            if in_attr.is_some() {
-                                item_start = out.literals.len();
-                            }
                         }
                     } else {
                         out.test_strings.push((first, line));
@@ -1581,19 +1545,24 @@ fn test_attribute(b: &[u8], i: usize) -> Option<(bool, usize)> {
     Some((inner, j))
 }
 
-/// The text of a block doc comment without the `*` that starts each of its lines. The first line does
-/// not need one, and lines of white space at the start and the end do not count. The stars go only when
-/// each other line has one at the same column with only spaces and tabs before it, so a Markdown list
-/// below unstarred text keeps its bullets. The lines keep their numbers.
+/// The text of a block doc comment without the `*` that starts each of its lines, as rustdoc writes it.
+/// The first line does not need one, and neither does the second when the first is empty. Lines of white
+/// space below them and at the end do not count. The stars go only when each other line has one at the
+/// same column with only spaces and tabs before it, so a Markdown list below two lines of unstarred text
+/// keeps its bullets. The lines keep their numbers.
 fn without_stars(text: &str) -> String {
     let mut lines: Vec<&str> = text.lines().collect();
     let written = |line: &&str| !line.trim().is_empty();
-    let below = lines.get_mut(1..).unwrap_or_default();
+    let column = |line: &str| line.find(|c: char| !matches!(c, ' ' | '\t')).filter(|&at| line.as_bytes().get(at) == Some(&b'*'));
+    let start = match lines.as_slice() {
+        ["", second, ..] if column(second).is_none() => 2,
+        _ => 1,
+    };
+    let below = lines.get_mut(start..).unwrap_or_default();
     let (Some(first), Some(last)) = (below.iter().position(written), below.iter().rposition(written)) else {
         return text.to_owned();
     };
     let below = below.get_mut(first..=last).unwrap_or_default();
-    let column = |line: &str| line.find(|c: char| !matches!(c, ' ' | '\t')).filter(|&at| line.as_bytes().get(at) == Some(&b'*'));
     let Some(at) = below.first().and_then(|line| column(line)) else {
         return text.to_owned();
     };
@@ -1957,32 +1926,27 @@ const AFTER: &str = "cmux";
     }
 
     #[test]
-    fn an_inner_test_attribute_covers_the_item_that_holds_it() {
+    fn an_inner_test_attribute_in_braces_hides_nothing_around_or_inside_them() {
+        let element = "fn f() {\nlet v = [\"Ghostty\",\n{ #![cfg(test)] \"Konsole\" },\n\"Tilix\"];\n}\n";
+        assert_eq!(rust(element), [(2, "ghostty"), (3, "konsole"), (4, "tilix")], "a block in an array");
+        let module = "/// Reads Ghostty.\nmod m {\n#![cfg(test)]\nconst A: &str = \"Konsole\";\n}\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(module), [(1, "ghostty"), (4, "konsole"), (6, "tilix")], "a module");
+        let function = "/// Reads Ghostty.\nfn f(a: m! { u8 }) {\n#![cfg(test)]\ng(\"Konsole\")\n}\n";
+        assert_eq!(rust(function), [(1, "ghostty"), (4, "konsole")], "a function");
+        let outer = "#[cfg(test)]\nmod m { #![cfg(test)] const A: &str = \"Ghostty\"; }\nconst B: &str = \"Tilix\";\n";
+        assert_eq!(rust(outer), [(3, "tilix")], "an item under `#[cfg(test)]` is still test code");
+    }
+
+    #[test]
+    fn an_inner_test_attribute_in_macro_input_has_no_effect() {
         for src in [
-            "mod m { #![cfg(test)] const A: &str = \"Ghostty\"; }\nconst B: &str = \"Tilix\";\n",
-            "mod m { #![allow(unused)] #![cfg(test)] fn f() { g({ \"Ghostty\" }) } const A: &str = \"Konsole\"; }\nconst B: &str = \"Tilix\";\n",
-            "/// Reads Ghostty.\n#[doc = \"Konsole\"]\nmod m {\n//! Wraps Guake.\n#![cfg(test)]\n}\nconst B: &str = \"Tilix\";\n",
-            "fn f(a: [u8; { \"Konsole\".len() }]) -> u8 { #![cfg(test)] g(\"Ghostty\") }\nconst B: &str = \"Tilix\";\n",
-            "impl T<{ \"Konsole\".len() }, u8> for S { #![cfg(test)] const A: &str = \"Ghostty\"; }\nconst B: &str = \"Tilix\";\n",
-            "mod a { mod m { #![cfg(test)] const A: &str = \"Ghostty\"; }\nconst B: &str = \"Tilix\"; }\n",
+            "m! { #![cfg(test)] \"Tilix\" }\n",
+            "m! { { #![cfg(test)] \"Tilix\" } }\n",
+            "m!({ #![cfg(test)] \"Tilix\" });\n",
+            "m![({ #![cfg(test)] \"Tilix\" })];\n",
         ] {
-            assert_eq!(rust(src), [(src.lines().count(), "tilix")], "{src}");
+            assert_eq!(rust(src), [(1, "tilix")], "{src}");
         }
-        for src in [
-            "//! Tilix\nmod m { #![cfg(test)] }\n",
-            "const A: &str = \"Tilix\"; mod m { #![cfg(test)] }\n",
-            "fn f() { g(\"Tilix\") } mod m { #![cfg(test)] }\n",
-            "mod a { /*! Tilix */ mod m { #![cfg(test)] } }\n",
-            "mod a { #![doc = \"Tilix\"] mod m { #![cfg(test)] } }\n",
-            "mod a { #![doc = r\"Tilix\"] mod m { #![cfg(test)] } }\n",
-            "m! { #![cfg(test)] const A: &str = \"Tilix\"; }\n",
-        ] {
-            assert_eq!(rust(src), [(1, "tilix")], "the text before the item, or in a macro call, is not test code: {src}");
-        }
-        let shared = "mod m { #![cfg(test)] const A: &str = \"a\"; } const B: &str = \"iTerm2\"; // brand-ok\n";
-        assert_eq!(rust(shared), [(1, "iterm2")], "a string in it counts toward the literals on its line");
-        let above = "#[doc = \"a\"] mod m { #![cfg(test)] } const B: &str = \"iTerm2\"; // brand-ok\n";
-        assert_eq!(rust(above), [(1, "iterm2")], "and so does a string in an attribute above it");
     }
 
     #[test]
@@ -1991,8 +1955,15 @@ const AFTER: &str = "cmux";
         assert_eq!(rust("/*! Imports Windows\r\n  * Terminal profiles. */\r\n"), [(1, "windows terminal")], "an inner one with CRLF line breaks");
         assert!(rust("/**\n * Imports from Windows\n *\n * Terminal profiles\n */\nstruct A;\n").is_empty(), "an empty line ends the match");
         assert!(rust("/// Imports from Windows\n///\n/// Terminal profiles\nstruct A;\n").is_empty(), "and so it does between `///` lines");
-        let list = "/**\nRuns on:\n* Windows\n* Terminal servers\n*/\nstruct A;\n";
-        assert!(rust(list).is_empty(), "the bullets of a list below unstarred text stay");
+        // rustdoc 1.100 writes one paragraph for the first two and a list for the others.
+        let same_line = "/** Runs on:\n * Windows\n * Terminal servers\n */\nstruct A;\n";
+        assert_eq!(rust(same_line), [(2, "windows terminal")], "text on the first line needs no star");
+        let next_line = "/**\nRuns on:\n* Windows\n* Terminal servers\n*/\nstruct A;\n";
+        assert_eq!(rust(next_line), [(3, "windows terminal")], "and neither does text on the line below an empty first line");
+        let two_lines = "/**\nRuns on\nthese:\n* Windows\n* Terminal servers\n*/\nstruct A;\n";
+        assert!(rust(two_lines).is_empty(), "the bullets of a list below two lines of text stay");
+        let spaced = "/**\n\nRuns on:\n\n* Windows\n* Terminal servers\n*/\nstruct A;\n";
+        assert!(rust(spaced).is_empty(), "and so do the bullets below text that follows an empty line");
         assert!(rust("/**\n   * Windows\n * A Terminal\n */\nstruct A;\n").is_empty(), "and so do stars at different columns");
     }
 
