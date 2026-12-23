@@ -114,6 +114,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat` | L0 |
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
+| `craft-process` | L2 |
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
