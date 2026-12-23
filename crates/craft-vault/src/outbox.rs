@@ -1,0 +1,218 @@
+//! The outbox: writes this device made that a back end has not accepted yet, in the order they
+//! were made.
+
+use std::collections::VecDeque;
+use std::fmt;
+
+use ed25519_dalek::SigningKey;
+
+use crate::entry::{DeviceId, Entry, EntryDraft, EntryHash, EntryKind};
+use crate::log::{Log, LogError};
+
+/// The bounds of an outbox. A write past either bound is refused, so the caller can tell the user;
+/// the outbox never drops a write it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboxLimits {
+    /// The most drafts held.
+    pub max_drafts: usize,
+    /// The most bytes held, counted as the length of the entries the drafts sign into.
+    pub max_bytes: usize,
+}
+
+impl Default for OutboxLimits {
+    /// 4,096 drafts and 16 MiB.
+    fn default() -> Self {
+        Self { max_drafts: 4096, max_bytes: 16 * 1024 * 1024 }
+    }
+}
+
+/// The bounds of one batch sent to a back end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchLimits {
+    /// The most entries in a batch. A value of 0 is read as 1.
+    pub max_entries: usize,
+    /// The most bytes in a batch, counted as the length of its entries. A batch always holds at
+    /// least one entry when the outbox has one, whatever the limits, since one entry is never
+    /// longer than 1 MiB.
+    pub max_bytes: usize,
+}
+
+impl Default for BatchLimits {
+    /// 32 entries and 1 MiB.
+    fn default() -> Self {
+        Self { max_entries: 32, max_bytes: 1024 * 1024 }
+    }
+}
+
+/// Why the outbox refused a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboxError {
+    /// Adding the draft would pass a bound of [`OutboxLimits`].
+    Full {
+        /// The drafts held.
+        drafts: usize,
+        /// The bytes held.
+        bytes: usize,
+    },
+    /// The signing device is not in the log with the given key, so the log would refuse what it
+    /// signed.
+    NotEnrolled(DeviceId),
+    /// More drafts were acknowledged than the outbox holds.
+    AcknowledgedTooMany {
+        /// The drafts acknowledged.
+        acknowledged: usize,
+        /// The drafts held.
+        held: usize,
+    },
+    /// The log is full, so no entry can follow its head.
+    LogFull,
+    /// The log would refuse the oldest draft for this reason. A draft that adds a device the log
+    /// cannot add, for example because another device added it first, is removed with
+    /// [`Outbox::discard_oldest`]. [`LogError::BadFirstEntry`] means that the log is empty and the
+    /// draft is not the first device adding itself: the drafts are kept until the log holds the
+    /// vault's entries.
+    Refused(LogError),
+}
+
+impl fmt::Display for OutboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full { drafts, bytes } => write!(f, "the outbox is full ({drafts} writes, {bytes} bytes)"),
+            Self::NotEnrolled(_) => f.write_str("the device is not in the vault with this key"),
+            Self::AcknowledgedTooMany { acknowledged, held } => write!(f, "{acknowledged} writes were acknowledged, but the outbox holds {held}"),
+            Self::LogFull => f.write_str("the log holds the most entries it can"),
+            Self::Refused(reason) => write!(f, "the log would refuse the oldest write: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for OutboxError {}
+
+/// The drafts this device wrote that no back end has accepted, oldest first.
+///
+/// A draft is signed only when it is sent: [`Outbox::batch`] chains the oldest drafts after the
+/// log's current head. When a back end refuses a batch because another device appended first,
+/// the caller fetches and accepts the new entries into the log and calls `batch` again, which
+/// signs the same drafts after the new head. When a back end accepts the first entries of a
+/// batch, the caller accepts them into the log and removes them with [`Outbox::acknowledge`].
+///
+/// When a send ends without an answer, the back end may have accepted some of the batch. The
+/// caller keeps the batch, accepts the back end's new entries into the log, and acknowledges the
+/// entries of the batch that the log now holds ([`Log::hash_at`] returns the entry's hash at its
+/// sequence) before it calls `batch` again. Otherwise the same drafts are signed and sent a
+/// second time.
+#[derive(Clone, Debug, Default)]
+pub struct Outbox {
+    drafts: VecDeque<EntryDraft>,
+    bytes: usize,
+    limits: OutboxLimits,
+}
+
+impl Outbox {
+    /// An empty outbox with `limits`.
+    pub fn new(limits: OutboxLimits) -> Self {
+        Self { drafts: VecDeque::new(), bytes: 0, limits }
+    }
+
+    /// The number of drafts held.
+    pub fn len(&self) -> usize {
+        self.drafts.len()
+    }
+
+    /// Whether the outbox holds no draft.
+    pub fn is_empty(&self) -> bool {
+        self.drafts.is_empty()
+    }
+
+    /// The bytes held, counted as the length of the entries the drafts sign into.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The drafts held, oldest first.
+    pub fn drafts(&self) -> impl ExactSizeIterator<Item = &EntryDraft> + '_ {
+        self.drafts.iter()
+    }
+
+    /// Adds `draft` after the drafts held, or refuses it when a bound would be passed.
+    pub fn push(&mut self, draft: EntryDraft) -> Result<(), OutboxError> {
+        let full = Err(OutboxError::Full { drafts: self.drafts.len(), bytes: self.bytes });
+        if self.drafts.len() >= self.limits.max_drafts {
+            return full;
+        }
+        match self.bytes.checked_add(draft.entry_len()) {
+            Some(bytes) if bytes <= self.limits.max_bytes => {
+                self.bytes = bytes;
+                self.drafts.push_back(draft);
+                Ok(())
+            }
+            _ => full,
+        }
+    }
+
+    /// Signs the oldest drafts, within `limits`, as the entries that follow `log`'s head, written
+    /// by `device` with `key`. The outbox keeps the drafts until they are acknowledged.
+    ///
+    /// The batch ends before the first device add that the log would refuse after the entries
+    /// before it. When that is the oldest draft, `batch` returns [`OutboxError::Refused`], and the
+    /// drafts after it go out once the caller has removed it with [`Outbox::discard_oldest`].
+    /// `batch` also returns [`OutboxError::Refused`] when `log` is empty and the oldest draft
+    /// cannot be its first entry.
+    pub fn batch(&self, log: &Log, device: DeviceId, key: &SigningKey, limits: BatchLimits) -> Result<Vec<Entry>, OutboxError> {
+        if !log.may_sign(device, &key.verifying_key()) {
+            return Err(OutboxError::NotEnrolled(device));
+        }
+        let (mut sequence, mut previous) = match log.head() {
+            Some(head) => (head.sequence.checked_add(1).ok_or(OutboxError::LogFull)?, head.hash),
+            None => (0, EntryHash::ZERO),
+        };
+        let mut devices = log.device_keys().clone();
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        for draft in self.drafts.iter().take(limits.max_entries.max(1)) {
+            let len = draft.entry_len();
+            if !entries.is_empty() && bytes + len > limits.max_bytes {
+                break;
+            }
+            let entry = Entry::sign(log.vault(), sequence, previous, device, key, draft);
+            if log.is_empty() && entries.is_empty() && !log.may_open_with(&entry) {
+                return Err(OutboxError::Refused(LogError::BadFirstEntry));
+            }
+            if draft.kind() == EntryKind::DeviceAdd {
+                match Log::check_device_add(&devices, &entry) {
+                    Ok((added, added_key)) => devices.insert(added, added_key),
+                    Err(reason) if entries.is_empty() => return Err(OutboxError::Refused(reason)),
+                    Err(_) => break,
+                };
+            }
+            previous = entry.hash();
+            bytes += len;
+            entries.push(entry);
+            match sequence.checked_add(1) {
+                Some(next) => sequence = next,
+                None => break,
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Removes the `count` oldest drafts, which a back end has accepted. Each accepted entry is
+    /// acknowledged once: a second call for the same entries removes the drafts after them.
+    pub fn acknowledge(&mut self, count: usize) -> Result<(), OutboxError> {
+        if count > self.drafts.len() {
+            return Err(OutboxError::AcknowledgedTooMany { acknowledged: count, held: self.drafts.len() });
+        }
+        for draft in self.drafts.drain(..count) {
+            self.bytes -= draft.entry_len();
+        }
+        Ok(())
+    }
+
+    /// Removes the oldest draft without sending it and returns it, for a draft that
+    /// [`Outbox::batch`] refused.
+    pub fn discard_oldest(&mut self) -> Option<EntryDraft> {
+        let draft = self.drafts.pop_front()?;
+        self.bytes -= draft.entry_len();
+        Some(draft)
+    }
+}
