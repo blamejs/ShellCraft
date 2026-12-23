@@ -38,10 +38,19 @@ same entry whose time is that far ahead does not replace a kept head whose time 
 heads of one device name different entries, in whichever order they arrive, the one that names the
 earlier entry must not have the later time; otherwise the head that arrives second is refused as
 `WentBack`. The check is skipped when that later time is more than 5 minutes ahead of this
-device's clock. Two heads of one device that name different entries at one sequence are refused as
-`Conflict`. When the head that names the earlier entry names one the log holds with a different
-hash, `record` returns `Forked`: the book keeps the later head and holds the earlier one as proof,
-so `HeadBook::report` lists the device as forked and its heads confirm nothing.
+device's clock. A head that names another entry than the kept head at one sequence is refused as
+`Conflict`, and the device is listed as forked for every log after that.
+
+`record` compares the head and the kept one with the log, also when it then refuses the head as
+`WentBack`. When either names an entry the log holds with a different hash, `HeadBook::report` lists
+the device as forked for that log from then on, whatever is recorded later, and its heads confirm
+nothing. When the differing head is the one that names the earlier entry and the head is not refused,
+`record` returns `Forked` and the book keeps the head that names the later entry. The book holds a
+differing head as proof when no proof it holds for the device differs from the log, so a caller with
+one log needs one proof per device. It holds up to 8 per device (`MAX_FORK_PROOFS`) and never
+replaces one. A device that needs one more, or that signs a head for another entry at the sequence of
+a proof, is listed as forked for every log. A new book starts without what another one knew about
+forks.
 
 The book keeps the key that verified each head. A head that verifies against a log
 holding another key for its device than the kept head's is refused as `KeyChanged`, and in

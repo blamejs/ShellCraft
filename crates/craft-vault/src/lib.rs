@@ -40,7 +40,7 @@ pub use entry::{
     DEVICE_ADD_BODY_LEN, DRAFT_HEADER_LEN, DeviceId, DraftError, Entry, EntryDraft, EntryHash, EntryKind, FORMAT_VERSION, HEADER_LEN, Header, ItemId,
     MAX_BODY, SIGNATURE_LEN, VaultId, body_hash,
 };
-pub use head::{FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, HeadReport, Recorded, SignedHead, ViewCheck};
+pub use head::{FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, HeadReport, MAX_FORK_PROOFS, Recorded, SignedHead, ViewCheck};
 pub use log::{Accepted, Comparison, Log, LogError, MAX_DEVICES, Position};
 pub use outbox::{BatchLimits, Outbox, OutboxError, OutboxLimits};
 

@@ -22,6 +22,10 @@ pub const FRESH_HEAD_MS: u64 = 24 * 60 * 60 * 1000;
 /// confirm anything.
 pub const FUTURE_SKEW_MS: u64 = 5 * 60 * 1000;
 
+/// The most differing heads a [`HeadBook`] holds for each device as proof of its forks: 8. A device
+/// that needs one more is listed as forked for every log.
+pub const MAX_FORK_PROOFS: usize = 8;
+
 const HEAD_SIGNATURE_CONTEXT: &[u8] = b"craft-vault head signature v1\0";
 const SIGNED_LEN: usize = HEAD_LEN - SIGNATURE_LEN;
 
@@ -119,7 +123,8 @@ impl SignedHead {
     }
 }
 
-/// What [`HeadBook::record`] did with a head.
+/// What [`HeadBook::record`] did with a head. It says which head the book keeps. A fork that the
+/// head proves is listed by [`HeadBook::report`] after every one of these results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recorded {
     /// The head is the newest from its device and replaced the one kept before.
@@ -128,13 +133,14 @@ pub enum Recorded {
     Older,
     /// Of this head and the device's kept head, the one that names the earlier entry names one
     /// the log holds with a different hash: the device held an entry that is not in this log. The
-    /// head that names the later entry is the kept one, and the book holds the earlier one beside
-    /// it as proof of the fork, so [`HeadBook::report`] lists the device in
-    /// [`HeadReport::forked`].
+    /// head that names the later entry is the kept one, and [`HeadBook::report`] lists the device
+    /// in [`HeadReport::forked`] for this log from then on.
     Forked,
 }
 
-/// Why [`HeadBook::record`] refused a head. A refused head leaves the book as it was.
+/// Why [`HeadBook::record`] refused a head. A refused head never becomes the kept one. After
+/// [`HeadError::WentBack`] and [`HeadError::Conflict`] the book still remembers a fork that the
+/// head proves; every other refusal leaves the book as it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadError {
     /// The head, or the log it is checked against, belongs to another vault than the book's.
@@ -145,10 +151,12 @@ pub enum HeadError {
     /// The signature does not verify against the device's key.
     BadSignature,
     /// One of the device's heads names an earlier entry than the other but has the later time:
-    /// the device's own log went back.
+    /// the device's own log went back. When the log holds a different hash at the sequence of
+    /// either head, [`HeadBook::report`] lists the device in [`HeadReport::forked`] too.
     WentBack(DeviceId),
     /// The head names another entry at the same sequence as the device's kept head: the device
-    /// signed two different logs.
+    /// signed two different logs, and [`HeadBook::report`] lists it in [`HeadReport::forked`] for
+    /// every log from then on.
     Conflict(DeviceId),
     /// The head verifies against the log's key for the device, but that key is not the one that
     /// verified the device's kept head: the two logs added the device with different keys, so
@@ -204,9 +212,9 @@ pub enum ViewCheck {
 /// What [`HeadBook::report`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadReport {
-    /// Other devices whose head, or an earlier head held as proof of a fork, names an entry this
-    /// log holds with a different hash, or whose head was verified with another key than the one
-    /// this log holds for the device.
+    /// Other devices whose head, or another head held as proof of a fork, names an entry this log
+    /// holds with a different hash, whose heads [`HeadBook::record`] found to be a fork from every
+    /// log, or whose head was verified with another key than the one this log holds for the device.
     pub forked: Vec<DeviceId>,
     /// Other devices, not listed as forked, whose head is past this log's head; their entries can
     /// be fetched.
@@ -231,13 +239,54 @@ pub struct HeadBook {
 }
 
 /// What the book holds for one device.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Kept {
     head: SignedHead,
     /// The key that verified `head` and `fork`.
     key: VerifyingKey,
-    /// An earlier head that named an entry the log held with a different hash.
-    fork: Option<SignedHead>,
+    /// What the device's heads have shown about forks.
+    fork: Fork,
+}
+
+/// The logs a device has forked from, as far as its heads have shown it. A log that
+/// [`Fork::compare`] found a fork from stays one, whatever is compared after it.
+#[derive(Clone, Debug)]
+enum Fork {
+    /// Heads that named an entry a log held with a different hash, at most [`MAX_FORK_PROOFS`].
+    /// The device has forked from every log that holds another entry at the sequence of one of
+    /// them.
+    Proofs(Vec<SignedHead>),
+    /// The device has forked from every log: it signed heads for two different entries at one
+    /// sequence, or it needed more proofs than the book holds.
+    EveryLog,
+}
+
+impl Fork {
+    /// Compares `head` with the proofs held and with `log`. A proof that names another entry at the
+    /// same sequence makes the device forked from every log. Otherwise `head` is held as proof when
+    /// it differs from `log` and no proof held does: one proof is enough for all the logs it
+    /// differs from, and a log only appends, so that stays true.
+    fn compare(&mut self, log: &Log, head: &SignedHead) {
+        let conflicts = |p: &SignedHead| p.position.sequence == head.position.sequence && p.position.hash != head.position.hash;
+        if matches!(self, Self::Proofs(proofs) if proofs.iter().any(conflicts)) {
+            *self = Self::EveryLog;
+        }
+        if !differs(log, head) || self.differs_from(log) {
+            return;
+        }
+        match self {
+            Self::Proofs(proofs) if proofs.len() < MAX_FORK_PROOFS => proofs.push(*head),
+            Self::Proofs(_) | Self::EveryLog => *self = Self::EveryLog,
+        }
+    }
+
+    /// Whether the device is known to have forked from `log`.
+    fn differs_from(&self, log: &Log) -> bool {
+        match self {
+            Self::Proofs(proofs) => proofs.iter().any(|head| differs(log, head)),
+            Self::EveryLog => true,
+        }
+    }
 }
 
 /// Whether `log` holds a different entry at the sequence `head` names.
@@ -274,14 +323,26 @@ impl HeadBook {
     /// ran ahead can confirm views again. A copy with a time that far ahead does not replace a
     /// kept head for the same entry whose time is not.
     ///
-    /// The head that names the earlier entry is compared with `log` too, in whichever order the
-    /// two arrive. When `log` holds a different hash at its sequence, the book keeps the head that
-    /// names the later entry, holds the earlier one as proof of the fork, and the result is
-    /// [`Recorded::Forked`]. The book holds one proof for each device: heads recorded after that
-    /// leave it in place, and a further fork replaces it. A log only appends, so either proof
-    /// keeps the device listed as forked for `log`. The comparison is made once, with the entries
-    /// `log` holds at that time: when it does not reach the earlier head's entry yet, that head
-    /// is set aside or replaced, and is not compared again.
+    /// A head that names another entry than the kept head at one sequence is refused as
+    /// [`HeadError::Conflict`]. No log can hold both entries, so the device is listed in
+    /// [`HeadReport::forked`] for every log after that. The device is listed for every log too when
+    /// the head names another entry at the sequence of a head held as proof of a fork, whatever the
+    /// result of this call is.
+    ///
+    /// The kept head and `head` are both compared with `log`, whether `head` is then kept, set
+    /// aside or refused as [`HeadError::WentBack`]. When `log` holds a different hash at the
+    /// sequence of either one, the device is listed in [`HeadReport::forked`] for `log` from then
+    /// on, in whichever order the two arrive and whatever is recorded later. When the one that
+    /// differs names the earlier entry and the head is not refused, the book keeps the head that
+    /// names the later entry and the result is [`Recorded::Forked`].
+    ///
+    /// The book holds the differing head as proof when no proof it holds for the device differs
+    /// from `log`, so one proof is enough while the caller has one log. It holds up to
+    /// [`MAX_FORK_PROOFS`] for each device and never replaces one: a device that needs one more is
+    /// listed as forked for every log. What the book knows about forks lasts as long as the book:
+    /// [`Self::get`] returns the kept head only, and a new book starts without it. The comparison
+    /// uses the entries `log` holds at that time: a head whose entry `log` does not reach yet is
+    /// compared again only while it is the kept head.
     ///
     /// The book keeps the key that verified each head. When the head verifies against `log`'s key
     /// for the device but that key is not the one kept with the device's head, the head is
@@ -295,35 +356,43 @@ impl HeadBook {
         if !head.signed_by(key) {
             return Err(HeadError::BadSignature);
         }
-        let mut fork = None;
-        if let Some(Kept { head: kept, key: kept_key, fork: kept_fork }) = self.heads.get(&head.device) {
-            if kept_key != key {
-                return Err(HeadError::KeyChanged(head.device));
-            }
-            fork = *kept_fork;
-            let from_future = |h: &SignedHead| h.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS);
-            let order = head.position.sequence.cmp(&kept.position.sequence);
-            let (lower, higher) = match order {
-                Ordering::Less => (&head, kept),
-                Ordering::Equal | Ordering::Greater => (kept, &head),
-            };
-            match order {
-                Ordering::Equal if head.position.hash != kept.position.hash => return Err(HeadError::Conflict(head.device)),
-                Ordering::Equal if !from_future(kept) && (head.time_ms <= kept.time_ms || from_future(&head)) => return Ok(Recorded::Older),
-                Ordering::Equal => {}
-                Ordering::Less | Ordering::Greater if lower.time_ms > higher.time_ms && !from_future(lower) => {
-                    return Err(HeadError::WentBack(head.device));
-                }
-                Ordering::Less | Ordering::Greater if differs(log, lower) => {
-                    let kept = Kept { head: *higher, key: *key, fork: Some(*lower) };
-                    self.heads.insert(head.device, kept);
-                    return Ok(Recorded::Forked);
-                }
-                Ordering::Less => return Ok(Recorded::Older),
-                Ordering::Greater => {}
-            }
+        let Some(held) = self.heads.get_mut(&head.device) else {
+            let mut fork = Fork::Proofs(Vec::new());
+            fork.compare(log, &head);
+            self.heads.insert(head.device, Kept { head, key: *key, fork });
+            return Ok(Recorded::Kept);
+        };
+        if held.key != *key {
+            return Err(HeadError::KeyChanged(head.device));
         }
-        self.heads.insert(head.device, Kept { head, key: *key, fork });
+        let kept = held.head;
+        // Before any refusal: a refused head is signed too, and proves a fork as well as a kept one.
+        held.fork.compare(log, &kept);
+        held.fork.compare(log, &head);
+        let from_future = |h: &SignedHead| h.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS);
+        let order = head.position.sequence.cmp(&kept.position.sequence);
+        let (lower, higher) = match order {
+            Ordering::Less => (head, kept),
+            Ordering::Equal | Ordering::Greater => (kept, head),
+        };
+        match order {
+            Ordering::Equal if head.position.hash != kept.position.hash => {
+                held.fork = Fork::EveryLog;
+                return Err(HeadError::Conflict(head.device));
+            }
+            Ordering::Equal if !from_future(&kept) && (head.time_ms <= kept.time_ms || from_future(&head)) => return Ok(Recorded::Older),
+            Ordering::Equal => {}
+            Ordering::Less | Ordering::Greater if lower.time_ms > higher.time_ms && !from_future(&lower) => {
+                return Err(HeadError::WentBack(head.device));
+            }
+            Ordering::Less | Ordering::Greater if differs(log, &lower) => {
+                held.head = higher;
+                return Ok(Recorded::Forked);
+            }
+            Ordering::Less => return Ok(Recorded::Older),
+            Ordering::Greater => {}
+        }
+        held.head = head;
         Ok(Recorded::Kept)
     }
 
@@ -334,9 +403,9 @@ impl HeadBook {
     /// holds with the same hash. A `log` of another vault than the book's is compared with no
     /// kept head. A kept head whose device `log` holds with another key than the one that verified
     /// the head comes from a log that added the device differently: its device is listed in
-    /// [`HeadReport::forked`] and the head confirms nothing. A device with an earlier head held as
-    /// proof of a fork is listed there too while `log` holds a different entry than that head
-    /// names, and its kept head confirms nothing.
+    /// [`HeadReport::forked`] and the head confirms nothing. A device that [`Self::record`] found
+    /// to have forked from `log`, or from every log, is listed there too, and its kept head
+    /// confirms nothing.
     pub fn report(&self, log: &Log, own: DeviceId, back_end: Option<Option<Position>>, now_ms: u64, max_age_ms: u64) -> HeadReport {
         let mut report = HeadReport {
             forked: Vec::new(),
@@ -358,7 +427,7 @@ impl HeadBook {
                 Some(_) => {}
             }
             let position = head.position;
-            let forked = differs(log, head) || fork.is_some_and(|f| differs(log, &f));
+            let forked = differs(log, head) || fork.differs_from(log);
             if forked {
                 report.forked.push(head.device);
             } else if log.hash_at(position.sequence).is_none() {
