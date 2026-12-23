@@ -101,11 +101,12 @@ fn damaged_proxy_answers_fail_cleanly() {
 }
 
 #[test]
-fn a_proxy_answer_with_bytes_outside_printable_ascii_or_a_line_without_a_colon_is_refused() {
-    let refused: [&[u8]; 10] = [
+fn a_proxy_answer_with_control_bytes_or_a_line_without_a_colon_is_refused() {
+    let refused: [&[u8]; 11] = [
         b"HTTP/1.1 200 OK\r\nX-Note: a\x01b\r\n\r\n",
         b"HTTP/1.1 200 OK\x7f\r\n\r\n",
-        "HTTP/1.1 200 OK\r\nX-Note: caf\u{e9}\r\n\r\n".as_bytes(),
+        b"HTTP/1.1 200 OK\r\nX-Not\xe9: x\r\n\r\n",
+        b"HTTP/1.1 200\xe9OK\r\n\r\n",
         b"HTTP/1.1 407 Proxy Authentication Required\r\nX-Note: \x00\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nno colon here\r\n\r\n",
         b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate\r\n\r\n",
@@ -119,6 +120,10 @@ fn a_proxy_answer_with_bytes_outside_printable_ascii_or_a_line_without_a_colon_i
     }
     let accepted = b"HTTP/1.1 200 OK\r\nX-Note: a\tb\r\nVia: 1.1 proxy\r\n\r\n";
     assert_eq!(parse_connect_reply(accepted), Ok(Some(accepted.len())));
+    // A reason phrase and a header value may hold bytes above ASCII, in any encoding (RFC 9110
+    // section 5.5 and RFC 9112 section 4).
+    let opaque = b"HTTP/1.1 200 Connexion \xe9tablie\r\nX-Note: caf\xc3\xa9 \xff\r\n\r\n";
+    assert_eq!(parse_connect_reply(opaque), Ok(Some(opaque.len())));
     let folded = b"HTTP/1.1 103 Early Hints\r\nLink: </a>;\r\n rel=preload\r\n\r\n\
                    HTTP/1.1 200 OK\r\nX-Note: a\r\n\tb\r\n\r\n";
     assert_eq!(parse_connect_reply(folded), Ok(Some(folded.len())));

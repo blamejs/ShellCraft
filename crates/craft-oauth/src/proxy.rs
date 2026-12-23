@@ -21,35 +21,50 @@ pub const MAX_PROXY_HEAD: usize = 8 * 1024;
 /// line followed by header lines, or a final head that does not end within [`MAX_PROXY_HEAD`]
 /// bytes of the start of the answer, fails with [`Error::ProxyHttp`].
 pub fn parse_connect_reply(data: &[u8]) -> Result<Option<usize>, Error> {
-    let mut start = 0;
-    parse_connect_reply_from(data, &mut start)
+    ReplyReader::default().parse(data)
 }
 
-/// [`parse_connect_reply`] from `start`, the end of the interim heads already read, which it moves
-/// past each interim head it reads.
-fn parse_connect_reply_from(data: &[u8], start: &mut usize) -> Result<Option<usize>, Error> {
-    let window = data.get(..MAX_PROXY_HEAD).unwrap_or(data);
-    loop {
-        let rest = window.get(*start..).unwrap_or_default();
-        let Some(end) = rest.windows(4).position(|four| four == b"\r\n\r\n") else {
-            return if data.len() >= MAX_PROXY_HEAD { Err(Error::ProxyHttp) } else { Ok(None) };
-        };
-        let status = head_status(rest.get(..end).ok_or(Error::ProxyHttp)?)?;
-        *start += end + 4;
-        match status {
-            200..=299 => return Ok(Some(*start)),
-            100 | 102..=199 => {}
-            _ => return Err(Error::ProxyRefused(status)),
+/// [`parse_connect_reply`] over an answer that arrives in pieces: it keeps its place between calls,
+/// so bytes already read are not searched again.
+#[derive(Default)]
+struct ReplyReader {
+    /// The end of the interim heads already read.
+    start: usize,
+    /// How many bytes have been searched for the empty line that ends a head.
+    searched: usize,
+}
+
+impl ReplyReader {
+    /// Reads `data`, the whole answer so far, which starts with the bytes of the call before.
+    fn parse(&mut self, data: &[u8]) -> Result<Option<usize>, Error> {
+        let window = data.get(..MAX_PROXY_HEAD).unwrap_or(data);
+        loop {
+            // The last three bytes searched may hold the start of the CRLF CRLF.
+            let from = self.searched.saturating_sub(3).max(self.start);
+            let Some(found) = window.get(from..).unwrap_or_default().windows(4).position(|four| four == b"\r\n\r\n") else {
+                self.searched = window.len();
+                return if data.len() >= MAX_PROXY_HEAD { Err(Error::ProxyHttp) } else { Ok(None) };
+            };
+            let end = from + found;
+            let status = head_status(window.get(self.start..end).ok_or(Error::ProxyHttp)?)?;
+            self.start = end + 4;
+            match status {
+                200..=299 => return Ok(Some(self.start)),
+                100 | 102..=199 => {}
+                _ => return Err(Error::ProxyRefused(status)),
+            }
         }
     }
 }
 
 /// The status of one answer head, without the empty line that ends it.
 fn head_status(head: &[u8]) -> Result<u16, Error> {
-    let head = std::str::from_utf8(head).map_err(|_| Error::ProxyHttp)?;
-    if head.bytes().any(|byte| byte != b'\r' && byte != b'\n' && byte != b'\t' && !(0x20..0x7f).contains(&byte)) {
+    if head.iter().any(|byte| byte.is_ascii_control() && !b"\r\n\t".contains(byte)) {
         return Err(Error::ProxyHttp);
     }
+    // A reason phrase or a header value may hold bytes above ASCII (RFC 9110 section 5.5). Neither
+    // is used, so such a byte may read as a replacement character.
+    let head = String::from_utf8_lossy(head);
     // Lines end with CRLF; a bare CR or LF, or a header line without a field name and a colon, is
     // not HTTP. A line that starts with a space or tab continues the field line before it (RFC 9112
     // section 5.2).
@@ -97,9 +112,10 @@ mod client {
     use base64::engine::general_purpose::STANDARD;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use tokio_rustls::rustls::pki_types::ServerName;
     use zeroize::Zeroizing;
 
-    use super::{MAX_PROXY_HEAD, parse_connect_reply_from};
+    use super::{MAX_PROXY_HEAD, ReplyReader};
     use crate::endpoints::split_authority;
     use crate::error::{Error, Field};
 
@@ -130,14 +146,18 @@ mod client {
         ///
         /// `host` is a DNS name, an IPv4 address or an IPv6 address with or without its brackets.
         /// A DNS name is labels of ASCII letters, digits and hyphens separated by dots, without a
-        /// trailing dot, and no label starts or ends with a hyphen. Fails with [`Error::Invalid`]
-        /// for [`Field::Proxy`] when `host` is not one of those or `port` is 0.
+        /// trailing dot. A label has at most 63 bytes and the name at most 253, no label starts or
+        /// ends with a hyphen, and the last label is not a decimal or `0x` hexadecimal number, so
+        /// `127.1` is refused. Fails with [`Error::Invalid`] for [`Field::Proxy`] when `host` is not
+        /// one of those or `port` is 0.
         pub fn new(host: &str, port: u16) -> Result<Self, Error> {
             let host = if host.parse::<IpAddr>().is_ok() {
                 host
             } else {
                 match split_authority(host) {
-                    Some((name, None)) => name,
+                    // `split_authority` checks a DNS name's characters; a server name also has the
+                    // length limits of DNS.
+                    Some((name, None)) if ServerName::try_from(name).is_ok() => name,
                     _ => return Err(Error::Invalid(Field::Proxy)),
                 }
             };
@@ -176,7 +196,7 @@ mod client {
         /// Fails with [`Error::ProxyConnect`] when the proxy cannot be reached or the connection
         /// breaks while the request is sent, [`Error::ProxyRefused`] when it answers with a final
         /// status that is not a success, and [`Error::ProxyHttp`] when its answer is not usable or more
-        /// bytes arrive in the same read as its answer. Bytes that arrive later go to the TLS
+        /// bytes arrive in the same read as a 2xx answer. Bytes that arrive later go to the TLS
         /// handshake, which fails on them. Nothing else is sent through a tunnel that failed.
         pub(crate) async fn tunnel(&self, host: &str, port: u16) -> Result<TcpStream, Error> {
             let mut tcp = TcpStream::connect((self.host.as_str(), self.port)).await.map_err(|_| Error::ProxyConnect)?;
@@ -217,7 +237,7 @@ mod client {
     pub(crate) async fn read_answer<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(), Error> {
         let mut head = vec![0u8; MAX_PROXY_HEAD];
         let mut filled = 0;
-        let mut start = 0;
+        let mut reply = ReplyReader::default();
         loop {
             let free = head.get_mut(filled..).ok_or(Error::ProxyHttp)?;
             let read = stream.read(free).await.map_err(|_| Error::ProxyHttp)?;
@@ -225,7 +245,7 @@ mod client {
                 return Err(Error::ProxyHttp);
             }
             filled += read;
-            match parse_connect_reply_from(head.get(..filled).ok_or(Error::ProxyHttp)?, &mut start)? {
+            match reply.parse(head.get(..filled).ok_or(Error::ProxyHttp)?)? {
                 Some(length) if length == filled => return Ok(()),
                 Some(_) => return Err(Error::ProxyHttp),
                 None => {}
@@ -256,6 +276,19 @@ mod client {
             assert_eq!(answer(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n").await, Ok(()));
             assert_eq!(answer(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nearly").await, Err(Error::ProxyHttp));
             assert_eq!(answer(b"HTTP/1.1 100 Continue\r\n\r\n").await, Err(Error::ProxyHttp));
+        }
+
+        #[tokio::test]
+        async fn an_answer_that_arrives_a_byte_at_a_time_is_read() {
+            // The stream holds one byte, so each read returns one.
+            let (mut client, mut proxy) = duplex(1);
+            let answer = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX-Note: a\r\n\r\n";
+            // The writer closes the stream after the answer, so a reader that misses the answer's
+            // end fails.
+            let write = async move { proxy.write_all(answer).await };
+            let (read, written) = tokio::join!(read_answer(&mut client), write);
+            written.unwrap();
+            assert_eq!(read, Ok(()));
         }
 
         #[tokio::test]

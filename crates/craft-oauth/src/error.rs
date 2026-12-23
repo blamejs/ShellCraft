@@ -115,8 +115,8 @@ pub enum Error {
     ProxyRefused(u16),
     /// The proxy's answer to the tunnel request is not usable: the connection closed early, the
     /// answer is not HTTP, its head is longer than [`crate::MAX_PROXY_HEAD`], or more bytes
-    /// arrived in the same read as the head. Nothing was sent to the token endpoint. Bytes that
-    /// arrive after the head go to the TLS handshake and fail it with [`Error::Tls`].
+    /// arrived in the same read as a 2xx head. Nothing was sent to the token endpoint. Bytes that
+    /// arrive after a 2xx head go to the TLS handshake and fail it with [`Error::Tls`].
     ProxyHttp,
 }
 

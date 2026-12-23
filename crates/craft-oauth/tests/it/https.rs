@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use craft_oauth::{AuthorizationFlow, Endpoints, Error, Field, MAX_PROXY_HEAD, MAX_TOKEN_RESPONSE, Proxy, TokenClient, TokenRequest};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::crypto::ring;
@@ -169,9 +169,12 @@ async fn a_host_off_the_allowlist_is_refused_before_connecting() {
 fn a_deadline_that_has_passed_ends_the_call_before_connecting() {
     // A runtime without an I/O driver: opening a socket on it panics.
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    let client = TokenClient::new(&["127.0.0.1"]).unwrap();
+    let direct = TokenClient::new(&["127.0.0.1"]).unwrap();
+    let proxied = direct.clone().with_proxy(Proxy::new("127.0.0.1", 8080).unwrap());
     let request = request(443);
-    assert_eq!(runtime.block_on(client.send(&request, std::future::ready(()))).err(), Some(Error::Timeout));
+    for client in [proxied, direct] {
+        assert_eq!(runtime.block_on(client.send(&request, std::future::ready(()))).err(), Some(Error::Timeout));
+    }
 }
 
 #[tokio::test]
@@ -403,17 +406,19 @@ async fn a_refused_tunnel_carries_nothing_and_the_error_no_credentials() {
     let client = pki().client().with_proxy(proxy_setting);
     let answer = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\n\r\n";
 
-    let request = request(443);
-    let (tokens, proxied) = tokio::join!(client.send(&request, std::future::pending()), proxy(listener, answer.to_vec(), None, None));
-    let error = tokens.err().unwrap();
+    // The proxy runs on a task of its own, so a client that fails without connecting fails the test
+    // rather than leaving it waiting on the proxy.
+    let proxied = tokio::spawn(proxy(listener, answer.to_vec(), None, None));
+    let error = client.send(&request(443), std::future::pending()).await.err().unwrap();
     assert_eq!(error, Error::ProxyRefused(407));
+    let proxied = proxied.await.unwrap();
     assert!(proxied.after.is_empty(), "the client sent {} bytes through a refused tunnel", proxied.after.len());
 
     let encoded = STANDARD.encode(format!("user:{password}"));
     let header = format!("Proxy-Authorization: Basic {encoded}");
-    assert!(proxied.head.lines().any(|line| line == header), "{}", proxied.head);
+    assert!(proxied.head.lines().any(|line| line == header), "the request does not carry the credentials");
     for text in [format!("{error}"), format!("{error:?}")] {
-        assert!(!text.contains(&password) && !text.contains(&encoded), "{text}");
+        assert!(!text.contains(&password) && !text.contains(&encoded), "the error shows the credentials");
     }
 }
 
@@ -434,10 +439,11 @@ async fn a_broken_proxy_answer_fails_before_the_request_is_sent() {
     for answer in answers {
         let (listener, proxy_port) = relay().await;
         let client = pki().client().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
-        let request = request(443);
-        let (tokens, proxied) = tokio::join!(client.send(&request, std::future::pending()), proxy(listener, answer.to_vec(), None, None));
+        let proxied = tokio::spawn(proxy(listener, answer.to_vec(), None, None));
+        let tokens = client.send(&request(443), std::future::pending()).await;
         let shown = String::from_utf8_lossy(&answer[..answer.len().min(24)]).into_owned();
         assert_eq!(tokens.err(), Some(Error::ProxyHttp), "{shown:?}");
+        let proxied = proxied.await.unwrap();
         assert!(proxied.after.is_empty(), "the client sent {} bytes after {shown:?}", proxied.after.len());
     }
 }
@@ -448,11 +454,10 @@ async fn bytes_after_the_proxy_answer_never_carry_the_token_request() {
     // later one, which the TLS handshake fails on. Either way no HTTP request goes through.
     let (listener, proxy_port) = relay().await;
     let client = pki().client().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
-    let request = request(443);
-    let answer = b"HTTP/1.1 200 OK\r\n\r\nearly".to_vec();
-    let (tokens, proxied) = tokio::join!(client.send(&request, std::future::pending()), proxy(listener, answer, None, None));
-    let error = tokens.err();
+    let proxied = tokio::spawn(proxy(listener, b"HTTP/1.1 200 OK\r\n\r\nearly".to_vec(), None, None));
+    let error = client.send(&request(443), std::future::pending()).await.err();
     assert!(matches!(error, Some(Error::ProxyHttp | Error::Tls)), "{error:?}");
+    let proxied = proxied.await.unwrap();
     assert!(only_tls_handshake_records(&proxied.after), "the client sent {:?}", String::from_utf8_lossy(&proxied.after));
 }
 
@@ -491,11 +496,13 @@ async fn a_tunnel_opens_after_an_interim_1xx_answer() {
 
 #[tokio::test]
 async fn a_proxy_that_cannot_be_reached_fails_the_request() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
-    let client = pki().client().with_proxy(Proxy::new("127.0.0.1", port).unwrap());
+    // A socket that holds the port and does not listen on it, so connections to the port are refused
+    // and nothing else can take it.
+    let held = TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = pki().client().with_proxy(Proxy::new("127.0.0.1", held.local_addr().unwrap().port()).unwrap());
     assert_eq!(client.send(&request(443), std::future::pending()).await.err(), Some(Error::ProxyConnect));
+    drop(held);
 }
 
 #[tokio::test]
@@ -518,19 +525,14 @@ async fn the_deadline_ends_a_wait_for_a_proxy_that_does_not_answer() {
     let client = pki().client().with_proxy(Proxy::new("127.0.0.1", proxy_port).unwrap());
     let (seen_tx, seen_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel::<()>();
-    let request = request(443);
-    let call = async {
-        // The deadline passes once the proxy holds the whole tunnel request.
-        let result = client
-            .send(&request, async {
-                let _ = seen_rx.await;
-            })
-            .await;
-        drop(done_tx);
-        result
+    let proxied = tokio::spawn(proxy(listener, Vec::new(), None, Some((seen_tx, done_rx))));
+    // The deadline passes once the proxy holds the whole tunnel request.
+    let deadline = async {
+        let _ = seen_rx.await;
     };
-    let (tokens, proxied) = tokio::join!(call, proxy(listener, Vec::new(), None, Some((seen_tx, done_rx))));
-    assert_eq!(tokens.err(), Some(Error::Timeout));
+    assert_eq!(client.send(&request(443), deadline).await.err(), Some(Error::Timeout));
+    drop(done_tx);
+    let proxied = proxied.await.unwrap();
     assert!(proxied.head.starts_with("CONNECT 127.0.0.1:443 "), "{}", proxied.head);
 }
 
@@ -538,6 +540,17 @@ async fn the_deadline_ends_a_wait_for_a_proxy_that_does_not_answer() {
 fn a_proxy_is_a_host_a_port_and_credentials_without_control_characters() {
     for host in ["", "proxy.example:8080", "http://proxy.example", "proxy..example", "[::1", "proxy_1.example", "proxy.example.", "-proxy.example"] {
         assert_eq!(Proxy::new(host, 8080).err(), Some(Error::Invalid(Field::Proxy)), "{host:?}");
+    }
+    // A host whose last label is a number is an IPv4 address in full dotted decimal or nothing.
+    for host in ["127.1", "2130706433", "999.0.0.1", "127.0.0.0x1", "proxy.0"] {
+        assert_eq!(Proxy::new(host, 8080).err(), Some(Error::Invalid(Field::Proxy)), "{host:?}");
+    }
+    // DNS allows 63 bytes in a label and 253 in a name.
+    let label = "a".repeat(63);
+    let longest = format!("{label}.{label}.{label}.{}", "a".repeat(61));
+    assert!(longest.len() == 253 && Proxy::new(&longest, 8080).is_ok());
+    for host in [format!("{longest}a"), format!("a{label}.example")] {
+        assert_eq!(Proxy::new(&host, 8080).err(), Some(Error::Invalid(Field::Proxy)), "{} bytes", host.len());
     }
     assert_eq!(Proxy::new("proxy.example", 0).err(), Some(Error::Invalid(Field::Proxy)));
     for host in ["Proxy.Example", "10.0.0.1", "::1", "[::1]"] {

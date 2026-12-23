@@ -75,9 +75,10 @@ fails with `Error::HostNotAllowed` or `Error::Invalid` as `send` would.
 The client uses a proxy only when the caller sets one with `TokenClient::with_proxy`; it does not
 read `HTTPS_PROXY` or any other environment variable, or the operating system's proxy settings.
 `Proxy::new` takes the proxy's host (an IPv4 address, an IPv6 address, or a DNS name of letters,
-digits and hyphens in dot-separated labels, without a trailing dot) and port, and
-`Proxy::with_basic_auth` adds a user name and password, each at most 1024 bytes without control
-characters, and a user name without a colon. Through a proxy, `send`:
+digits and hyphens in dot-separated labels of at most 63 bytes, at most 253 bytes in all, without a
+trailing dot or a number as its last label) and port, and `Proxy::with_basic_auth` adds a user name
+and password, each at most 1024 bytes without control characters, and a user name without a colon.
+Through a proxy, `send`:
 
 - checks the allowlist against the token endpoint's host, as without a proxy, before it connects
   to the proxy. The proxy's host needs no place on the allowlist;
@@ -95,9 +96,9 @@ characters, and a user name without a colon. Through a proxy, `send`:
 - fails with `Error::ProxyConnect` when the proxy cannot be reached or the connection breaks while
   the `CONNECT` request is sent, `Error::ProxyRefused` with the status when the proxy answers with
   a final status that is not 2xx (407 when it asks for credentials, or 101), and `Error::ProxyHttp` when the
-  answer is not HTTP, is longer than 8 KiB, ends early, or arrives in the same read as more bytes.
-  In each case nothing is sent through the connection after the `CONNECT` request. Bytes the proxy
-  sends after its answer go to the TLS handshake, which fails with `Error::Tls` before the token
+  answer is not HTTP, is longer than 8 KiB, ends early, or is a 2xx that arrives in the same read as
+  more bytes. In each case nothing is sent through the connection after the `CONNECT` request. Bytes
+  the proxy sends after a 2xx answer go to the TLS handshake, which fails with `Error::Tls` before the token
   request is sent.
 
 The proxy's credentials are kept in memory that is cleared when dropped. `Proxy` does not
@@ -135,8 +136,9 @@ instead of the web PKI roots. Release builds leave it off.
   `error` code ([RFC 6749 section 5.2](https://www.rfc-editor.org/rfc/rfc6749#section-5.2)), and
   the description is not kept.
 - A proxy's answer to `CONNECT` is read only when its head is an `HTTP/1.0` or `HTTP/1.1` status
-  line with a status from 100 to 599 and header lines with a colon, each ending in CRLF, in
-  printable ASCII and tabs, and at most 8 KiB long.
+  line with a status from 100 to 599 and header lines with a colon, each ending in CRLF, without
+  other control characters than tabs, and at most 8 KiB long. Reason phrases and header values may
+  hold bytes above ASCII.
 
 ## Secrets
 

@@ -43,10 +43,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         for _ in 0..ROUNDS {
             let request = request(port)?;
             let start = Instant::now();
-            let (tokens, served) = tokio::join!(client.send(&request, std::future::pending()), serve(&listener, &acceptor));
+            tokio::try_join!(send(&client, &request), serve(&listener, &acceptor))?;
             spent += start.elapsed();
-            served?;
-            tokens?;
         }
         let micros = spent.as_micros() / u128::from(ROUNDS);
         println!("{:<40} {micros:>6} us", "send: connect, handshake, post, read");
@@ -57,17 +55,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         for _ in 0..ROUNDS {
             let request = request(port)?;
             let start = Instant::now();
-            let (tokens, relayed, served) =
-                tokio::join!(proxied.send(&request, std::future::pending()), tunnel(&relay, port), serve(&listener, &acceptor));
+            tokio::try_join!(send(&proxied, &request), tunnel(&relay, port), serve(&listener, &acceptor))?;
             spent += start.elapsed();
-            served?;
-            relayed?;
-            tokens?;
         }
         let micros = spent.as_micros() / u128::from(ROUNDS);
         println!("{:<40} {micros:>6} us", "send through a CONNECT proxy");
         Ok(())
     })
+}
+
+/// Sends `request` without a deadline. A failure ends the round, so the server and the proxy do not
+/// wait for a connection that never comes.
+async fn send(client: &TokenClient, request: &TokenRequest) -> Result<(), Box<dyn Error>> {
+    client.send(request, std::future::pending()).await?;
+    Ok(())
 }
 
 /// Accepts one connection as a proxy, answers its `CONNECT` request with 200 and copies bytes
