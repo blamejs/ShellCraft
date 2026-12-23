@@ -198,7 +198,8 @@ storytold/craft-libs with one `Cargo.toml` change.
 - It holds no `unsafe`.
 - Its manifest sets its own `version` (starting at `0.1.0`), `license`, `edition` and
   `rust-version` (the craft-libs minimum), and has no `repository`, `homepage` or `authors` field.
-  It may inherit `[lints]`. It must not use `version.workspace` or `repository.workspace`.
+  It inherits `[lints]` (`[lints] workspace = true`). It must not use `version.workspace` or
+  `repository.workspace`.
 - Every parser it holds is in its hostile-input sweep, built on `craft-testkit`, and has a fuzz
   target.
 
@@ -242,6 +243,60 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 
 | Module | Why |
 |--------|-----|
+
+Each row names a module of a `shellcraft` crate's library as `<crate>::<module path>`, such as
+`shellcraft-platform::macos::secure_input`. A `craft-<name>` crate holds no `unsafe` and has no
+row. The listed module is a file module, declared `#[allow(unsafe_code)] mod <name>;` in its parent
+module's file, and the declaration has no visibility (neither `pub` nor `pub(...)`). Each module on
+its path is declared `mod <name>;` at the top level of its own parent module's file, from the
+library root down; a `cfg` attribute on such a declaration is allowed. The crate that
+holds it does not use the workspace lints: its `[lints.rust]` sets `unsafe_code = "deny"` and
+`unsafe_op_in_unsafe_fn` to `"deny"` or `"forbid"`, its `[lints.clippy]` sets
+`undocumented_unsafe_blocks` to `"deny"` or `"forbid"`, which requires the `// SAFETY:` comment on
+each block, and it repeats every other workspace lint at the workspace's level. Neither its
+`[lints]` nor any file relaxes `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks` or
+the groups that hold them, `rust_2024_compatibility` and `clippy::restriction`. Inside the module, no item, field or method is
+declared plain `pub` (each uses `pub(crate)` or narrower), and no macro is defined with
+`macro_rules!`. In that crate, no file outside the module writes a raw pointer type, `&raw const`,
+`&raw mut`, `addr_of` or `addr_of_mut`, or calls `include!`, and no module is declared with a
+`path` attribute. A raw pointer that a call returns, such as `as_ptr()`, is not detected.
+
+`cargo xtask unsafe` reads this table, the root `Cargo.toml`, the manifest of each workspace member,
+every `.rs` file and Cargo configuration file (`.cargo/config.toml` or `.cargo/config`) that Git
+tracks or would add, and each target's root file. It reads the files as Rust tokens: words in
+comments and in string and character literals are skipped, and code behind `cfg` is read like any
+other code. Rustdoc compiles the code blocks of doc comments as doc tests without the crate's lints,
+so the check reads every doc comment line as Rust code, in code blocks or not, outside inline code
+spans whose text holds no quote or slash. It does not read doc tests in `#[doc = ...]` attributes or
+in files that `include_str!` brings in, files that `#[path]` or `include!` names when they do not
+end in `.rs`, or Cargo configuration and `RUSTFLAGS` outside the repository. The crate lints still
+cover the code that `#[path]` or `include!` brings in. They do not cover doc tests in
+`#[doc = ...]` attributes or in files that `include_str!` brings in, so nothing checks those doc
+tests for `unsafe` code. It fails when:
+
+- `[workspace.lints.rust]` does not set `unsafe_code = "forbid"`;
+- a crate that holds no listed module does not use the workspace lints (`[lints] workspace = true`),
+  or a crate that holds one does not set its lints as above or sets one of those groups to a
+  relaxing level;
+- a file uses `unsafe` code outside a listed module: the `unsafe` keyword, `global_asm`, or the
+  `no_mangle`, `export_name` or `link_section` attribute;
+- a doc comment line holds `unsafe` followed by `{`, `fn`, `impl`, `trait`, `extern`, `static`, `mod`
+  or `auto` (on the same line or the next line with code), `#[unsafe(`, `global_asm`, `naked_asm`, or
+  `no_mangle`, `export_name` or `link_section`;
+- a file relaxes `unsafe_code` with `allow`, `warn` or `expect`, `cfg_attr` included, other than
+  with the `#[allow(unsafe_code)]` on a listed module's declaration, or relaxes one of the other
+  lints and groups named above;
+- inside a listed module, an item, field or method is declared plain `pub` or a macro is defined
+  with `macro_rules!`; in a crate that holds one, a file outside it writes a raw pointer or calls
+  `include!`, or any file has a `path` attribute;
+- a row names a module that is not in a `shellcraft` crate's library or has no file, or whose
+  declaration is missing, has a visibility or uses another lint level, or a module on its path has
+  no `mod <name>;` declaration in its parent module's file;
+- a `rustflags` or `rustdocflags` value in a Cargo configuration file holds `-A`, `-W`, `--allow`,
+  `--warn`, `--force-warn` or `--cap-lints`;
+- a target's root file is not among the files Git tracks or would add or is missing from the working
+  tree, or a Rust file or Cargo configuration file it reads is larger than 8 MiB, is not UTF-8, or
+  is a symbolic link or below one.
 
 ### Performance
 
@@ -399,7 +454,9 @@ failure:
 | `egui-fork` | every egui package in `Cargo.lock` comes from the egui fork at `craft::egui_fork::REV` of the pinned craft-libs rev (`craft::egui_fork::check_lockfile`), every other package from the fork's repository is at that rev too, every craft-libs package is at the rev `craft` pins, `winit` comes from the repository and rev of its `[patch.crates-io]` entry, and `Cargo.lock` holds one version of `windows` at most |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
+| `test-lint` | tests that a wrong result can pass, in the lines changed since a base (see Tests) |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `unsafe` | `unsafe` code only in the modules listed in `unsafe`, and the lints that forbid it everywhere else (see `unsafe`) |
 | `assets` | every asset file has a row in `ASSETS.md` (see Assets and product names) |
 | `brands` | user-visible text names no other terminal app (see Assets and product names) |
 | `secrets` | no file Git tracks or would add holds a token shape (see below) |
@@ -440,3 +497,42 @@ GitHub. It is not a step of `ci`.
 
 Clippy denies `unwrap_used`, `expect_used` and `panic` outside tests, and `todo`, `unimplemented`
 and `unreachable` everywhere.
+
+### Tests
+
+These rules add to shared rules 27 to 32:
+
+- A new test fails without the change it comes with. Break the code, run the test, see it fail,
+  then restore the code.
+- A test checks one or a few representative entries of a table and its edge cases. It does not
+  loop over every entry of a table to check that each one exists or parses.
+- A layout test checks relationships: inside its container, not overlapping, in order, a gap of at
+  least a spacing token. It does not compare a rect with numbers written out.
+- A test waits on a handshake (a channel or a barrier) or a controllable clock. It does not sleep,
+  and it has no wall-clock bound.
+- A test compares a result with an expected value written out or with an independent computation,
+  never with itself or with a second call of the same function.
+
+`cargo xtask test-lint` checks the tests in the lines and tests a change touches, and fails on a hit
+of any of its rules: `self-compare`, `ignore-without-reason`, `sleep`, `reads-source`, `never-run`,
+`census`, `mirror`, `no-assertion`, `all-unguarded`, `early-return`, `only-weak`, `env-gate-unset`,
+`exact-pixel`, `constant-echo`, `fixture-only` and `exit-status-only`. `xtask/src/test_lint.rs`
+describes each rule. `never-run` counts the targets CI tests on: Linux and Windows on x86_64 and
+macOS on aarch64. It lists a test that builds only on another release target (Linux or Windows on
+aarch64, macOS on x86_64) without failing.
+
+The base is `--base <rev>` or `TEST_LINT_BASE`. In CI it is the first parent of the checked-out
+commit, and elsewhere it is the merge base with `upstream/main` or `origin/main`. Uncommitted and
+untracked files count as changed. Hits on unchanged lines are counted but do not fail the check,
+with one exception: when a change edits the `mod` declaration or the `cfg` gate that loads a file
+(for example a `#[cfg(target_os = "freebsd")]` added above `mod child;`), a `never-run` hit for a
+test that the edit newly leaves without a CI target counts as changed in that file even though the
+file itself is unchanged. It fails when the test also does not build on any other supported release
+target, as in the FreeBSD example; a test that still builds on one (an edit that loads `child.rs`
+only on Linux on aarch64) is listed without failing. The fix then belongs in the parent's
+declaration.
+`cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
+
+A comment `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it. For
+a rule about a whole test, it can be on any line from the line above the test attribute to the `fn`
+line. An allow without a reason exempts nothing.
