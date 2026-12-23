@@ -488,7 +488,7 @@ struct Literal {
 
 /// A `#[cfg(test)]` whose item has not opened or ended yet: the brace depth and the `(` and `[`
 /// nesting where it was seen, the `<` it has opened since, whether its `where` clause has started,
-/// whether it may be a `const` generic parameter after a `<` or `,`, whether the item is a
+/// whether it is a generic parameter, which ends at the `>` of its list, whether the item is a
 /// `const`, `static` or `let` declaration that ends at its `;`, whether a word after the attribute
 /// has settled the item kind, and whether an assignment `=` has appeared at its level.
 #[derive(Debug, Clone, Copy)]
@@ -518,6 +518,9 @@ struct Pending {
     pattern: bool,
     /// The scan is inside a closure's parameter list, between its `|` and `|`.
     closure: bool,
+    /// The item is a parameter of a closure, which ends at the `|` that closes the closure's
+    /// parameter list.
+    parameter: bool,
     /// The item is a type alias, whose `=` is followed by a type.
     alias: bool,
     /// The item may be a field of a struct expression: it starts after a `{` or `,` directly inside
@@ -568,10 +571,11 @@ struct Pending {
 /// brace after a name directly inside an `enum` body open a body of field or variant declarations;
 /// any other brace may hold the fields of a struct expression.
 ///
-/// The scan recognizes a `const` generic parameter when `<` or `,` is the last token outside
-/// comments and other attributes before `#[cfg(test)]` and `const` is the first word after them. The
-/// parameter, including one with a default, also ends at a `>` at its level when it has no open `<`
-/// of its own and the `>` is outside `->` and `=>`.
+/// An item directly inside the `<…>` after `impl`, `for` or the name of a `fn`, `struct`, `enum`,
+/// `union`, `trait` or `type`, or right after any other `<`, is a generic parameter: a lifetime, a
+/// type or a `const`. The parameter, including one with a bound or a default, also ends at a `>` at
+/// its level when it has no open `<` of its own and the `>` is outside `->` and `=>`. A parameter of
+/// a closure also ends at the `|` that closes the closure's parameter list.
 ///
 /// An outer doc comment (`///`, `/** … */`) and a string in an outer attribute belong to the item
 /// after them. The scan reads them only when that item is outside `#[cfg(test)]`. Consecutive `///`
@@ -598,6 +602,13 @@ fn rust_text(src: &str) -> RustText {
     // The depth, the `nest` and whether it is an `enum`, of a `struct`, `union` or `enum` whose body
     // has not opened yet, and whether a `where` clause has started and its `{` or `;` has not come.
     let (mut declaration, mut where_open) = (None::<(usize, usize, bool)>, false);
+    // The index of the `<` that opens the generic parameter list of the last declaration, and the
+    // depth, the `nest` and the count of open `<` of each generic parameter list now open, innermost
+    // last.
+    let (mut generics_start, mut generics) = (None::<usize>, Vec::<(usize, usize, usize)>::new());
+    // The depth and the `nest` of the closure parameter list now open, and the index where the
+    // pattern after the last `let` or `for` starts. A `|` there does not open a closure.
+    let (mut closure_list, mut pattern_start) = (None::<(usize, usize)>, None::<usize>);
     // `previous_operand`, `previous_token`, `declaration` and `where_open` before the attribute now
     // open. They return to these values at its `]`, so the item after it is read as if the attribute
     // were not there.
@@ -730,8 +741,9 @@ fn rust_text(src: &str) -> RustText {
             }
             b'#' if in_attr.is_none() && matches!(test_attribute(b, i), Some((false, _))) => {
                 if pending.is_none() {
-                    let generic = matches!(previous_token, Some(b'<' | b','));
-                    let field = matches!(previous_token, Some(b'{' | b',')) && open.last() == Some(&b'{') && !where_open;
+                    let generic = previous_token == Some(b'<') || generics.last() == Some(&(depth, nest, 1));
+                    let parameter = matches!(previous_token, Some(b'|' | b',')) && closure_list == Some((depth, nest));
+                    let field = matches!(previous_token, Some(b'{' | b',')) && open.last() == Some(&b'{') && !where_open && !generic && !parameter;
                     pending = Some(Pending {
                         depth,
                         nest,
@@ -748,6 +760,7 @@ fn rust_text(src: &str) -> RustText {
                         nested: 0,
                         pattern: false,
                         closure: false,
+                        parameter,
                         alias: false,
                         field,
                         named: false,
@@ -835,6 +848,8 @@ fn rust_text(src: &str) -> RustText {
             b'}' => {
                 open.pop();
                 depth = depth.saturating_sub(1);
+                generics.retain(|&(d, _, _)| d <= depth);
+                closure_list = closure_list.filter(|&(d, _)| d <= depth);
                 if test_depth == Some(depth) {
                     test_depth = None;
                     // A test `if` keeps its exclusion through its `else if` and `else` blocks, a test
@@ -870,6 +885,7 @@ fn rust_text(src: &str) -> RustText {
                             nested: 0,
                             pattern: false,
                             closure: false,
+                            parameter: false,
                             alias: false,
                             field: false,
                             named: false,
@@ -894,6 +910,7 @@ fn rust_text(src: &str) -> RustText {
                     declaration = None;
                 }
                 where_open = false;
+                closure_list = closure_list.filter(|&list| list != (depth, nest));
                 i += 1;
             }
             b',' => {
@@ -939,6 +956,9 @@ fn rust_text(src: &str) -> RustText {
                     // A `|` before a pattern did not open a closure.
                     p.closure = false;
                 }
+                if b.get(i + 1) == Some(&b'>') {
+                    closure_list = closure_list.filter(|&list| list != (depth, nest));
+                }
                 i += 1;
             }
             b':' if b.get(i + 1) == Some(&b':') => i += 2,
@@ -963,6 +983,11 @@ fn rust_text(src: &str) -> RustText {
                 i += 1;
             }
             b'<' => {
+                if generics_start == Some(i) {
+                    generics.push((depth, nest, 1));
+                } else if let Some((_, _, angle)) = generics.last_mut().filter(|&&mut (d, n, _)| (d, n) == (depth, nest)) {
+                    *angle += 1;
+                }
                 if let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest) {
                     let next = b.get(i + 1);
                     if p.expr && p.angle == 0 && previous_operand && (!p.cast_type || next == Some(&b'=')) {
@@ -979,6 +1004,12 @@ fn rust_text(src: &str) -> RustText {
                 // one. With no open `<`, it ends only a generic parameter. After a `->`, a `<` in the
                 // return type opens generic arguments, as after `as`.
                 let arrow = i > 0 && matches!(b.get(i - 1), Some(b'-' | b'='));
+                if !arrow && let Some((_, _, angle)) = generics.last_mut().filter(|&&mut (d, n, _)| (d, n) == (depth, nest)) {
+                    *angle -= 1;
+                    if *angle == 0 {
+                        generics.pop();
+                    }
+                }
                 if i > 0
                     && b.get(i - 1) == Some(&b'-')
                     && let Some(p) = pending.as_mut().filter(|p| depth == p.depth && nest == p.nest && p.angle == 0)
@@ -1000,10 +1031,19 @@ fn rust_text(src: &str) -> RustText {
                 // At the item's level, a `|` that does not follow an operand opens a closure's
                 // parameter list and the next `|` closes it. A `||` is an operator or a closure with
                 // no parameters. In the pattern of a `let` or `for`, a leading `|` starts the pattern.
+                // The `|` that closes the list also ends a test parameter in it.
                 let double = b.get(i + 1) == Some(&b'|');
+                let closes = closure_list == Some((depth, nest));
+                if closes {
+                    closure_list = None;
+                } else if !double && !previous_operand && pattern_start != Some(i) {
+                    closure_list = Some((depth, nest));
+                }
                 match pending.as_mut().filter(|p| depth == p.depth && nest == p.nest && p.angle == 0) {
+                    Some(p) if closes && p.parameter => pending = None,
                     Some(p) if p.closure => p.closure = false,
                     Some(_) if double => i += 1,
+                    None if double && !closes => i += 1,
                     Some(p) if !previous_operand && !p.pattern => p.closure = true,
                     _ => {}
                 }
@@ -1017,6 +1057,8 @@ fn rust_text(src: &str) -> RustText {
             b')' | b']' => {
                 open.pop();
                 nest = nest.saturating_sub(1);
+                generics.retain(|&(_, n, _)| n <= nest);
+                closure_list = closure_list.filter(|&(_, n)| n <= nest);
                 if pending.is_some_and(|p| nest < p.nest) {
                     pending = None;
                 }
@@ -1075,6 +1117,12 @@ fn rust_text(src: &str) -> RustText {
                 if !raw && matches!(word, Some(b"where")) {
                     where_open = true;
                 }
+                if !raw && let Some(start) = word.and_then(|word| generics_after(b, i, word)) {
+                    generics_start = Some(start);
+                }
+                if !raw && matches!(word, Some(b"let" | b"for")) {
+                    pattern_start = Some(skip_trivia(b, i));
+                }
                 // `union` is a keyword only before a name.
                 if !raw
                     && (matches!(word, Some(b"struct" | b"enum"))
@@ -1132,10 +1180,6 @@ fn rust_text(src: &str) -> RustText {
                         _ if p.settled => {}
                         // An inline `const { … }` block ends at its block.
                         Some(b"const") if next_code_byte(b, i) == Some(b'{') => p.settled = true,
-                        Some(word) if p.generic && word != b"const" => {
-                            p.generic = false;
-                            p.settled = true;
-                        }
                         Some(b"const" | b"static" | b"let") if !p.generic => p.semi = true,
                         Some(b"pub" | b"unsafe" | b"async" | b"extern" | b"default") => {}
                         Some(b"type") if !raw => {
@@ -1331,6 +1375,34 @@ fn precedes_operand(word: &[u8]) -> bool {
             | b"while"
             | b"yield"
     )
+}
+
+/// The index of the `<` that opens a generic parameter list after the keyword `word`, which ends at
+/// `i`: right after `impl` or `for`, or after the name that follows `fn`, `struct`, `enum`, `union`,
+/// `trait` or `type`.
+fn generics_after(b: &[u8], i: usize, word: &[u8]) -> Option<usize> {
+    let mut j = skip_trivia(b, i);
+    match word {
+        b"impl" | b"for" => {}
+        b"fn" | b"struct" | b"enum" | b"union" | b"trait" | b"type" => {
+            // The name can be a raw identifier, or a variable such as `$name` in a macro.
+            if b.get(j..)?.starts_with(b"r#") {
+                j += 2;
+            } else if b.get(j) == Some(&b'$') {
+                j += 1;
+            }
+            let name = j;
+            while name_byte_at(b, j) {
+                j += 1;
+            }
+            if j == name {
+                return None;
+            }
+            j = skip_trivia(b, j);
+        }
+        _ => return None,
+    }
+    (b.get(j) == Some(&b'<')).then_some(j)
 }
 
 /// The first byte at or after `i` that is not white space or in a comment.
@@ -1985,6 +2057,54 @@ const AFTER: &str = "cmux";
         assert_eq!(rust(generic_block), [(3, "tilix")], "a block in the item's generics does not end it");
         let parameter_block = "#[cfg(test)]\nfn g(a: [u8; { 2 }]) -> &'static str { \"Ghostty\" }\nconst B: &str = \"Tilix\";\n";
         assert_eq!(rust(parameter_block), [(3, "tilix")], "and neither does a block in a parameter type");
+    }
+
+    #[test]
+    fn a_test_generic_parameter_ends_with_its_list() {
+        for src in [
+            "pub fn f<#[cfg(test)] T>() -> &'static str { \"Ghostty\" }\n",
+            "pub fn f<A, #[cfg(test)] T>() -> &'static str { \"Ghostty\" }\n",
+            "pub fn f<#[cfg(test)] 'a>() -> &'static str { \"Ghostty\" }\n",
+            "pub fn f<'a, #[cfg(test)] 'b: 'a>() -> &'static str { \"Ghostty\" }\n",
+            "pub fn f<A, #[cfg(test)] const N: usize>() -> &'static str { \"Ghostty\" }\n",
+            "pub fn r#if<A, #[cfg(test)] r#fn>() -> &'static str { \"Ghostty\" }\n",
+            "pub fn π<A, #[cfg(test)] π>() -> &'static str { \"Ghostty\" }\n",
+            "mod m { pub fn f<A, #[cfg(test)] T: Into<Vec<u8>>>() -> &'static str { \"Ghostty\" } }\n",
+            "mod m { pub fn f<#[cfg(test)] F: Fn(u8) -> Vec<u8>, B>() -> &'static str { \"Ghostty\" } }\n",
+            "pub fn f<A, #[cfg(test)] F: for<'a> Fn(&'a u8) -> u8>() -> &'static str { \"Ghostty\" }\n",
+            "struct S<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<Vec<u8>>> { #[doc = \"Ghostty\"] a: A }\n",
+            "enum E<#[cfg(test)] T> { #[doc = \"Ghostty\"] A }\n",
+            "union U<#[cfg(test)] T> { #[doc = \"Ghostty\"] a: u8 }\n",
+            "trait T<A, #[cfg(test)] B> { const N: &'static str = \"Ghostty\"; }\n",
+            "type A<B, #[cfg(test)] T> = [u8; \"Ghostty\".len()];\n",
+            "impl<A, #[cfg(test)] T> S<A> { const N: &'static str = \"Ghostty\"; }\n",
+            "fn f(g: impl for<'a, #[cfg(test)] 'b> Fn(&'a u8)) -> &'static str { \"Ghostty\" }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "ghostty")], "{src}");
+        }
+        let bound = "fn f<#[cfg(test)] T: A<{ \"Konsole\".len() }>, U>() -> &'static str { \"Ghostty\" }\n";
+        assert_eq!(rust(bound), [(1, "ghostty")], "the parameter's own bound stays test code");
+        let compared = "fn f(a: u8) -> S { S { b: g::<u8>(a), #[cfg(test)] c: a > 1 && \"Konsole\".is_empty(), d: \"Ghostty\" } }\n";
+        assert_eq!(rust(compared), [(1, "ghostty")], "a `>` in a field after a closed list is a comparison");
+    }
+
+    #[test]
+    fn a_test_closure_parameter_ends_with_its_list() {
+        for src in [
+            "fn f() -> &'static str { g(|#[cfg(test)] a| \"Ghostty\") }\n",
+            "fn f() -> &'static str { g(|a, #[cfg(test)] b| \"Ghostty\") }\n",
+            "fn f() -> &'static str { g(move |a: u8, #[cfg(test)] b: Vec<u8>| { \"Ghostty\" }) }\n",
+            "fn f() { let g = |S { a, .. }, #[cfg(test)] b: Vec<u8>| \"Ghostty\"; }\n",
+            "fn f(a: bool, b: bool) { let c = a || b; let g = |a, #[cfg(test)] b| \"Ghostty\"; }\n",
+            "fn f() { let g = |#[cfg(test)] a||| \"Ghostty\"; }\n",
+        ] {
+            assert_eq!(rust(src), [(1, "ghostty")], "{src}");
+        }
+        let arm =
+            "fn f(n: u8) -> bool { match n { | 0 | 1 | 2 => a || b, #[cfg(test)] 3 | 4 => \"Konsole\".is_empty(), _ => \"Ghostty\".is_empty() } }\n";
+        assert_eq!(rust(arm), [(1, "ghostty")], "a `|` in a test arm's pattern does not end the arm");
+        let after_let = "fn f(n: u8) -> bool { match n { 0 => if let | Some(_) = g() { true } else { false }, #[cfg(test)] 1 | 2 => \"Konsole\".is_empty(), _ => \"Ghostty\".is_empty() } }\n";
+        assert_eq!(rust(after_let), [(1, "ghostty")], "a leading `|` in a `let` pattern before the arm opens no closure");
     }
 
     #[test]
