@@ -8,7 +8,7 @@ use std::ops::Bound;
 use craft_keywrap::PublicKey as WrapPublicKey;
 use ed25519_dalek::VerifyingKey;
 
-use crate::checkpoint::{MIN_CHECKPOINT_SIGNERS, VerifiedCheckpoint};
+use crate::checkpoint::{KeyEntryList, MIN_CHECKPOINT_SIGNERS, VerifiedCheckpoint};
 use crate::entry::{DeviceId, Entry, EntryDraft, EntryHash, EntryKind, Header, Tombstone, VaultId};
 
 /// The most devices a vault holds.
@@ -61,8 +61,9 @@ pub enum LogError {
         /// The entry's sequence.
         found: u64,
     },
-    /// The entry conflicts with the log: another entry is held at its sequence, or its previous
-    /// hash is not the hash of the entry before it.
+    /// The entry conflicts with the log: another entry is held or expected at its sequence, its
+    /// previous hash is not the hash of the entry before it, or it is a device-add or recovery-key
+    /// entry up to the enrolling device's head that the enrollment does not list.
     Fork {
         /// The entry's sequence.
         sequence: u64,
@@ -176,14 +177,25 @@ pub struct Log {
     key_entries: Vec<Entry>,
     /// The positions the log has not reached yet and must reach, by sequence: those of the
     /// checkpoints given with tombstones, with their key entries and current versions, and, for a
-    /// log started from a checkpoint, the enrolling device's head, or every position past the
-    /// checkpoint that the log that verified it held or expected. The entry the log takes at each
-    /// sequence must have that position's hash.
+    /// log started from a checkpoint, the enrolling device's head and listed key entries, or every
+    /// position past the checkpoint that the log that verified it held or expected. The entry the
+    /// log takes at each sequence must have that position's hash.
     expected: BTreeMap<u64, EntryHash>,
     /// The digest of the last checkpoint the log was bound to with [`Self::bind`].
     bound: Option<EntryHash>,
     /// For a log started from a checkpoint, the digest of that checkpoint.
     origin: Option<EntryHash>,
+    /// For a log started from a checkpoint verified with an enrollment, or from one verified with
+    /// such a log, the enrolling device's key entries.
+    listed: Option<ListedKeys>,
+}
+
+/// The key entries of an enrolling device's log, which are all the log has up to `through`, that
+/// device's head.
+#[derive(Clone, Debug)]
+pub(crate) struct ListedKeys {
+    pub(crate) entries: KeyEntryList,
+    pub(crate) through: u64,
 }
 
 impl Log {
@@ -202,6 +214,7 @@ impl Log {
             expected: BTreeMap::new(),
             bound: None,
             origin: None,
+            listed: None,
         }
     }
 
@@ -214,9 +227,11 @@ impl Log {
     /// [`crate::open_item`] check and open a current version's entry fetched from a back end. For
     /// a checkpoint from [`crate::Checkpoint::verify`], the entry the log takes at the enrolling
     /// device's head must have the head's hash, and [`Self::holds`] tells when the log has reached
-    /// it. For one from [`crate::Checkpoint::verify_with_log`], the log must also reach the head
-    /// that device's log had, when it is after the checkpoint, and every position after the
-    /// checkpoint that log still expected.
+    /// it; up to that head, the log takes only the device-add and recovery-key entries the
+    /// enrollment lists. For one from [`crate::Checkpoint::verify_with_log`], the log must also
+    /// reach the head that device's log had, when it is after the checkpoint, and every position
+    /// after the checkpoint that log still expected, and it keeps the enrollment's list when that
+    /// log had one.
     pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint) -> Self {
         checkpoint.log().clone()
     }
@@ -230,6 +245,27 @@ impl Log {
     /// vault's first entry.
     pub(crate) fn origin(&self) -> Option<EntryHash> {
         self.origin
+    }
+
+    /// Records the key entries the enrolling device listed.
+    pub(crate) fn set_listed(&mut self, listed: Option<ListedKeys>) {
+        self.listed = listed;
+    }
+
+    /// The key entries the enrolling device listed, for a log that [`Self::set_listed`] gave them.
+    pub(crate) fn listed(&self) -> Option<&ListedKeys> {
+        self.listed.as_ref()
+    }
+
+    /// Refuses `key_entry`, the position of a device-add or recovery-key entry, as a fork when it is
+    /// up to the enrolling device's head and that device did not list it.
+    pub(crate) fn check_listed(&self, key_entry: Position) -> Result<(), LogError> {
+        match &self.listed {
+            Some(listed) if key_entry.sequence <= listed.through && !listed.entries.contains(key_entry) => {
+                Err(LogError::Fork { sequence: key_entry.sequence })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Makes the log refuse, at `position`'s sequence, an entry with another hash than
@@ -450,18 +486,24 @@ impl Log {
     /// in the vault (the first device, for the first entry) and its signature verifies. When a
     /// tombstone was accepted with a checkpoint the log has not reached yet, the entry at the
     /// checkpoint's sequence must have the checkpoint's hash, and so must the entry at the sequence
-    /// of each of its key entries and current versions.
+    /// of each of its key entries and current versions. In a log started from a checkpoint verified
+    /// with an [`crate::Enrollment`], a device-add or recovery-key entry up to the enrolling device's
+    /// head must be one the enrollment lists.
     pub fn accept(&mut self, entry: &Entry) -> Result<Accepted, LogError> {
         let header = entry.header();
         if let Some(held) = self.check_place(header, entry.hash())? {
             return Ok(held);
+        }
+        let is_key_entry = matches!(header.kind, EntryKind::DeviceAdd | EntryKind::RecoveryKey);
+        if is_key_entry {
+            self.check_listed(Position { sequence: header.sequence, hash: entry.hash() })?;
         }
         let signer = self.signer(header, entry, self.is_empty())?;
         if !entry.signed_by(&signer) {
             return Err(LogError::BadSignature);
         }
         self.apply_kind(entry)?;
-        if matches!(header.kind, EntryKind::DeviceAdd | EntryKind::RecoveryKey) {
+        if is_key_entry {
             self.key_entries.push(entry.clone());
         }
         self.push(entry.hash());

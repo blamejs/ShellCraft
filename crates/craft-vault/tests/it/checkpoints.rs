@@ -5,9 +5,9 @@
 
 use craft_vault::{
     Accepted, Basis, BatchLimits, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class, Comparison, DecodeError,
-    DeviceId, Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions, Log,
-    LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, Position, SignedHead, TOMBSTONE_LEN, Tombstone, VaultId, VaultKey,
-    VerifiedCheckpoint, VersionId, ViewCheck, WrapSecretKey, WrapStore, check_wraps, open_item, seal_under_vault_key,
+    DeviceId, Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions,
+    KeyEntryList, Log, LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, Position, SignedHead, TOMBSTONE_LEN, Tombstone,
+    VaultId, VaultKey, VerifiedCheckpoint, VersionId, ViewCheck, WrapSecretKey, WrapStore, check_wraps, open_item, seal_under_vault_key,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -110,16 +110,28 @@ fn replay(s: &Scene, entries: &[Entry]) -> Log {
     log
 }
 
-/// What a device enrolled by `by` learns, in a vault whose first device is `first`, with `head`
-/// as the enrolling device's head.
-fn enrolled(first: &Device, by: &Device, head: Position) -> Enrollment {
-    Enrollment { vault: VAULT, first_device: first.id, first_key: first.key.verifying_key(), device: by.id, key: by.key.verifying_key(), head }
+/// What a device enrolled by `by` learns, when `head` is the enrolling device's head and `log` holds
+/// the entries up to it.
+fn enrolled(log: &Log, by: &Device, head: Position) -> Enrollment {
+    let (first_device, first_key) = log.first_device();
+    let key_entries = KeyEntryList::new(KeyEntryList::of(log).positions().filter(|p| p.sequence <= head.sequence)).unwrap();
+    Enrollment { vault: VAULT, first_device, first_key: *first_key, device: by.id, key: by.key.verifying_key(), head, key_entries }
+}
+
+/// The key-entry list of `entries`' positions.
+fn listing(entries: &[&Entry]) -> KeyEntryList {
+    KeyEntryList::new(entries.iter().map(|e| at(e))).unwrap()
+}
+
+/// The position of `entry`.
+fn at(entry: &Entry) -> Position {
+    Position { sequence: entry.header().sequence, hash: entry.hash() }
 }
 
 /// `cp` verified for a device that a enrolls at the checkpoint's own entry, with a's and b's
 /// signatures.
 fn verified_by_a_and_b(s: &Scene, cp: &Checkpoint) -> Result<VerifiedCheckpoint, CheckpointError> {
-    cp.verify(&enrolled(&s.a, &s.a, cp.position()), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)])
+    cp.verify(&enrolled(&s.log, &s.a, cp.position()), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)])
 }
 
 fn current_ids(t: &ItemVersions) -> Vec<VersionId> {
@@ -138,7 +150,7 @@ fn a_new_device_starts_from_a_checkpoint_two_devices_signed_and_keeps_the_same_v
 
     let read = Checkpoint::from_bytes(&by_a.to_bytes()).unwrap();
     // b enrolls the new device at its head.
-    let verified = read.verify(&enrolled(&s.a, &s.b, s.log.head().unwrap()), &signatures).unwrap();
+    let verified = read.verify(&enrolled(&s.log, &s.b, s.log.head().unwrap()), &signatures).unwrap();
     assert_eq!(verified.signers().collect::<Vec<_>>(), vec![s.a.id, s.b.id]);
     let mut new_log = Log::from_checkpoint(&verified);
     assert_eq!(new_log.head(), s.log.head());
@@ -191,7 +203,7 @@ fn a_device_started_from_a_checkpoint_opens_current_versions_before_its_head() {
 fn a_checkpoint_needs_two_different_devices_of_its_key_chain() {
     let s = scene();
     let cp = s.checkpoint();
-    let first = enrolled(&s.a, &s.a, cp.position());
+    let first = enrolled(&s.log, &s.a, cp.position());
     let by_a = cp.sign(s.a.id, &s.a.key);
     assert_eq!(cp.verify(&first, &[by_a]).unwrap_err(), CheckpointError::NotEnoughSigners(1));
     // One device signing twice counts once.
@@ -219,9 +231,10 @@ fn a_checkpoint_whose_key_chain_does_not_start_at_the_first_device_is_refused() 
     let cp = s.checkpoint();
     let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
     // The device that enrolls this one names b as the first device, or a with b's key.
-    let head = cp.position();
-    assert_eq!(cp.verify(&enrolled(&s.b, &s.a, head), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
-    let a_with_b_key = Enrollment { first_key: s.b.key.verifying_key(), ..enrolled(&s.a, &s.a, head) };
+    let honest = enrolled(&s.log, &s.a, cp.position());
+    let b_first = Enrollment { first_device: s.b.id, first_key: s.b.key.verifying_key(), ..honest.clone() };
+    assert_eq!(cp.verify(&b_first, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
+    let a_with_b_key = Enrollment { first_key: s.b.key.verifying_key(), ..honest };
     assert_eq!(cp.verify(&a_with_b_key, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
 
     // A vault whose first device is x, holding a, b and c: its checkpoint does not verify for a
@@ -233,8 +246,10 @@ fn a_checkpoint_whose_key_chain_does_not_start_at_the_first_device_is_refused() 
     }
     let rival = Checkpoint::build(&log, &[]).unwrap();
     let signatures = [rival.sign(s.a.id, &s.a.key), rival.sign(s.b.id, &s.b.key)];
-    assert!(rival.verify(&enrolled(&x, &s.a, rival.position()), &signatures).is_ok());
-    assert_eq!(rival.verify(&enrolled(&s.a, &s.a, rival.position()), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
+    let of_x = enrolled(&log, &s.a, rival.position());
+    assert!(rival.verify(&of_x, &signatures).is_ok());
+    let of_a = Enrollment { first_device: s.a.id, first_key: s.a.key.verifying_key(), ..of_x };
+    assert_eq!(rival.verify(&of_a, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::BadFirstEntry));
 }
 
 /// The honest scene with two more versions of X, at 12 and 13, and a fork of it in which b, whose
@@ -258,16 +273,24 @@ fn one_stolen_device_key_cannot_vouch_for_a_device_it_adds_in_a_checkpoint() {
     let signatures = [forged.sign(s.b.id, &s.b.key), forged.sign(rogue.id, &rogue.key)];
     let head = s.log.head().unwrap();
     assert_eq!(head.sequence, 13);
-    // The forged checkpoint names two devices its key entries add, but a enrolls the new device,
-    // and a did not sign it.
-    assert_eq!(forged.verify(&enrolled(&s.a, &s.a, head), &signatures).unwrap_err(), CheckpointError::EnrollerDidNotSign(s.a.id));
-    assert_eq!(forged.verify(&enrolled(&s.a, &s.c, head), &signatures).unwrap_err(), CheckpointError::EnrollerDidNotSign(s.c.id));
+    // No enrolling device lists the add at 12, b included, whose signature counts.
+    for by in [&s.a, &s.b, &s.c] {
+        assert_eq!(forged.verify(&enrolled(&s.log, by, head), &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 12 }));
+    }
+    // With a list that holds the add, as if a or c held the fork, they did not sign it.
+    let mut fork_list: Vec<Position> = KeyEntryList::of(&s.log).positions().collect();
+    fork_list.push(forged.position());
+    for by in [&s.a, &s.c] {
+        let on_fork = Enrollment { key_entries: KeyEntryList::new(fork_list.clone()).unwrap(), ..enrolled(&s.log, by, head) };
+        assert_eq!(forged.verify(&on_fork, &signatures).unwrap_err(), CheckpointError::EnrollerDidNotSign(by.id));
+    }
     // A device b enrolled before the add has a head before the forged checkpoint.
-    let before = Position { sequence: 11, hash: s.entries[11].hash() };
-    assert_eq!(forged.verify(&enrolled(&s.a, &s.b, before), &signatures).unwrap_err(), CheckpointError::PastEnrollmentHead);
-    // With b as the enrolling device and its head at 13, the stolen key's signature counts, but
-    // the log started from the forged checkpoint cannot reach the enrolling device's head.
-    let verified = forged.verify(&enrolled(&s.a, &s.b, head), &signatures).unwrap();
+    let before = at(&s.entries[11]);
+    assert_eq!(forged.verify(&enrolled(&s.log, &s.b, before), &signatures).unwrap_err(), CheckpointError::PastEnrollmentHead);
+    // With b as the enrolling device and that list, the log started from the forged checkpoint
+    // cannot reach the enrolling device's head at 13.
+    let on_fork = Enrollment { key_entries: KeyEntryList::new(fork_list).unwrap(), ..enrolled(&s.log, &s.b, head) };
+    let verified = forged.verify(&on_fork, &signatures).unwrap();
     let mut log = Log::from_checkpoint(&verified);
     let at_head = sign_next(&log, &s.b, &EntryDraft::delete(Z, 1, 0));
     assert_eq!(log.accept(&at_head), Err(LogError::Fork { sequence: 13 }));
@@ -284,6 +307,141 @@ fn one_stolen_device_key_cannot_vouch_for_a_device_it_adds_in_a_checkpoint() {
     let rewritten = Checkpoint::from_bytes(&checkpoint_bytes(&e[11], &[&e[0], &e[1], &e[2], &e[3], &in_place_of_5])).unwrap();
     let both = [rewritten.sign(s.a.id, &s.a.key), rewritten.sign(s.b.id, &s.b.key)];
     assert_eq!(rewritten.verify_with_log(&s.log, &both).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 5 }));
+}
+
+/// The scene with a version of X at 12, a's add of a device d at 13 and another version of X at 14.
+fn scene_with_a_later_add() -> Scene {
+    let mut s = scene();
+    s.write(X, 1, 3, &[]);
+    let add = sign_next(&s.log, &s.a, &Device::new(4).add(0));
+    append(&mut s.log, &mut s.entries, add);
+    s.write(X, 1, 4, &[]);
+    s
+}
+
+/// The checkpoint at `s`'s entry `at` with `key_entries` and no item, and a's and b's signatures.
+fn signed_by_a_and_b(s: &Scene, at: usize, key_entries: &[&Entry]) -> (Checkpoint, [CheckpointSignature; 2]) {
+    let cp = Checkpoint::from_bytes(&checkpoint_bytes(&s.entries[at], key_entries)).unwrap();
+    let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
+    (cp, signatures)
+}
+
+#[test]
+fn the_enrolling_devices_stolen_key_cannot_add_a_device_at_an_old_sequence_in_a_checkpoint() {
+    let s = scene_with_a_later_add();
+    let e = &s.entries;
+    let rogue = Device::new(9);
+    // b's stolen key signs an add of the rogue device in place of the item version at 7, whose
+    // neighbors are item versions, in a checkpoint at an entry the honest log holds.
+    let forged_add = Entry::sign(VAULT, 7, e[6].hash(), s.b.id, &s.b.key, &rogue.add(0));
+    for position in [&e[11], &e[14]] {
+        let keys: Vec<&Entry> =
+            [&e[0], &e[1], &e[2], &e[3], &forged_add, &e[13]].into_iter().filter(|k| at(k).sequence <= at(position).sequence).collect();
+        let forged = Checkpoint::from_bytes(&checkpoint_bytes(position, &keys)).unwrap();
+        let signatures = [forged.sign(s.b.id, &s.b.key), forged.sign(rogue.id, &rogue.key)];
+        let refused = forged.verify(&enrolled(&s.log, &s.b, at(&e[14])), &signatures).unwrap_err();
+        assert_eq!(refused, CheckpointError::KeyChain(LogError::Fork { sequence: 7 }));
+    }
+}
+
+#[test]
+fn a_new_device_takes_the_key_entries_its_enrollment_lists_and_no_others_up_to_the_head() {
+    let mut s = scene_with_a_later_add();
+    let head = s.log.head().unwrap();
+    let enrollment = enrolled(&s.log, &s.a, head);
+    let rogue = Device::new(9);
+    let past_head = sign_next(&s.log, &s.b, &rogue.add(0));
+    append(&mut s.log, &mut s.entries, past_head);
+    let e = &s.entries;
+    // Checkpoints among the listed key entries, before the last one, at it and after it.
+    for position in [2, 11, 13, 14] {
+        let cp = Checkpoint::build(&replay(&s, &e[..=position]), []).unwrap();
+        let verified = cp.verify(&enrollment, &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+        let mut log = Log::from_checkpoint(&verified);
+        if position < 12 {
+            // An add that the list does not hold is refused as it arrives.
+            let unlisted = sign_next(&log, &s.b, &rogue.add(0));
+            assert_eq!(log.accept(&unlisted), Err(LogError::Fork { sequence: position as u64 + 1 }));
+        }
+        // The rest of the log arrives, with an add after the enrolling device's head.
+        for entry in &e[position + 1..] {
+            assert_eq!(log.accept(entry), Ok(Accepted::Appended));
+        }
+        assert_eq!(log.device_added_at(rogue.id), Some(15));
+    }
+}
+
+#[test]
+fn a_log_started_with_an_enrollment_takes_no_later_checkpoint_with_other_key_entries() {
+    let s = scene_with_a_later_add();
+    let e = &s.entries;
+    let (early, signatures) = signed_by_a_and_b(&s, 4, &[&e[0], &e[1], &e[2], &e[3]]);
+    let log = Log::from_checkpoint(&early.verify(&enrolled(&s.log, &s.a, at(&e[14])), &signatures).unwrap());
+    let forged_add = Entry::sign(VAULT, 7, e[6].hash(), s.b.id, &s.b.key, &Device::new(9).add(0));
+    let honest = signed_by_a_and_b(&s, 14, &[&e[0], &e[1], &e[2], &e[3], &e[13]]);
+    let added = signed_by_a_and_b(&s, 14, &[&e[0], &e[1], &e[2], &e[3], &forged_add, &e[13]]);
+    let missing = signed_by_a_and_b(&s, 14, &[&e[0], &e[1], &e[2], &e[3]]);
+    // A log started again from the same checkpoint, verified with that log, keeps the list.
+    let again = Log::from_checkpoint(&early.verify_with_log(&log, &signatures).unwrap());
+    for log in [&log, &again] {
+        assert!(honest.0.verify_with_log(log, &honest.1).is_ok());
+        for ((cp, signatures), sequence) in [(&added, 7), (&missing, 13)] {
+            assert_eq!(cp.verify_with_log(log, signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence }));
+        }
+    }
+}
+
+#[test]
+fn a_malformed_key_entry_list_is_refused() {
+    let position = |sequence: u64| Position { sequence, hash: EntryHash([sequence as u8; 32]) };
+    let most = MAX_DEVICES + 1;
+    assert_eq!(KeyEntryList::new((0..).take(most).map(position)).unwrap().positions().count(), most);
+    // The list stops at the first position past the limit, so an endless source ends too.
+    assert_eq!(KeyEntryList::new((0..).map(position)), Err(CheckpointError::TooManyKeyEntries(most + 1)));
+    for (name, sequences) in [("out of order", [0, 3, 2]), ("the same sequence twice", [0, 2, 2])] {
+        assert_eq!(KeyEntryList::new(sequences.map(position)), Err(CheckpointError::KeyEntryOrder(2)), "{name}");
+    }
+}
+
+#[test]
+fn an_enrollment_whose_key_entry_list_is_not_the_checkpoints_is_refused() {
+    let s = scene_with_a_later_add();
+    let e = &s.entries;
+    let (cp, signatures) = signed_by_a_and_b(&s, 11, &[&e[0], &e[1], &e[2], &e[3]]);
+    let head = at(&e[14]);
+    let with_list = |list: Vec<Position>| Enrollment { key_entries: KeyEntryList::new(list).unwrap(), ..enrolled(&s.log, &s.a, head) };
+    let full: Vec<Position> = [0, 1, 2, 3, 13].iter().map(|&i| at(&e[i])).collect();
+    let rehashed = |i: usize, sequence: u64| {
+        let mut list = full.clone();
+        list.truncate(i);
+        list.push(Position { sequence, hash: EntryHash([5; 32]) });
+        list
+    };
+    let fork = |sequence: u64| CheckpointError::KeyChain(LogError::Fork { sequence });
+    let cases = [
+        ("no entry", vec![], fork(0)),
+        ("an entry left out", [&full[..1], &full[2..]].concat(), fork(1)),
+        ("the entries from 3 on left out", full[..3].to_vec(), fork(3)),
+        ("another hash at 3", rehashed(3, 3), fork(3)),
+        ("an entry at 5 that the checkpoint does not hold", rehashed(4, 5), fork(5)),
+        ("another hash at the head", rehashed(5, 14), fork(14)),
+        ("an entry after the head", rehashed(5, 15), CheckpointError::KeyEntryPastHead(15)),
+    ];
+    for (name, list, refused) in cases {
+        assert_eq!(cp.verify(&with_list(list), &signatures).unwrap_err(), refused, "{name}");
+    }
+    // A list that lacks the add after the checkpoint, or has another hash there, verifies the
+    // checkpoint, and the log then refuses the add.
+    for list in [full[..4].to_vec(), rehashed(4, 13)] {
+        let mut log = Log::from_checkpoint(&cp.verify(&with_list(list), &signatures).unwrap());
+        assert_eq!(log.accept(&e[12]), Ok(Accepted::Appended));
+        assert_eq!(log.accept(&e[13]), Err(LogError::Fork { sequence: 13 }));
+    }
+    // With the add listed, no item version is taken in its place.
+    let mut log = Log::from_checkpoint(&cp.verify(&with_list(full), &signatures).unwrap());
+    log.accept(&e[12]).unwrap();
+    let in_its_place = sign_next(&log, &s.b, &item(0x3E, b"rival"));
+    assert_eq!(log.accept(&in_its_place), Err(LogError::Fork { sequence: 13 }));
 }
 
 #[test]
@@ -305,7 +463,7 @@ fn a_device_that_holds_the_log_refuses_a_checkpoint_at_an_entry_it_holds_another
     // the honest hash there and refuses the fork.
     let base = scene().checkpoint();
     let head = Position { sequence: 12, hash: honest.entries[12].hash() };
-    let base = base.verify(&enrolled(&honest.a, &honest.a, head), &[base.sign(honest.a.id, &honest.a.key), base.sign(honest.b.id, &honest.b.key)]);
+    let base = base.verify(&enrolled(&honest.log, &honest.a, head), &[base.sign(honest.a.id, &honest.a.key), base.sign(honest.b.id, &honest.b.key)]);
     let started = Log::from_checkpoint(&base.unwrap());
     assert_eq!(started.len(), 12);
     assert_eq!(cp.verify_with_log(&started, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 12 }));
@@ -319,26 +477,26 @@ fn a_new_device_needs_the_enrolling_devices_key_and_head() {
     let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
     // The key entries add b with another key than the enrollment's, or the enrollment gives a
     // new id b's key.
-    let wrong_key = Enrollment { key: s.c.key.verifying_key(), ..enrolled(&s.a, &s.b, head) };
+    let wrong_key = Enrollment { key: s.c.key.verifying_key(), ..enrolled(&s.log, &s.b, head) };
     let b_with_c_key = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.c.key)];
     assert_eq!(cp.verify(&wrong_key, &b_with_c_key).unwrap_err(), CheckpointError::EnrollerKey(s.b.id));
-    let other_id = Enrollment { device: DeviceId([0x55; 16]), ..enrolled(&s.a, &s.b, head) };
+    let other_id = Enrollment { device: DeviceId([0x55; 16]), ..enrolled(&s.log, &s.b, head) };
     let one_key_twice = [cp.sign(DeviceId([0x55; 16]), &s.b.key), cp.sign(s.b.id, &s.b.key)];
     assert_eq!(cp.verify(&other_id, &one_key_twice).unwrap_err(), CheckpointError::EnrollerKey(DeviceId([0x55; 16])));
     // A head at the checkpoint's sequence with another hash.
     let forked_head = Position { sequence: head.sequence, hash: EntryHash([7; 32]) };
     assert_eq!(
-        cp.verify(&enrolled(&s.a, &s.b, forked_head), &signatures).unwrap_err(),
+        cp.verify(&enrolled(&s.log, &s.b, forked_head), &signatures).unwrap_err(),
         CheckpointError::KeyChain(LogError::Fork { sequence: head.sequence })
     );
-    assert!(cp.verify(&enrolled(&s.a, &s.b, head), &signatures).is_ok());
+    assert!(cp.verify(&enrolled(&s.log, &s.b, head), &signatures).is_ok());
 
     // A device enrolled after the checkpoint vouches for it with the key the user confirmed.
     let d = Device::new(4);
     let mut later = scene();
     let add = sign_next(&later.log, &later.a, &d.add(0));
     append(&mut later.log, &mut later.entries, add);
-    let at_d = enrolled(&s.a, &d, later.log.head().unwrap());
+    let at_d = enrolled(&later.log, &d, later.log.head().unwrap());
     let verified = cp.verify(&at_d, &[cp.sign(d.id, &d.key), cp.sign(s.c.id, &s.c.key)]).unwrap();
     assert_eq!(verified.signers().collect::<Vec<_>>(), vec![s.c.id, d.id]);
     assert_eq!(cp.verify(&at_d, &[cp.sign(d.id, &s.b.key), cp.sign(s.c.id, &s.c.key)]).unwrap_err(), CheckpointError::BadSignature(d.id));
@@ -534,7 +692,10 @@ fn a_device_that_holds_the_log_refuses_a_checkpoint_without_one_of_its_key_entri
     let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
     assert_eq!(cp.verify_with_log(&s.log, &signatures).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 3 }));
     let mut behind = replay(&s, &e[..7]);
-    let verified = verified_by_a_and_b(&s, &cp).unwrap();
+    // Nor does a new device take it, unless the enrolling device's list leaves the add out too.
+    assert_eq!(verified_by_a_and_b(&s, &cp).unwrap_err(), CheckpointError::KeyChain(LogError::Fork { sequence: 3 }));
+    let without_c = Enrollment { key_entries: listing(&[&e[0], &e[1], &e[2]]), ..enrolled(&s.log, &s.a, cp.position()) };
+    let verified = cp.verify(&without_c, &signatures).unwrap();
     assert_eq!(behind.accept_tombstone(&e[7].tombstone(), &verified), Err(LogError::Fork { sequence: 3 }));
     // A log that has not reached the add takes the checkpoint.
     assert!(cp.verify_with_log(&replay(&s, &e[..3]), &signatures).is_ok());
@@ -622,14 +783,14 @@ fn a_tombstone_needs_a_checkpoint_that_two_of_the_logs_devices_signed_over_the_e
     let mut later = scene();
     let add = sign_next(&later.log, &later.a, &d.add(0));
     append(&mut later.log, &mut later.entries, add);
-    let at_d = enrolled(&s.a, &d, later.log.head().unwrap());
+    let at_d = enrolled(&later.log, &d, later.log.head().unwrap());
     let for_d = cp.verify(&at_d, &[cp.sign(d.id, &d.key), cp.sign(s.c.id, &s.c.key)]).unwrap();
     assert_eq!(log.accept_tombstone(&y_first, &for_d), Err(LogError::CheckpointSigners(1)));
     assert_eq!(log.len(), 7);
     // An enrollment that gives d another key: a log that adds d with d's own key does not count
     // that signature.
     let rogue = Device::new(9);
-    let forged = Enrollment { key: rogue.key.verifying_key(), ..at_d };
+    let forged = Enrollment { key: rogue.key.verifying_key(), ..at_d.clone() };
     let for_forged = cp.verify(&forged, &[cp.sign(d.id, &rogue.key), cp.sign(s.c.id, &s.c.key)]).unwrap();
     let mut holder = later.log.clone();
     assert_eq!(holder.accept_tombstone(&y_first, &for_forged), Err(LogError::CheckpointSigners(1)));
@@ -660,14 +821,14 @@ fn a_tracker_starts_only_from_a_checkpoint_that_two_of_the_logs_devices_signed_o
     let mut later = scene();
     let add = sign_next(&later.log, &later.a, &d.add(0));
     append(&mut later.log, &mut later.entries, add);
-    let at_d = enrolled(&s.a, &d, later.log.head().unwrap());
+    let at_d = enrolled(&later.log, &d, later.log.head().unwrap());
     let holder = later.log.clone();
 
     // A checkpoint at the honest head with no item, signed with c's stolen key and a rogue key
     // that a forged enrollment gives d.
     let emptied = Checkpoint::from_bytes(&checkpoint_bytes(&e[11], &[&e[0], &e[1], &e[2], &e[3]])).unwrap();
     let rogue = Device::new(9);
-    let forged = Enrollment { key: rogue.key.verifying_key(), ..at_d };
+    let forged = Enrollment { key: rogue.key.verifying_key(), ..at_d.clone() };
     let for_forged = emptied.verify(&forged, &[emptied.sign(d.id, &rogue.key), emptied.sign(s.c.id, &s.c.key)]).unwrap();
     assert!(holder.holds(for_forged.position()));
     assert_eq!(holder.clone().accept_tombstone(&e[7].tombstone(), &for_forged), Err(LogError::CheckpointSigners(1)));
@@ -927,7 +1088,7 @@ fn a_tracker_does_not_start_from_a_checkpoint_before_the_logs_start() {
     s.write(X, 2, 4, &[]);
     let late = s.checkpoint();
     let head = s.log.head().unwrap();
-    let verify = |cp: &Checkpoint| cp.verify(&enrolled(&s.a, &s.a, head), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    let verify = |cp: &Checkpoint| cp.verify(&enrolled(&s.log, &s.a, head), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
     let (early, late) = (verify(&early), verify(&late));
     let log = Log::from_checkpoint(&late);
     // The early checkpoint's head is X's version by A, still current, so the log holds its hash.
@@ -944,7 +1105,7 @@ fn a_checkpoint_of_another_vault_is_refused() {
     // The same devices and keys in another vault, whose enrolling device's head is later.
     let other = VaultId([0x5A; 16]);
     let head = Position { sequence: 40, hash: EntryHash([1; 32]) };
-    let joining = Enrollment { vault: other, ..enrolled(&s.a, &s.a, head) };
+    let joining = Enrollment { vault: other, ..enrolled(&s.log, &s.a, head) };
     assert_eq!(cp.verify(&joining, &signatures).unwrap_err(), CheckpointError::OtherVault);
     let log = Log::new(other, s.a.id, s.a.key.verifying_key());
     assert_eq!(cp.verify_with_log(&log, &signatures).unwrap_err(), CheckpointError::OtherVault);
@@ -956,7 +1117,7 @@ fn a_head_that_conflicts_with_an_entry_the_log_has_yet_to_reach_is_a_fork() {
     let cp = s.checkpoint();
     s.write(X, 1, 3, &[]);
     let head = s.log.head().unwrap();
-    let verified = cp.verify(&enrolled(&s.a, &s.a, head), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
+    let verified = cp.verify(&enrolled(&s.log, &s.a, head), &[cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)]).unwrap();
     let log = Log::from_checkpoint(&verified);
     let rival = Position { hash: EntryHash([1; 32]), ..head };
     let cases = [(head, Comparison::Ahead, vec![], vec![s.b.id]), (rival, Comparison::Forked, vec![s.b.id], vec![])];
@@ -1000,7 +1161,7 @@ fn the_outbox_waits_until_the_log_reaches_the_entry_it_knows_of() {
     let mut outbox = Outbox::default();
     outbox.push(item(0x3E, b"waiting")).unwrap();
     let send = |log: &Log| outbox.batch(log, &WrapStore::new(VAULT), s.c.id, &s.c.key, BatchLimits::default());
-    let by_head = early.verify(&enrolled(&s.a, &s.a, head), &signatures).unwrap();
+    let by_head = early.verify(&enrolled(&s.log, &s.a, head), &signatures).unwrap();
     let by_log = early.verify_with_log(&s.log, &signatures).unwrap();
     for verified in [by_head, by_log] {
         let mut log = Log::from_checkpoint(&verified);

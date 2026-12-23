@@ -4,8 +4,8 @@
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vault::{
     Access, Basis, Checkpoint, CheckpointSignature, Class, DeviceId, Enrollment, Entry, EntryDraft, EntryHash, Holder, ItemContext, ItemId, ItemKey,
-    ItemVersions, Log, MAX_BASIS, MAX_GRACE_MS, Opener, Scope, SignedHead, Tombstone, VersionId, WrapRecord, Writer, open_item, read_item_header,
-    seal_wrapped, wrap_set_hash, wrap_to_scope,
+    ItemVersions, KeyEntryList, Log, MAX_BASIS, MAX_GRACE_MS, Opener, Scope, SignedHead, Tombstone, VersionId, WrapRecord, Writer, open_item,
+    read_item_header, seal_wrapped, wrap_set_hash, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -134,8 +134,8 @@ fn checkpoints_signatures_and_tombstones_survive_hostile_input() {
     let checkpoint = Checkpoint::build(&log, [&tracker]).unwrap();
     let signatures = [checkpoint.sign(a.id, &a.key), checkpoint.sign(b.id, &b.key)];
     let first_key = a.key.verifying_key();
-    let enrollment =
-        Enrollment { vault: VAULT, first_device: a.id, first_key, device: b.id, key: b.key.verifying_key(), head: checkpoint.position() };
+    let (key, head, key_entries) = (b.key.verifying_key(), checkpoint.position(), KeyEntryList::of(&log));
+    let enrollment = Enrollment { vault: VAULT, first_device: a.id, first_key, device: b.id, key, head, key_entries };
 
     let signed = checkpoint.clone();
     let full = log.clone();

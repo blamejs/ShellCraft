@@ -379,30 +379,36 @@ are equal. A `CheckpointSignature` (82 bytes) is a device id and an Ed25519 sign
 checkpoint's BLAKE3 digest; the digest and the signature each use their own context string.
 
 `Checkpoint::verify` checks a checkpoint for a new device. It takes an `Enrollment`: the vault's
-id, its first device and that device's key, the enrolling device and its key, and the enrolling
-device's head, all from the enrollment code and the fingerprint the user confirmed, not from a back
-end. It refuses a checkpoint of another vault as `OtherVault`, and more than 16 signatures before
+id, its first device and that device's key, the enrolling device and its key, the enrolling
+device's head, and a `KeyEntryList` of the device-add and recovery-key entries that device's log
+holds up to its head, all from the enrollment code and the fingerprint the user confirmed, not from a
+back end. `KeyEntryList::of` makes the list from the enrolling device's log: each entry's 8-byte
+sequence and 32-byte hash, at most 17 of them. `KeyEntryList::new` makes it from the positions the new
+device received; it refuses an 18th position before keeping it, and sequences that are not in
+ascending order or repeat. `verify` refuses a checkpoint of another vault as `OtherVault`, and more than 16 signatures before
 checking any. It replays the device-add and recovery-key entries as the log accepts them,
 starting from the first device adding itself: the recovery key is still accepted only at sequence 1,
 entries at consecutive sequences must chain, and an entry at the checkpoint's sequence must have
 the checkpoint's hash. A current version's entry hash must match any key entry, checkpoint
 head or other current version at the same sequence. Every writer an item's state
 names must be a device those entries add. The checkpoint must be at or before the enrolling device's
-head, with the head's hash where it holds one at that sequence. A key entry that
+head, with the head's hash where it holds one at that sequence. The enrollment's list may hold no
+entry after that head. The checkpoint's key entries must be exactly the entries the list holds up to
+the checkpoint, with the same sequences and hashes; otherwise `verify` returns the first sequence
+that differs as `Fork`. The holder of a stolen device key, the enrolling device's included, therefore
+cannot add a device in a checkpoint's key entries. A key entry that
 adds the enrolling device must add it with the enrollment's key, and no other device may have that
 key. The enrolling device must have signed, checked with the enrollment's key, and at least
 `MIN_CHECKPOINT_SIGNERS` (2) different devices must have signed in all, each other one a device the
-key entries add. The enrolling device signs only the checkpoint it builds from its own log, so a
-device whose key was stolen cannot add a device of its own in a checkpoint's key entries and sign
-with both, unless the stolen key is the enrolling device's own: key entries at sequences that are
-not next to another key entry are not tied to the chain, so the holder of that key can sign a
-device-add placed at such a sequence. The result is a `VerifiedCheckpoint`.
+key entries add. The result is a `VerifiedCheckpoint`.
 
 `Checkpoint::verify_with_log` checks a checkpoint for a device that holds a log. It refuses a
 checkpoint of another vault as `OtherVault`, and checks the key entries, current versions and writers
 from the log's first device. Every key entry before the log's length must be the entry the log holds
 at that sequence, a later one must match any hash the log expects there, and the checkpoint must hold
-every key entry of the log up to its head. The hash of the checkpoint's head and each current
+every key entry of the log up to its head. When the log started from a checkpoint verified with an
+enrollment, the key entries up to the enrolling device's head must be the ones the enrollment lists.
+The hash of the checkpoint's head and each current
 version's entry hash must match any hash the log holds or expects at its sequence. A log that started
 from a later checkpoint and holds no hash at the head's sequence refuses it as `BeforeStart`. A
 signature counts only when the log adds its device; one from a device that only the checkpoint
@@ -416,7 +422,11 @@ Other entries before the checkpoint are refused as `BeforeStart`. `Log::compare`
 before the start as behind unless its hash conflicts with a recorded hash. `HeadBook::report`
 reports those conflicts as forks; a head before the start never confirms the view or counts as
 ahead. For a checkpoint from `Checkpoint::verify`, the entry the log takes at the enrolling
-device's head must have the head's hash, and `Log::holds` tells when the log has reached it. For a
+device's head must have the head's hash, and `Log::holds` tells when the log has reached it. Up to
+that head, the log takes a device-add or recovery-key entry only when the enrollment lists it, and at
+each sequence the list names it takes only the entry with the listed hash; it refuses others as
+`Fork`. A log started from a checkpoint that `verify_with_log` checked with this log keeps the
+list. For a
 checkpoint from `Checkpoint::verify_with_log`, the new log keeps what the old one knew past the
 checkpoint: the entry it takes at each later sequence the old log held or expected a hash at must
 have that hash. When the checkpoint is past the old log's head, its two signers vouch for the entries
@@ -472,7 +482,8 @@ signers in all.
 of these decoders reads one record and refuses trailing bytes, an unknown format version or entry
 kind, and a body over 64 KiB before reading it, and `Entry::from_bytes` refuses a body that does not
 match the header's body hash. Signatures are checked by the log and the head book, against keys they
-have verified.
+have verified. An `Enrollment` has no byte form here: the caller writes and reads the enrollment code
+and makes the key-entry list from it with `KeyEntryList::new`.
 
 Each current-version record in a checkpoint holds a 16-byte device id, an 8-byte counter, an 8-byte
 sequence, the 32-byte entry hash and the 32-byte wrap-set hash. `Checkpoint::from_bytes` refuses a

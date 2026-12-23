@@ -3,8 +3,8 @@
 use std::sync::LazyLock;
 
 use craft_vault::{
-    Checkpoint, CheckpointSignature, DeviceId, Enrollment, Entry, EntryDraft, Log, SignedHead, SigningKey, Tombstone, VaultId, VerifyingKey,
-    WrapRecord, read_item_header,
+    Checkpoint, CheckpointSignature, DeviceId, Enrollment, Entry, EntryDraft, EntryHash, KeyEntryList, Log, MAX_DEVICES, Position, SignedHead,
+    SigningKey, Tombstone, VaultId, VerifyingKey, WrapRecord, read_item_header,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -27,8 +27,18 @@ fuzz_target!(|bytes: &[u8]| {
     }
     if let Ok(checkpoint) = Checkpoint::from_bytes(bytes) {
         let (vault, first) = (checkpoint.vault(), DeviceId([1; 16]));
-        let enrollment = Enrollment { vault, first_device: first, first_key: key, device: first, key, head: checkpoint.position() };
-        let _ = checkpoint.verify(&enrollment, &[]);
+        // Positions read from the end of the bytes, an 8-byte sequence and a 32-byte hash each.
+        let positions = bytes.rchunks_exact(8 + 32).map(|p| {
+            let mut hash = [0; 32];
+            hash.copy_from_slice(&p[8..]);
+            Position { sequence: p[..8].iter().fold(0, |n, &b| n << 8 | u64::from(b)), hash: EntryHash(hash) }
+        });
+        // A refused list leaves an empty one, so that the checkpoint is checked all the same.
+        if let Ok(key_entries) = KeyEntryList::new(positions).or_else(|_| KeyEntryList::new([])) {
+            assert!(key_entries.positions().count() <= MAX_DEVICES + 1);
+            let enrollment = Enrollment { vault, first_device: first, first_key: key, device: first, key, head: checkpoint.position(), key_entries };
+            let _ = checkpoint.verify(&enrollment, &[]);
+        }
         let _ = checkpoint.verify_with_log(&Log::new(checkpoint.vault(), DeviceId([1; 16]), key), &[]);
     }
 });
