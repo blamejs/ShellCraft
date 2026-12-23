@@ -22,7 +22,7 @@ runtime-testing = []
 [dependencies]
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 craft-vault-relay = { path = "../../crates/craft-vault-relay" }
-ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 futures-core = { version = "0.3", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
