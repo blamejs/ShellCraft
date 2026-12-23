@@ -32,6 +32,7 @@ cargo xtask ci
 | `egui-fork` | checks the pinned egui fork, craft-libs, and `winit` revisions in resolved packages and unused patches, and checks that resolved packages include at most one version of `windows` |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
+| `test-lint` | tests that a wrong result can pass, in the lines changed since a base; `AGENTS.md` › Tests describes the rules and the base |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
 | `unsafe` | `unsafe` code appears only in the modules that `AGENTS.md` lists, and the crate lints forbid it everywhere else |
 | `assets` | every image, font, sound or other binary file has a row in `ASSETS.md` |
