@@ -396,7 +396,10 @@ If `version set` stops before it updates `Cargo.lock` and no other `version set`
 `cargo xtask worker-runtime`, which `ci` does not run, builds `apps/shellcraft-vault-worker` with
 its `runtime-testing` feature, runs it in the local Workers runtime and drives its routes over
 HTTP. It needs Node.js 22.12 or later and `worker-build` 0.9.0; the Worker's README lists its steps.
-Run it after a change to the Worker.
+Run it after a change to the Worker. That build goes to a temporary folder, never to the Worker's
+`build/`, which a release is read from. `cargo xtask worker-modules`, the last part of
+`wrangler.toml`'s build command, fails when the modules in `build/` were built with
+`runtime-testing`.
 
 `cargo xtask release-ready` counts the pull requests merged into `main` since the previous alpha
 tag, or since the root commit while there is no alpha tag, and exits 0 when 50 or more have merged,

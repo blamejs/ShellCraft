@@ -27,7 +27,7 @@ The object reads its database's schema without writing to it. A request to a vau
 created leaves the object's storage empty, and the schema is created in the transaction that
 creates the vault. A database with an older schema is migrated on the object's first request. A
 database that a newer version of the service migrated is left as it is, and the object answers
-with 503.
+with 503 and writes the reason to its log.
 
 ## Settings
 
@@ -44,11 +44,18 @@ either variable is missing or invalid.
 ```sh
 cargo install --locked worker-build@0.9.0
 worker-build --release
+cargo xtask worker-modules
 ```
 
 `worker-build` writes the Wasm module and the JavaScript entry shim to `build/`, which is not
 committed. `wrangler.toml` configures the local Workers runtime (`wrangler dev`) with the
 `staging` environment and the host `localhost:8787`.
+
+A release is read from `build/`: `build/worker/shim.mjs`, `build/index.js` and
+`build/index_bg.wasm`. `cargo xtask worker-modules` fails when one of them is missing or was built
+with the `runtime-testing` feature (see Tests). `wrangler.toml`'s build command ends with it, so
+`wrangler dev` and `wrangler deploy` stop on such a build. Run it before you deploy modules from
+`build/` in any other way.
 
 ## Tests
 
@@ -68,9 +75,11 @@ its routes over HTTP. It needs Node.js 22.12 or later with `npm`, and `worker-bu
 2. `worker-build` builds the Worker with the `runtime-testing` feature, which adds two routes
    that a deployed Worker does not have: `POST /testing/<vault>/create` creates a vault with the
    body as its first entry, and `POST /testing/<vault>/rollback` runs a transaction that creates a
-   table and then fails.
-3. The runtime's configuration is written from `wrangler.toml`'s entry module, compatibility
-   date, variables, Durable Object bindings and SQLite migrations.
+   table and then fails. The build goes to `shellcraft-vault-worker-runtime-<process id>` in the
+   system's temporary folder, which is removed when the command ends. `build/` is not written.
+   The command fails when `cargo xtask worker-modules` would accept this build.
+3. The runtime's configuration is written to the same temporary folder, from `wrangler.toml`'s
+   entry module, compatibility date, variables, Durable Object bindings and SQLite migrations.
 4. The `worker_runtime` example starts `workerd`, creates a vault, appends and reads entries,
    publishes and reads heads, stores and reads key wraps, and checks the answers to a forged
    request, the object routes, a replayed request, requests to a vault that was never created, the

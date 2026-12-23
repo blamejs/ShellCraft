@@ -1,5 +1,6 @@
 //! The routes the `runtime-testing` feature adds, which `cargo xtask worker-runtime` drives the
-//! Worker with in the local Workers runtime. A build without the feature does not have them.
+//! Worker with in the local Workers runtime. A build without the feature does not have them. A build
+//! with it also exports `runtime_testing_build`, by which `cargo xtask worker-modules` refuses it.
 //!
 //! | Method | Path | Probe |
 //! |--------|------|-------|

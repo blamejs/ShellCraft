@@ -15,7 +15,7 @@ use craft_vault_relay::auth::MAX_BODY_LEN;
 use craft_vault_relay::{Clock, Method, Relay, Reply, Route, StoreError, Verifier};
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
-use worker::{Context, DurableObject, Env, Request, Response, Result, SqlStorage, SqlStorageValue, State, durable_object, event};
+use worker::{Context, DurableObject, Env, Request, Response, Result, SqlStorage, SqlStorageValue, State, console_error, durable_object, event};
 
 use crate::body::{self, BodyError};
 use crate::config::{self, ENVIRONMENT_VAR, HOST_VAR, VAULTS_BINDING};
@@ -40,6 +40,12 @@ extern "C" {
 
 /// A result whose error is a thrown JavaScript value.
 type JsResult<T> = std::result::Result<T, JsValue>;
+
+/// The export that marks a build with the test routes. It does nothing. `cargo xtask worker-modules`
+/// refuses modules that hold its name (`TEST_NAMES` in `xtask/src/worker_runtime.rs`).
+#[cfg(feature = "runtime-testing")]
+#[wasm_bindgen]
+pub fn runtime_testing_build() {}
 
 /// The front Worker.
 #[event(fetch)]
@@ -94,7 +100,11 @@ impl DurableObject for VaultObject {
                     self.migrated.set(store.has_schema());
                     store
                 }
-                Err(error) => return text(503, &error.to_string()),
+                Err(error) => {
+                    // No signature is checked yet, so the reason goes to the log and not to the caller.
+                    console_error!("{error}");
+                    return text(503, "the vault's database could not be opened");
+                }
             }
         };
         let url = req.url()?;

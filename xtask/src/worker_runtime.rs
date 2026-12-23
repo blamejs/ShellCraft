@@ -1,23 +1,27 @@
 //! `cargo xtask worker-runtime`: runs the vault Worker in the local Workers runtime and drives its
-//! routes end to end.
+//! routes end to end. `cargo xtask worker-modules`: checks that the Worker's release modules were
+//! built without the test routes ([`check_release_modules`]).
 //!
-//! The command runs these steps in `apps/shellcraft-vault-worker` and stops at the first failure:
+//! `worker-runtime` runs these steps in `apps/shellcraft-vault-worker` and stops at the first
+//! failure:
 //!
 //! 1. `npm ci --ignore-scripts`, which installs `workerd`, the local Workers runtime, at the
 //!    version and with the hashes that `package-lock.json` pins, without running package scripts.
 //!    The command runs the runtime's binary from its platform package directly.
-//! 2. `worker-build --release . --features runtime-testing`, which builds the Worker with the routes
-//!    that create vaults (`src/testing.rs`) into `build/`.
-//! 3. Writes the runtime's configuration to a new folder in the system's temporary folder, from
-//!    `wrangler.toml`'s name, entry module (`main`), compatibility date, variables, Durable Object
-//!    bindings and SQLite migrations, with the Worker's modules and a storage folder next to it.
+//! 2. `worker-build --release --out-dir <folder> . --features runtime-testing`, which builds the
+//!    Worker with the routes that create vaults (`src/testing.rs`) into a new folder in the system's
+//!    temporary folder. The Worker's `build/`, which a release is read from, is not written. The step
+//!    fails when `worker-modules` would accept this build.
+//! 3. Writes the runtime's configuration next to the modules, from `wrangler.toml`'s name, entry
+//!    module (`main`), compatibility date, variables, Durable Object bindings and SQLite migrations,
+//!    with a storage folder.
 //! 4. Runs the `worker_runtime` example with the runtime, the configuration and the storage folder.
 //!    The example starts the runtime, drives the routes, stops the runtime and checks what each
 //!    Durable Object left in its SQLite file.
 //!
 //! It needs Node.js 22.12 or later with `npm`, and `worker-build` 0.9.0
 //! (`cargo install --locked worker-build@0.9.0`) on `PATH`. The temporary folder is removed when the
-//! example ends.
+//! example ends or a step fails.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -36,7 +40,11 @@ const PACKAGE: &str = "shellcraft-vault-worker";
 /// The feature that adds the test routes.
 const FEATURE: &str = "runtime-testing";
 
-/// The folder `worker-build` writes the Worker to, as `wrangler.toml`'s `main` names it.
+/// Names that only a build with [`FEATURE`] holds: its marker export in the Worker's
+/// `src/service.rs`, and the table of its rollback route (`ROLLBACK_TABLE` in `src/testing.rs`).
+const TEST_NAMES: [&str; 2] = ["runtime_testing_build", "rollback_probe"];
+
+/// The folder `worker-build` writes a release to, as `wrangler.toml`'s `main` names it.
 const BUILD: &str = "build/";
 
 /// The modules in [`BUILD`] that the entry module imports, with their kinds: the JavaScript glue and
@@ -51,47 +59,85 @@ pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
     runner::run(npm, log.command("npm ci --ignore-scripts --no-audit --no-fund"))
         .map_err(|e| format!("{e} (it needs Node.js 22.12 or later with npm)"))?;
 
-    let mut build = Command::new("worker-build");
-    build.current_dir(&app).args(["--release", ".", "--features", FEATURE]);
-    let label = format!("worker-build --release . --features {FEATURE}");
-    runner::run(build, log.command(&label)).map_err(|e| format!("{e} (install it with `cargo install --locked worker-build@0.9.0`)"))?;
-
     let workerd = app.join("node_modules").join("@cloudflare").join(format!("workerd-{}", platform()?)).join("bin").join(executable("workerd"));
     let dir = std::env::temp_dir().join(format!("{PACKAGE}-runtime-{}", std::process::id()));
-    let result = prepare(&app, &dir).and_then(|(config, storage)| {
-        let mut example = runner::cargo(root);
-        example.args(["run", "--locked", "--package", PACKAGE, "--example", "worker_runtime", "--"]).arg(&workerd).arg(&config).arg(&storage);
-        runner::run(
-            example,
-            log.command(&format!("cargo run --locked --package {PACKAGE} --example worker_runtime -- <workerd> <configuration> <storage>")),
-        )
-    });
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let result = drive(root, &app, &workerd, &dir, log);
     let removed = std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()));
     result.and(removed)
 }
 
-/// Makes `dir` with the Worker's modules, an empty `storage` folder and `config.capnp`, and returns
-/// the configuration's and the storage folder's paths.
+/// Builds the Worker with its test routes into `dir`, writes the configuration there and runs the
+/// example.
+fn drive(root: &Path, app: &Path, workerd: &Path, dir: &Path, log: &mut StepLog) -> Result<(), String> {
+    let mut build = Command::new("worker-build");
+    build.current_dir(app).args(["--release", "--out-dir"]).arg(dir).args([".", "--features", FEATURE]);
+    let label = format!("worker-build --release --out-dir <folder> . --features {FEATURE}");
+    runner::run(build, log.command(&label)).map_err(|e| format!("{e} (install it with `cargo install --locked worker-build@0.9.0`)"))?;
+
+    let (config, storage) = prepare(app, dir)?;
+    let mut example = runner::cargo(root);
+    example.args(["run", "--locked", "--package", PACKAGE, "--example", "worker_runtime", "--"]).arg(workerd).arg(&config).arg(&storage);
+    runner::run(
+        example,
+        log.command(&format!("cargo run --locked --package {PACKAGE} --example worker_runtime -- <workerd> <configuration> <storage>")),
+    )
+}
+
+/// Adds an empty `storage` folder and `config.capnp` to `dir`, which holds the Worker's modules, and
+/// returns the configuration's and the storage folder's paths. It is an error when no module holds
+/// one of [`TEST_NAMES`], because [`check_release_modules`] would then accept a build with the test
+/// routes.
 fn prepare(app: &Path, dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let storage = dir.join("storage");
-    if dir.exists() {
-        std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    std::fs::create_dir_all(&storage).map_err(|e| format!("{}: {e}", storage.display()))?;
-    let wrangler_path = app.join("wrangler.toml");
-    let wrangler = std::fs::read_to_string(&wrangler_path).map_err(|e| format!("{}: {e}", wrangler_path.display()))?;
+    std::fs::create_dir(&storage).map_err(|e| format!("{}: {e}", storage.display()))?;
     let storage_text = storage.to_str().ok_or_else(|| format!("{} is not valid UTF-8", storage.display()))?;
-    let runtime = config_from(&wrangler, storage_text)?;
-    for module in &runtime.modules {
-        let (from, to) = (app.join(BUILD).join(module), dir.join(module));
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", from.display()))?;
+    let runtime = config_from(&read_wrangler(app)?, storage_text)?;
+    if module_with_test_routes(dir, &runtime.modules)?.is_none() {
+        return Err(format!("the build with `{FEATURE}` holds none of {TEST_NAMES:?}, so `cargo xtask worker-modules` would accept it"));
     }
     let config = dir.join("config.capnp");
     std::fs::write(&config, runtime.text).map_err(|e| format!("{}: {e}", config.display()))?;
     Ok((config, storage))
+}
+
+/// `cargo xtask worker-modules`: an error when a module that `wrangler.toml` deploys from the
+/// Worker's `build/` is missing or was built with the test routes.
+pub fn check_release_modules(root: &Path) -> Result<(), String> {
+    let app = root.join(APP);
+    let modules = config_from(&read_wrangler(&app)?, "")?.modules;
+    let build = app.join(BUILD);
+    if let Some(module) = module_with_test_routes(&build, &modules)? {
+        return Err(format!(
+            "{} was built with the `{FEATURE}` feature, whose routes let any caller create a vault; build the release with `worker-build --release`",
+            build.join(module).display()
+        ));
+    }
+    println!("worker-modules: {} modules in {} have no test routes", modules.len(), build.display());
+    Ok(())
+}
+
+/// The first of `modules` in the folder `dir` that holds one of [`TEST_NAMES`]. A module that cannot
+/// be read is an error.
+fn module_with_test_routes<'a>(dir: &Path, modules: &'a [String]) -> Result<Option<&'a str>, String> {
+    let mut found = None;
+    for module in modules {
+        let path = dir.join(module);
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if found.is_none() && TEST_NAMES.iter().any(|name| bytes.windows(name.len()).any(|part| part == name.as_bytes())) {
+            found = Some(module.as_str());
+        }
+    }
+    Ok(found)
+}
+
+/// The text of the Worker's `wrangler.toml`.
+fn read_wrangler(app: &Path) -> Result<String, String> {
+    let path = app.join("wrangler.toml");
+    std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The suffix of the `@cloudflare/workerd-*` package for this machine.
@@ -252,5 +298,30 @@ new_sqlite_classes = ["VaultObject"]
         let wrangler = WRANGLER.replace("new_sqlite_classes", "new_classes");
         let err = config_from(&wrangler, "storage").unwrap_err();
         assert!(err.contains("VaultObject"), "{err}");
+    }
+
+    #[test]
+    fn release_modules_built_with_the_test_routes_are_refused() {
+        let root = std::env::temp_dir().join(format!("xtask-worker-modules-{}", std::process::id()));
+        let app = root.join(APP);
+        let build = app.join(BUILD);
+        std::fs::create_dir_all(build.join("worker")).unwrap();
+        std::fs::write(app.join("wrangler.toml"), WRANGLER).unwrap();
+        for module in ["worker/shim.mjs", "index.js", "index_bg.wasm"] {
+            std::fs::write(build.join(module), b"\0asm fetch vaultobject_new").unwrap();
+        }
+        let release = check_release_modules(&root);
+        let test_builds = TEST_NAMES.map(|name| {
+            std::fs::write(build.join("index_bg.wasm"), [&b"\0asm fetch\0\xff"[..], name.as_bytes(), b"\0"].concat()).unwrap();
+            check_release_modules(&root)
+        });
+        std::fs::remove_file(build.join("index_bg.wasm")).unwrap();
+        let missing = check_release_modules(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(release, Ok(()));
+        for test_build in test_builds {
+            assert!(test_build.is_err_and(|e| e.contains("index_bg.wasm") && e.contains(FEATURE)));
+        }
+        assert!(missing.is_err_and(|e| e.contains("index_bg.wasm")));
     }
 }
