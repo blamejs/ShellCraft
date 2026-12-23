@@ -299,10 +299,10 @@ ascending order or repeat. `verify` refuses a checkpoint of another vault as `Ot
 checking any. It replays the device-add and recovery-key entries as the log accepts them,
 starting from the first device adding itself: the recovery key is still accepted only at sequence 1,
 entries at consecutive sequences must chain, and an entry at the checkpoint's sequence must have
-the checkpoint's hash. A current version's entry hash must match any key entry, checkpoint
-head or other current version at the same sequence. Every writer an item's state
-names must be a device those entries add. The checkpoint must be at or before the enrolling device's
-head, with the head's hash where it holds one at that sequence. The enrollment's list may hold no
+the checkpoint's hash. No current version may be at a key entry's sequence, and one at the
+sequence of the checkpoint's head or of another current version must have the same entry hash. Every
+writer an item's state names must be a device those entries add. The checkpoint must be at or before
+the enrolling device's head, with the head's hash where it holds one at that sequence. The enrollment's list may hold no
 entry after that head. The checkpoint's key entries must be exactly the entries the list holds up to
 the checkpoint, with the same sequences and hashes; otherwise `verify` returns the first sequence
 that differs as `Fork`. The holder of a stolen device key, the enrolling device's included, therefore
@@ -334,8 +334,9 @@ reports those conflicts as forks; a head before the start never confirms the vie
 ahead. For a checkpoint from `Checkpoint::verify`, the entry the log takes at the enrolling
 device's head must have the head's hash, and `Log::holds` tells when the log has reached it. Up to
 that head, the log takes a device-add or recovery-key entry only when the enrollment lists it, and at
-each sequence the list names it takes only the entry with the listed hash; it refuses others as
-`Fork`. A log started from a checkpoint that `verify_with_log` checked with this log keeps the
+each sequence the list names it takes only a device-add or recovery-key entry with the listed hash; it
+refuses others as `Fork`. A list that names an item or delete entry therefore stops the log at that
+entry. A log started from a checkpoint that `verify_with_log` checked with this log keeps the
 list. For a
 checkpoint from `Checkpoint::verify_with_log`, the new log keeps what the old one knew past the
 checkpoint: the entry it takes at each later sequence the old log held or expected a hash at must

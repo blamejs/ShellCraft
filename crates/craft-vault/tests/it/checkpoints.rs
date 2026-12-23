@@ -392,6 +392,27 @@ fn a_log_started_with_an_enrollment_takes_no_later_checkpoint_with_other_key_ent
 }
 
 #[test]
+fn an_entry_of_another_kind_that_an_enrollment_lists_is_refused_as_it_arrives() {
+    let s = scene_with_a_later_add();
+    let e = &s.entries;
+    let (cp, signatures) = signed_by_a_and_b(&s, 4, &[&e[0], &e[1], &e[2], &e[3]]);
+    // An item version, a delete, and the item version at the enrolling device's head, each listed
+    // with its own hash next to the real key entries.
+    for listed in [7, 9, 14] {
+        let mut sequences = [0, 1, 2, 3, 13, listed];
+        sequences.sort_unstable();
+        let key_entries = listing(&sequences.map(|i| &e[i]));
+        let enrollment = Enrollment { key_entries, ..enrolled(&s.log, &s.a, at(&e[14])) };
+        let mut log = Log::from_checkpoint(&cp.verify(&enrollment, &signatures).unwrap());
+        for entry in &e[5..listed] {
+            assert_eq!(log.accept(entry), Ok(Accepted::Appended));
+        }
+        assert_eq!(log.accept(&e[listed]), Err(LogError::Fork { sequence: listed as u64 }));
+        assert_eq!(log.head(), Some(at(&e[listed - 1])));
+    }
+}
+
+#[test]
 fn a_malformed_key_entry_list_is_refused() {
     let position = |sequence: u64| Position { sequence, hash: EntryHash([sequence as u8; 32]) };
     let most = MAX_DEVICES + 1;
@@ -635,6 +656,14 @@ fn a_current_version_hash_that_conflicts_with_a_held_sequence_is_refused() {
     for sequence in [0, 2, 11] {
         let item = item_bytes(1, 0, &[(1, 1)], &[(1, 1, sequence)]);
         assert_eq!(key_chain_error(&s, &with_items(&e[11], &keys, &[item])), CheckpointError::KeyChain(LogError::Fork { sequence }));
+    }
+    // A current version that names a key entry with its own hash, before the checkpoint and at it.
+    for (sequence, head) in [(2, &e[11]), (3, &e[3])] {
+        let mut item = item_bytes(1, 0, &[(1, 1)], &[(1, 1, sequence)]);
+        let hash_at = item.len() - 32 - 32;
+        item[hash_at..hash_at + 32].copy_from_slice(&e[sequence as usize].hash().0);
+        let cp = Checkpoint::from_bytes(&with_items(head, &keys, &[item])).unwrap();
+        assert_eq!(verified_by_a_and_b(&s, &cp).err(), Some(CheckpointError::KeyChain(LogError::Fork { sequence })));
     }
     // Two current versions at sequence 5 name different entry hashes.
     let mut item = item_bytes(1, 0, &[(1, 1), (2, 1)], &[(1, 1, 5), (2, 1, 5)]);

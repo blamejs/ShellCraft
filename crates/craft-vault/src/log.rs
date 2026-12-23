@@ -62,8 +62,9 @@ pub enum LogError {
         found: u64,
     },
     /// The entry conflicts with the log: another entry is held or expected at its sequence, its
-    /// previous hash is not the hash of the entry before it, or it is a device-add or recovery-key
-    /// entry up to the enrolling device's head that the enrollment does not list.
+    /// previous hash is not the hash of the entry before it, it is a device-add or recovery-key
+    /// entry up to the enrolling device's head that the enrollment does not list, or it is an
+    /// entry of another kind at a sequence the enrollment lists.
     Fork {
         /// The entry's sequence.
         sequence: u64,
@@ -228,10 +229,10 @@ impl Log {
     /// a checkpoint from [`crate::Checkpoint::verify`], the entry the log takes at the enrolling
     /// device's head must have the head's hash, and [`Self::holds`] tells when the log has reached
     /// it; up to that head, the log takes only the device-add and recovery-key entries the
-    /// enrollment lists. For one from [`crate::Checkpoint::verify_with_log`], the log must also
-    /// reach the head that device's log had, when it is after the checkpoint, and every position
-    /// after the checkpoint that log still expected, and it keeps the enrollment's list when that
-    /// log had one.
+    /// enrollment lists, and no entry of another kind at a listed sequence. For one from
+    /// [`crate::Checkpoint::verify_with_log`], the log must also reach the head that device's log
+    /// had, when it is after the checkpoint, and every position after the checkpoint that log still
+    /// expected, and it keeps the enrollment's list when that log had one.
     pub fn from_checkpoint(checkpoint: &VerifiedCheckpoint) -> Self {
         checkpoint.log().clone()
     }
@@ -257,15 +258,15 @@ impl Log {
         self.listed.as_ref()
     }
 
-    /// Refuses `key_entry`, the position of a device-add or recovery-key entry, as a fork when it is
-    /// up to the enrolling device's head and that device did not list it.
-    pub(crate) fn check_listed(&self, key_entry: Position) -> Result<(), LogError> {
-        match &self.listed {
-            Some(listed) if key_entry.sequence <= listed.through && !listed.entries.contains(key_entry) => {
-                Err(LogError::Fork { sequence: key_entry.sequence })
-            }
-            _ => Ok(()),
+    /// Refuses the entry at `position` as a fork when it is up to the enrolling device's head and
+    /// does not agree with that device's list: a device-add or recovery-key entry (`is_key_entry`)
+    /// must be listed with its hash, and an entry of another kind must not be at a listed sequence.
+    pub(crate) fn check_listed(&self, position: Position, is_key_entry: bool) -> Result<(), LogError> {
+        let Some(listed) = self.listed.as_ref().filter(|listed| position.sequence <= listed.through) else { return Ok(()) };
+        if listed.entries.hash_at(position.sequence) != is_key_entry.then_some(position.hash) {
+            return Err(LogError::Fork { sequence: position.sequence });
         }
+        Ok(())
     }
 
     /// Makes the log refuse, at `position`'s sequence, an entry with another hash than
@@ -300,7 +301,8 @@ impl Log {
     /// [`Self::accept`] would, and starts the log at `position`. Entries at consecutive sequences
     /// must chain, the first must be the first device adding itself, and an entry at the
     /// checkpoint's own sequence must have the checkpoint's hash. Current item versions' hashes
-    /// are kept too, and must match any other hash held at the same sequence.
+    /// are kept too. None may be at a key entry's sequence, and each must match any other hash held
+    /// at its sequence.
     pub(crate) fn restore(
         vault: VaultId,
         first_device: DeviceId,
@@ -355,7 +357,8 @@ impl Log {
             if version.sequence > position.sequence {
                 return Err(LogError::Gap { expected: position.sequence, found: version.sequence });
             }
-            if log.hash_at(version.sequence).is_some_and(|hash| hash != version.hash) {
+            let at_key_entry = log.key_entries.iter().any(|entry| entry.header().sequence == version.sequence);
+            if at_key_entry || log.hash_at(version.sequence).is_some_and(|hash| hash != version.hash) {
                 return Err(LogError::Fork { sequence: version.sequence });
             }
             if version.sequence < log.start {
@@ -488,22 +491,19 @@ impl Log {
     /// checkpoint's sequence must have the checkpoint's hash, and so must the entry at the sequence
     /// of each of its key entries and current versions. In a log started from a checkpoint verified
     /// with an [`crate::Enrollment`], a device-add or recovery-key entry up to the enrolling device's
-    /// head must be one the enrollment lists.
+    /// head must be one the enrollment lists, and an entry of another kind must not be at a
+    /// sequence it lists.
     pub fn accept(&mut self, entry: &Entry) -> Result<Accepted, LogError> {
         let header = entry.header();
         if let Some(held) = self.check_place(header, entry.hash())? {
             return Ok(held);
-        }
-        let is_key_entry = matches!(header.kind, EntryKind::DeviceAdd | EntryKind::RecoveryKey);
-        if is_key_entry {
-            self.check_listed(Position { sequence: header.sequence, hash: entry.hash() })?;
         }
         let signer = self.signer(header, entry, self.is_empty())?;
         if !entry.signed_by(&signer) {
             return Err(LogError::BadSignature);
         }
         self.apply_kind(entry)?;
-        if is_key_entry {
+        if matches!(header.kind, EntryKind::DeviceAdd | EntryKind::RecoveryKey) {
             self.key_entries.push(entry.clone());
         }
         self.push(entry.hash());
@@ -570,7 +570,8 @@ impl Log {
     }
 
     /// Checks that an entry with `header` and `hash` is the next one, or one the log holds:
-    /// `Some(AlreadyHeld)` for an entry held at its sequence, `None` for the next entry.
+    /// `Some(AlreadyHeld)` for an entry held at its sequence, `None` for the next entry, which must
+    /// have the hash the log expects there and agree with the enrolling device's list.
     fn check_place(&self, header: &Header, hash: EntryHash) -> Result<Option<Accepted>, LogError> {
         if header.vault != self.vault {
             return Err(LogError::WrongVault);
@@ -596,6 +597,8 @@ impl Log {
         if self.expected.get(&header.sequence).is_some_and(|&expected| expected != hash) {
             return Err(LogError::Fork { sequence: header.sequence });
         }
+        let is_key_entry = matches!(header.kind, EntryKind::DeviceAdd | EntryKind::RecoveryKey);
+        self.check_listed(Position { sequence: header.sequence, hash }, is_key_entry)?;
         Ok(None)
     }
 
