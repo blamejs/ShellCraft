@@ -1,5 +1,10 @@
 //! The loopback listener against a browser played by raw HTTP requests.
 
+use std::future::{Future, poll_fn};
+use std::io::Write;
+use std::pin::pin;
+use std::task::Poll;
+
 use craft_oauth::{AuthorizationFlow, Error, LoopbackListener, MAX_CONNECTIONS, MAX_REQUEST_HEAD, Pages, parse_token_response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -101,6 +106,30 @@ async fn silent_connections_do_not_hold_up_the_redirect() {
     let (code, (response, _silent)) = tokio::join!(wait, browser);
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     assert!(code.is_ok());
+}
+
+#[tokio::test]
+async fn a_flood_of_connections_keeps_the_reads_at_the_limit() {
+    let listener = LoopbackListener::bind("/callback").await.unwrap();
+    let port = port(listener.redirect_uri());
+    let flow = AuthorizationFlow::new(endpoints(), listener.redirect_uri()).unwrap();
+    let state = param(&flow.authorization_url(), "state").unwrap();
+    // Connections that are all waiting before the listener first runs, the redirect last.
+    let mut flood: Vec<_> = (0..4 * MAX_CONNECTIONS).map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+    flood.last_mut().unwrap().write_all(get(&format!("/callback?code=abc&state={state}")).as_bytes()).unwrap();
+    let pages = pages();
+    let mut wait = pin!(listener.wait(&flow, &pages));
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let code = loop {
+        let polled = poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await;
+        // The tasks are the reads: those going on, and at most one that is closed for a new one.
+        assert!(metrics.num_alive_tasks() <= MAX_CONNECTIONS + 1, "{} reads are kept", metrics.num_alive_tasks());
+        match polled {
+            Poll::Ready(code) => break code,
+            Poll::Pending => tokio::task::yield_now().await,
+        }
+    };
+    assert_eq!(code.unwrap().expose_secret(), "abc");
 }
 
 #[tokio::test]

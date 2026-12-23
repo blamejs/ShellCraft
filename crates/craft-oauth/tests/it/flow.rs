@@ -59,6 +59,25 @@ fn a_pasted_code_may_hold_query_characters() {
 }
 
 #[test]
+fn a_pasted_code_may_read_as_a_url_without_a_query() {
+    let flow = AuthorizationFlow::new(endpoints(), PASTE_PAGE).unwrap();
+    let state = param(&flow.authorization_url(), "state").unwrap();
+    for code in ["https://opaque", "HTTP://a/b", "https://a#b", "https://a#b?c", "https://a&code=b"] {
+        let pasted = flow.check_pasted(&format!("{code}#{state}"));
+        assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).as_deref(), Ok(code));
+    }
+}
+
+#[test]
+fn a_loopback_redirect_uri_has_its_port_in_plain_decimal() {
+    let refused = ["127.0.0.1:+8123", "127.0.0.1:08123", "[::1]:+8123", "[::1]:08123", "127.0.0.1:", "127.0.0.1:65536"];
+    for authority in refused {
+        let result = AuthorizationFlow::new(endpoints(), &format!("http://{authority}/callback")).map(|_| ());
+        assert_eq!(result, Err(Error::Invalid(Field::RedirectUri)), "{authority}");
+    }
+}
+
+#[test]
 fn a_pasted_code_in_every_accepted_form_redeems_at_the_server() {
     let mut server = ScriptedServer::default();
     let forms: [fn(&crate::support::Issued) -> String; 4] = [
@@ -110,6 +129,11 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
         (format!("{PASTE_PAGE}?error=access_denied&state={other}"), Error::StateMismatch),
         (format!("{PASTE_PAGE}?error=access_denied&state={state}"), Error::Denied(error_code("access_denied"))),
         (format!("{PASTE_PAGE}?state={state}"), Error::MissingCode),
+        (format!("{PASTE_PAGE}#{other}"), Error::MissingState),
+        (format!("{PASTE_PAGE}#?code=abc123&state={state}"), Error::MissingState),
+        (format!("{PASTE_PAGE}?code=abc123#{state}"), Error::MissingState),
+        (format!("{PASTE_PAGE}?code=abc123&state={other}#{state}"), Error::StateMismatch),
+        (format!("https://opaque&state={state}#{other}"), Error::MissingState),
         (format!("{PASTE_PAGE}?code=a&code=b&state={state}"), Error::Malformed),
         (format!("{PASTE_PAGE}?code=a&state={state}&state={state}"), Error::Malformed),
         (format!("code=a&code=b&state={state}#{state}"), Error::Malformed),
@@ -140,7 +164,7 @@ fn error_code(code: &str) -> craft_oauth::ErrorCode {
 #[test]
 fn provider_data_outside_the_rules_is_refused() {
     let invalid = |field| Err(Error::Invalid(field));
-    let cases: [(&str, &str, &str, &[&str], &[(&str, &str)], Result<(), Error>); 18] = [
+    let cases: [(&str, &str, &str, &[&str], &[(&str, &str)], Result<(), Error>); 21] = [
         ("https://auth.example/a?scope=x", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
         ("https://auth.example/a?%73tat%65=x", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
         ("https://auth.example/a?tenant=a", TOKEN, CLIENT, &[], &[("tenant", "b")], invalid(Field::ExtraParam)),
@@ -152,6 +176,9 @@ fn provider_data_outside_the_rules_is_refused() {
         (AUTHORIZE, "https://[invalid]/token", CLIENT, &[], &[], invalid(Field::TokenUrl)),
         (AUTHORIZE, "https://auth.example:abc/token", CLIENT, &[], &[], invalid(Field::TokenUrl)),
         ("https://auth.example:8443/authorize", TOKEN, CLIENT, &[], &[], Ok(())),
+        (AUTHORIZE, "https://auth.example/token?tenant=a", CLIENT, &[], &[], Ok(())),
+        (AUTHORIZE, "https://auth.example/token?tenant=a&client_id=x", CLIENT, &[], &[], invalid(Field::TokenUrl)),
+        (AUTHORIZE, "https://auth.example/token?code%5Fverifier=x", CLIENT, &[], &[], invalid(Field::TokenUrl)),
         (AUTHORIZE, "https://auth.example/t t", CLIENT, &[], &[], invalid(Field::TokenUrl)),
         (AUTHORIZE, TOKEN, "", &[], &[], invalid(Field::ClientId)),
         (AUTHORIZE, TOKEN, CLIENT, &["two words"], &[], invalid(Field::Scope)),
@@ -170,6 +197,13 @@ fn provider_data_outside_the_rules_is_refused() {
         ("127.0.0.1:8443", true),
         ("[2001:db8::1]", true),
         ("[::1]:8443", true),
+        ("1.auth-2.example", true),
+        // A browser reads a host whose last label is a number as an IPv4 address.
+        ("999.0.0.1", false),
+        ("127.1", false),
+        ("2130706433", false),
+        ("127.0.0.0x1", false),
+        ("auth.example.0X", false),
         ("auth..example", false),
         (".auth.example", false),
         ("auth.example.", false),
