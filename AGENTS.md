@@ -198,7 +198,8 @@ storytold/craft-libs with one `Cargo.toml` change.
 - It holds no `unsafe`.
 - Its manifest sets its own `version` (starting at `0.1.0`), `license`, `edition` and
   `rust-version` (the craft-libs minimum), and has no `repository`, `homepage` or `authors` field.
-  It may inherit `[lints]`. It must not use `version.workspace` or `repository.workspace`.
+  It inherits `[lints]` (`[lints] workspace = true`). It must not use `version.workspace` or
+  `repository.workspace`.
 - Every parser it holds is in its hostile-input sweep, built on `craft-testkit`, and has a fuzz
   target.
 
@@ -242,6 +243,60 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 
 | Module | Why |
 |--------|-----|
+
+Each row names a module of a `shellcraft` crate's library as `<crate>::<module path>`, such as
+`shellcraft-platform::macos::secure_input`. A `craft-<name>` crate holds no `unsafe` and has no
+row. The listed module is a file module, declared `#[allow(unsafe_code)] mod <name>;` in its parent
+module's file, and the declaration has no visibility (neither `pub` nor `pub(...)`). Each module on
+its path is declared `mod <name>;` at the top level of its own parent module's file, from the
+library root down; a `cfg` attribute on such a declaration is allowed. The crate that
+holds it does not use the workspace lints: its `[lints.rust]` sets `unsafe_code = "deny"` and
+`unsafe_op_in_unsafe_fn` to `"deny"` or `"forbid"`, its `[lints.clippy]` sets
+`undocumented_unsafe_blocks` to `"deny"` or `"forbid"`, which requires the `// SAFETY:` comment on
+each block, and it repeats every other workspace lint at the workspace's level. Neither its
+`[lints]` nor any file relaxes `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks` or
+the groups that hold them, `rust_2024_compatibility` and `clippy::restriction`. Inside the module, no item, field or method is
+declared plain `pub` (each uses `pub(crate)` or narrower), and no macro is defined with
+`macro_rules!`. In that crate, no file outside the module writes a raw pointer type, `&raw const`,
+`&raw mut`, `addr_of` or `addr_of_mut`, or calls `include!`, and no module is declared with a
+`path` attribute. A raw pointer that a call returns, such as `as_ptr()`, is not detected.
+
+`cargo xtask unsafe` reads this table, the root `Cargo.toml`, the manifest of each workspace member,
+every `.rs` file and Cargo configuration file (`.cargo/config.toml` or `.cargo/config`) that Git
+tracks or would add, and each target's root file. It reads the files as Rust tokens: words in
+comments and in string and character literals are skipped, and code behind `cfg` is read like any
+other code. Rustdoc compiles the code blocks of doc comments as doc tests without the crate's lints,
+so the check reads every doc comment line as Rust code, in code blocks or not, outside inline code
+spans whose text holds no quote or slash. It does not read doc tests in `#[doc = ...]` attributes or
+in files that `include_str!` brings in, files that `#[path]` or `include!` names when they do not
+end in `.rs`, or Cargo configuration and `RUSTFLAGS` outside the repository. The crate lints still
+cover the code that `#[path]` or `include!` brings in. They do not cover doc tests in
+`#[doc = ...]` attributes or in files that `include_str!` brings in, so nothing checks those doc
+tests for `unsafe` code. It fails when:
+
+- `[workspace.lints.rust]` does not set `unsafe_code = "forbid"`;
+- a crate that holds no listed module does not use the workspace lints (`[lints] workspace = true`),
+  or a crate that holds one does not set its lints as above or sets one of those groups to a
+  relaxing level;
+- a file uses `unsafe` code outside a listed module: the `unsafe` keyword, `global_asm`, or the
+  `no_mangle`, `export_name` or `link_section` attribute;
+- a doc comment line holds `unsafe` followed by `{`, `fn`, `impl`, `trait`, `extern`, `static`, `mod`
+  or `auto` (on the same line or the next line with code), `#[unsafe(`, `global_asm`, `naked_asm`, or
+  `no_mangle`, `export_name` or `link_section`;
+- a file relaxes `unsafe_code` with `allow`, `warn` or `expect`, `cfg_attr` included, other than
+  with the `#[allow(unsafe_code)]` on a listed module's declaration, or relaxes one of the other
+  lints and groups named above;
+- inside a listed module, an item, field or method is declared plain `pub` or a macro is defined
+  with `macro_rules!`; in a crate that holds one, a file outside it writes a raw pointer or calls
+  `include!`, or any file has a `path` attribute;
+- a row names a module that is not in a `shellcraft` crate's library or has no file, or whose
+  declaration is missing, has a visibility or uses another lint level, or a module on its path has
+  no `mod <name>;` declaration in its parent module's file;
+- a `rustflags` or `rustdocflags` value in a Cargo configuration file holds `-A`, `-W`, `--allow`,
+  `--warn`, `--force-warn` or `--cap-lints`;
+- a target's root file is not among the files Git tracks or would add or is missing from the working
+  tree, or a Rust file or Cargo configuration file it reads is larger than 8 MiB, is not UTF-8, or
+  is a symbolic link or below one.
 
 ### Performance
 
@@ -401,8 +456,10 @@ failure:
 | `test` | the workspace tests, then the tests of the `xtask` package |
 | `test-lint` | tests that a wrong result can pass, in the lines changed since a base (see Tests) |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `unsafe` | `unsafe` code only in the modules listed in `unsafe`, and the lints that forbid it everywhere else (see `unsafe`) |
 | `assets` | every asset file has a row in `ASSETS.md` (see Assets and product names) |
 | `brands` | user-visible text names no other terminal app (see Assets and product names) |
+| `secrets` | no file Git tracks or would add holds a token shape (see below) |
 | `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
@@ -410,6 +467,20 @@ failure:
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`
 on its own exits with an error that says the check did not run. A pull request
 that adds such a crate adds it to `xtask/src/wasm.rs`.
+
+`cargo xtask secrets` reads every file Git tracks and every untracked file it would add, as they
+are on disk. It leaves out the untracked files in Cargo's output folders, the files of a submodule
+or nested repository, and a tracked file deleted on disk, and it reads a symbolic link as the path
+it holds. It fails on
+a key or token with a known prefix, a JSON Web Token, a private-key header, a random-looking
+password in a URL, or a high-entropy value assigned to a name such as `api_key`, `client_secret`
+or `password`; `xtask/src/secrets.rs` lists the shapes, the names it leaves out (such as
+`token_id` and `secret_sha256`) and the lengths and entropy a value needs. It prints the file and
+line of each one and never the value. It reads no list of names. A file larger than 64 MiB, a
+tracked file a sparse checkout left off the disk, a file reached through a folder link that leads
+out of the repository, and a path that is neither a regular file nor a symbolic link fail the
+check. It stops at 1000 problems and says so. A test that needs a token shape builds it from pieces
+at run time and does not store it in a file.
 
 Each step also runs on its own, for example `cargo xtask clippy`. `cargo xtask version` prints the
 workspace version, and `cargo xtask version set <version>` changes it and `Cargo.lock`.
