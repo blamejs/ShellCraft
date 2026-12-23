@@ -1305,12 +1305,11 @@ fn writes_env(region: &str, script: &str, region_at: usize) -> bool {
             ">&" => {
                 if let Some((_, target)) = tokens.next()
                     && stdout
-                    && target != "1"
                 {
-                    stdout_env = if target.bytes().all(|c| c.is_ascii_digit()) {
-                        env_file_descriptor(script, target, region_at + at)
-                    } else {
-                        redirect.is_none() && env_file_path(target)
+                    stdout_env = match copied_descriptor(target) {
+                        Some("1") => stdout_env,
+                        Some(source) => env_file_descriptor(script, source, region_at + at),
+                        None => redirect.is_none() && env_file_path(target),
                     };
                 }
             }
@@ -1395,8 +1394,12 @@ fn wrapper_option_takes_value(wrapper: &str, option: &str) -> bool {
 /// offset `before` of `script`, where the write to that descriptor is. A redirection of `fd` on an
 /// `exec` with no command lasts until a later one opens it elsewhere or closes it (`exec 3>other`,
 /// `exec 3>&-`); one on any other command (`: 3>>"$GITHUB_ENV"`) holds for that command only.
+/// Redirections apply in order, so a copy (`2>&1`) takes the file its source has at that point and
+/// keeps it when the source is opened elsewhere later.
 fn env_file_descriptor(script: &str, fd: &str, before: usize) -> bool {
-    let (mut kept, mut own) = (false, None);
+    // Whether each redirected descriptor is open on the environment file: through an `exec`, and
+    // through the redirections of the current command, which come first.
+    let (mut kept, mut own): (HashMap<&str, bool>, HashMap<&str, bool>) = (HashMap::new(), HashMap::new());
     let (mut command, mut exec_only) = (false, false);
     let mut tokens = shell_write_tokens(script).peekable();
     while let Some((at, token)) = tokens.next() {
@@ -1410,17 +1413,37 @@ fn env_file_descriptor(script: &str, fd: &str, before: usize) -> bool {
         };
         match redirect.map_or(token, |(_, op)| op) {
             op @ (">" | ">>" | ">|" | ">&" | "<" | "&>" | "&>>") => {
-                let target = tokens.next();
-                if redirect.is_some() && token == fd {
-                    let opens = matches!(op, ">" | ">>" | ">|") && target.is_some_and(|(_, path)| env_file_path(path));
-                    if exec_only {
-                        kept = opens;
-                    } else {
-                        own = Some(opens);
+                let Some((_, target)) = tokens.next() else { break };
+                let number = redirect.map(|_| descriptor_number(token));
+                let copied = if op == ">&" { copied_descriptor(target) } else { None };
+                let opens = match copied {
+                    // Stdout from an earlier `exec` is left out, since a pipe can replace it.
+                    Some(source) => {
+                        let inherited = kept.get(source).filter(|_| exec_only || source != "1");
+                        own.get(source).or(inherited).copied().unwrap_or(false)
                     }
+                    None if op == ">&" => number.is_none() && env_file_path(target),
+                    None => op != "<" && env_file_path(target),
+                };
+                // `&>` and a `>&` with a file and no number redirect stdout and stderr.
+                let both = op.starts_with('&') || (op == ">&" && copied.is_none() && target != "-");
+                let redirected = match &number {
+                    Some(number) => std::slice::from_ref(number),
+                    None if op == "<" => &["0"],
+                    None if both => &["1", "2"],
+                    None => &["1"],
+                };
+                let state = if exec_only { &mut kept } else { &mut own };
+                // `4>&3-` moves the descriptor: it closes the source.
+                if let Some(source) = copied.filter(|_| target.ends_with('-')) {
+                    state.insert(source, false);
                 }
+                state.extend(redirected.iter().map(|&fd| (fd, opens)));
             }
-            "|" | ";" | "&" | "(" | ")" | "\n" => (own, command, exec_only) = (None, false, false),
+            "|" | ";" | "&" | "(" | ")" | "\n" => {
+                own.clear();
+                (command, exec_only) = (false, false);
+            }
             // A workflow key (`run:`) or list marker before the script is not a command.
             _ if !command => {
                 if !(shell_command_prefix(token) || shell_assignment(token) || token == "-" || token.ends_with(':')) {
@@ -1430,7 +1453,22 @@ fn env_file_descriptor(script: &str, fd: &str, before: usize) -> bool {
             _ => exec_only = false,
         }
     }
-    own.unwrap_or(kept)
+    own.get(fd).or_else(|| kept.get(fd)).copied().unwrap_or(false)
+}
+
+/// The number of a descriptor without its leading zeros (`01` is `1`).
+fn descriptor_number(digits: &str) -> &str {
+    match digits.trim_start_matches('0') {
+        "" => "0",
+        number => number,
+    }
+}
+
+/// The descriptor that the target of a `>&` copies (`1`) or moves (`3-`), or `None` for a file or a
+/// lone `-`, which closes the redirected descriptor.
+fn copied_descriptor(target: &str) -> Option<&str> {
+    let digits = target.strip_suffix('-').unwrap_or(target);
+    (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())).then(|| descriptor_number(digits))
 }
 
 /// Whether a shell word refers to the environment file through a shell, PowerShell or `cmd`
@@ -2342,28 +2380,31 @@ fn discarded_value(m: &[u8], t: &TestFn, start: usize, last: usize, drops: (bool
         && std_drop_call(before, local_mem, local_root, |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call))
 }
 
-/// Whether the last `let` of `name` in `m[from..at]` binds an async closure (`let check = async || …;`,
-/// `let check = async move |x| …;`), whose call only makes a future.
-fn binds_async_closure(m: &[u8], from: usize, at: usize, name: &str) -> bool {
-    let binding = words(m, b"let", from, at).into_iter().rev().find_map(|at| {
-        let mut start = skip_ws(m, at + 3);
-        if m[start..].starts_with(b"mut") && m.get(start + 3).is_some_and(u8::is_ascii_whitespace) {
-            start = skip_ws(m, start + 3);
-        }
-        let end = start + name.len();
-        (m[start..].starts_with(name.as_bytes()) && !m.get(end).copied().is_some_and(is_ident) && m.get(skip_ws(m, end)) == Some(&b'='))
-            .then(|| skip_ws(m, skip_ws(m, end) + 1))
-    });
-    binding.is_some_and(|mut value| {
-        for keyword in [&b"async"[..], b"move"] {
-            if m[value..].starts_with(keyword) && !m.get(value + keyword.len()).copied().is_some_and(is_ident) {
-                value = skip_ws(m, value + keyword.len());
-            } else if keyword == b"async" {
-                return false;
-            }
-        }
-        m.get(value) == Some(&b'|')
-    })
+/// Whether the function call of `name` at `at` in the body of `t` only makes a future: `name` is one
+/// of `async_fns`, or the call is a bare one that reaches a local async closure. A call with a path
+/// (`helpers::validate()`) never reaches a local binding.
+fn makes_future(m: &[u8], t: &TestFn, at: usize, name: &str, async_fns: Option<&HashSet<String>>) -> bool {
+    async_fns.is_some_and(|names| names.contains(name))
+        || (!m[..at].trim_ascii_end().ends_with(b"::") && binds_async_closure(&m[t.open + 1..t.close], name, at - (t.open + 1)))
+}
+
+/// Whether the binding of `name` in scope at `pos` of `body` is a `let` of an async closure
+/// (`let check = async || …;`, `let check = async move |x| …;`), whose call only makes a future.
+fn binds_async_closure(body: &[u8], name: &str, pos: usize) -> bool {
+    let Some(at) = let_binding(body, name.as_bytes(), pos) else { return false };
+    let mut start = skip_ws(body, at + 3);
+    if body[start..].starts_with(b"mut") && body.get(start + 3).is_some_and(u8::is_ascii_whitespace) {
+        start = skip_ws(body, start + 3);
+    }
+    let eq = skip_ws(body, start + name.len());
+    if !body[start..].starts_with(name.as_bytes()) || body.get(eq) != Some(&b'=') {
+        return false;
+    }
+    let (value, is_async) = after_async_move(body, skip_ws(body, eq + 1));
+    // A `for`, match-arm or closure-parameter pattern after the `let` binds the name again.
+    is_async
+        && body.get(value) == Some(&b'|')
+        && for_binding(body, name, pos).max(closure_binding(body, name, pos)).max(arm_binding(body, name, pos)).is_none_or(|pattern| pattern < at)
 }
 
 /// Whether the masked file names `name` (a function, or `name!` for a macro) after a `::` path,
@@ -2479,10 +2520,11 @@ fn item_at(m: &[u8], at: usize) -> Option<(&[u8], bool, usize, usize)> {
 }
 
 /// The `fn` or `macro_rules!` at `at`, with its checks and calls read from `exec`, the masked text
-/// without the closures and async blocks its body never runs ([`executed_helpers`]). A call of one
-/// of `async_fns` whose future is never polled ([`unpolled_call`]) does not run that function.
-/// `drops` is [`local_drop_bindings`] of `m`. A bare call of a name that a parameter or a local
-/// binding in scope shadows reaches that binding, as in a test ([`shadows_helper`]).
+/// without the closures and async blocks its body never runs ([`executed_helpers`]). A call that
+/// only makes a future ([`makes_future`], with `async_fns`) which is never polled
+/// ([`unpolled_call`]) does not run that function. `drops` is [`local_drop_bindings`] of `m`. A
+/// bare call of a name that a parameter or a local binding in scope shadows reaches that binding,
+/// as in a test ([`shadows_helper`]).
 fn definition(m: &[u8], exec: &[u8], at: usize, async_fns: Option<&HashSet<String>>, drops: (bool, bool, bool)) -> Option<Def> {
     let (name, is_macro, open, close) = item_at(m, at)?;
     let name = String::from_utf8_lossy(name).into_owned();
@@ -2507,7 +2549,9 @@ fn definition(m: &[u8], exec: &[u8], at: usize, async_fns: Option<&HashSet<Strin
     };
     let called = calls_at(exec, open, close)
         .into_iter()
-        .filter(|(at, n, method)| !method && !(async_fns.is_some_and(|names| names.contains(n)) && unpolled_call(exec, &body, *at, n, drops)))
+        .filter(|(at, n, method)| {
+            !method && (n.ends_with('!') || !(makes_future(m, &body, *at, n, async_fns) && unpolled_call(exec, &body, *at, n, drops)))
+        })
         .filter(|(call, n, _)| {
             n.ends_with('!')
                 || is_helper_call(n, false, &HashSet::new())
@@ -2715,13 +2759,13 @@ fn blank_unrun(m: &[u8], out: &mut [u8], t: &TestFn, (local_drop, local_mem, loc
         // An async block is unrun when it is the whole value; `async { … }.await` runs it.
         let whole_block = |open: usize| m.get(open) == Some(&b'{') && matching(m, open).is_some_and(|close| skip_ws(m, close + 1) == end);
         let unrun = if m.get(value) == Some(&b'|') { closure_uncalled(m, value, end) } else { is_async && whole_block(value) };
-        // A named one stays unrun when the body only drops it (`drop(check)`) or never uses it. An
+        // A named one stays unrun when its block only drops it (`drop(check)`) or never uses it. An
         // async closure also stays unrun when a call only makes a future that is never polled
         // (`let _ = check();`).
         let name = &m[wild..name_end];
         let async_closure = is_async && m.get(value) == Some(&b'|');
         let dropped_unused = name == b"_"
-            || words(m, name, end + 1, t.close).into_iter().all(|use_at| {
+            || words(m, name, end + 1, block_close(m, at)).into_iter().all(|use_at| {
                 let before = m[..use_at].trim_ascii_end();
                 let shadowed = |call| local_drop || shadows_helper(m, t.fn_at, t.open, t.close, b"drop", call);
                 (m.get(skip_ws(m, use_at + name.len())) == Some(&b')') && std_drop_call(before, local_mem, local_root, shadowed))
@@ -2884,7 +2928,7 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     let polled = |at: usize, n: &str, method: bool| {
         method
             || n.ends_with('!')
-            || !(async_fns.is_some_and(|names| names.contains(n)) || binds_async_closure(&file.m, t.open, at, n))
+            || !makes_future(&file.m, t, at, n, async_fns)
             || !unpolled_call(m, t, at, n, *drops.get_or_init(|| local_drop_bindings(&file.m)))
     };
     // A bare call of a helper's name reaches a local binding of that name where one is in scope; a
@@ -2938,11 +2982,21 @@ fn shadows_helper(m: &[u8], at: usize, open: usize, close: usize, name: &[u8], p
     binds_parameter(&m[at..=open], name) || bound_at(&m[open + 1..close], name, pos - (open + 1))
 }
 
-/// Whether a binding of `name` in `body` is in scope at `pos`: a `let` from the end of its statement
-/// to the end of its block (an `if let` or `while let` in its block only), a `for` pattern in the
-/// loop body, a match-arm pattern inside its arm, or a closure parameter inside the closure's body.
+/// Whether a binding of `name` in `body` is in scope at `pos`: a `let` ([`let_binding`]), a `for`
+/// pattern in the loop body, a match-arm pattern inside its arm, or a closure parameter inside the
+/// closure's body.
 fn bound_at(body: &[u8], name: &[u8], pos: usize) -> bool {
-    let lets = words(body, b"let", 0, pos).into_iter().any(|at| {
+    if let_binding(body, name, pos).is_some() {
+        return true;
+    }
+    let name = String::from_utf8_lossy(name);
+    for_binding(body, &name, pos).is_some() || arm_binding(body, &name, pos).is_some() || closure_binding(body, &name, pos).is_some()
+}
+
+/// The offset of the last `let` in `body` that binds `name` and is in scope at `pos`: from the end of
+/// its statement to the end of its block (an `if let` or `while let` in its block only).
+fn let_binding(body: &[u8], name: &[u8], pos: usize) -> Option<usize> {
+    words(body, b"let", 0, pos).into_iter().rev().find(|&at| {
         let start = at + 3;
         let mut end = start;
         while end < body.len() {
@@ -2957,15 +3011,14 @@ fn bound_at(body: &[u8], name: &[u8], pos: usize) -> bool {
             return false;
         }
         let head = body[..at].trim_ascii_end();
-        let conditional =
-            [&b"if"[..], b"while"].into_iter().any(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
+        // A `let` after `&&` is part of a chain (`if ready() && let Some(x) = …`).
+        let conditional = head.ends_with(b"&&")
+            || [&b"if"[..], b"while"].into_iter().any(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
         if conditional {
             return let_body(body, start).is_some_and(|(_, open, close)| open < pos && pos < close);
         }
         statement_end(body, at) < pos && pos < block_close(body, at)
-    });
-    let name = String::from_utf8_lossy(name);
-    lets || for_binding(body, &name, pos).is_some() || arm_binding(body, &name, pos).is_some() || closure_binding(body, &name, pos).is_some()
+    })
 }
 
 /// Whether the `let` pattern in `body[start..end]` binds `name`: not in its type annotation
@@ -10364,6 +10417,48 @@ mod tests {
     }
 
     #[test]
+    fn an_async_closure_counts_only_for_the_calls_that_reach_it() {
+        let lint = |helper: &str, body: &str| {
+            let src = format!("{helper}#[test]\nfn t() {{\n    {body}\n}}\n");
+            let files = [("crates/x/src/tests.rs".to_owned(), src.clone())];
+            let ctx = Ctx { helpers: asserting_helpers(&files), async_fns: async_fns_in(&files, &HashMap::new()), ..ctx() };
+            hits_in("crates/x/src/tests.rs", &src, &ctx)
+        };
+        let sync = "fn check_result() {\n    assert_eq!(compute(), 1);\n}\n";
+        for reaches_helper in [
+            "{ let check_result = async || (); let _ = check_result; }\n    check_result();",
+            "let check_result = async || ();\n    helpers::check_result();\n    let _ = check_result;",
+            "let check_result = async || ();\n    let check_result = other(check_result);\n    check_result();",
+            "let check_result = async || ();\n    for check_result in rows(check_result) { check_result(); }",
+        ] {
+            assert_eq!(lint(sync, reaches_helper), [], "{reaches_helper}");
+        }
+        for reaches_closure in [
+            "let check_result = async || ();\n    check_result();",
+            "let check_result = async || ();\n    { let check_result = 1; use_it(check_result); }\n    check_result();",
+            "for check_result in rows() { use_it(check_result); let check_result = async || (); check_result(); }",
+            "let check_result = async || ();\n    if ready() && let Some(check_result) = other() { use_it(check_result); }\n    step();\n    check_result();",
+        ] {
+            assert_eq!(lint(sync, reaches_closure), [(5, "no-assertion")], "{reaches_closure}");
+        }
+        let asynchronous = sync.replace("fn", "async fn");
+        for unpolled in ["let check_result = 1;\n    self::check_result();", "let check_result = check_result;\n    check_result();"] {
+            assert_eq!(lint(&asynchronous, unpolled), [(5, "no-assertion")], "{unpolled}");
+        }
+        let wrapper = format!("{sync}fn wrapper() {{\n    let check_result = async || ();\n    check_result();\n}}\n");
+        assert_eq!(lint(&wrapper, "wrapper();"), [(9, "no-assertion")], "a helper that drops the closure's future");
+        let scoped = wrapper.replace("    let check_result = async || ();\n", "    { let check_result = async || (); use_it(check_result); }\n");
+        assert_eq!(lint(&scoped, "wrapper();"), [], "a helper that calls the asserting function after the closure's block");
+    }
+
+    #[test]
+    fn a_closure_is_unrun_when_its_own_block_never_calls_it() {
+        let src = "#[test]\nfn t() {\n    { let run = || assert_eq!(compute(), 1); }\n    run();\n}\n";
+        assert_eq!(hits(src), [(2, "no-assertion")], "the call after the block reaches another `run`");
+        assert_eq!(hits(&src.replace("1); }\n    run();", "1); run(); }")), []);
+    }
+
+    #[test]
     fn a_census_loop_is_not_exempted_by_a_dropped_async_helper() {
         let lint = |call: &str| {
             let src = format!(
@@ -11262,6 +11357,33 @@ mod tests {
             "run: exec 3>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=x' >&3",
         ] {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_descriptor_copy_keeps_the_file_its_source_has_at_that_point() {
+        for line in [
+            "  echo 'MY_SAMPLES=x' >> \"$GITHUB_ENV\" 2>&1 1>&2",
+            "  echo 'MY_SAMPLES=x' >> \"$GITHUB_ENV\" 2>&1 > \"$other\" 1>&2",
+            "  echo 'MY_SAMPLES=x' &>> \"$GITHUB_ENV\" 1> \"$other\" 1>&2",
+            "  echo 'MY_SAMPLES=x' >& \"$GITHUB_ENV\" 1> \"$other\" 1>&2",
+            "  exec 3>>\"$GITHUB_ENV\"; exec 4>&3 3>&-; echo 'MY_SAMPLES=x' >&4",
+            "  exec 3>>\"$GITHUB_ENV\"; exec 4>&3-; echo 'MY_SAMPLES=x' >&04",
+            "  exec 3>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=x' >&3-",
+            "  exec 2>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=x' >&- 1>&2",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+        for line in [
+            "  echo 'MY_SAMPLES=x' >> \"$GITHUB_ENV\" 2> \"$other\" 1>&2",
+            "  echo 'MY_SAMPLES=x' 2>&1 >> \"$GITHUB_ENV\" 1>&2",
+            "  echo 'MY_SAMPLES=x' >> \"$GITHUB_ENV\" 2>&1 1>&2 > \"$other\"",
+            "  true >> \"$GITHUB_ENV\" 2>&1; echo 'MY_SAMPLES=x' >&2",
+            "  exec 3>>\"$GITHUB_ENV\"; exec 4>&3-; echo 'MY_SAMPLES=x' >&3",
+            "  exec 3>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=x' 3> \"$other\" 4>&3 >&4",
+            "  exec >> \"$GITHUB_ENV\"; echo 'MY_SAMPLES=x' 2>&1 1>&2 | cat > \"$other\"",
+        ] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
         }
     }
 
