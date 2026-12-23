@@ -1,0 +1,376 @@
+//! The outbox: writes this device made that a back end has not accepted yet, in the order they
+//! were made.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
+
+use ed25519_dalek::SigningKey;
+
+use crate::entry::{DeviceId, Entry, EntryDraft, EntryHash, EntryKind, ItemId};
+use crate::item::{Protection, Recipient, Scope, WrapStore, read_item_header};
+use crate::log::{Log, LogError, Position};
+
+/// The bounds of an outbox. A write past either bound is refused, so the caller can tell the user;
+/// the outbox never drops a write it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboxLimits {
+    /// The most drafts held.
+    pub max_drafts: usize,
+    /// The most bytes held, counted as the length of the entries the drafts sign into.
+    pub max_bytes: usize,
+}
+
+impl Default for OutboxLimits {
+    /// 4,096 drafts and 16 MiB.
+    fn default() -> Self {
+        Self { max_drafts: 4096, max_bytes: 16 * 1024 * 1024 }
+    }
+}
+
+/// The bounds of one batch sent to a back end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchLimits {
+    /// The most entries in a batch. A value of 0 is read as 1.
+    pub max_entries: usize,
+    /// The most bytes in a batch, counted as the length of its entries. A batch always holds at
+    /// least one entry when the outbox has one, whatever the limits, since one entry is never
+    /// longer than 1 MiB.
+    pub max_bytes: usize,
+}
+
+impl Default for BatchLimits {
+    /// 32 entries and 1 MiB.
+    fn default() -> Self {
+        Self { max_entries: 32, max_bytes: 1024 * 1024 }
+    }
+}
+
+/// Why the outbox refused a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboxError {
+    /// Adding the draft would pass a bound of [`OutboxLimits`].
+    Full {
+        /// The drafts held.
+        drafts: usize,
+        /// The bytes held.
+        bytes: usize,
+    },
+    /// The signing device is not in the log with the given key, so the log would refuse what it
+    /// signed.
+    NotEnrolled(DeviceId),
+    /// More drafts were acknowledged than the outbox holds.
+    AcknowledgedTooMany {
+        /// The drafts acknowledged.
+        acknowledged: usize,
+        /// The drafts held.
+        held: usize,
+    },
+    /// The log has not reached this position, which it knows from a checkpoint or from the head of
+    /// the log or device that verified one. The caller accepts the vault's entries up to it first.
+    LogBehind(Position),
+    /// The log is full, so no entry can follow its head.
+    LogFull,
+    /// The oldest draft is a version of this item whose key is wrapped per device, and its wraps
+    /// leave out a device of its scope, so `check_wraps` would refuse it. [`Outbox::stale`] lists
+    /// the devices.
+    StaleWraps(ItemId),
+    /// The outbox holds no draft at this index.
+    NoDraft {
+        /// The index asked for.
+        index: usize,
+        /// The drafts held.
+        held: usize,
+    },
+    /// The draft at this index is not an item version.
+    NotAnItem(usize),
+    /// The log would refuse the oldest draft for this reason. A draft that adds a device the log
+    /// cannot add, for example because another device added it first, or that sets the recovery
+    /// key after the vault was created, is removed with [`Outbox::discard_oldest`], and so is a
+    /// delete whose bound is 0 or past its own sequence.
+    /// [`LogError::BadFirstEntry`] means that the log is empty and the draft is not the first
+    /// device adding itself: the drafts are kept until the log holds the vault's entries.
+    Refused(LogError),
+}
+
+impl fmt::Display for OutboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full { drafts, bytes } => write!(f, "the outbox is full ({drafts} writes, {bytes} bytes)"),
+            Self::NotEnrolled(_) => f.write_str("the device is not in the vault with this key"),
+            Self::AcknowledgedTooMany { acknowledged, held } => write!(f, "{acknowledged} writes were acknowledged, but the outbox holds {held}"),
+            Self::LogBehind(position) => write!(f, "the log has not reached entry {}, which the vault already holds", position.sequence),
+            Self::LogFull => f.write_str("the log holds the most entries it can"),
+            Self::StaleWraps(_) => f.write_str("the oldest write's item key is not wrapped to every device of the item's scope"),
+            Self::NoDraft { index, held } => write!(f, "the outbox holds {held} writes, so it has none at index {index}"),
+            Self::NotAnItem(index) => write!(f, "the write at index {index} is not an item"),
+            Self::Refused(reason) => write!(f, "the log would refuse the oldest write: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for OutboxError {}
+
+/// A held draft whose item key is not wrapped to every device of the item's scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleDraft {
+    /// The draft's place in the outbox, 0 for the oldest.
+    pub index: usize,
+    /// The item it holds a version of.
+    pub item: ItemId,
+    /// The devices that need a wrap and have none in the draft's wrap set.
+    pub missing: BTreeSet<DeviceId>,
+}
+
+/// The drafts this device wrote that no back end has accepted, oldest first.
+///
+/// A draft is signed only when it is sent: [`Outbox::batch`] chains the oldest drafts after the
+/// log's current head. When a back end refuses a batch because another device appended first,
+/// the caller fetches and accepts the new entries into the log and calls `batch` again, which
+/// signs the same drafts after the new head. When a back end accepts the first entries of a
+/// batch, the caller accepts them into the log and removes them with [`Outbox::acknowledge`].
+///
+/// An item whose scope is all enrolled devices and whose key is wrapped per device needs a wrap
+/// for every device added before its entry. When the new entries include a device add, a draft
+/// wrapped before it is stale: `batch` stops before it, and [`Outbox::stale`] lists it with the
+/// devices it leaves out. The caller wraps the item key again with `wrap_to_scope`, keeps the new
+/// records in its [`WrapStore`], and gives the draft their hash with [`Outbox::replace_wrap_set`].
+/// A caller that keeps the outbox across restarts also keeps the item key of every pending draft
+/// scoped to all enrolled devices and wrapped per device, stale or not, in the device's key store,
+/// never beside the drafts
+/// ([`ItemKey::to_bytes`](crate::ItemKey::to_bytes)), and restores it with
+/// [`ItemKey::from_bytes`](crate::ItemKey::from_bytes).
+///
+/// A draft with a narrower scope is stale only when the store does not hold its wrap set. After a
+/// restart, the caller puts the drafts' wrap sets that no narrowing deleted back into the store
+/// before it calls `batch`.
+///
+/// Before the caller acts on a stale draft, it compares the draft's scope with the item's current
+/// scope. When the item was narrowed after the draft was sealed, the caller does not wrap the
+/// draft's item key again, which would give access to devices that the current scope leaves out,
+/// and removes the draft with [`Outbox::discard_item`] once `batch` returns
+/// [`OutboxError::StaleWraps`], which means that the draft is the oldest one held. That call
+/// removes every held draft of the item, so the item's later drafts go with it: they carry counters
+/// that follow the removed one, and without it
+/// [`ItemVersions::apply`](crate::ItemVersions::apply) can refuse them on every device. The caller
+/// seals those it still wants again, with the basis and counter of
+/// [`ItemVersions::basis`](crate::ItemVersions::basis) and
+/// [`ItemVersions::next_counter`](crate::ItemVersions::next_counter).
+///
+/// When a send ends without an answer, the back end may have accepted some of the batch. The
+/// caller keeps the batch, accepts the back end's new entries into the log, and acknowledges the
+/// entries of the batch that the log now holds ([`Log::hash_at`] returns the entry's hash at its
+/// sequence) before it calls `batch` again. Otherwise the same drafts are signed and sent a
+/// second time.
+#[derive(Clone, Debug, Default)]
+pub struct Outbox {
+    drafts: VecDeque<EntryDraft>,
+    bytes: usize,
+    limits: OutboxLimits,
+}
+
+impl Outbox {
+    /// An empty outbox with `limits`.
+    pub fn new(limits: OutboxLimits) -> Self {
+        Self { drafts: VecDeque::new(), bytes: 0, limits }
+    }
+
+    /// The number of drafts held.
+    pub fn len(&self) -> usize {
+        self.drafts.len()
+    }
+
+    /// Whether the outbox holds no draft.
+    pub fn is_empty(&self) -> bool {
+        self.drafts.is_empty()
+    }
+
+    /// The bytes held, counted as the length of the entries the drafts sign into.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The drafts held, oldest first.
+    pub fn drafts(&self) -> impl ExactSizeIterator<Item = &EntryDraft> + '_ {
+        self.drafts.iter()
+    }
+
+    /// Adds `draft` after the drafts held, or refuses it when a bound would be passed.
+    pub fn push(&mut self, draft: EntryDraft) -> Result<(), OutboxError> {
+        let full = Err(OutboxError::Full { drafts: self.drafts.len(), bytes: self.bytes });
+        if self.drafts.len() >= self.limits.max_drafts {
+            return full;
+        }
+        match self.bytes.checked_add(draft.entry_len()) {
+            Some(bytes) if bytes <= self.limits.max_bytes => {
+                self.bytes = bytes;
+                self.drafts.push_back(draft);
+                Ok(())
+            }
+            _ => full,
+        }
+    }
+
+    /// Signs the oldest drafts, within `limits`, as the entries that follow `log`'s head, written
+    /// by `device` with `key`. The outbox keeps the drafts until they are acknowledged.
+    ///
+    /// `wraps` holds the wrap sets of the drafts' items. The batch ends before the first draft
+    /// whose wraps are stale (see [`Outbox::stale`]); when that is the oldest draft, `batch`
+    /// returns [`OutboxError::StaleWraps`].
+    ///
+    /// The batch also ends before the first device add, recovery key or delete that the log would
+    /// refuse after the entries before it. When that is the oldest draft, `batch` returns
+    /// [`OutboxError::Refused`], and the drafts after it go out once the caller has removed it with
+    /// [`Outbox::discard_oldest`]. `batch` also returns [`OutboxError::Refused`] when `log` is
+    /// empty and the oldest draft cannot be its first entry.
+    ///
+    /// A log that started from a checkpoint, or took a tombstone with one, can know of a later
+    /// entry it has yet to reach. Until it does, `batch` returns [`OutboxError::LogBehind`],
+    /// because entries signed after its head would fork the vault's chain.
+    pub fn batch(&self, log: &Log, wraps: &WrapStore, device: DeviceId, key: &SigningKey, limits: BatchLimits) -> Result<Vec<Entry>, OutboxError> {
+        if let Some(position) = log.must_reach() {
+            return Err(OutboxError::LogBehind(position));
+        }
+        if !log.may_sign(device, &key.verifying_key()) {
+            return Err(OutboxError::NotEnrolled(device));
+        }
+        let (mut sequence, mut previous) = match log.head() {
+            Some(head) => (head.sequence.checked_add(1).ok_or(OutboxError::LogFull)?, head.hash),
+            None => (0, EntryHash::ZERO),
+        };
+        let mut keys = log.keys().clone();
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        for draft in self.drafts.iter().take(limits.max_entries.max(1)) {
+            let len = draft.entry_len();
+            if !entries.is_empty() && bytes + len > limits.max_bytes {
+                break;
+            }
+            if sequence == 0 && !may_open(log, draft) {
+                return Err(OutboxError::Refused(LogError::BadFirstEntry));
+            }
+            if !missing_wraps(draft, keys.devices(), wraps).is_empty() {
+                if entries.is_empty() {
+                    return Err(OutboxError::StaleWraps(draft.item_id()));
+                }
+                break;
+            }
+            let entry = Entry::sign(log.vault(), sequence, previous, device, key, draft);
+            match keys.apply(sequence, draft) {
+                Ok(()) => {}
+                Err(reason) if entries.is_empty() => return Err(OutboxError::Refused(reason)),
+                Err(_) => break,
+            }
+            previous = entry.hash();
+            bytes += len;
+            entries.push(entry);
+            match sequence.checked_add(1) {
+                Some(next) => sequence = next,
+                None => break,
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The held drafts, oldest first, whose item key is wrapped per device and whose wrap set in
+    /// `wraps` leaves out a device of the item's scope. For a scope of all enrolled devices, those
+    /// are the devices the vault will hold before the draft if the drafts are sent after `log`'s
+    /// head: each one that `log` holds or that an earlier draft adds. A draft whose wrap set
+    /// `wraps` does not hold leaves out every device of its scope.
+    ///
+    /// A draft that the log would refuse, with [`OutboxError::Refused`] from `batch`, is not
+    /// listed, adds nothing and takes no sequence, because it does not go out before the drafts
+    /// after it.
+    pub fn stale(&self, log: &Log, wraps: &WrapStore) -> Vec<StaleDraft> {
+        let mut keys = log.keys().clone();
+        let mut sequence = log.len();
+        let mut stale = Vec::new();
+        for (index, draft) in self.drafts.iter().enumerate() {
+            if sequence == 0 && !may_open(log, draft) {
+                continue;
+            }
+            let missing = missing_wraps(draft, keys.devices(), wraps);
+            if !missing.is_empty() {
+                stale.push(StaleDraft { index, item: draft.item_id(), missing });
+            }
+            if keys.apply(sequence, draft).is_ok() {
+                sequence = sequence.saturating_add(1);
+            }
+        }
+        stale
+    }
+
+    /// Gives the item draft at `index` the wrap-set hash of its item key's new wraps, which
+    /// [`WrapStore::insert`] returns. The draft keeps its place, its body and its length.
+    pub fn replace_wrap_set(&mut self, index: usize, wrap_set: EntryHash) -> Result<(), OutboxError> {
+        let held = self.drafts.len();
+        let draft = self.drafts.get_mut(index).ok_or(OutboxError::NoDraft { index, held })?;
+        if draft.kind() != EntryKind::Item {
+            return Err(OutboxError::NotAnItem(index));
+        }
+        draft.set_wrap_set(wrap_set);
+        Ok(())
+    }
+
+    /// Removes the `count` oldest drafts, which a back end has accepted. Each accepted entry is
+    /// acknowledged once: a second call for the same entries removes the drafts after them.
+    pub fn acknowledge(&mut self, count: usize) -> Result<(), OutboxError> {
+        if count > self.drafts.len() {
+            return Err(OutboxError::AcknowledgedTooMany { acknowledged: count, held: self.drafts.len() });
+        }
+        for draft in self.drafts.drain(..count) {
+            self.bytes -= draft.entry_len();
+        }
+        Ok(())
+    }
+
+    /// Removes the oldest draft without sending it and returns it, for a device add, a recovery
+    /// key or a delete that [`Outbox::batch`] refused. For an item version, use [`Outbox::discard_item`].
+    pub fn discard_oldest(&mut self) -> Option<EntryDraft> {
+        let draft = self.drafts.pop_front()?;
+        self.bytes -= draft.entry_len();
+        Some(draft)
+    }
+
+    /// Removes every held version of `item` without sending it and returns them, oldest first.
+    /// The other drafts, a delete of the item included, keep their order. The caller acknowledges
+    /// what a back end accepted of the last batch before this call, as before [`Outbox::batch`].
+    pub fn discard_item(&mut self, item: ItemId) -> Vec<EntryDraft> {
+        let (removed, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.drafts).into_iter().partition(|draft| draft.kind() == EntryKind::Item && draft.item_id() == item);
+        self.drafts = kept.into();
+        self.bytes -= removed.iter().map(EntryDraft::entry_len).sum::<usize>();
+        removed
+    }
+}
+
+/// Whether `draft` can be the first entry of `log`: the first device adding itself.
+fn may_open(log: &Log, draft: &EntryDraft) -> bool {
+    log.may_open_with(draft.added_keys().map(|(device, key, _)| (device, key)))
+}
+
+/// The devices that `draft` needs a wrap for and has none: empty unless the draft is an item whose
+/// key is wrapped per device. An item scoped to all enrolled devices needs one for each of
+/// `devices`, every device added before the draft's entry, and an item with a narrower scope needs
+/// one for each device its scope names.
+fn missing_wraps(draft: &EntryDraft, devices: impl Iterator<Item = DeviceId>, wraps: &WrapStore) -> BTreeSet<DeviceId> {
+    if draft.kind() != EntryKind::Item {
+        return BTreeSet::new();
+    }
+    let needed: BTreeSet<DeviceId> = match read_item_header(draft.body()) {
+        Ok(header) if header.protection == Protection::Wrapped => match header.scope {
+            Scope::AllDevices => devices.collect(),
+            Scope::Devices(list) => list,
+            Scope::ThisDevice(device) => BTreeSet::from([device]),
+        },
+        _ => return BTreeSet::new(),
+    };
+    let covered: BTreeSet<DeviceId> = wraps
+        .wraps(draft.item_id(), draft.wrap_set())
+        .iter()
+        .filter_map(|w| match w.recipient() {
+            Recipient::Device(d) => Some(d),
+            Recipient::Recovery => None,
+        })
+        .collect();
+    needed.difference(&covered).copied().collect()
+}
