@@ -32,12 +32,12 @@
 //!   value on a later line than the `=` or `:` before it is read only as a string literal.
 //!
 //! A problem names the file, the line and the shape, never the value. It names a secret by its
-//! name, or by the secret word the name holds when a part of the name is long or looks random. A
-//! file that holds a zero byte is also read as UTF-16 in both byte orders, from its first and its
-//! second byte. The step reads each file whole, and a file larger than [`MAX_FILE_BYTES`] is a
-//! problem, as are a tracked file a sparse checkout left off the disk, a file reached through a
-//! folder link that leads out of the repository, and a path that is neither a regular file nor a
-//! symbolic link. The step stops at 1000 problems and says so.
+//! name, or by the secret word the name holds when the name or a part of it is long, a part looks
+//! random or the name holds a key or token. A file that holds a zero byte is also read as UTF-16 in
+//! both byte orders, from its first and its second byte. The step reads each file whole, and a file
+//! larger than [`MAX_FILE_BYTES`] is a problem, as are a tracked file a sparse checkout left off the
+//! disk, a file reached through a folder link that leads out of the repository, and a path that is
+//! neither a regular file nor a symbolic link. The step stops at 1000 problems and says so.
 //!
 //! It runs on the calling thread, reads one file at a time into a buffer it reuses, and looks at
 //! each byte a fixed number of times.
@@ -368,11 +368,18 @@ fn url_password(text: &[u8], at: usize) -> Option<(usize, usize)> {
     (text.get(end) == Some(&b'@') && looks_random(text.get(password..end)?)).then_some((password, end + 1))
 }
 
-/// How a problem names the secret's `name`: the name itself, or the secret word it holds when a
-/// part of it is longer than [`MAX_PRINTED_PART`] or looks random, so a value that runs into the
-/// name is not printed.
+/// How a problem names the secret's `name`: the name itself, or the secret word it holds when it is
+/// longer than twice [`MAX_NAME`], a part of it is longer than [`MAX_PRINTED_PART`] or looks random,
+/// or it holds a key or token, so a value that runs into the name is not printed.
 fn printed_name(name: &[u8], word: &str) -> String {
-    if name.split(|b| matches!(b, b'_' | b'-' | b'.')).any(|part| part.len() > MAX_PRINTED_PART || looks_random(part)) {
+    let is_token = |text: &[u8]| token_at(text, 0).is_some();
+    let long_or_random = |part: &[u8]| part.len() > MAX_PRINTED_PART || looks_random(part);
+    let mut parts = name.split(|b| matches!(b, b'_' | b'-' | b'.'));
+    // The length comes first, so a name of many `-` is not checked at each byte.
+    if name.len() > 2 * MAX_NAME
+        || parts.any(|part| long_or_random(part) || is_token(part))
+        || (0..name.len()).any(|at| name.get(at..).is_some_and(is_token))
+    {
         format!("a name holding {word}")
     } else {
         String::from_utf8_lossy(name).into_owned()
@@ -737,11 +744,20 @@ fn file_findings(text: &[u8], bare: bool, wide: &mut Vec<u8>) -> Vec<Finding> {
         for (offset, big_endian) in [(0, false), (0, true), (1, false), (1, true)] {
             utf16_ascii(text, offset, big_endian, wide);
             // The byte of the file that holds the character: two readings that find the same token
-            // find it at the same byte. Both stay when they count different lines before it.
+            // find it at the same byte.
             found.extend(scan(wide, bare).into_iter().map(|f| Finding { at: offset + 2 * f.at + usize::from(big_endian), ..f }));
         }
-        found.sort_by(|a, b| (a.at, a.line, &a.what).cmp(&(b.at, b.line, &b.what)));
-        found.dedup();
+        // Two readings can count different lines before a token. When the reading that the file's byte
+        // order mark names finds the token, it is the first of the two and its line is kept; it finds
+        // tokens at even bytes in little-endian text and at odd bytes in big-endian text. Otherwise
+        // both lines are listed.
+        let marked = match text {
+            [0xFF, 0xFE, ..] => Some(0),
+            [0xFE, 0xFF, ..] => Some(1),
+            _ => None,
+        };
+        found.sort_by(|a, b| (a.at, &a.what).cmp(&(b.at, &b.what)));
+        found.dedup_by(|a, b| (a.at, &a.what) == (b.at, &b.what) && (a.line == b.line || marked == Some(a.at % 2)));
     }
     found
 }
@@ -1039,6 +1055,9 @@ mod tests {
             // Hexadecimal digits in both cases, too short for the hexadecimal rule.
             (format!("token = \"{}\"", random(24, 44, MIXED_HEX)), false, "token"),
             (format!("run --secret-{value}={hex}"), true, "a name holding secret"),
+            // A key inside the name that is too short to look random on its own.
+            (format!("prod_{}{}_token = \"{value}\"", ["AK", "IA"].concat(), random(16, 49, UPPER_DIGITS)), false, "a name holding token"),
+            (format!("prod_{}{}_token = \"{value}\"", ["sk", "_live_"].concat(), random(24, 50, LOWER_DIGITS)), false, "a name holding token"),
             // TOML's and Python's strings in three quotes.
             (format!("password = \"\"\"{value}\"\"\""), false, "password"),
             (format!("password = '''{value}'''"), false, "password"),
@@ -1179,7 +1198,8 @@ mod tests {
     #[test]
     fn reports_each_utf16_token_on_a_line_once() {
         let tokens = [46, 47].map(|seed| format!("{}{}", ["gh", "p_"].concat(), random(36, seed, BASE62)));
-        let line = format!("one\n{} {}\n", tokens[0], tokens[1]);
+        // Read one byte off, the line break between two characters outside ASCII is lost.
+        let line = format!("\u{FEFF}one \u{4E00}\n\u{4E00} {} {}\n", tokens[0], tokens[1]);
         for big_endian in [false, true] {
             let text: Vec<u8> = line.encode_utf16().flat_map(|u| if big_endian { u.to_be_bytes() } else { u.to_le_bytes() }).collect();
             let found = file_findings(&text, false, &mut Vec::new());
