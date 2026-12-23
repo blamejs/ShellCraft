@@ -46,6 +46,7 @@ use craft_chat::{CallError, Event, Fault, Opaque, SseEvent, StopReason, StreamDe
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::encode::trim_json;
 use crate::refusal;
 
 /// The most output items open at one time.
@@ -128,7 +129,7 @@ impl OpenAiDecoder {
             (Item::Call { streamed }, "function_call") => {
                 // An item that arrives with its arguments and no nonempty deltas keeps those arguments.
                 if let (false, Some(arguments)) = (streamed, wire.arguments) {
-                    let arguments = arguments.trim();
+                    let arguments = trim_json(&arguments);
                     if !arguments.is_empty() {
                         out.push(Event::ToolArguments { index, delta: arguments.to_owned() });
                     }
