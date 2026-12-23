@@ -81,6 +81,30 @@ the maintainer.
 - `assets/`: the app icon and other files listed in `ASSETS.md`.
 - `docs/`: the documentation.
 
+### Assets and product names
+
+`cargo xtask assets` and `cargo xtask brands` read the files that Git tracks or would add.
+
+- Every asset file has a row in `ASSETS.md`. A file is an asset when its extension is on
+  `craft-xtask`'s asset list (images, icons, fonts, sound, video, documents and others) or when it
+  holds a NUL byte in its first 8,000 bytes, as a binary test fixture does. The first cell of the
+  row spells the file's path in backticks. A path in backticks that holds a `/` in the License cell
+  names a license file, which must be a file that Git tracks or would add. A binary file at the
+  repository root needs an extension or a folder, even when it has a row.
+- User-visible text names no other terminal app: the string literals and doc comments of Rust
+  sources outside test code, the `description` and `keywords` of each `Cargo.toml`, and every line
+  of the other text files, Markdown included. Test code is the items under `#[cfg(test)]`, a file
+  under `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
+  `tests_*.rs` or `*_tests.rs`. An item with `#![cfg(test)]` inside its braces is read as production
+  code: put `#[cfg(test)]` above the item instead. A file with a NUL byte in its first 8,000 bytes, a
+  file that starts with a UTF-16 byte order mark, and the `Cargo.lock` files that Cargo writes are
+  not read, and any other file larger than 8 MiB fails the check. The names are `NAMES` in
+  `xtask/src/scan.rs`.
+- A format identifier that the code must match, such as another app's settings key or file
+  extension, stays in a Rust source as a string literal on one line, the only literal of any kind
+  on that line, with a comment on the line that holds `brand-ok`. In a text file other than a manifest
+  or Markdown, a line that holds `brand-ok` is not checked.
+
 ### Layers
 
 Each crate belongs to one layer and depends only on crates in its own layer or a lower one.
@@ -254,13 +278,14 @@ standard error of each one go to `bench/<crate>.<target>.txt` in Cargo's target 
 unless `CARGO_TARGET_DIR` or `build.target-dir` in the Cargo configuration names another), and
 `bench/report.json` there records the set, the host's operating system, architecture and CPU count,
 the commit, and each benchmark's status and run time. When a benchmark fails to build, the build's
-output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. The report
-names the host by the value of
-`BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative to the
-workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull request
-that adds such a benchmark adds its row there. `cargo xtask bench` fails when a row names a bench
-target the workspace does not have or a set lists a row twice. No benchmark exists in either set
-yet, so both write a report with no benchmarks and say so.
+output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. Before the first
+build, the run removes the report and the files of its benchmarks that an earlier run left in the
+folder, and stops with an error when one of them cannot be removed. The report names the host by the
+value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
+to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
+request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
+row names a bench target the workspace does not have or a set lists a row twice. No benchmark exists
+in either set yet, so both write a report with no benchmarks and say so.
 
 CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
 `cargo xtask bench --platform` on each operating system it measures and list the results in its
@@ -376,7 +401,10 @@ failure:
 | `egui-fork` | every egui package in `Cargo.lock` comes from the egui fork at `craft::egui_fork::REV` of the pinned craft-libs rev (`craft::egui_fork::check_lockfile`), every other package from the fork's repository is at that rev too, every craft-libs package is at the rev `craft` pins, `winit` comes from the repository and rev of its `[patch.crates-io]` entry, and `Cargo.lock` holds one version of `windows` at most |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
+| `test-lint` | tests that a wrong result can pass, in the lines changed since a base (see Tests) |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `assets` | every asset file has a row in `ASSETS.md` (see Assets and product names) |
+| `brands` | user-visible text names no other terminal app (see Assets and product names) |
 | `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
@@ -400,3 +428,42 @@ GitHub. It is not a step of `ci`.
 
 Clippy denies `unwrap_used`, `expect_used` and `panic` outside tests, and `todo`, `unimplemented`
 and `unreachable` everywhere.
+
+### Tests
+
+These rules add to shared rules 27 to 32:
+
+- A new test fails without the change it comes with. Break the code, run the test, see it fail,
+  then restore the code.
+- A test checks one or a few representative entries of a table and its edge cases. It does not
+  loop over every entry of a table to check that each one exists or parses.
+- A layout test checks relationships: inside its container, not overlapping, in order, a gap of at
+  least a spacing token. It does not compare a rect with numbers written out.
+- A test waits on a handshake (a channel or a barrier) or a controllable clock. It does not sleep,
+  and it has no wall-clock bound.
+- A test compares a result with an expected value written out or with an independent computation,
+  never with itself or with a second call of the same function.
+
+`cargo xtask test-lint` checks the tests in the lines and tests a change touches, and fails on a hit
+of any of its rules: `self-compare`, `ignore-without-reason`, `sleep`, `reads-source`, `never-run`,
+`census`, `mirror`, `no-assertion`, `all-unguarded`, `early-return`, `only-weak`, `env-gate-unset`,
+`exact-pixel`, `constant-echo`, `fixture-only` and `exit-status-only`. `xtask/src/test_lint.rs`
+describes each rule. `never-run` counts the targets CI tests on: Linux and Windows on x86_64 and
+macOS on aarch64. It lists a test that builds only on another release target (Linux or Windows on
+aarch64, macOS on x86_64) without failing.
+
+The base is `--base <rev>` or `TEST_LINT_BASE`. In CI it is the first parent of the checked-out
+commit, and elsewhere it is the merge base with `upstream/main` or `origin/main`. Uncommitted and
+untracked files count as changed. Hits on unchanged lines are counted but do not fail the check,
+with one exception: when a change edits the `mod` declaration or the `cfg` gate that loads a file
+(for example a `#[cfg(target_os = "freebsd")]` added above `mod child;`), a `never-run` hit for a
+test that the edit newly leaves without a CI target counts as changed in that file even though the
+file itself is unchanged. It fails when the test also does not build on any other supported release
+target, as in the FreeBSD example; a test that still builds on one (an edit that loads `child.rs`
+only on Linux on aarch64) is listed without failing. The fix then belongs in the parent's
+declaration.
+`cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
+
+A comment `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it. For
+a rule about a whole test, it can be on any line from the line above the test attribute to the `fn`
+line. An allow without a reason exempts nothing.
