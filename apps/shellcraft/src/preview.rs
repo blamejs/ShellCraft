@@ -528,13 +528,14 @@ impl Preview {
             {
                 card(left, provider, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(text(words, "Rotation"));
+                        let rotation = ui.label(text(words, "Rotation"));
                         ui.add_enabled_ui(false, |ui| {
-                            egui::ComboBox::from_id_salt(provider).selected_text(text(words, choices)).show_ui(ui, |ui| {
+                            let menu = egui::ComboBox::from_id_salt(provider).selected_text(text(words, choices)).show_ui(ui, |ui| {
                                 for label in ["In order", "Balanced", "First account only"] {
                                     ui.label(text(words, label));
                                 }
                             });
+                            menu.response.labelled_by(rotation.id);
                         });
                     });
                     for &(name, value, label) in entries {
@@ -611,7 +612,7 @@ impl Preview {
                     ("Disk", "812 / 1024 GiB", 0.79),
                 ]) {
                     let metric = col.strong(text(words, label));
-                    col.label(amount);
+                    col.label(text(words, amount));
                     col.add(egui::ProgressBar::new(value)).labelled_by(metric.id);
                 }
             });
@@ -633,7 +634,7 @@ impl Preview {
                         ui.monospace(job);
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.weak(resource);
+                        ui.weak(text(words, resource));
                         let _ = action(ui, words, "Stop job", false);
                     });
                 }
@@ -681,7 +682,8 @@ impl Preview {
                 ui.monospace("git push -u origin fix/issue-4412");
                 actions(ui, words, &["Approve once", "Always for this project", "Deny"]);
                 let mut sample = String::new();
-                ui.add_enabled(false, egui::TextEdit::multiline(&mut sample).hint_text(text(words, "Message the agent")));
+                let message = egui::TextEdit::multiline(&mut sample).hint_text(text(words, "Message the agent"));
+                ui.add_enabled(false, message).accessible_name(text(words, "Message the agent"));
                 actions(ui, words, &["Attach", "Send"]);
             });
             card(right, text(words, "This session"), |ui| {
@@ -730,7 +732,7 @@ impl Preview {
             card(left, text(words, "Items"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let filter = egui::TextEdit::singleline(&mut self.vault_filter).desired_width(size.length.field.sm);
-                    ui.add(filter.hint_text(text(words, "Filter items")));
+                    ui.add(filter.hint_text(text(words, "Filter items"))).accessible_name(text(words, "Filter items"));
                     for (label, kind) in VAULT_FILTERS {
                         if ui.selectable_label(self.vault_kind == kind, text(words, label)).clicked() {
                             self.vault_kind = kind;
@@ -805,6 +807,7 @@ impl Preview {
                 input.request_focus();
                 self.focus_palette = false;
             }
+            input.accessible_name(text(words, "Search commands"));
             ui.separator();
             ScrollArea::vertical().max_height(screen.y * 0.65).show(ui, |ui| {
                 let query = self.filter.to_ascii_lowercase();
@@ -1054,6 +1057,78 @@ impl eframe::App for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The nodes of the accessibility tree after `show` draws a preview without a window, in the pseudo locale: text
+    /// that went through translation reads as `⟦text⟧`.
+    fn accessibility_nodes(show: impl Fn(&mut Preview, &mut Ui)) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+        use craft::i18n::{I18n, Lang};
+        let ctx = egui::Context::default();
+        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
+        craft::ui::install(&ctx, spec).unwrap();
+        let (i18n, _) = I18n::from_owned([], &[]);
+        let app = craft::host::AppInfo { id: "shellcraft", name: "ShellCraft", version: "0" };
+        let host = Arc::new(craft::host::Host::builder(app).i18n(Arc::new(i18n)).lang(Lang::PSEUDO).build());
+        ctx.enable_accesskit();
+        let logo = ctx.load_texture("logo", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
+        let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json")).unwrap().theme);
+        let mut preview = Preview::new(Screen::Terminal, None, logo, theme, Arc::new(AppSizes::parse(b"{}").unwrap()));
+        let mut output = egui::FullOutput::default();
+        // A dialog's first frame only measures it.
+        for _ in 0..2 {
+            let mut input = egui::RawInput::default();
+            eframe::App::raw_input_hook(&mut preview, &ctx, &mut input);
+            frame::set_input(&ctx, FrameInput::new(preview.root.clone()).host(Arc::clone(&host)));
+            output = ctx.run_ui(input, |ui| show(&mut preview, ui));
+            output.textures_delta.clear();
+        }
+        output.platform_output.accesskit_update.unwrap().nodes
+    }
+
+    #[test]
+    fn a_field_or_menu_is_named_by_its_visible_text_when_it_holds_a_value() {
+        use egui::accesskit::Role;
+        // A hint alone is not a name: assistive technology no longer gets it once the field has text.
+        let vault = accessibility_nodes(|preview, ui| {
+            preview.vault_filter = "key".into();
+            preview.vault(ui);
+        });
+        let palette = accessibility_nodes(|preview, ui| {
+            preview.filter = "run".into();
+            preview.command_palette(ui.ctx());
+        });
+        let accounts = accessibility_nodes(|preview, ui| preview.accounts(ui));
+        let agent = accessibility_nodes(|preview, ui| preview.agent(ui));
+        let mut unnamed = Vec::new();
+        for (screen, nodes, role) in [
+            ("vault", vault, Role::TextInput),
+            ("palette", palette, Role::TextInput),
+            ("accounts", accounts, Role::ComboBox),
+            ("agent", agent, Role::MultilineTextInput),
+        ] {
+            let controls: Vec<_> = nodes.iter().map(|(_, node)| node).filter(|node| node.role() == role).collect();
+            assert!(!controls.is_empty(), "{screen}");
+            for control in controls {
+                let label = control.labelled_by().first().and_then(|id| nodes.iter().find(|(other, _)| other == id));
+                let name = control.label().or(label.and_then(|(_, label)| label.value()));
+                // The visible text of a field is its hint, and that of a rotation menu is the label before it.
+                if name != control.placeholder().or(Some("⟦Rotation⟧")) || !name.is_some_and(|name| name.starts_with('⟦')) {
+                    unnamed.push((screen, name.map(str::to_owned)));
+                }
+            }
+        }
+        assert!(unnamed.is_empty(), "{unnamed:?}");
+    }
+
+    #[test]
+    fn resource_amounts_are_translated() {
+        let nodes = accessibility_nodes(|preview, ui| preview.hosts(ui));
+        // A meter shows "used / total", the load without a unit, and a job shows its share of the CPU.
+        for form in [" / ", "% CPU"] {
+            let amounts: Vec<_> = nodes.iter().filter_map(|(_, node)| node.value()).filter(|text| text.contains(form)).collect();
+            assert!(!amounts.is_empty(), "{form}");
+            assert!(amounts.iter().all(|text| text.starts_with('⟦')), "{amounts:?}");
+        }
+    }
 
     /// The egui text sizes, spacing and layout sizes the preview applies under the size overrides `sizes`.
     fn applied(sizes: &str) -> Vec<f32> {
