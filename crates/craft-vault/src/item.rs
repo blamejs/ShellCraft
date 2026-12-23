@@ -766,6 +766,18 @@ pub fn wrap_set_hash(records: &[WrapRecord]) -> EntryHash {
     EntryHash(*hasher.finalize().as_bytes())
 }
 
+/// Checks that `entry` is an item entry that `log` holds.
+pub(crate) fn check_held(log: &Log, entry: &Entry) -> Result<(), ItemError> {
+    let header = entry.header();
+    if header.kind != EntryKind::Item {
+        return Err(ItemError::NotAnItem);
+    }
+    if header.vault != log.vault() || log.hash_at(header.sequence) != Some(entry.hash()) {
+        return Err(ItemError::NotInLog);
+    }
+    Ok(())
+}
+
 /// Checks the wrap records fetched for `entry`, an item entry that `log` holds, against the
 /// entry and its sealed body:
 ///
@@ -780,13 +792,8 @@ pub fn wrap_set_hash(records: &[WrapRecord]) -> EntryHash {
 ///   added before the entry, and only devices in the vault), and the recovery key exactly when
 ///   the scope leaves the device.
 pub fn check_wraps(log: &Log, entry: &Entry, wraps: &[WrapRecord]) -> Result<ItemHeader, ItemError> {
+    check_held(log, entry)?;
     let header = entry.header();
-    if header.kind != EntryKind::Item {
-        return Err(ItemError::NotAnItem);
-    }
-    if header.vault != log.vault() || log.hash_at(header.sequence) != Some(entry.hash()) {
-        return Err(ItemError::NotInLog);
-    }
     let item = SealedItem::parse(entry.body()).map_err(ItemError::Decode)?.header;
     if item.protection == Protection::VaultKey {
         return if header.wrap_set == EntryHash::ZERO && wraps.is_empty() { Ok(item) } else { Err(ItemError::WrapSetMismatch) };

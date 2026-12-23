@@ -268,8 +268,9 @@ applies to the item's period from then on:
 A secret that needs presence and is older than the recorded version opens only after a confirmation
 of the user's presence. On admission, a time before the confirmation or at or after the period's
 end ends the period before the version is checked, even when an older version is refused. Moving
-the clock back and forward again does not reopen the period. Both functions refuse an entry that
-is not an item entry or whose body is not a sealed item.
+the clock back and forward again does not reopen the period. Both functions take the log and refuse
+an entry that is not an item entry, that the log does not hold (`NotInLog`) or whose body is not a
+sealed item, and the gate records nothing for it.
 
 The gate keeps records for at most `GRACE_CAPACITY` (256) items by default, or the capacity given
 to `PresenceGate::with_capacity`. A full gate drops records in this order, by the time of the

@@ -178,36 +178,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     secret_log.accept(&secret_entry)?;
     let opener = Opener { log: &secret_log, holder: Holder::Device(devices[15].0, &holder), vault_key: None, min_epoch: 0 };
     let mut gate = PresenceGate::new();
-    gate.confirm(&secret_entry, 0)?;
+    gate.confirm(&secret_log, &secret_entry, 0)?;
     let rounds = 100_000;
     let start = Instant::now();
     for now in 0..rounds {
-        std::hint::black_box(gate.admit(&secret_entry, (now % 1_000) as u64)?);
+        std::hint::black_box(gate.admit(&secret_log, &secret_entry, (now % 1_000) as u64)?);
     }
     let admit = start.elapsed();
     let opens = 20;
     let start = Instant::now();
     for now in 0..opens {
-        let grant = gate.admit(&secret_entry, now as u64)?;
+        let grant = gate.admit(&secret_log, &secret_entry, now as u64)?;
         std::hint::black_box(open_secret(&opener, &secret_entry, &secret_wraps, grant)?);
     }
     let open = start.elapsed();
     // Confirmations of new items into a gate that is full of periods that have not ended.
-    let others: Vec<Entry> = (0..GRACE_CAPACITY + rounds / 100)
-        .map(|n| {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&(n as u64).to_be_bytes());
-            let draft = EntryDraft::item(ItemId(id), 1, EntryHash([1; 32]), secret_entry.body().to_vec(), 0)?;
-            Ok(sign_next(&secret_log, *first, first_key, &draft))
-        })
-        .collect::<Result<_, craft_vault::DraftError>>()?;
+    let mut full_log = secret_log.clone();
+    let mut others: Vec<Entry> = Vec::with_capacity(GRACE_CAPACITY + rounds / 100);
+    for n in 0..others.capacity() {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        let draft = EntryDraft::item(ItemId(id), 1, EntryHash([1; 32]), secret_entry.body().to_vec(), 0)?;
+        let other = sign_next(&full_log, *first, first_key, &draft);
+        full_log.accept(&other)?;
+        others.push(other);
+    }
     let mut full = PresenceGate::new();
     for (n, other) in others[..GRACE_CAPACITY].iter().enumerate() {
-        full.confirm(other, n as u64)?;
+        full.confirm(&full_log, other, n as u64)?;
     }
     let start = Instant::now();
     for (n, other) in others[GRACE_CAPACITY..].iter().enumerate() {
-        std::hint::black_box(full.confirm(other, (GRACE_CAPACITY + n) as u64)?);
+        std::hint::black_box(full.confirm(&full_log, other, (GRACE_CAPACITY + n) as u64)?);
     }
     println!(
         "secrets: grant within the grace period {} each, grant and open 4 KiB {} each, confirm presence into a full gate of {} periods {} each",

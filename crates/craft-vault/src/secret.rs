@@ -4,8 +4,9 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use crate::entry::{Entry, EntryKind, ItemId, VaultId};
-use crate::item::{Access, Class, Grant, ItemError, read_item_header};
+use crate::entry::{Entry, ItemId, VaultId};
+use crate::item::{Access, Class, Grant, ItemError, check_held, read_item_header};
+use crate::log::Log;
 use crate::merge::VersionId;
 
 /// How many items a [`PresenceGate`] keeps a record for, by default.
@@ -115,8 +116,10 @@ impl PresenceGate {
     /// with no period: in a full gate, a record whose period has ended at `now_ms` or a record
     /// without a period is dropped to make room. If every record has a running period, or the
     /// capacity is 0, nothing is added. Settings and unattended secrets get no new record.
-    pub fn admit(&mut self, entry: &Entry, now_ms: u64) -> Result<Grant, ItemError> {
-        let class = class_of(entry)?;
+    /// An entry that `log` does not hold is refused as [`ItemError::NotInLog`], and the gate
+    /// records nothing for it.
+    pub fn admit(&mut self, log: &Log, entry: &Entry, now_ms: u64) -> Result<Grant, ItemError> {
+        let class = class_of(log, entry)?;
         let version = VersionId::of(entry);
         let unattended = matches!(class, Class::Settings | Class::Secret(Access::Unattended));
         let item = (entry.header().vault, entry.header().item);
@@ -162,9 +165,10 @@ impl PresenceGate {
     /// no period and leaves the item's record as it was. Settings and unattended secrets update
     /// only an existing record, keeping its period. A new record in a full gate drops a record in
     /// the order the gate describes, at `now_ms`. With a capacity of 0,
-    /// nothing is kept; the grant still opens this entry once.
-    pub fn confirm(&mut self, entry: &Entry, now_ms: u64) -> Result<Grant, ItemError> {
-        let class = class_of(entry)?;
+    /// nothing is kept; the grant still opens this entry once. An entry that `log` does not hold
+    /// is refused as [`ItemError::NotInLog`], and the gate records nothing for it.
+    pub fn confirm(&mut self, log: &Log, entry: &Entry, now_ms: u64) -> Result<Grant, ItemError> {
+        let class = class_of(log, entry)?;
         let version = VersionId::of(entry);
         let item = (entry.header().vault, entry.header().item);
         let known = self.items.get(&item).copied();
@@ -230,10 +234,9 @@ fn newer(a: VersionId, b: VersionId) -> bool {
     (a.counter, Reverse(a.device)) > (b.counter, Reverse(b.device))
 }
 
-fn class_of(entry: &Entry) -> Result<Class, ItemError> {
-    if entry.header().kind != EntryKind::Item {
-        return Err(ItemError::NotAnItem);
-    }
+/// The class of `entry`, an item entry that `log` holds.
+fn class_of(log: &Log, entry: &Entry) -> Result<Class, ItemError> {
+    check_held(log, entry)?;
     read_item_header(entry.body()).map(|h| h.class).map_err(ItemError::Decode)
 }
 
