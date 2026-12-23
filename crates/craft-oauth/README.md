@@ -60,6 +60,12 @@ or an IPv6 address, without a port. `send` then:
   a connection. The system resolver looks up DNS names on the runtime's blocking threads, and a
   lookup that has started runs to its end there after the deadline.
 
+Each `send` sends the request at most once. When it fails without a readable answer, with
+`Error::Timeout` or `Error::Http` for example, the provider may already have redeemed the code. A
+code may be used only once, and a second use can revoke the tokens issued for it
+([RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2)), so start a new
+`AuthorizationFlow` rather than sending the request again.
+
 `TokenClient::check_host` makes the same host check as `send` without opening a connection, and
 fails with `Error::HostNotAllowed` or `Error::Invalid` as `send` would.
 

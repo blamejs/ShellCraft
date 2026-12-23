@@ -110,6 +110,13 @@ impl TokenClient {
     /// limit. A deadline that has already completed fails the call before any connection is made.
     /// Dropping the returned future closes the connection.
     ///
+    /// Each call sends the request at most once. When it fails without an answer that
+    /// [`parse_token_response`] reads (with [`Error::Timeout`] or [`Error::Http`], for example, or
+    /// because the future was dropped), the provider may already have redeemed the code. A code may
+    /// be used only once, and a second use can revoke the tokens issued for it
+    /// ([RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2)), so start a
+    /// new [`crate::AuthorizationFlow`] rather than sending `request` again.
+    ///
     /// A DNS name is looked up by the system resolver on the runtime's blocking threads. A lookup
     /// that has started runs to its end there after the deadline, and dropping the runtime waits
     /// for it unless the caller shuts it down with a timeout or in the background.
