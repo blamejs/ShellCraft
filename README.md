@@ -32,7 +32,10 @@ cargo xtask ci
 | `egui-fork` | checks the pinned egui fork, craft-libs, and `winit` revisions in resolved packages and unused patches, and checks that resolved packages include at most one version of `windows` |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
+| `test-lint` | tests that a wrong result can pass, in the lines changed since a base; `AGENTS.md` › Tests describes the rules and the base |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
+| `assets` | every image, font, sound or other binary file has a row in `ASSETS.md` |
+| `brands` | user-visible text names no other terminal app |
 | `licenses` | every dependency's license is on the Craft license allowlist, or is MPL-2.0 for a crate that `deny.toml` names; every dependency comes from crates.io or a storytold Git repository at a pinned `rev`; no dependency is yanked or has a RustSec advisory, except the advisories that `deny.toml` ignores with a reason (`deny.toml`, through `cargo deny`) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources; `AGENTS.md` › Save formats lists the formats it does not find |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |

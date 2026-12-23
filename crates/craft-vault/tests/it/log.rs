@@ -1,9 +1,10 @@
 use craft_vault::{
-    Accepted, Comparison, DEVICE_ADD_BODY_LEN, DRAFT_HEADER_LEN, DeviceId, Entry, EntryDraft, EntryHash, Log, LogError, MAX_DEVICES, Position,
-    SigningKey, VaultId, WrapSecretKey,
+    Accepted, Comparison, DEVICE_ADD_BODY_LEN, DRAFT_HEADER_LEN, DeviceId, Entry, EntryDraft, EntryHash, HEADER_LEN, Log, LogError, MAX_DEVICES,
+    Position, SIGNATURE_LEN, SigningKey, VaultId, VerifyingKey, WrapSecretKey,
 };
+use ed25519_dalek::{Signature, Verifier as _};
 
-use crate::support::{Device, VAULT, append, item, new_log, sign_next};
+use crate::support::{Device, VAULT, append, item, new_log, sign_next, small_order_key_and_signature};
 
 #[test]
 fn a_second_device_reads_the_whole_log_and_ends_at_the_same_head() {
@@ -115,6 +116,21 @@ fn an_entry_claiming_a_known_device_but_signed_with_another_key_is_refused() {
 }
 
 #[test]
+fn an_entry_signed_with_a_small_order_key_is_refused() {
+    let a = Device::new(1);
+    let (weak, signature) = small_order_key_and_signature();
+    let mut log = Log::new(VAULT, a.id, weak);
+    let mut bytes = sign_next(&log, &a, &EntryDraft::device_add(a.id, &weak, a.wrap.public_key(), 0)).to_bytes();
+    bytes[HEADER_LEN..HEADER_LEN + SIGNATURE_LEN].copy_from_slice(&signature);
+    let message = [b"craft-vault entry signature v1\0", &bytes[..HEADER_LEN]].concat();
+    assert!(weak.verify(&message, &Signature::from_bytes(&signature)).is_ok(), "the plain check accepts it");
+    let entry = Entry::from_bytes(&bytes).unwrap();
+    assert!(!entry.signed_by(&weak));
+    assert_eq!(log.accept(&entry), Err(LogError::BadSignature));
+    assert!(log.is_empty());
+}
+
+#[test]
 fn a_device_add_must_name_a_new_device_and_a_new_usable_key() {
     let a = Device::new(1);
     let b = Device::new(2);
@@ -140,6 +156,36 @@ fn a_device_add_must_name_a_new_device_and_a_new_usable_key() {
     assert_eq!(log.accept(&bad_wrap), Err(LogError::BadDeviceAdd));
     assert!(log.device_key(b.id).is_none());
     assert!(log.device_wrap_key(b.id).is_none());
+}
+
+#[test]
+fn a_device_add_with_a_key_outside_the_prime_order_subgroup_is_refused() {
+    let a = Device::new(1);
+    let b = Device::new(2);
+    let (mut log, _) = new_log(&a);
+    // The first device's key plus the point of order 2, (0, -1): another key, whose signatures the
+    // first device can make for some messages.
+    let mut order_two = [0xff; 32];
+    order_two[0] = 0xec;
+    order_two[31] = 0x7f;
+    let order_two = VerifyingKey::from_bytes(&order_two).unwrap().to_edwards();
+    let mixed = (a.key.verifying_key().to_edwards() + order_two).compress().to_bytes();
+    assert!(!VerifyingKey::from_bytes(&mixed).unwrap().is_weak());
+    // A point whose y coordinate is below 19 has a second encoding, y + 2^255 - 19.
+    let second_encodings = (0..19u8).flat_map(|y| [0x7f, 0xff].map(|last| (y, last))).map(|(y, last)| {
+        let mut bytes = [0xff; 32];
+        bytes[0] = 0xed + y;
+        bytes[31] = last;
+        bytes
+    });
+    let mut decoded = 0;
+    for key in second_encodings.chain([mixed]).filter(|key| VerifyingKey::from_bytes(key).is_ok()) {
+        decoded += 1;
+        let add = sign_next(&log, &a, &device_add_with_raw_key(b.id, key));
+        assert_eq!(log.accept(&add), Err(LogError::BadDeviceAdd), "{key:02x?}");
+    }
+    assert!(decoded > 1, "no second encoding decoded");
+    assert!(log.device_key(b.id).is_none());
 }
 
 #[test]
