@@ -7,6 +7,7 @@ mod bench;
 mod egui_fork;
 mod formats;
 mod layers;
+mod licenses;
 mod release_ready;
 mod version;
 mod wasm;
@@ -22,7 +23,7 @@ use craft_xtask::runner::{self, RunOptions, Step, StepLog, TestMode};
 const XTASK_PACKAGE: &str = "xtask";
 
 /// The steps of `cargo xtask ci`, in the order they run.
-const CI_STEPS: &[&str] = &["fmt", "egui-fork", "clippy", "test", "layers", "formats", "wasm"];
+const CI_STEPS: &[&str] = &["fmt", "egui-fork", "clippy", "test", "layers", "licenses", "formats", "wasm"];
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -35,12 +36,14 @@ commands:
   clippy     cargo clippy --workspace --all-targets -- -D warnings
   test       the workspace tests, then the tests of this xtask package
   layers     the crate layers, the apps' banned dependencies and the manifest rules (AGENTS.md)
+  licenses   deny.toml against the Craft license allowlist and source rules, then cargo deny
+             --locked check advisories bans licenses sources (needs cargo-deny and the network)
   formats    the format registry, the fixtures of each format version and the format tags in the
              sources (AGENTS.md)
   wasm       cargo check --target wasm32-unknown-unknown for the crates that build for the web
-  ci         fmt, egui-fork, clippy, test, layers, formats and wasm in that order, stopping at the first
-             failure (wasm is left out while no crate builds for the web); `ci --report <file>`
-             also writes the result of each step to <file> as JSON
+  ci         fmt, egui-fork, clippy, test, layers, licenses, formats and wasm in that order, stopping
+             at the first failure (wasm is left out while no crate builds for the web);
+             `ci --report <file>` also writes the result of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
   release-ready
              count the pull requests merged into main since the previous alpha tag, or since the
@@ -139,6 +142,7 @@ fn step<'a>(root: &'a Path, name: &str) -> Option<Step<'a>> {
         "clippy" => Step::new("clippy", move |log| clippy(root, log)),
         "test" => Step::new("test", move |log| test(root, log)),
         "layers" => Step::new("layers", move |log| layers::run(root, log)),
+        "licenses" => Step::new("licenses", move |log| licenses::run(root, log)),
         "formats" => Step::new("formats", move |log| formats::run(root, log)),
         "wasm" => Step::new("wasm", move |log| wasm::run(root, log, wasm::crates())),
         _ => return None,
@@ -193,7 +197,7 @@ mod tests {
 
     #[test]
     fn ci_leaves_the_wasm_step_out_only_with_no_crate_to_check() {
-        assert_eq!(ci_steps(&[]), ["fmt", "egui-fork", "clippy", "test", "layers", "formats"]);
+        assert_eq!(ci_steps(&[]), ["fmt", "egui-fork", "clippy", "test", "layers", "licenses", "formats"]);
         assert_eq!(ci_steps(&["shellcraft-formats"]), CI_STEPS);
     }
 }
