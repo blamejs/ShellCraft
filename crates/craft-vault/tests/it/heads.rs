@@ -1,6 +1,6 @@
 use craft_vault::{
-    Comparison, Entry, EntryDraft, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, MAX_FORK_PROOFS, Position, Recorded,
-    SIGNATURE_LEN, SignedHead, VaultId, ViewCheck,
+    Comparison, Entry, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, MAX_DEFERRED_HEADS, MAX_FORK_PROOFS, Position,
+    Recorded, SIGNATURE_LEN, SignedHead, VaultId, ViewCheck,
 };
 use ed25519_dalek::{Signature, Verifier as _};
 
@@ -14,7 +14,7 @@ fn two_devices() -> (Device, Device, Log, Vec<Entry>) {
     let a = Device::new(1);
     let b = Device::new(2);
     let (mut log, mut entries) = new_log(&a);
-    let add = sign_next(&log, &a, &EntryDraft::device_add(b.id, &b.key.verifying_key(), 0));
+    let add = sign_next(&log, &a, &b.add(0));
     append(&mut log, &mut entries, add);
     for n in 1..=3 {
         let e = sign_next(&log, &a, &item(n, b"x"));
@@ -230,6 +230,111 @@ fn a_device_that_corrects_a_clock_that_ran_ahead_confirms_views_again() {
 }
 
 #[test]
+fn a_head_stamped_ahead_confirms_once_this_clock_catches_up() {
+    let (a, b, log, _) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let year = 365 * 24 * HOUR;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
+    assert_eq!(book.get(b.id).unwrap().time_ms(), NOW);
+    assert_eq!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    let later = book.report(&log, a.id, None, NOW + year, FRESH_HEAD_MS);
+    assert_eq!(later.view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+}
+
+#[test]
+fn every_head_stamped_ahead_confirms_once_this_clock_catches_up_whatever_the_order() {
+    let (a, b, log, _) = two_devices();
+    let day = 24 * HOUR;
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let mut book = HeadBook::new(VAULT);
+        for days in order {
+            record(&mut book, &log, head_of(&b, &log, NOW + days * day)).unwrap();
+        }
+        for days in 0..=2 {
+            let view = book.report(&log, a.id, None, NOW + days * day, FRESH_HEAD_MS).view;
+            assert_eq!(view, ViewCheck::Confirmed { device: b.id, age_ms: 0 }, "order {order:?}, at day {days}");
+        }
+    }
+}
+
+#[test]
+fn past_the_limit_the_book_drops_the_earliest_head_stamped_ahead_whatever_the_order() {
+    let (a, b, log, _) = two_devices();
+    let day = 24 * HOUR;
+    let count = MAX_DEFERRED_HEADS as u64 + 1;
+    let now_first: Vec<u64> = (0..1).chain((1..=count).rev()).collect();
+    let now_last: Vec<u64> = (0..=count).rev().collect();
+    let ascending_then_now: Vec<u64> = (1..=count).chain(0..1).collect();
+    for order in [now_first, now_last, ascending_then_now] {
+        let mut book = HeadBook::new(VAULT);
+        for &days in &order {
+            record(&mut book, &log, head_of(&b, &log, NOW + days * day)).unwrap();
+        }
+        for days in 0..=count {
+            let view = book.report(&log, a.id, None, NOW + days * day, FRESH_HEAD_MS).view;
+            if days == 1 {
+                assert!(matches!(view, ViewCheck::Unconfirmed { .. }), "order {order:?}: {view:?}");
+            } else {
+                assert_eq!(view, ViewCheck::Confirmed { device: b.id, age_ms: 0 }, "order {order:?}, at day {days}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_latest_head_this_clock_caught_up_with_replaces_the_kept_head() {
+    let (_, b, log, _) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let day = 24 * HOUR;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    for n in [3, 1, 2] {
+        assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + n * day)), Ok(Recorded::Older));
+    }
+    assert_eq!(book.record(&log, head_of(&b, &log, NOW), NOW + 2 * day), Ok(Recorded::Older));
+    assert_eq!(book.get(b.id).unwrap().time_ms(), NOW + 2 * day);
+}
+
+#[test]
+fn a_head_stamped_ahead_counts_for_rollback_once_this_clock_catches_up() {
+    let (_, b, mut log, mut entries) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let year = 365 * 24 * HOUR;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
+    let extra = sign_next(&log, &b, &item(9, b"later"));
+    append(&mut log, &mut entries, extra);
+    assert_eq!(book.record(&log, head_of(&b, &log, NOW + HOUR), NOW + year), Err(HeadError::WentBack(b.id)));
+}
+
+#[test]
+fn a_head_of_a_later_entry_replaces_both_heads() {
+    let (a, b, mut log, mut entries) = two_devices();
+    let mut book = HeadBook::new(VAULT);
+    let year = 365 * 24 * HOUR;
+    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
+    let extra = sign_next(&log, &b, &item(9, b"later"));
+    append(&mut log, &mut entries, extra);
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year + HOUR)), Ok(Recorded::Kept));
+    let later = book.report(&log, a.id, None, NOW + year, FRESH_HEAD_MS);
+    assert_eq!(later.view, ViewCheck::Unconfirmed { newest_age_ms: None });
+}
+
+#[test]
+fn heads_stamped_ahead_do_not_confirm_the_view_of_a_forked_device() {
+    let (a, b, log, _) = two_devices();
+    let year = 365 * 24 * HOUR;
+    let rival = SignedHead::sign(VAULT, b.id, Position { sequence: 3, hash: EntryHash([1; 32]) }, NOW - HOUR, &b.key);
+    let mut book = book_with(&log, head_of(&b, &log, NOW));
+    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + year)), Ok(Recorded::Older));
+    assert_eq!(record(&mut book, &log, rival), Ok(Recorded::Forked));
+    let later = book.report(&log, a.id, None, NOW + year, FRESH_HEAD_MS);
+    assert_eq!(later.forked, vec![b.id]);
+    assert_eq!(later.view, ViewCheck::Unconfirmed { newest_age_ms: Some(0) });
+}
+
+#[test]
 fn two_heads_of_one_device_that_name_different_entries_at_one_sequence_are_a_conflict() {
     let (_, b, log, _) = two_devices();
     let mut book = HeadBook::new(VAULT);
@@ -441,12 +546,12 @@ fn a_head_is_refused_unless_a_device_in_the_vault_signed_it() {
 fn branches_that_add_one_device_with_two_keys() -> (Device, Device, Device, Log, Log) {
     let a = Device::new(1);
     let b = Device::new(2);
-    let impostor = Device { id: b.id, key: Device::new(9).key };
+    let impostor = Device { id: b.id, ..Device::new(9) };
     let (mut first, mut first_entries) = new_log(&a);
     let (mut second, mut second_entries) = new_log(&a);
-    let add = sign_next(&first, &a, &EntryDraft::device_add(b.id, &b.key.verifying_key(), 0));
+    let add = sign_next(&first, &a, &b.add(0));
     append(&mut first, &mut first_entries, add);
-    let add = sign_next(&second, &a, &EntryDraft::device_add(b.id, &impostor.key.verifying_key(), 0));
+    let add = sign_next(&second, &a, &impostor.add(0));
     append(&mut second, &mut second_entries, add);
     (a, b, impostor, first, second)
 }
@@ -487,7 +592,7 @@ fn a_book_holds_the_heads_of_one_vault_only() {
     // The same devices in another vault: its log and heads stay out of this book.
     let other = VaultId([3; 16]);
     let mut other_log = Log::new(other, a.id, a.key.verifying_key());
-    for draft in [EntryDraft::device_add(a.id, &a.key.verifying_key(), 0), EntryDraft::device_add(b.id, &b.key.verifying_key(), 0)] {
+    for draft in [a.add(0), b.add(0)] {
         let (sequence, previous) = other_log.head().map_or((0, EntryHash::ZERO), |h| (h.sequence + 1, h.hash));
         other_log.accept(&Entry::sign(other, sequence, previous, a.id, &a.key, &draft)).unwrap();
     }

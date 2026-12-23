@@ -15,6 +15,7 @@ const CRATES: &[&str] = &[
     "craft-chat",
     "craft-chat-anthropic",
     "craft-chat-openai",
+    "craft-keywrap",
     "craft-vault",
     "craft-vault-relay",
     "craft-vt",
