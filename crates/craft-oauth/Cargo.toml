@@ -1,0 +1,33 @@
+[package]
+name = "craft-oauth"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "OAuth 2.0 sign-in for desktop apps: the authorization code flow with PKCE, a loopback redirect or a pasted code"
+autotests = false
+
+[dependencies]
+base64 = "0.22"
+form_urlencoded = "1"
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
+zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+craft-testkit = { workspace = true }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[[bench]]
+name = "flow"
+harness = false
+
+[lints]
+workspace = true
