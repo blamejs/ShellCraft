@@ -208,7 +208,7 @@ fn part(part: &Part, cache: bool, body: &mut Vec<u8>) -> Result<(), CallError> {
         }
         Part::File(file) => self::file(file, body)?,
         Part::ToolCall { id, name, arguments } => {
-            let input = if arguments.trim().is_empty() {
+            let input = if trim_json(arguments).is_empty() {
                 "{}"
             } else {
                 object(arguments).ok_or_else(|| invalid("a tool call's arguments are not a JSON object"))?
@@ -417,6 +417,12 @@ fn object(text: &str) -> Option<&str> {
     let raw: &RawValue = serde_json::from_str(text).ok()?;
     let raw = raw.get().trim();
     raw.starts_with('{').then_some(raw)
+}
+
+/// `text` without the white space JSON allows around it: space, tab, line feed and carriage
+/// return. `str::trim` also removes characters JSON does not allow there, such as U+00A0.
+pub(crate) fn trim_json(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\n', '\r'])
 }
 
 /// Writes `text` as a JSON string.

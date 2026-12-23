@@ -8,7 +8,7 @@
 //! | `message_start` | [`Event::Usage`] from the message's `usage` |
 //! | `content_block_start` | [`Event::Text`] for initial text, [`Event::ToolCallStart`] for a `tool_use` block |
 //! | `content_block_delta` | [`Event::Text`] for `text_delta`, [`Event::ToolArguments`] for `input_json_delta`; `thinking_delta` and `signature_delta` are kept |
-//! | `content_block_stop` | [`Event::ToolCallEnd`] for a tool call, after [`Event::ToolArguments`] with the block's starting `input` when no delta carried JSON; [`Event::Opaque`] for a `thinking` or `redacted_thinking` block |
+//! | `content_block_stop` | [`Event::ToolCallEnd`] for a tool call, after [`Event::ToolArguments`] with the block's starting `input` when no delta carried more than JSON white space; [`Event::Opaque`] for a `thinking` or `redacted_thinking` block |
 //! | `message_delta` | [`Event::Usage`] with the cumulative counts, `output_tokens_details.thinking_tokens` as the reasoning count; the stop reason is kept |
 //! | `message_stop` | [`Event::Stop`] |
 //! | `ping` | nothing |
@@ -36,6 +36,8 @@ use std::borrow::Cow;
 use craft_chat::{CallError, Event, Fault, Limit, Opaque, SseEvent, StopReason, StreamDecoder, TokenUsage};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+
+use crate::encode::trim_json;
 
 /// The most content blocks open at one time.
 pub const MAX_OPEN_BLOCKS: usize = 64;
@@ -123,7 +125,7 @@ impl AnthropicDecoder {
             ("input_json_delta", Block::Tool { streamed, .. }) => {
                 let json = delta.partial_json.ok_or(MALFORMED)?;
                 // Empty and blank deltas before the first JSON are dropped and leave the starting input.
-                *streamed |= !json.trim().is_empty();
+                *streamed |= !trim_json(&json).is_empty();
                 if *streamed && !json.is_empty() {
                     out.push(Event::ToolArguments { index, delta: json.into_owned() });
                 }
