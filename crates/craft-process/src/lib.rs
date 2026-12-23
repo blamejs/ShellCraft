@@ -30,7 +30,14 @@
 //!   on Windows, one the program starts in the moment before it is added to the job, and any
 //!   process started by a program that exits before it can be added (the run then has no job).
 //!   [`Output::streams_closed`] says whether the pipes closed; output that arrives after the
-//!   result is discarded.
+//!   result is discarded. The reader thread of such a pipe stays blocked until data arrives or the
+//!   last process holding the pipe closes it.
+//!
+//! On Unix nothing else in the app may reap the programs this crate starts: no `SIGCHLD` set to
+//! `SIG_IGN` or with `SA_NOCLDWAIT`, and no `waitpid(-1)` loop. The process id of the program, which
+//! is also the id of its group, stays reserved only until the program is reaped. If something else
+//! reaps it first, the run can end in [`ErrorKind::Wait`], and when the group is empty and the system
+//! has given its id to a new group, the kill at the end of the run signals that group.
 //!
 //! [`read_capped`] reads a whole regular file with a size limit, and [`which`] finds a program on
 //! `PATH` without running anything.

@@ -153,7 +153,9 @@ impl Command {
         self.stdin(Stdin::Bytes(bytes.into()))
     }
 
-    /// The wall-clock deadline of the whole run, counted from the start.
+    /// The wall-clock deadline of the whole run, counted from just before the program is started.
+    /// It is checked once the program has started, so it does not cut a slow start short. A program
+    /// that has exited by the time of a check gives [`End::Exited`] even past the deadline.
     pub fn timeout(mut self, deadline: Duration) -> Self {
         self.wall = deadline;
         self
@@ -244,6 +246,8 @@ impl Command {
         });
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         platform::prepare(&mut cmd);
+        // The time it takes to start the program and group it counts against the wall-clock deadline.
+        let start = Instant::now();
         let mut child = cmd.spawn().map_err(|e| Error::start(&self.program, e))?;
         let mut group = match Group::new(&mut child) {
             Ok(group) => group,
@@ -254,9 +258,9 @@ impl Command {
             }
         };
 
-        let start = Instant::now();
         let pid = child.id();
-        let activity = Arc::new(AtomicU64::new(0));
+        // The idle deadline counts from here, so a slow start does not use it up.
+        let activity = Arc::new(AtomicU64::new(nanos(start.elapsed())));
         let finished = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel();
         let gate = Arc::new(Gate::new(events_tx.clone()));
@@ -649,8 +653,7 @@ impl Supervisor {
             };
             let mut wait = tick.min(left);
             if let Some(idle) = self.idle {
-                let quiet = elapsed.saturating_sub(Duration::from_millis(self.activity.load(Ordering::Relaxed)));
-                let Some(idle_left) = idle.checked_sub(quiet).filter(|d| !d.is_zero()) else {
+                let Some(idle_left) = idle.checked_sub(quiet_for(&self.activity, elapsed)).filter(|d| !d.is_zero()) else {
                     return Ok(Some(End::Idle));
                 };
                 wait = wait.min(idle_left);
@@ -769,8 +772,8 @@ fn take(buf: &Mutex<Capped>) -> Stream {
     buf.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-fn millis_since(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// What one output stream's reader thread shares with the run.
@@ -861,7 +864,7 @@ fn read_stream<R: Read>(mut pipe: R, reader: Reader) {
             lines = None;
             break;
         }
-        note_activity(&activity, millis_since(start));
+        note_activity(&activity, start.elapsed());
         let data = chunk.get(..n).unwrap_or_default();
         buf.lock().unwrap_or_else(PoisonError::into_inner).push(data);
         if let Some((sink, lines)) = &mut lines {
@@ -875,10 +878,16 @@ fn read_stream<R: Read>(mut pipe: R, reader: Reader) {
     let _ = events.send(Event::Closed);
 }
 
-/// Records output at `millis` after the start. The two readers record at once, so the value only
-/// moves forward: a reader that took its time earlier and records later does not move it back.
-fn note_activity(activity: &AtomicU64, millis: u64) {
-    activity.fetch_max(millis, Ordering::Relaxed);
+/// Records output at `at` after the start, in nanoseconds. The two readers record at once, so the
+/// value only moves forward: a reader that took its time earlier and records later does not move
+/// it back.
+fn note_activity(activity: &AtomicU64, at: Duration) {
+    activity.fetch_max(nanos(at), Ordering::Relaxed);
+}
+
+/// How long the program has written nothing, at `elapsed` after the start.
+fn quiet_for(activity: &AtomicU64, elapsed: Duration) -> Duration {
+    elapsed.saturating_sub(Duration::from_nanos(activity.load(Ordering::Relaxed)))
 }
 
 /// Calls `sink` with `line` if `gate` admits the call, catching a panic in it.
@@ -1037,8 +1046,15 @@ mod tests {
     #[test]
     fn a_late_record_of_older_output_does_not_move_activity_back() {
         let activity = AtomicU64::new(0);
-        note_activity(&activity, 900);
-        note_activity(&activity, 400);
-        assert_eq!(activity.load(Ordering::Relaxed), 900);
+        note_activity(&activity, Duration::from_millis(900));
+        note_activity(&activity, Duration::from_millis(400));
+        assert_eq!(quiet_for(&activity, Duration::from_millis(1000)), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn quiet_time_is_not_rounded_up_to_whole_milliseconds() {
+        let activity = AtomicU64::new(0);
+        note_activity(&activity, Duration::from_micros(10_900));
+        assert!(quiet_for(&activity, Duration::from_millis(11)) < Duration::from_millis(1));
     }
 }

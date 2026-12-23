@@ -43,7 +43,14 @@ fn main() -> Result<(), craft_process::Error> {
   `setsid` or `setpgid`; on Windows, one the program starts in the moment before it is added to
   the job, and any process started by a program that exits before it can be added (the run then
   has no job). The result then comes after a 2 s grace with `Output::streams_closed` false, and
-  output that arrives after the result is discarded without calling the line callbacks.
+  output that arrives after the result is discarded without calling the line callbacks. The reader
+  thread of such a pipe stays blocked until data arrives or the last process holding the pipe
+  closes it.
+- On Unix nothing else in the app may reap the programs this crate starts: no `SIGCHLD` set to
+  `SIG_IGN` or with `SA_NOCLDWAIT`, and no `waitpid(-1)` loop. The process id of the program, which
+  is also the id of its group, stays reserved only until the program is reaped. If something else
+  reaps it first, the run can end in `ErrorKind::Wait`, and when the group is empty and the system has
+  given its id to a new group, the kill at the end of the run signals that group.
 - `read_capped` reads a whole regular file with a size limit that applies to the bytes read as
   well as to the size the file reports. It refuses folders, FIFOs, devices and sockets, and on
   Unix it opens the file without blocking.
@@ -62,10 +69,11 @@ stream, and, for `Stdin::Bytes`, one writer thread that ends when the bytes are 
 blocks only on its own pipe. The supervisor waits on a channel that the readers and
 `RunningProcess::kill` write to, with a timeout of at most 25 ms between checks of the exit
 status, the cancel token and the deadlines, so a kill takes effect at once and an exit, a cancel
-or a deadline within 25 ms. After the run ends, the supervisor waits at most 5 s for a killed
-program to be gone and at most 2 s for the output pipes to close. A program still running after
-the 5 s grace is reaped on a thread of its own once it exits, and the result does not wait for it;
-when no thread can be started, the supervisor waits for the killed program itself. `Output::streams_closed` says whether the output pipes closed.
+or a deadline within 25 ms once the program has started. After the run ends, the supervisor waits
+at most 5 s for a killed program to be gone and at most 2 s for the output pipes to close. A
+program still running after the 5 s grace is reaped on a thread of its own once it exits, and the
+result does not wait for it; when no thread can be started, the supervisor waits for the killed
+program itself. `Output::streams_closed` says whether the output pipes closed.
 
 `Command::run` and `RunningProcess::wait` block the calling thread until the run ends. On a UI
 thread, call `spawn` and poll `RunningProcess::try_result` instead.
