@@ -40,13 +40,13 @@ and so does `HeadBook::report`.
 A `SignedHead` is a device's signed statement of its last entry and the time. A `HeadBook` holds
 the heads of one vault, and refuses a head or a log of another. `HeadBook::record`
 checks a head against the device's key in the log and keeps the newest one from each device. A
-head that names a later entry replaces the kept one; a head that names the same entry replaces it
-when its time is later, or when the kept head's time is more than 5 minutes ahead of this device's
-clock, so a device whose clock ran ahead can confirm views again once it is corrected. A head for the
-same entry whose time is that far ahead does not replace a kept head whose time is not. The book
-stores up to 16 such heads per device beside the kept one (`MAX_DEFERRED_HEADS`), in whichever order
-they arrive, and drops the one with the earliest time past that count. Each of them counts once it
-is at most 5 minutes ahead of this device's clock. When two
+head that names a later entry replaces the kept one. Of the heads that name the same entry, the book
+keeps the latest whose time is at most 5 minutes ahead of this device's clock, or the earliest while
+every one is stamped later than that, so a device whose clock ran ahead can confirm views again once
+it is corrected. The book stores up to 16 other heads stamped that far ahead per device beside the
+kept one (`MAX_DEFERRED_HEADS`), in whichever order they arrive, and drops the one with the earliest
+time past that count. Each of them counts once it is at most 5 minutes ahead of this device's clock.
+When two
 heads of one device name different entries, in whichever order they arrive, the one that names the
 earlier entry must not have the later time; otherwise the head that arrives second is refused as
 `WentBack`. The check is skipped when that later time is more than 5 minutes ahead of this

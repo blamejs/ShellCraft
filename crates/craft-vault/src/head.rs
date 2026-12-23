@@ -126,9 +126,11 @@ impl SignedHead {
 /// What [`HeadBook::record`] did with a head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recorded {
-    /// The head is the newest from its device and replaced the one kept before.
+    /// The head is now the device's kept head, in place of the one kept before.
     Kept,
-    /// The device's kept head is as new or newer, so this one was set aside.
+    /// The kept head stays: it is as new or newer, or this one names the same entry with a later
+    /// time that is more than [`FUTURE_SKEW_MS`] ahead. The book stores a head of the second kind
+    /// until this device's clock catches up with it.
     Older,
     /// Of this head and the device's kept head, the one that names the earlier entry names one
     /// the log holds with a different hash: the device held an entry that is not in this log. The
@@ -242,9 +244,9 @@ struct Kept {
     key: VerifyingKey,
     /// An earlier head that named an entry the log held with a different hash.
     fork: Option<SignedHead>,
-    /// The device's heads of the same entry as `head` that arrived stamped more than
-    /// [`FUTURE_SKEW_MS`] ahead while `head`'s time was within the allowed skew, by time, at most
-    /// [`MAX_DEFERRED_HEADS`].
+    /// The device's other heads of the same entry as `head` that were stamped more than
+    /// [`FUTURE_SKEW_MS`] ahead when they arrived or were replaced, by time, each later than
+    /// `head`, at most [`MAX_DEFERRED_HEADS`].
     later: BTreeMap<u64, SignedHead>,
 }
 
@@ -304,14 +306,15 @@ impl HeadBook {
     /// entry must not have the later time, in whichever order they arrive: when it does, the
     /// head is refused as [`HeadError::WentBack`]. The check is skipped when that later time is
     /// more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, since a clock that ran ahead says nothing
-    /// about the order. A head that names a later entry than the kept one replaces it. A head
-    /// that names the same entry replaces it when its time is later, or when the kept head's time
-    /// is more than [`FUTURE_SKEW_MS`] ahead of `now_ms`, so a device that corrects a clock that
-    /// ran ahead can confirm views again. A head with a time that far ahead does not replace a
-    /// kept head for the same entry whose time is not. The book stores such heads beside the kept
-    /// one, up to [`MAX_DEFERRED_HEADS`] per device, in whichever order they arrive. Each one
-    /// counts once it is at most [`FUTURE_SKEW_MS`] ahead of this device's clock, and the latest
-    /// one that counts replaces an older kept head at the next call.
+    /// about the order. A head that names a later entry than the kept one replaces it. Of the
+    /// heads that name the same entry, the kept one is the latest whose time is at most
+    /// [`FUTURE_SKEW_MS`] ahead of `now_ms`, or the earliest while every one is stamped later
+    /// than that, so a device that corrects a clock that ran ahead can confirm views again. The
+    /// book stores the other heads stamped that far ahead beside the kept one, up to
+    /// [`MAX_DEFERRED_HEADS`] per device, in whichever order they arrive, a kept head that an
+    /// earlier one replaces included. Each one counts once it is at most [`FUTURE_SKEW_MS`] ahead
+    /// of this device's clock, and the latest one that counts replaces an older kept head at the
+    /// next call.
     ///
     /// The head that names the earlier entry is compared with `log` too, in whichever order the
     /// two arrive. When `log` holds or expects a different hash at its sequence, the book keeps the
@@ -352,12 +355,19 @@ impl HeadBook {
         };
         match order {
             Ordering::Equal if head.position.hash != kept.position.hash => return Err(HeadError::Conflict(head.device)),
-            Ordering::Equal if head.time_ms <= kept.time_ms && !from_future(&kept) => return Ok(Recorded::Older),
-            Ordering::Equal if from_future(&head) && !from_future(&kept) => {
+            Ordering::Equal if head.time_ms == kept.time_ms => return Ok(Recorded::Older),
+            Ordering::Equal if head.time_ms < kept.time_ms && !from_future(&kept) => return Ok(Recorded::Older),
+            Ordering::Equal if head.time_ms > kept.time_ms && from_future(&head) => {
                 held.defer(head);
                 return Ok(Recorded::Older);
             }
-            Ordering::Equal => {}
+            Ordering::Equal => {
+                held.keep(head);
+                if from_future(&kept) {
+                    held.defer(kept);
+                }
+                return Ok(Recorded::Kept);
+            }
             Ordering::Less | Ordering::Greater if lower.time_ms > higher.time_ms && !from_future(&lower) => {
                 return Err(HeadError::WentBack(head.device));
             }

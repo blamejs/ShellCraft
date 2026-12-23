@@ -232,32 +232,40 @@ fn a_head_stamped_ahead_confirms_once_this_clock_catches_up() {
 #[test]
 fn every_head_stamped_ahead_confirms_once_this_clock_catches_up_whatever_the_order() {
     let (a, b, log, _) = two_devices();
-    let mut book = HeadBook::new(VAULT);
     let day = 24 * HOUR;
-    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
-    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + 2 * day)), Ok(Recorded::Older));
-    assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + day)), Ok(Recorded::Older));
-    for at in [NOW + day, NOW + 2 * day] {
-        let view = book.report(&log, a.id, None, at, FRESH_HEAD_MS).view;
-        assert_eq!(view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let mut book = HeadBook::new(VAULT);
+        for days in order {
+            record(&mut book, &log, head_of(&b, &log, NOW + days * day)).unwrap();
+        }
+        for days in 0..=2 {
+            let view = book.report(&log, a.id, None, NOW + days * day, FRESH_HEAD_MS).view;
+            assert_eq!(view, ViewCheck::Confirmed { device: b.id, age_ms: 0 }, "order {order:?}, at day {days}");
+        }
     }
 }
 
 #[test]
-fn past_the_limit_the_book_drops_the_earliest_head_stamped_ahead() {
+fn past_the_limit_the_book_drops_the_earliest_head_stamped_ahead_whatever_the_order() {
     let (a, b, log, _) = two_devices();
-    let mut book = HeadBook::new(VAULT);
     let day = 24 * HOUR;
     let count = MAX_DEFERRED_HEADS as u64 + 1;
-    record(&mut book, &log, head_of(&b, &log, NOW)).unwrap();
-    for n in (1..=count).rev() {
-        assert_eq!(record(&mut book, &log, head_of(&b, &log, NOW + n * day)), Ok(Recorded::Older));
-    }
-    let first = book.report(&log, a.id, None, NOW + day, FRESH_HEAD_MS).view;
-    assert!(matches!(first, ViewCheck::Unconfirmed { .. }));
-    for n in 2..=count {
-        let view = book.report(&log, a.id, None, NOW + n * day, FRESH_HEAD_MS).view;
-        assert_eq!(view, ViewCheck::Confirmed { device: b.id, age_ms: 0 });
+    let now_first: Vec<u64> = (0..1).chain((1..=count).rev()).collect();
+    let now_last: Vec<u64> = (0..=count).rev().collect();
+    let ascending_then_now: Vec<u64> = (1..=count).chain(0..1).collect();
+    for order in [now_first, now_last, ascending_then_now] {
+        let mut book = HeadBook::new(VAULT);
+        for &days in &order {
+            record(&mut book, &log, head_of(&b, &log, NOW + days * day)).unwrap();
+        }
+        for days in 0..=count {
+            let view = book.report(&log, a.id, None, NOW + days * day, FRESH_HEAD_MS).view;
+            if days == 1 {
+                assert!(matches!(view, ViewCheck::Unconfirmed { .. }), "order {order:?}: {view:?}");
+            } else {
+                assert_eq!(view, ViewCheck::Confirmed { device: b.id, age_ms: 0 }, "order {order:?}, at day {days}");
+            }
+        }
     }
 }
 
