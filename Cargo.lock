@@ -1897,6 +1897,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-vault-relay"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "craft-testkit",
+ "ed25519-dalek 3.0.0",
+]
+
+[[package]]
 name = "craft-vt"
 version = "0.1.0"
 dependencies = [
