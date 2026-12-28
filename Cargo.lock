@@ -6164,6 +6164,7 @@ dependencies = [
  "craft-mcp",
  "craft-mcp-server",
  "craft-testkit",
+ "rustix 1.1.6",
  "serde_json",
  "shellcraft-daemon-client",
  "shellcraft-engine",

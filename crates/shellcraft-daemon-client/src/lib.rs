@@ -77,11 +77,14 @@ pub fn app_version_in(directory: &RuntimeDir) -> Result<Value, String> {
         .filter(|record| record.app == DAEMON_ID)
         .max_by_key(|record| (record.started, record.pid))
         .ok_or("No ShellCraft daemon is running.")?;
-    app_version_from(record)
+    app_version_from(record, Instant::now() + IO_TIMEOUT)
 }
 
-/// Query a daemon from a discovery record that the caller has permission to read.
-pub fn app_version_from(record: &InstanceRecord) -> Result<Value, String> {
+/// Query an authorized discovery record within the caller's remaining time budget.
+pub fn app_version_from(record: &InstanceRecord, deadline: Instant) -> Result<Value, String> {
+    if Instant::now() >= deadline {
+        return Err("The ShellCraft daemon request timed out.".into());
+    }
     record.validate().map_err(|error| error.to_string())?;
     if record.app != DAEMON_ID {
         return Err("The discovery record describes a different app.".into());
@@ -89,7 +92,7 @@ pub fn app_version_from(record: &InstanceRecord) -> Result<Value, String> {
     let request = craft_control_protocol::request_line(1, Some(&record.token), VERSION_METHOD, &json!({}));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().map_err(|error| error.to_string())?;
     let response = runtime
-        .block_on(async { tokio::time::timeout(IO_TIMEOUT, exchange(&record.endpoint, request.as_bytes())).await })
+        .block_on(async { tokio::time::timeout_at(deadline.into(), exchange(&record.endpoint, request.as_bytes())).await })
         .map_err(|_| "The ShellCraft daemon did not respond in time.")?
         .map_err(|error| error.to_string())?;
     let reply: Value = serde_json::from_slice(&response).map_err(|error| error.to_string())?;

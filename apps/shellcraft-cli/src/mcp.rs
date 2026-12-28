@@ -3,9 +3,9 @@
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use craft_control::agents::launcher_allows;
 use craft_i18n::{Word, WordTemplate, Words};
@@ -100,13 +100,14 @@ impl VersionTools<'_> {
         self.pending = None;
         let roots = self.roots.clone();
         let (sender, receiver) = mpsc::channel();
+        let deadline = Instant::now() + DAEMON_TIMEOUT;
         std::thread::Builder::new()
             .name("shellcraft-mcp-daemon".into())
             .spawn(move || {
-                let _ = sender.send(Self::read_daemon_version(&roots));
+                let _ = sender.send(Self::read_daemon_version(&roots, deadline));
             })
             .map_err(|error| error.to_string())?;
-        match receiver.recv_timeout(DAEMON_TIMEOUT) {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => {
                 // Keep the receiver until the worker exits so retries cannot accumulate blocked workers.
@@ -117,7 +118,7 @@ impl VersionTools<'_> {
         }
     }
 
-    fn read_daemon_version(roots: &Roots) -> Result<Value, String> {
+    fn read_daemon_version(roots: &Roots, deadline: Instant) -> Result<Value, String> {
         let root = shellcraft_daemon_client::explicit_runtime_root()?
             .ok_or("Set SHELLCRAFT_RUNTIME_DIR inside an automation read root to use MCP with the daemon.")?;
         let candidate = shellcraft_daemon_client::daemon_runtime_path(&root);
@@ -125,6 +126,9 @@ impl VersionTools<'_> {
         let mut newest: Option<InstanceRecord> = None;
         let mut records = 0;
         for (index, entry) in std::fs::read_dir(&directory).map_err(|error| error.to_string())?.enumerate() {
+            if Instant::now() >= deadline {
+                return Err("The ShellCraft daemon request timed out.".into());
+            }
             if index == MAX_DISCOVERY_ENTRIES {
                 return Err("The ShellCraft daemon directory scan reached its entry limit.".into());
             }
@@ -146,9 +150,9 @@ impl VersionTools<'_> {
         let record = newest.ok_or("No ShellCraft daemon was found in the automation read roots.")?;
         #[cfg(unix)]
         if let Endpoint::Unix { path } = &record.endpoint {
-            roots.check(std::path::Path::new(path), Access::Read).map_err(|error| error.to_string())?;
+            roots.check(Path::new(path), Access::Read).map_err(|error| error.to_string())?;
         }
-        shellcraft_daemon_client::app_version_from(&record)
+        shellcraft_daemon_client::app_version_from(&record, deadline)
     }
 
     fn daemon_record(roots: &Roots, entry: &std::fs::DirEntry, pid: u32) -> Option<InstanceRecord> {
@@ -156,19 +160,37 @@ impl VersionTools<'_> {
             return None;
         }
         let lock_path = roots.check(&entry.path().with_extension("lock"), Access::Read).ok()?;
-        let lock = File::open(lock_path).ok()?;
+        let lock = open_discovery_file(&lock_path).ok()?;
         if !matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock)) {
             return None;
         }
         let path = roots.check(&entry.path(), Access::Read).ok()?;
         let mut bytes = Vec::new();
-        File::open(path).ok()?.take(MAX_DISCOVERY_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        open_discovery_file(&path).ok()?.take(MAX_DISCOVERY_BYTES + 1).read_to_end(&mut bytes).ok()?;
         if bytes.len() as u64 > MAX_DISCOVERY_BYTES {
             return None;
         }
         let record: InstanceRecord = serde_json::from_slice(&bytes).ok()?;
         (record.app == shellcraft_daemon_client::DAEMON_ID && record.pid == pid && record.validate().is_ok()).then_some(record)
     }
+}
+
+fn open_discovery_file(path: &Path) -> io::Result<File> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "The discovery entry is not a regular file.");
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        File::from(open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    Ok(file)
 }
 
 impl Tools for VersionTools<'_> {
