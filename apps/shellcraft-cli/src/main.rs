@@ -1,5 +1,7 @@
 //! Command-line entry point for ShellCraft.
 
+mod mcp;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
@@ -12,8 +14,10 @@ use serde_json::{Value, json};
 const USAGE: &str = "\
 Usage: shellcraft-cli app version [--json OBJECT]
        shellcraft-cli app docs [--output DIR]
+       shellcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 
 The version command writes JSON. The docs command writes commands.md and mcp.md to DIR, or docs by default.
+The MCP command serves the registered tools over standard input and output.
 ";
 
 // ShellCraft currently ships English source text without translated catalogs.
@@ -42,6 +46,7 @@ fn run(args: &[OsString], output: &mut impl Write, words: &Words) -> Result<(), 
         [] => return output.write_all(usage().as_bytes()).map_err(output_error),
         [flag] if flag == "--help" || flag == "-h" => return output.write_all(usage().as_bytes()).map_err(output_error),
         [area, verb, rest @ ..] if area == "app" && verb == "docs" => return generate_docs(rest, words),
+        [command, rest @ ..] if command == "mcp" => return mcp::run(rest, output, words),
         _ => {}
     }
 
