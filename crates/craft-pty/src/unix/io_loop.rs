@@ -159,6 +159,11 @@ impl PtyLoop {
         self.closed
     }
 
+    /// Whether writes have closed, even if buffered output remains to be read.
+    pub fn is_input_closed(&self) -> bool {
+        self.input_closed || self.closed
+    }
+
     /// Stops reading output while `paused` is true, for example while the consumer's queue is
     /// full. Writing continues.
     pub fn pause_output(&mut self, paused: bool) {

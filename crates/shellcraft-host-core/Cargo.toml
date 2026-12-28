@@ -11,9 +11,11 @@ publish = false
 [target.'cfg(unix)'.dependencies]
 craft-pty = { path = "../craft-pty" }
 craft-term-grid = { path = "../craft-term-grid" }
-mio = { version = "1.2", default-features = false, features = ["os-poll"] }
 shellcraft-model = { path = "../shellcraft-model" }
 shellcraft-proto = { path = "../shellcraft-proto" }
+
+[target.'cfg(unix)'.dev-dependencies]
+mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -1,6 +1,5 @@
-use std::io;
+use std::io::{self, PipeReader, PipeWriter, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -8,7 +7,6 @@ use std::time::Duration;
 
 use craft_pty::{Child, Output, PtyLoop, PtySize, Spawn};
 use craft_term_grid::{Cell, Grid, GridError, TerminalFeed, TerminalModel};
-use mio::{Events, Poll, Token, Waker};
 use shellcraft_model::{SessionEvent, SessionLifecycle};
 use shellcraft_proto::session::{
     InputRejected, ScreenCell, ScreenPosition, ScreenSize, SessionEnd, SessionId, SessionPhase, SessionProgress, TerminalSession,
@@ -175,7 +173,7 @@ impl TerminalSession for InProcessSession {
 
     fn queue_input(&mut self, bytes: &[u8]) -> Result<(), InputRejected> {
         let Some(io) = &mut self.io else { return Err(InputRejected::Closed) };
-        if io.is_closed() || self.child.is_none() {
+        if io.is_input_closed() || self.child.is_none() {
             return Err(InputRejected::Closed);
         }
         if bytes.len() > INPUT_BYTES {
@@ -234,46 +232,23 @@ struct Resources {
 /// A one-shot handoff for the PTY and any child that still needs to be reaped.
 struct Reaper {
     resources: Option<Arc<OnceLock<Resources>>>,
-    finished: Arc<AtomicBool>,
-    wake: Option<Arc<Waker>>,
+    signal: Option<PipeWriter>,
 }
 
 impl Reaper {
     fn start() -> io::Result<Self> {
-        let (reaper, worker) = Self::start_worker(|| {}, None)?;
+        let (reaper, worker) = Self::start_worker(wait_for_handoff)?;
         drop(worker);
         Ok(reaper)
     }
 
-    fn start_worker(before_first_poll: impl FnOnce() + Send + 'static, wait: Option<Duration>) -> io::Result<(Self, thread::JoinHandle<bool>)> {
+    fn start_worker(wait: impl FnOnce(PipeReader) -> io::Result<bool> + Send + 'static) -> io::Result<(Self, thread::JoinHandle<bool>)> {
+        let (receiver, signal) = io::pipe()?;
         let resources = Arc::new(OnceLock::<Resources>::new());
         let worker_resources = Arc::clone(&resources);
-        let mut poll = Poll::new()?;
-        let wake = Arc::new(Waker::new(poll.registry(), Token(0))?);
-        let finished = Arc::new(AtomicBool::new(false));
-        let worker_finished = Arc::clone(&finished);
-        let worker_wake = Arc::clone(&wake);
-        let mut events = Events::with_capacity(1);
         let worker = thread::Builder::new().name("shellcraft-terminal-reaper".into()).spawn(move || {
-            let mut saw_wake = false;
-            if !worker_finished.load(Ordering::Acquire) {
-                before_first_poll();
-                loop {
-                    match poll.poll(&mut events, wait) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => return false,
-                    }
-                    saw_wake = events.iter().any(|event| event.token() == Token(0));
-                    if worker_finished.load(Ordering::Acquire) || wait.is_some() {
-                        break;
-                    }
-                }
-            }
-            // The descriptor must stay registered until the worker consumes the wakeup.
-            drop(poll);
-            drop(worker_wake);
-            if let Some(Resources { io, mut child }) = Arc::into_inner(worker_resources).and_then(OnceLock::into_inner) {
+            let ready = wait(receiver).unwrap_or(false);
+            if ready && let Some(Resources { io, mut child }) = Arc::into_inner(worker_resources).and_then(OnceLock::into_inner) {
                 if let Some(child) = &mut child {
                     let _ = child.kill();
                 }
@@ -282,20 +257,21 @@ impl Reaper {
                     let _ = child.wait();
                 }
             }
-            saw_wake
+            ready
         })?;
-        Ok((Self { resources: Some(resources), finished, wake: Some(wake) }, worker))
+        Ok((Self { resources: Some(resources), signal: Some(signal) }, worker))
     }
 
     fn finish(&mut self, resources: Option<Resources>) {
-        if let (Some(slot), Some(wake)) = (self.resources.take(), self.wake.take()) {
+        if let Some(slot) = self.resources.take() {
             if let Some(resources) = resources {
                 // The owner is the only writer, and a ready slot is signalled only once.
                 let _ = slot.set(resources);
             }
             drop(slot);
-            self.finished.store(true, Ordering::Release);
-            let _ = wake.wake();
+            // Closing the sender leaves the receiver at EOF even if the worker has not begun
+            // waiting. This handoff never writes data to the pipe or waits for capacity.
+            self.signal = None;
         }
     }
 
@@ -310,9 +286,24 @@ impl Drop for Reaper {
     }
 }
 
+fn wait_for_handoff(mut receiver: PipeReader) -> io::Result<bool> {
+    let mut byte = [0];
+    loop {
+        match receiver.read(&mut byte) {
+            Ok(0) => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mio::unix::SourceFd;
+    use mio::{Events, Interest, Poll, Token};
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn slow_program_resolution_stays_off_the_owner_thread() -> Result<(), Box<dyn std::error::Error>> {
@@ -337,24 +328,25 @@ mod tests {
     }
 
     #[test]
-    fn dropping_the_owner_wakes_a_delayed_reaper() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_delayed_reaper_observes_handoff_after_the_owner_drops() -> Result<(), Box<dyn std::error::Error>> {
         let (worker, entered_poll) = mpsc::sync_channel(1);
         let (release, allow_poll) = mpsc::sync_channel(1);
-        let (reaper, reaper_worker) = Reaper::start_worker(
-            move || {
-                let _ = worker.try_send(());
-                let _ = allow_poll.recv();
-            },
-            Some(Duration::ZERO),
-        )?;
-        let wake = Arc::downgrade(reaper.wake.as_ref().ok_or_else(|| io::Error::other("missing reaper waker"))?);
+        let (reaper, reaper_worker) = Reaper::start_worker(move |receiver| {
+            worker.try_send(()).map_err(io::Error::other)?;
+            allow_poll.recv().map_err(io::Error::other)?;
+            // Register after the owner has gone, so an edge that can be lost is insufficient.
+            let mut poll = Poll::new()?;
+            let fd = receiver.as_raw_fd();
+            poll.registry().register(&mut SourceFd(&fd), Token(0), Interest::READABLE)?;
+            let mut events = Events::with_capacity(1);
+            poll.poll(&mut events, Some(Duration::ZERO))?;
+            Ok(events.iter().any(|event| event.token() == Token(0)))
+        })?;
 
         entered_poll.recv()?;
         drop(reaper);
-        assert!(wake.upgrade().is_some());
         release.try_send(())?;
         assert!(reaper_worker.join().map_err(|_| io::Error::other("reaper worker panicked"))?);
-        assert!(wake.upgrade().is_none());
         Ok(())
     }
 }
