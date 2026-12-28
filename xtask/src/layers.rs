@@ -6,9 +6,8 @@
 //! - Only L6 crates depend on the UI crates (`egui`, `eframe`, `winit`, `rfd`, the `egui_` and
 //!   `egui-` crates, `craft-ui`, the `craft-ui-*` crates and the `craft-*-ui` crates) or on the
 //!   `craft` facade with a UI feature on, directly or through packages outside the workspace.
-//! - Each app in [`MUST_NOT_LINK`] links none of the crates and features listed for it when it is
-//!   built on its own, for each of [`RELEASE_TARGETS`], or for `wasm32-unknown-unknown` for a web
-//!   app.
+//! - Each package in [`MUST_NOT_LINK`] links none of the crates and features listed for it when
+//!   built on its own for the associated targets.
 //! - A crate in the `cargo xtask wasm` list turns on the facade's [`NATIVE_ONLY_FEATURES`] only in
 //!   a native `[target]` entry.
 //! - A `craft-<name>` crate sets its own package fields, with the craft-libs edition and minimum
@@ -132,6 +131,8 @@ pub enum Targets {
     Release,
     /// [`RELEASE_TARGETS`] and [`MUSL_TARGETS`].
     ReleaseAndMusl,
+    /// [`RELEASE_TARGETS`] and `wasm32-unknown-unknown`.
+    ReleaseAndWeb,
     /// `wasm32-unknown-unknown`.
     Web,
 }
@@ -141,14 +142,15 @@ impl Targets {
         match self {
             Targets::Release => RELEASE_TARGETS.contains(&target),
             Targets::ReleaseAndMusl => RELEASE_TARGETS.contains(&target) || MUSL_TARGETS.contains(&target),
+            Targets::ReleaseAndWeb => RELEASE_TARGETS.contains(&target) || target == wasm::TARGET,
             Targets::Web => target == wasm::TARGET,
         }
     }
 }
 
-use Targets::{Release, ReleaseAndMusl, Web};
+use Targets::{Release, ReleaseAndMusl, ReleaseAndWeb, Web};
 
-/// An app, by the folder of its manifest relative to the workspace root, and what it must not link.
+/// A package, by the folder of its manifest relative to the workspace root, and what it must not link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct App {
     pub dir: &'static str,
@@ -161,9 +163,15 @@ pub struct App {
 /// The release ban of the GUI and the web app: the facade's `automation` is for development builds.
 const DEVELOPMENT_ONLY: &[Banned] = &[Feature(FACADE, "automation")];
 
-/// The apps and what they must not link (AGENTS.md › Layers). An app whose folder holds no
+/// The L0 chat model can be used by provider adapters; its L2 transport stays out of their
+/// normal builds. Dev dependencies can still run integration tests with the scripted server.
+const CHAT_MODEL_ONLY: &[Banned] = &[Feature("craft-chat", "http")];
+
+/// Packages with additional production link rules (AGENTS.md › Layers). A folder without a
 /// workspace member is skipped.
 pub const MUST_NOT_LINK: &[App] = &[
+    App { dir: "crates/craft-chat-anthropic", targets: ReleaseAndWeb, banned: CHAT_MODEL_ONLY, release_banned: &[] },
+    App { dir: "crates/craft-chat-openai", targets: ReleaseAndWeb, banned: CHAT_MODEL_ONLY, release_banned: &[] },
     App {
         dir: "apps/shellcraft",
         targets: Release,
@@ -2769,6 +2777,21 @@ shellcraft v0.1.0 (/w/apps/my | folder/shellcraft)|default|
         assert!(l["craft-chat"].contains("stream"));
         assert!(linked(TREE, "tokio").is_none(), "only roots are apps");
         assert!(linked(TREE, "shellcraft-cli").is_none());
+    }
+
+    #[test]
+    fn provider_adapters_use_the_chat_model_without_the_transport() {
+        for name in ["craft-chat-anthropic", "craft-chat-openai"] {
+            let dir = format!("crates/{name}");
+            let rule = MUST_NOT_LINK.iter().find(|rule| rule.dir == dir).expect("the adapter has a production link rule");
+            assert!(rule.targets.contains("x86_64-pc-windows-msvc"));
+            assert!(rule.targets.contains(wasm::TARGET));
+            let model = format!("{name} v0.1.0||\n└── craft-chat v0.1.0||\n");
+            assert!(check_links(name, rule.banned, &linked(&model, name).unwrap()).is_empty());
+            let with_transport = model.replace("craft-chat v0.1.0||", "craft-chat v0.1.0|http|");
+            let found = check_links(name, rule.banned, &linked(&with_transport, name).unwrap());
+            assert_eq!(found, [format!("`{name}` links `craft-chat` with its `http` feature, which it must not link")]);
+        }
     }
 
     #[test]

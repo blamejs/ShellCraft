@@ -157,6 +157,11 @@ check, and CI runs it on Linux, macOS and Windows.
 
 `craft-queue`'s `mio` feature links an OS poller. Only crates at L2 or above turn it on.
 
+The `craft-chat` row covers its L0 model. Its optional `http` transport belongs to L2.
+The Anthropic and OpenAI adapters use the model in their production dependencies.
+`cargo xtask layers` checks their normal and build dependency graphs on release targets and
+WebAssembly. Their integration tests can use the transport through development dependencies.
+
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
 `craft-keywrap`, `craft-scrub`, `craft-term-grid`, `craft-oauth`, `craft-chat`'s `http` feature or
 `craft-chat-store`. The GUI never holds a provider credential and never parses session output. It
