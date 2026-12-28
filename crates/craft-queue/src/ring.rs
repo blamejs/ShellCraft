@@ -4,11 +4,10 @@ use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
-use crossbeam_queue::ArrayQueue;
-
-use crate::signal::Signal;
+use crate::signal::{QueueClose, Signal};
+use crate::storage::{Contended, PushError, Queue};
 use crate::{CapacityError, Counts, Wake, check_capacity};
 
 /// What a send to a full ring does. A ring has one policy, set when it is built.
@@ -71,10 +70,9 @@ impl Ring {
         self
     }
 
-    /// Sets the producers' wake. After a send found the ring full under [`Policy::Reject`], the
-    /// next receive calls it, and so does the drop of the consumer. The ring calls it once for all
-    /// of its producers, so with several producers it must reach every producer that waits. A ring
-    /// under another policy never calls it.
+    /// Sets the producers' wake. A producer can wait for room or a contended reservation after
+    /// its send returns the item. A released slot or a closed consumer calls the wake once for
+    /// all producers, so it must reach every producer that waits.
     pub fn wake_producer(mut self, wake: Arc<dyn Wake>) -> Ring {
         self.producer_wake = Some(wake);
         self
@@ -94,14 +92,12 @@ impl Ring {
 
     fn build<T>(self) -> Arc<Shared<T>> {
         Arc::new(Shared {
-            queue: ArrayQueue::new(self.capacity),
+            queue: Queue::new(self.capacity),
             policy: self.policy,
             readable: Signal::new(self.consumer_wake),
-            // Only a send under `Reject` waits for room, so the other policies keep no producers' wake
-            // and their receives skip its fence.
-            writable: Signal::new(self.producer_wake.filter(|_| self.policy == Policy::Reject)),
+            writable: Signal::new(self.producer_wake),
             producers: AtomicUsize::new(1),
-            consumer_alive: AtomicBool::new(true),
+            close: QueueClose::default(),
             refused: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         })
@@ -121,72 +117,94 @@ impl fmt::Debug for Ring {
 
 /// The state that the producers and the consumer of a ring share.
 struct Shared<T> {
-    queue: ArrayQueue<T>,
+    queue: Queue<T>,
     policy: Policy,
     /// The consumer's side: it waits for an item.
     readable: Signal,
     /// The producers' side: they wait for room.
     writable: Signal,
     producers: AtomicUsize,
-    consumer_alive: AtomicBool,
+    close: QueueClose,
     refused: AtomicU64,
     dropped: AtomicU64,
 }
 
 impl<T> Shared<T> {
     fn send(&self, item: T) -> Result<(), TrySendError<T>> {
-        if !self.consumer_alive.load(Ordering::Acquire) {
+        let sending = self.close.enter(|| self.drain());
+        if !sending.allowed {
             return Err(TrySendError::Closed(item));
         }
         self.send_open(item)
     }
 
-    /// The send after the closed check. When the consumer dropped after that check, the item can
-    /// land in the ring after the consumer's drop emptied it: the send then empties the ring itself.
-    /// The consumer's drop and this send each issue a sequentially consistent fence between their
-    /// two steps, so either the drop's drain finds the item or the send sees the drop.
+    /// The send after the closed check. A producer with a wake announces a failed attempt and
+    /// tries once more. It either sees a release on the second look or receives the wake.
     fn send_open(&self, item: T) -> Result<(), TrySendError<T>> {
-        match self.policy {
-            Policy::Reject => self.push_or_refuse(item)?,
-            Policy::DropNewest => {
-                if self.queue.push(item).is_err() {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                    return Ok(());
-                }
-            }
-            Policy::DropOldest => {
-                if self.queue.force_push(item).is_some() {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        fence(Ordering::SeqCst);
-        if !self.consumer_alive.load(Ordering::Relaxed) {
-            while self.queue.pop().is_some() {}
-            return Ok(());
-        }
-        self.readable.notify_fenced();
-        Ok(())
-    }
-
-    /// Queues `item`, or refuses it when the ring is full. On a full ring with a producers' wake,
-    /// it announces the wait and tries once more: a receive that made room in between either lets
-    /// the second try in or calls the producers' wake. A consumer dropped in between either calls
-    /// the wake or is seen here, and the send then fails with [`TrySendError::Closed`].
-    fn push_or_refuse(&self, item: T) -> Result<(), TrySendError<T>> {
-        let Err(mut item) = self.queue.push(item) else { return Ok(()) };
+        let mut error = match self.attempt(item) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
         if self.writable.has_wake() {
             self.writable.arm();
-            match self.queue.push(item) {
-                Ok(()) => return Ok(()),
-                Err(back) => item = back,
+            if self.close.is_closed() {
+                return Err(TrySendError::Closed(error.into_inner()));
             }
-            if !self.consumer_alive.load(Ordering::Acquire) {
-                return Err(TrySendError::Closed(item));
+            error = match self.attempt(error.into_inner()) {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+        }
+        if self.close.is_closed() {
+            return Err(TrySendError::Closed(error.into_inner()));
+        }
+        if matches!(error, TrySendError::Full(_)) {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(error)
+    }
+
+    fn attempt(&self, item: T) -> Result<(), TrySendError<T>> {
+        match self.queue.push(item, self.policy == Policy::DropOldest) {
+            Ok(displaced) => {
+                if displaced.is_some() {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                self.publish_release();
+                Ok(())
+            }
+            Err(PushError::Full(_)) if self.policy == Policy::DropNewest => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(PushError::Full(item)) => Err(TrySendError::Full(item)),
+            Err(PushError::Contended(item, contention)) => {
+                if contention == Contended::Released {
+                    self.publish_release();
+                }
+                Err(TrySendError::Contended(item))
             }
         }
-        self.refused.fetch_add(1, Ordering::Relaxed);
-        Err(TrySendError::Full(item))
+    }
+
+    fn publish_release(&self) {
+        fence(Ordering::SeqCst);
+        if !self.close.is_closed() {
+            self.readable.notify_fenced();
+            self.writable.notify_fenced();
+        }
+    }
+
+    fn take(&self) -> Result<Option<T>, Contended> {
+        let result = self.queue.pop();
+        if matches!(result, Ok(Some(_)) | Err(Contended::Released)) {
+            self.writable.notify();
+        }
+        result
+    }
+
+    fn drain(&self) {
+        while let Ok(Some(_)) = self.queue.pop() {}
     }
 
     fn counts(&self) -> Counts {
@@ -209,7 +227,8 @@ macro_rules! sender_methods {
         /// # Errors
         ///
         /// [`TrySendError::Full`] with the item when the ring is full under [`Policy::Reject`], and
-        /// [`TrySendError::Closed`] with the item when the consumer is gone.
+        /// [`TrySendError::Closed`] with the item when the consumer is gone. A concurrent slot
+        /// reservation can return [`TrySendError::Contended`] with the untouched item.
         pub fn try_send(&self, item: T) -> Result<(), TrySendError<T>> {
             self.shared.send(item)
         }
@@ -236,7 +255,7 @@ macro_rules! sender_methods {
 
         /// Whether the consumer is gone, so that every send fails with [`TrySendError::Closed`].
         pub fn is_closed(&self) -> bool {
-            !self.shared.consumer_alive.load(Ordering::Acquire)
+            self.shared.close.is_closed()
         }
     };
 }
@@ -306,35 +325,32 @@ impl<T> Consumer<T> {
     /// # Errors
     ///
     /// [`TryRecvError::Empty`] when the ring is empty, and [`TryRecvError::Closed`] when it is empty
-    /// and every producer is gone.
+    /// and every producer is gone. A concurrent reservation can return [`TryRecvError::Contended`].
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         let s = &*self.shared;
-        if let Some(item) = s.queue.pop() {
-            s.writable.notify();
-            return Ok(item);
-        }
+        let mut result = match s.take() {
+            Ok(Some(item)) => return Ok(item),
+            other => other,
+        };
         if s.readable.has_wake() {
             s.readable.arm();
-            if let Some(item) = s.queue.pop() {
-                s.readable.disarm();
-                s.writable.notify();
-                return Ok(item);
-            }
+            result = match s.take() {
+                Ok(Some(item)) => {
+                    s.readable.disarm();
+                    return Ok(item);
+                }
+                other => other,
+            };
         }
         if s.producers.load(Ordering::Acquire) == 0 {
             // The producers' last sends happened before their drops, so one more look finds them.
-            return match s.queue.pop() {
-                Some(item) => {
-                    s.writable.notify();
-                    Ok(item)
-                }
-                None => Err(TryRecvError::Closed),
-            };
+            return s.take().map_err(|_| TryRecvError::Contended)?.ok_or(TryRecvError::Closed);
         }
-        Err(TryRecvError::Empty)
+        result.map_err(|_| TryRecvError::Contended)?.ok_or(TryRecvError::Empty)
     }
 
-    /// An iterator that takes items until the ring is empty.
+    /// Takes available items until the ring is empty, closed, or temporarily contended.
+    /// Use [`Self::try_recv`] to distinguish a transient end from an empty ring.
     pub fn try_iter(&self) -> TryIter<'_, T> {
         TryIter { consumer: self }
     }
@@ -369,10 +385,7 @@ impl<T> Drop for Consumer<T> {
     /// Closes the ring and wakes producers before dropping the items left in it.
     fn drop(&mut self) {
         let s = &*self.shared;
-        s.consumer_alive.store(false, Ordering::Release);
-        fence(Ordering::SeqCst);
-        s.writable.notify_fenced();
-        while s.queue.pop().is_some() {}
+        s.close.close(|| s.writable.notify(), || s.drain());
     }
 }
 
@@ -382,7 +395,7 @@ impl<T> fmt::Debug for Consumer<T> {
     }
 }
 
-/// Takes items from a [`Consumer`] until its ring is empty. Made by [`Consumer::try_iter`].
+/// Takes available items from a [`Consumer`] until the first empty, closed or contended receive.
 #[derive(Debug)]
 pub struct TryIter<'a, T> {
     consumer: &'a Consumer<T>,
@@ -402,6 +415,8 @@ impl<T> Iterator for TryIter<'_, T> {
 pub enum TrySendError<T> {
     /// The ring is full and its policy is [`Policy::Reject`].
     Full(T),
+    /// The attempt met a reservation or a changed snapshot. The item may be retried unchanged.
+    Contended(T),
     /// The consumer is gone.
     Closed(T),
 }
@@ -410,7 +425,7 @@ impl<T> TrySendError<T> {
     /// The item that was not queued.
     pub fn into_inner(self) -> T {
         match self {
-            TrySendError::Full(item) | TrySendError::Closed(item) => item,
+            TrySendError::Full(item) | TrySendError::Contended(item) | TrySendError::Closed(item) => item,
         }
     }
 }
@@ -419,6 +434,7 @@ impl<T> fmt::Debug for TrySendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TrySendError::Full(_) => f.write_str("Full(..)"),
+            TrySendError::Contended(_) => f.write_str("Contended(..)"),
             TrySendError::Closed(_) => f.write_str("Closed(..)"),
         }
     }
@@ -428,6 +444,7 @@ impl<T> fmt::Display for TrySendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TrySendError::Full(_) => f.write_str("the queue is full"),
+            TrySendError::Contended(_) => f.write_str("the queue changed during the send"),
             TrySendError::Closed(_) => f.write_str("the queue's consumer is gone"),
         }
     }
@@ -440,6 +457,8 @@ impl<T> std::error::Error for TrySendError<T> {}
 pub enum TryRecvError {
     /// The queue is empty.
     Empty,
+    /// The attempt met a reservation or a changed snapshot. No item was removed.
+    Contended,
     /// The queue is empty and every producer is gone.
     Closed,
 }
@@ -448,6 +467,7 @@ impl fmt::Display for TryRecvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TryRecvError::Empty => f.write_str("the queue is empty"),
+            TryRecvError::Contended => f.write_str("the queue changed during the receive"),
             TryRecvError::Closed => f.write_str("the queue is empty and its producers are gone"),
         }
     }
@@ -530,13 +550,12 @@ mod tests {
     }
 
     #[test]
-    fn a_ring_that_drops_items_never_calls_the_producers_wake() {
+    fn a_drop_policy_does_not_wake_a_producer_after_an_ordinary_send() {
         for policy in [Policy::DropNewest, Policy::DropOldest] {
             let wake = Arc::new(CountWake::default());
             let (tx, rx) = Ring::new(1).unwrap().policy(policy).wake_producer(wake.clone()).single_producer::<u32>();
             tx.try_send(1).unwrap();
             tx.try_send(2).unwrap();
-            assert!(!tx.shared.writable.has_wake(), "{policy:?}");
             assert!(rx.try_recv().is_ok());
             drop(rx);
             assert_eq!(wake.calls(), 0, "{policy:?}");
@@ -581,10 +600,13 @@ mod tests {
     fn a_send_that_finds_the_ring_full_after_the_consumer_dropped_is_closed() {
         let wake = Arc::new(CountWake::default());
         let (tx, rx) = Ring::new(1).unwrap().wake_producer(wake.clone()).multi_producer::<u32>();
+        let sending = tx.shared.close.enter(|| tx.shared.drain());
+        assert!(sending.allowed);
         drop(rx);
         // Another producer's send passed the closed check before the drop and filled the ring after it.
-        tx.shared.queue.push(1).unwrap();
-        assert_eq!(tx.shared.push_or_refuse(2), Err(TrySendError::Closed(2)));
+        tx.shared.queue.push(1, false).unwrap();
+        assert_eq!(tx.shared.send_open(2), Err(TrySendError::Closed(2)));
+        drop(sending);
         assert_eq!(tx.counts().refused, 0);
         assert_eq!(wake.calls(), 0, "the consumer's drop found no producer waiting");
     }
@@ -601,11 +623,15 @@ mod tests {
         for policy in [Policy::Reject, Policy::DropNewest, Policy::DropOldest] {
             drops.store(0, Ordering::SeqCst);
             let (tx, rx) = Ring::new(2).unwrap().policy(policy).single_producer::<Counted>();
+            tx.try_send(Counted(drops.clone())).unwrap();
+            let sending = tx.shared.close.enter(|| tx.shared.drain());
+            assert!(sending.allowed);
             drop(rx);
-            // The send passed the closed check before the drop and queues its item after it.
+            assert_eq!(drops.load(Ordering::SeqCst), 0, "the closing owner releases the queue to the in-flight send");
             assert!(tx.shared.send_open(Counted(drops.clone())).is_ok(), "{policy:?}");
+            drop(sending);
             assert!(tx.is_empty(), "{policy:?}");
-            assert_eq!(drops.load(Ordering::SeqCst), 1, "{policy:?}");
+            assert_eq!(drops.load(Ordering::SeqCst), 2, "{policy:?}");
         }
     }
 
@@ -647,7 +673,7 @@ mod tests {
             loop {
                 match rx.try_recv() {
                     Ok(item) => return Some(item),
-                    Err(TryRecvError::Empty) => {
+                    Err(TryRecvError::Empty | TryRecvError::Contended) => {
                         if !told {
                             told = waiting_tx.send(()).is_ok();
                         }
@@ -678,7 +704,7 @@ mod tests {
                         loop {
                             match tx.try_send(item) {
                                 Ok(()) => break,
-                                Err(TrySendError::Full(back)) => {
+                                Err(TrySendError::Full(back) | TrySendError::Contended(back)) => {
                                     item = back;
                                     thread::yield_now();
                                 }
@@ -700,7 +726,7 @@ mod tests {
                     *want += 1;
                     total += 1;
                 }
-                Err(TryRecvError::Empty) => thread::park(),
+                Err(TryRecvError::Empty | TryRecvError::Contended) => thread::park(),
                 Err(TryRecvError::Closed) => break,
             }
         }

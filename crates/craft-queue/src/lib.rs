@@ -16,13 +16,11 @@
 //!   primitive: the `mio` feature implements [`Wake`] for `mio::Waker`, and the `async` feature
 //!   adds [`TaskWake`] for an async task.
 //!
-//! Every queue stores its items in a `crossbeam-queue` `ArrayQueue`, allocated once when the queue
-//! is built. No call takes a lock or waits for an event. A send or a receive that meets no other
-//! thread is one queue operation: an atomic compare-and-swap on the queue's head or tail and an
-//! atomic store to the item's cell. Under contention the compare-and-swap is retried with a backoff
-//! that spins and, after several failed tries, yields the thread (`std::thread::yield_now`). A send
-//! that queues an item adds a fence and an atomic load of the consumer's state, and a receive adds
-//! a fence when the producers have a wake.
+//! Queue slots are allocated at construction. A ring operation exchanges ownership of one slot
+//! and uses one compare-and-swap to commit the new head and length. An unavailable slot or an
+//! intervening change returns contention immediately. Failed sends return the incoming item
+//! without replacing or dropping queued values. Coalescing also reserves the value's key slot.
+//! A wake-enabled ring checks once more after announcing a wait to avoid missing a release.
 //!
 //! ```
 //! use craft_queue::{Policy, Ring, TryRecvError, TrySendError};
@@ -41,6 +39,7 @@ mod coalesce;
 mod pool;
 mod ring;
 mod signal;
+mod storage;
 mod wake;
 
 use std::fmt;

@@ -37,20 +37,22 @@ assert_eq!(tx.counts().refused, 1);
 | `DropOldest` | drops the oldest item, queues the new one and returns `Ok` | `Counts::dropped` |
 
 A producer that applies backpressure keeps a refused item and stops reading its source until the
-ring calls its wake. A producer that rejects reports the error. A coalescing queue never refuses a
-send: a value for a key that already has a value waiting replaces it, and `Counts::replaced` counts
-the replaced values. `counts()` on either side of a queue reads its counts.
+ring calls its wake. When a slot is reserved or the queue changes during an attempt, the send
+returns `Contended(item)`. The original item can be retried. A contended send leaves existing
+values and policy counters intact. `try_recv` can also return `Contended` without removing an item.
+A successful coalescing send replaces a waiting value for that key and increments
+`Counts::replaced`. The key keeps its original position.
 
 ## Wakes
 
 `Ring::wake_consumer`, `Ring::wake_producer`, `Coalesce::wake_consumer` and `Pool::wake` give a
 queue the `Wake` of a side that waits:
 
-- After `try_recv` found a ring or a coalescing queue empty, the next send calls the consumer's
-  wake, and so does the drop of the last producer.
-- After `try_send` found a ring full under `Reject`, the next receive calls the producers' wake, and
-  so does the drop of the consumer. The ring calls it once for all of its producers, so with
-  several producers it must reach every producer that waits.
+- After `try_recv` found a ring or a coalescing queue empty or contended, a producer releasing a
+  reservation calls the consumer's wake, as does the drop of the last producer.
+- After `try_send` found a ring full under `Reject` or contended under any policy, a slot release
+  calls the producers' wake, as does the drop of the consumer. The ring calls it once for all
+  producers, so it must reach every producer that waits.
 - After `SlotPool::try_fill` found no free slot, the release of the next slot calls the pool's wake.
 
 A send to a consumer that has not found its queue empty since its last wake calls no wake, so a
@@ -61,7 +63,7 @@ woken side starts to wait must stay pending until it does, as with `mio::Waker` 
 
 The `mio` feature implements `Wake` for `mio::Waker` (native targets only). The `async` feature adds
 `TaskWake`, which wakes the task waker registered last: the task calls `register(cx.waker())`, then
-tries the queue, and returns `Poll::Pending` when the queue is empty.
+tries the queue, and returns `Poll::Pending` when the queue is empty or contended.
 
 ## Slot pool
 
@@ -85,39 +87,24 @@ outlives its pool keeps the value.
 
 ## Threads and costs
 
-- `try_send`, `try_recv`, `send` and `try_fill` run on the calling thread and take no lock. They
-  do not wait for an event, but they can spin and yield the thread while another thread is inside
-  the same queue (see below). The wake a call makes runs on the calling thread too.
-- Every queue stores its items in a `crossbeam-queue` `ArrayQueue`, allocated when the queue is
-  built. A send or a receive that meets no other thread is one compare-and-swap on the queue's head
-  or tail, the move of the item and an atomic store to its cell. A send under `DropOldest` that
-  finds the ring full also takes the oldest item, which is one more compare-and-swap. A coalescing
-  send stores the value in its key's one-item queue, taking the old value when there is one, and a
-  send for a key without a waiting value also queues the key. Under contention a failed
-  compare-and-swap is retried with `crossbeam-utils`' backoff, which spins and, after several
-  failed tries, calls `std::thread::yield_now` (a system call) between tries.
-- A send that queues an item adds a sequentially consistent fence and an atomic load of the
-  consumer's state, and a load of the consumer's wake flag when the consumer has a wake. The fence
-  is there on every ring, with or without wakes: it lets a send that races the consumer's drop empty
-  the queue itself. A receive adds the same fence and flag load when the producers have a wake,
-  which only a ring under `Reject` keeps. Either side adds an atomic swap when the other side
-  waits. A send that replaces a coalesced value adds neither.
+- Queue attempts run on their calling thread and return without waiting for another thread.
+  A ring uses two slot ownership swaps and one compare-and-swap on the combined head and length.
+  The same update moves the head for a full `DropOldest` send. Coalescing reserves the value slot
+  and its FIFO entry for a receive, and reserves only the value slot to replace a pending value.
+- An atomic fence after publication covers closure and wake handshakes. A ring with a wake
+  takes one additional look after announcing a wait. Wake callbacks run on the calling thread.
 - A send that runs while the consumer is dropped can return `Ok`. The item is then dropped by the
   send or by the consumer's drop, so no item stays in a closed queue.
-- A receive that reaches a cell that a send has claimed but not yet written spins until the write
-  is done, with the same backoff, and a send that meets a receive in the same state does the same.
-  The other side is then inside its own call, a few instructions from its end.
 - A `SlotRef` clone is three atomic increments: the value's reference count, the slot's handle
   count and the pool's reference count. A drop is the three matching decrements. The drop of a
-  slot's last handle also issues an acquire fence, returns the slot's index to the pool's free
-  list and calls the pool's wake when the producer waits.
+  slot's last handle also issues an acquire fence, publishes its bit in the pool's free-slot
+  bitmap and calls the pool's wake when the producer waits.
 - A `Consumer` or `CoalesceConsumer` can move to another thread, but it is used from one thread at a
   time. A `Producer` has one owner, a `MultiProducer` or `CoalesceProducer` is cloned for each
   producer, and a `SlotPool` is filled by one producer.
-- Capacities, key counts and slot counts run from 1 to `MAX_CAPACITY` (1,048,576). Each key of a
-  coalescing queue holds its own one-item `ArrayQueue`: two cache-padded counters (256 bytes on
-  x86_64 and aarch64) and one heap allocation for the value's cell, made when the queue is built. A
-  queue of a million keys therefore takes several hundred megabytes and a million allocations.
+- Capacities, key counts and slot counts run from 1 to `MAX_CAPACITY` (1,048,576). The ring
+  allocates one owned box per slot at build time. Coalescing allocates one value box and one
+  FIFO entry box per key. Those boxes reuse the same storage when queued values change.
 
 ## Benchmarks
 

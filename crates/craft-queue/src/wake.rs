@@ -47,7 +47,7 @@ mod task {
     ///     wake.register(cx.waker());
     ///     match rx.try_recv() {
     ///         Ok(item) => Poll::Ready(Some(item)),
-    ///         Err(TryRecvError::Empty) => Poll::Pending,
+    ///         Err(TryRecvError::Empty | TryRecvError::Contended) => Poll::Pending,
     ///         Err(TryRecvError::Closed) => Poll::Ready(None),
     ///     }
     /// }

@@ -190,7 +190,7 @@ impl Stream {
                         black_box(item);
                         received += 1;
                     }
-                    Err(TryRecvError::Empty) => thread::park(),
+                    Err(TryRecvError::Empty | TryRecvError::Contended) => thread::park(),
                     Err(TryRecvError::Closed) => return (received, Instant::now()),
                 }
             }
@@ -206,7 +206,7 @@ impl Stream {
             loop {
                 match self.tx.try_send(item) {
                     Ok(()) => break,
-                    Err(TrySendError::Full(back)) => {
+                    Err(TrySendError::Full(back) | TrySendError::Contended(back)) => {
                         item = back;
                         thread::park();
                     }

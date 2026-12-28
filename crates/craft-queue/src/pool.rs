@@ -386,10 +386,11 @@ mod tests {
                 loop {
                     match rx.try_recv() {
                         Ok(slot) => {
+                            assert_eq!(slot.len(), 256);
                             assert!(slot.iter().all(|v| *v == expected), "round {expected}");
                             expected += 1;
                         }
-                        Err(TryRecvError::Empty) => thread::park(),
+                        Err(TryRecvError::Empty | TryRecvError::Contended) => thread::park(),
                         Err(TryRecvError::Closed) => return expected,
                     }
                 }
@@ -407,7 +408,17 @@ mod tests {
                 }
             };
             for tx in &senders {
-                tx.try_send(slot.clone()).unwrap();
+                let mut copy = slot.clone();
+                loop {
+                    match tx.try_send(copy) {
+                        Ok(()) => break,
+                        Err(crate::TrySendError::Contended(back)) => {
+                            copy = back;
+                            thread::yield_now();
+                        }
+                        Err(error) => panic!("unexpected pooled send error: {error}"),
+                    }
+                }
             }
         }
         drop(senders);

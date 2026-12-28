@@ -15,8 +15,7 @@ async = ["dep:atomic-waker"]
 
 [dependencies]
 atomic-waker = { version = "1.1.2", optional = true }
-# The bounded queue still used by the ring and coalescing implementations.
-crossbeam-queue = "0.3.14"
+atomicbox = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mio = { version = "1.2", optional = true, features = ["os-poll"] }

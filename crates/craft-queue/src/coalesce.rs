@@ -4,11 +4,10 @@ use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crossbeam_queue::ArrayQueue;
-
-use crate::signal::Signal;
+use crate::signal::{QueueClose, Signal};
+use crate::storage::{Contended, Queue, Slot};
 use crate::{CapacityError, Counts, TryRecvError, Wake, check_capacity};
 
 /// The settings a coalescing queue is built from: its number of keys and its consumer's wake.
@@ -16,7 +15,7 @@ use crate::{CapacityError, Counts, TryRecvError, Wake, check_capacity};
 /// The keys are `0..keys`. A value sent for a key that already has a value waiting replaces it,
 /// and the replaced value is dropped and counted in [`Counts::replaced`]. The consumer gets the
 /// keys in the order in which they first got a waiting value, each with its latest value. A send
-/// never finds the queue full.
+/// never finds the queue full. It can return the incoming value when a peer reserves a slot.
 ///
 /// ```
 /// use craft_queue::Coalesce;
@@ -56,11 +55,11 @@ impl Coalesce {
     /// Builds the queue. The producer can be cloned for more producers.
     pub fn build<T>(self) -> (CoalesceProducer<T>, CoalesceConsumer<T>) {
         let shared = Arc::new(Shared {
-            values: (0..self.keys).map(|_| ArrayQueue::new(1)).collect(),
-            waiting: ArrayQueue::new(self.keys),
+            values: (0..self.keys).map(|_| Slot::new()).collect(),
+            waiting: Queue::new(self.keys),
             readable: Signal::new(self.wake),
             producers: AtomicUsize::new(1),
-            consumer_alive: AtomicBool::new(true),
+            close: QueueClose::default(),
             replaced: AtomicU64::new(0),
         });
         (CoalesceProducer { shared: Arc::clone(&shared) }, CoalesceConsumer { shared, _one_thread: PhantomData })
@@ -75,14 +74,14 @@ impl fmt::Debug for Coalesce {
 
 /// The state that the producers and the consumer of a coalescing queue share.
 struct Shared<T> {
-    /// The waiting value of each key: a queue of one.
-    values: Box<[ArrayQueue<T>]>,
+    /// One value slot for each key.
+    values: Box<[Slot<T>]>,
     /// The keys that have a waiting value, in the order they got it. A key is in it at most once.
-    waiting: ArrayQueue<usize>,
+    waiting: Queue<usize>,
     /// The consumer's side: it waits for a value.
     readable: Signal,
     producers: AtomicUsize,
-    consumer_alive: AtomicBool,
+    close: QueueClose,
     replaced: AtomicU64,
 }
 
@@ -91,44 +90,44 @@ impl<T> Shared<T> {
         Counts { replaced: self.replaced.load(Ordering::Relaxed), ..Counts::default() }
     }
 
-    /// Puts `value` in `slot`, the value queue of `key`, after the closed check. When the consumer
-    /// dropped after that check, the value can land after the consumer's drop emptied the queue:
-    /// the send then empties the queue itself. The consumer's drop and this send each issue a
-    /// sequentially consistent fence between their two steps, so either the drop's drain finds the
-    /// value or the send sees the drop. A send that replaces a value leaves that check to the send
-    /// that put the first value in the slot, whose key the drain takes with the latest value.
-    fn send_open(&self, key: usize, slot: &ArrayQueue<T>, value: T) {
-        if slot.force_push(value).is_some() {
-            // The key was already waiting, and the consumer takes this value in its place.
+    fn send_open(&self, key: usize, slot: &Slot<T>, value: T) -> Result<(), CoalesceError<T>> {
+        let Ok(mut reserved) = slot.reserve() else { return Err(CoalesceError::Contended(value)) };
+        if reserved.get().is_none() && self.waiting.push(key, false).is_err() {
+            // No value changed. Release the key before waking a consumer.
+            drop(reserved);
+            self.publish_release();
+            return Err(CoalesceError::Contended(value));
+        }
+        let displaced = reserved.replace(value);
+        drop(reserved);
+        if displaced.is_some() {
             self.replaced.fetch_add(1, Ordering::Relaxed);
-            return;
         }
-        // The key's value went from none to one, so the key is not in `waiting`, which has room for
-        // every key.
-        let _ = self.waiting.push(key);
-        fence(Ordering::SeqCst);
-        if !self.consumer_alive.load(Ordering::Relaxed) {
-            self.drain();
-            return;
-        }
-        self.readable.notify_fenced();
+        self.publish_release();
+        Ok(())
     }
 
-    /// Takes the next waiting key and its value.
-    fn take(&self) -> Option<(usize, T)> {
-        while let Some(key) = self.waiting.pop() {
-            // A key enters `waiting` after its value, and only the consumer takes values while it
-            // lives, so the value is there.
-            if let Some(value) = self.values.get(key).and_then(ArrayQueue::pop) {
-                return Some((key, value));
+    fn publish_release(&self) {
+        self.readable.notify();
+    }
+
+    /// Reserves the value before committing the ready-key removal. A producer in the middle of
+    /// publishing its value temporarily makes that key contended without blocking the receiver
+    /// or moving later keys ahead of it.
+    fn take(&self) -> Result<Option<(usize, T)>, Contended> {
+        let entry = self.waiting.pop_with(|&key| {
+            let slot = self.values[key].reserve()?;
+            if slot.get().is_none() {
+                return Err(Contended::Released);
             }
-        }
-        None
+            Ok(slot)
+        })?;
+        Ok(entry.and_then(|(key, mut slot)| slot.take().map(|value| (key, value))))
     }
 
     /// Drops every waiting key and value, once the consumer is gone.
     fn drain(&self) {
-        while self.take().is_some() {}
+        while let Ok(Some(_)) = self.take() {}
     }
 }
 
@@ -144,15 +143,16 @@ impl<T> CoalesceProducer<T> {
     /// # Errors
     ///
     /// [`CoalesceError::UnknownKey`] with the value when `key` is not below the queue's number of
-    /// keys, and [`CoalesceError::Closed`] with the value when the consumer is gone.
+    /// keys, and [`CoalesceError::Closed`] with the value when the consumer is gone. A concurrent
+    /// reservation can return [`CoalesceError::Contended`] with the untouched value.
     pub fn send(&self, key: usize, value: T) -> Result<(), CoalesceError<T>> {
         let s = &*self.shared;
-        if !s.consumer_alive.load(Ordering::Acquire) {
+        let sending = s.close.enter(|| s.drain());
+        if !sending.allowed {
             return Err(CoalesceError::Closed(value));
         }
         let Some(slot) = s.values.get(key) else { return Err(CoalesceError::UnknownKey(value)) };
-        s.send_open(key, slot, value);
-        Ok(())
+        s.send_open(key, slot, value)
     }
 
     /// The number of keys, so the keys are `0..keys()`.
@@ -167,7 +167,7 @@ impl<T> CoalesceProducer<T> {
 
     /// Whether the consumer is gone, so that every send fails with [`CoalesceError::Closed`].
     pub fn is_closed(&self) -> bool {
-        !self.shared.consumer_alive.load(Ordering::Acquire)
+        self.shared.close.is_closed()
     }
 }
 
@@ -211,24 +211,29 @@ impl<T> CoalesceConsumer<T> {
     /// none has and every producer is gone.
     pub fn try_recv(&self) -> Result<(usize, T), TryRecvError> {
         let s = &*self.shared;
-        if let Some(entry) = self.take() {
-            return Ok(entry);
-        }
+        let mut result = match s.take() {
+            Ok(Some(entry)) => return Ok(entry),
+            other => other,
+        };
         if s.readable.has_wake() {
             s.readable.arm();
-            if let Some(entry) = self.take() {
-                s.readable.disarm();
-                return Ok(entry);
-            }
+            result = match s.take() {
+                Ok(Some(entry)) => {
+                    s.readable.disarm();
+                    return Ok(entry);
+                }
+                other => other,
+            };
         }
         if s.producers.load(Ordering::Acquire) == 0 {
             // The producers' last sends happened before their drops, so one more look finds them.
-            return self.take().ok_or(TryRecvError::Closed);
+            return s.take().map_err(|_| TryRecvError::Contended)?.ok_or(TryRecvError::Closed);
         }
-        Err(TryRecvError::Empty)
+        result.map_err(|_| TryRecvError::Contended)?.ok_or(TryRecvError::Empty)
     }
 
-    /// An iterator that takes keys and their values until no key has a waiting value.
+    /// Takes available values until the first empty, closed or contended receive.
+    /// Use [`Self::try_recv`] to distinguish a transient end from an empty queue.
     pub fn try_iter(&self) -> CoalesceIter<'_, T> {
         CoalesceIter { consumer: self }
     }
@@ -257,19 +262,12 @@ impl<T> CoalesceConsumer<T> {
     pub fn is_closed(&self) -> bool {
         self.shared.producers.load(Ordering::Acquire) == 0 && self.shared.waiting.is_empty()
     }
-
-    /// The next waiting key and its value.
-    fn take(&self) -> Option<(usize, T)> {
-        self.shared.take()
-    }
 }
 
 impl<T> Drop for CoalesceConsumer<T> {
     /// Closes the queue and drops the waiting values.
     fn drop(&mut self) {
-        self.shared.consumer_alive.store(false, Ordering::Release);
-        fence(Ordering::SeqCst);
-        self.shared.drain();
+        self.shared.close.close(|| {}, || self.shared.drain());
     }
 }
 
@@ -279,8 +277,7 @@ impl<T> fmt::Debug for CoalesceConsumer<T> {
     }
 }
 
-/// Takes keys and their values from a [`CoalesceConsumer`] until no key has a waiting value. Made
-/// by [`CoalesceConsumer::try_iter`].
+/// Takes available values from a [`CoalesceConsumer`] until the first empty, closed or contended receive.
 #[derive(Debug)]
 pub struct CoalesceIter<'a, T> {
     consumer: &'a CoalesceConsumer<T>,
@@ -299,6 +296,8 @@ impl<T> Iterator for CoalesceIter<'_, T> {
 pub enum CoalesceError<T> {
     /// The key is not below the queue's number of keys.
     UnknownKey(T),
+    /// A concurrent reservation prevented the attempt. The original value can be retried.
+    Contended(T),
     /// The consumer is gone.
     Closed(T),
 }
@@ -307,7 +306,7 @@ impl<T> CoalesceError<T> {
     /// The value that was not queued.
     pub fn into_inner(self) -> T {
         match self {
-            CoalesceError::UnknownKey(value) | CoalesceError::Closed(value) => value,
+            CoalesceError::UnknownKey(value) | CoalesceError::Contended(value) | CoalesceError::Closed(value) => value,
         }
     }
 }
@@ -316,6 +315,7 @@ impl<T> fmt::Debug for CoalesceError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CoalesceError::UnknownKey(_) => f.write_str("UnknownKey(..)"),
+            CoalesceError::Contended(_) => f.write_str("Contended(..)"),
             CoalesceError::Closed(_) => f.write_str("Closed(..)"),
         }
     }
@@ -325,6 +325,7 @@ impl<T> fmt::Display for CoalesceError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CoalesceError::UnknownKey(_) => f.write_str("the key is not one of the queue's keys"),
+            CoalesceError::Contended(_) => f.write_str("the queue changed during the send"),
             CoalesceError::Closed(_) => f.write_str("the queue's consumer is gone"),
         }
     }
@@ -359,6 +360,21 @@ mod tests {
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(2, 'c'), (0, 'b')]);
         tx.send(2, 'd').unwrap();
         assert_eq!(rx.try_recv(), Ok((2, 'd')), "a key that was taken waits again with its next value");
+    }
+
+    #[test]
+    fn a_reserved_key_keeps_its_value_and_place_when_a_replacement_is_retried() {
+        let (tx, rx) = Coalesce::new(3).unwrap().build::<&str>();
+        tx.send(2, "old").unwrap();
+        let reserved = tx.shared.values[2].reserve().unwrap();
+        assert_eq!(tx.send(2, "retry"), Err(CoalesceError::Contended("retry")));
+        tx.send(1, "later key").unwrap();
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Contended));
+        assert_eq!(tx.counts().replaced, 0);
+        drop(reserved);
+        tx.send(2, "retry").unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(2, "retry"), (1, "later key")]);
+        assert_eq!(tx.counts().replaced, 1);
     }
 
     #[test]
@@ -409,12 +425,15 @@ mod tests {
         }
         let drops = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = Coalesce::new(2).unwrap().build::<Counted>();
+        let s = &*tx.shared;
+        let sending = s.close.enter(|| s.drain());
+        assert!(sending.allowed);
         drop(rx);
         // The send passed the closed check before the drop and queues its value after it.
-        let s = &*tx.shared;
         let slot = s.values.get(1).unwrap();
-        s.send_open(1, slot, Counted(drops.clone()));
-        assert!(slot.is_empty() && s.waiting.is_empty());
+        s.send_open(1, slot, Counted(drops.clone())).unwrap();
+        drop(sending);
+        assert!(slot.reserve().unwrap().get().is_none() && s.waiting.is_empty());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
@@ -429,8 +448,17 @@ mod tests {
             .map(|key| {
                 let tx = tx.clone();
                 thread::spawn(move || {
-                    for value in 1..=VALUES {
-                        tx.send(key, value).unwrap();
+                    for mut value in 1..=VALUES {
+                        loop {
+                            match tx.send(key, value) {
+                                Ok(()) => break,
+                                Err(CoalesceError::Contended(back)) => {
+                                    value = back;
+                                    thread::yield_now();
+                                }
+                                Err(error) => panic!("unexpected coalescing send error: {error}"),
+                            }
+                        }
                     }
                 })
             })
@@ -443,7 +471,7 @@ mod tests {
                     assert!(value > latest[key], "key {key}: {value} after {}", latest[key]);
                     latest[key] = value;
                 }
-                Err(TryRecvError::Empty) => thread::park(),
+                Err(TryRecvError::Empty | TryRecvError::Contended) => thread::park(),
                 Err(TryRecvError::Closed) => break,
             }
         }

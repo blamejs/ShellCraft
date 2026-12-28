@@ -3,9 +3,61 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 use crate::Wake;
+
+const CLOSING: usize = 1 << (usize::BITS - 1);
+const DRAIN_ALLOWED: usize = CLOSING >> 1;
+const DRAIN_CLAIMED: usize = CLOSING >> 2;
+const READY_TO_DRAIN: usize = CLOSING | DRAIN_ALLOWED;
+
+/// Couples close admission with the in-flight sender count. The consumer either drains
+/// immediately after announcing closure, or the last sender drains after releasing its slots.
+#[derive(Default)]
+pub(crate) struct QueueClose(AtomicUsize);
+
+impl QueueClose {
+    pub(crate) fn enter<F: FnOnce()>(&self, drain: F) -> ActiveSend<'_, F> {
+        let previous = self.0.fetch_add(1, Ordering::AcqRel);
+        ActiveSend { close: self, allowed: previous & CLOSING == 0, drain: Some(drain) }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Acquire) & CLOSING != 0
+    }
+
+    pub(crate) fn close(&self, wake: impl FnOnce(), drain: impl FnOnce()) {
+        self.0.fetch_or(CLOSING, Ordering::AcqRel);
+        wake();
+        self.0.fetch_or(DRAIN_ALLOWED, Ordering::AcqRel);
+        if self.claim_drain() {
+            drain();
+        }
+    }
+
+    fn claim_drain(&self) -> bool {
+        self.0.compare_exchange(READY_TO_DRAIN, READY_TO_DRAIN | DRAIN_CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+pub(crate) struct ActiveSend<'a, F: FnOnce()> {
+    close: &'a QueueClose,
+    pub(crate) allowed: bool,
+    drain: Option<F>,
+}
+
+impl<F: FnOnce()> Drop for ActiveSend<'_, F> {
+    fn drop(&mut self) {
+        let previous = self.close.0.fetch_sub(1, Ordering::AcqRel);
+        if previous == READY_TO_DRAIN + 1
+            && self.close.claim_drain()
+            && let Some(drain) = self.drain.take()
+        {
+            drain();
+        }
+    }
+}
 
 /// One side's wake, and whether that side announced that it waits.
 ///
