@@ -3,8 +3,11 @@
 //! The caller owns the grid on one thread. It supplies printable characters and decoded controls.
 //! The control rules follow the [terminal control-sequence reference](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html).
 
+mod damage;
+
 use std::fmt;
 
+use damage::RowDamage;
 use unicode_width::UnicodeWidthChar;
 
 mod feed;
@@ -88,6 +91,7 @@ pub struct Grid {
     history_len: usize,
     cursor: Cursor,
     pending_wrap: bool,
+    damage: RowDamage,
 }
 
 impl Grid {
@@ -104,7 +108,24 @@ impl Grid {
         cells.resize(cell_count, Cell::Blank);
         wrapped.resize(total_rows, false);
 
-        Ok(Self { columns, rows, cells, wrapped, screen_top: 0, history_len: 0, cursor: Cursor::default(), pending_wrap: false })
+        let damage = RowDamage::new(rows)?;
+        Ok(Self { columns, rows, cells, wrapped, screen_top: 0, history_len: 0, cursor: Cursor::default(), pending_wrap: false, damage })
+    }
+
+    /// Yields changed visible row indices in screen order, once each.
+    ///
+    /// Each row includes its cells and wrapped flag. A new grid and a scroll both report all
+    /// visible rows. The cursor is separate because it can move without changing any row.
+    pub fn changed_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.damage.rows(self.rows, self.cursor.row)
+    }
+
+    /// Clears accumulated row changes after the caller consumes them.
+    ///
+    /// Leave damage pending if the caller needs to retry. Collect or serialize row data and cursor
+    /// position while the grid still represents the frame being prepared.
+    pub fn clear_row_damage(&mut self) {
+        self.damage.clear();
     }
 
     fn screen_row(&self, row: usize) -> usize {
@@ -132,11 +153,13 @@ impl Grid {
         let bottom = self.screen_row(self.rows - 1);
         self.row_cells_mut(bottom).fill(Cell::Blank);
         self.wrapped[bottom] = false;
+        self.damage.mark_all();
     }
 
     fn wrap(&mut self) {
         let slot = self.screen_row(self.cursor.row);
         self.wrapped[slot] = true;
+        self.damage.mark_current();
         self.line_feed();
         self.carriage_return();
     }
@@ -171,6 +194,7 @@ impl TerminalModel for Grid {
         } else {
             row[column] = Cell::Single(c);
         }
+        self.damage.mark_current();
 
         let after = column + width;
         self.pending_wrap = after == self.columns;
@@ -187,6 +211,7 @@ impl TerminalModel for Grid {
         if self.cursor.row + 1 == self.rows {
             self.scroll();
         } else {
+            self.damage.leave_row(self.cursor.row);
             self.cursor.row += 1;
         }
     }
