@@ -20,6 +20,17 @@ impl Grid {
             ScreenControl::SaveCursor => self.save_cursor(),
             ScreenControl::RestoreCursor => self.restore_cursor(),
             ScreenControl::SwitchScreen { alternate, mode } => self.switch_screen(alternate, mode),
+            ScreenControl::InsertCells(count) => self.shift_cells(count, true),
+            ScreenControl::DeleteCells(count) => self.shift_cells(count, false),
+            ScreenControl::EraseCells(count) => {
+                self.pending_wrap = false;
+                let columns = self.cursor.column..self.cell_edit_end(count);
+                self.erase_columns(self.cursor.row, columns);
+            }
+            ScreenControl::InsertLines(count) => self.shift_lines(count, false),
+            ScreenControl::DeleteLines(count) => self.shift_lines(count, true),
+            ScreenControl::ScrollUp(count) => self.scroll_margin(count, true),
+            ScreenControl::ScrollDown(count) => self.scroll_margin(count, false),
         }
     }
 
@@ -72,6 +83,10 @@ impl Grid {
             EraseRange::ToEnd => self.cursor.column..self.columns,
             EraseRange::All => 0..self.columns,
         };
+        self.erase_columns(row, columns);
+    }
+
+    fn erase_columns(&mut self, row: usize, columns: Range<usize>) {
         let slot = self.screen_row(row);
         let cells = self.row_cells_mut(slot);
         let columns = complete_wide_cells(cells, columns);
@@ -88,6 +103,38 @@ impl Grid {
         if changed || unwrapped {
             self.damage.mark_row(row);
         }
+    }
+
+    fn cell_edit_end(&self, count: u16) -> usize {
+        (self.cursor.column + usize::from(count.max(1))).min(self.columns)
+    }
+
+    fn shift_cells(&mut self, count: u16, insert: bool) {
+        self.pending_wrap = false;
+        let column = self.cursor.column;
+        let end = self.cell_edit_end(count);
+        let width = self.columns;
+        let slot = self.screen_row(self.cursor.row);
+        let cells = self.row_cells_mut(slot);
+        clear_split_cell(cells, column);
+        if insert {
+            let retained = width - (end - column);
+            clear_split_cell(cells, retained);
+            cells.copy_within(column..retained, end);
+            cells[column..end].fill(Cell::Blank);
+        } else {
+            clear_split_cell(cells, end);
+            cells.copy_within(end.., column);
+            cells[width - (end - column)..].fill(Cell::Blank);
+        }
+        self.screen.wrapped[slot] = false;
+        self.damage.mark_current();
+    }
+}
+
+fn clear_split_cell(cells: &mut [Cell], boundary: usize) {
+    if cells.get(boundary) == Some(&Cell::Continuation) {
+        cells[boundary - 1..=boundary].fill(Cell::Blank);
     }
 }
 

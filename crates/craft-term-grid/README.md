@@ -37,6 +37,10 @@ scrolls keep rows outside the region and report changes only inside it. Origin m
 cursor addresses and cursor reports relative to the top margin. The visible cursor position
 remains in viewport coordinates.
 
+Character editing shifts or erases cells within the current line and clears wide characters
+cut by an edit boundary. Line editing and explicit scrolling stay within the scrolling
+margins. A full-screen upward scroll can preserve rows in primary scrollback.
+
 Fullscreen applications can switch to an alternate screen without discarding the primary
 screen's contents or scrollback. The alternate buffer is the size of the viewport and has
 no scrollback. Cursor saves are independent for each buffer and restore the position,

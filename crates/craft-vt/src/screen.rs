@@ -49,10 +49,17 @@ pub enum ScreenControl {
         alternate: bool,
         mode: ScreenSwitch,
     },
+    InsertCells(u16),
+    DeleteCells(u16),
+    EraseCells(u16),
+    InsertLines(u16),
+    DeleteLines(u16),
+    ScrollUp(u16),
+    ScrollDown(u16),
 }
 
 pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl> {
-    if !matches!(action, 'A'..='H' | 'J' | 'K' | '`' | 'a' | 'd' | 'e' | 'f' | 'r' | 's' | 'u') {
+    if !matches!(action, '@'..='H' | 'J'..='M' | 'P' | 'S' | 'T' | 'X' | '^' | '`' | 'a' | 'd' | 'e' | 'f' | 'r' | 's' | 'u') {
         return None;
     }
     let mut groups = params.iter();
@@ -72,7 +79,8 @@ pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl
     if second.is_some() {
         return None;
     }
-    let count = i32::from(first.max(1));
+    let edit_count = first.max(1);
+    let count = i32::from(edit_count);
     let coordinate = Some(first.saturating_sub(1));
     Some(ScreenControl::Move(match action {
         'A' => CursorMove::Rows { count: -count, home_column: false },
@@ -86,6 +94,13 @@ pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl
         'J' if first == 3 => return Some(ScreenControl::EraseHistory),
         'J' => return erase_range(first).map(ScreenControl::EraseDisplay),
         'K' => return erase_range(first).map(ScreenControl::EraseLine),
+        '@' => return Some(ScreenControl::InsertCells(edit_count)),
+        'P' => return Some(ScreenControl::DeleteCells(edit_count)),
+        'X' => return Some(ScreenControl::EraseCells(edit_count)),
+        'L' => return Some(ScreenControl::InsertLines(edit_count)),
+        'M' => return Some(ScreenControl::DeleteLines(edit_count)),
+        'S' => return Some(ScreenControl::ScrollUp(edit_count)),
+        'T' | '^' => return Some(ScreenControl::ScrollDown(edit_count)),
         's' if first == 0 => return Some(ScreenControl::SaveCursor),
         'u' if first == 0 => return Some(ScreenControl::RestoreCursor),
         _ => return None,
