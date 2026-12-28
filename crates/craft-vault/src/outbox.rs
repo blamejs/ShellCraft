@@ -234,7 +234,7 @@ impl Outbox {
             return Err(OutboxError::NotEnrolled(device));
         }
         let (mut sequence, mut previous) = match log.head() {
-            Some(head) => (head.sequence.checked_add(1).ok_or(OutboxError::LogFull)?, head.hash),
+            Some(head) => (next_sequence(head.sequence).ok_or(OutboxError::LogFull)?, head.hash),
             None => (0, EntryHash::ZERO),
         };
         let mut keys = log.keys().clone();
@@ -263,7 +263,7 @@ impl Outbox {
             previous = entry.hash();
             bytes += len;
             entries.push(entry);
-            match sequence.checked_add(1) {
+            match next_sequence(sequence) {
                 Some(next) => sequence = next,
                 None => break,
             }
@@ -341,6 +341,11 @@ impl Outbox {
         self.bytes -= removed.iter().map(EntryDraft::entry_len).sum::<usize>();
         removed
     }
+}
+
+fn next_sequence(sequence: u64) -> Option<u64> {
+    // The log stores its length as a u64, so the last entry is at MAX - 1.
+    sequence.checked_add(1).filter(|&next| next < u64::MAX)
 }
 
 /// Whether `draft` can be the first entry of `log`: the first device adding itself.

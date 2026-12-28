@@ -770,3 +770,33 @@ impl VaultKeys {
         self.devices.values().any(|k| &k.wrap == key) || self.recovery.as_ref() == Some(key)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BatchLimits, ItemId, Outbox, OutboxError, SigningKey, WrapSecretKey, WrapStore};
+
+    #[test]
+    fn outbox_stops_at_the_last_sequence_the_log_can_accept() {
+        let vault = VaultId([1; 16]);
+        let device = DeviceId([2; 16]);
+        let signing = SigningKey::from_bytes(&[3; 32]);
+        let wrap = WrapSecretKey::from_seed(&[4; 32]);
+        let mut log = Log::new(vault, device, signing.verifying_key());
+        let genesis = EntryDraft::device_add(device, &signing.verifying_key(), wrap.public_key(), 0);
+        log.accept(&Entry::sign(vault, 0, EntryHash::ZERO, device, &signing, &genesis)).unwrap();
+        // Seed the position a checkpoint would provide without allocating its earlier entries.
+        log.start = u64::MAX - 2;
+        let mut outbox = Outbox::default();
+        for n in [5, 6] {
+            outbox.push(EntryDraft::item(ItemId([n; 16]), 1, EntryHash([n; 32]), vec![n], u64::from(n)).unwrap()).unwrap();
+        }
+        let wraps = WrapStore::new(vault);
+        let batch = outbox.batch(&log, &wraps, device, &signing, BatchLimits::default()).unwrap();
+        assert_eq!(batch.iter().map(|entry| entry.header().sequence).collect::<Vec<_>>(), [u64::MAX - 1]);
+        assert_eq!(log.accept(&batch[0]), Ok(Accepted::Appended));
+        outbox.acknowledge(1).unwrap();
+        assert_eq!(outbox.batch(&log, &wraps, device, &signing, BatchLimits::default()), Err(OutboxError::LogFull));
+        assert_eq!(outbox.len(), 1);
+    }
+}
