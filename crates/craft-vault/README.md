@@ -22,8 +22,8 @@ learns when it joins the vault. The first entry must be that device adding itsel
 head's hash, and its signature verifies against the key of a device that a verified device-add
 entry added. A device-add entry's body is the new device's id, its 32-byte Ed25519 key and its
 1,216-byte X-Wing wrap key (`craft-keywrap`). It must name a new device id, a new, usable signing
-key and a valid wrap key that no device and no recovery key in the vault has, and a vault holds at
-most 16 devices. A recovery-key entry sets the vault's recovery key: its body is one wrap key,
+key, which is a point of the prime-order subgroup other than the identity, and a valid wrap key that
+no device and no recovery key in the vault has, and a vault holds at most 16 devices. A recovery-key entry sets the vault's recovery key: its body is one wrap key,
 which no device may already have. The log accepts it only as the vault's second entry, at sequence
 1, when the vault holds only the first device, so the first device sets the recovery key when it
 creates the vault, and no later entry from any device can set or replace it. A vault created
@@ -51,10 +51,20 @@ When two
 heads of one device name different entries, in whichever order they arrive, the one that names the
 earlier entry must not have the later time; otherwise the head that arrives second is refused as
 `WentBack`. The check is skipped when that later time is more than 5 minutes ahead of this
-device's clock. Two heads of one device that name different entries at one sequence are refused as
-`Conflict`. When the head that names the earlier entry names one the log holds with a different
-hash, `record` returns `Forked`: the book keeps the later head and holds the earlier one as proof,
-so `HeadBook::report` lists the device as forked and its heads confirm nothing.
+device's clock. A head that names another entry than the kept head at one sequence is refused as
+`Conflict`, and the device is listed as forked for every log after that.
+
+`record` compares the head and the kept one with the log, also when it then refuses the head as
+`WentBack`. When either names an entry the log holds, or expects after a checkpoint, with a different
+hash, `HeadBook::report` lists
+the device as forked for that log from then on, whatever is recorded later, and its heads confirm
+nothing. When the differing head is the one that names the earlier entry and the head is not refused,
+`record` returns `Forked` and the book keeps the head that names the later entry. The book holds a
+differing head as proof when no proof it holds for the device differs from the log, so a caller with
+one log needs one proof per device. It holds up to 8 per device (`MAX_FORK_PROOFS`) and never
+replaces one. A device that needs one more, or that signs a head for another entry at the sequence of
+a proof, is listed as forked for every log. A new book starts without what another one knew about
+forks.
 
 The book keeps the key that verified each head. A head that verifies against a log
 holding another key for its device than the kept head's is refused as `KeyChanged`, and in
@@ -400,7 +410,9 @@ the checkpoint, with the same sequences and hashes; otherwise `verify` returns t
 that differs as `Fork`. The holder of a stolen device key, the enrolling device's included, therefore
 cannot add a device in a checkpoint's key entries. A key entry that
 adds the enrolling device must add it with the enrollment's key, and no other device may have that
-key. The enrolling device must have signed, checked with the enrollment's key, and at least
+key. That key must be a point of the prime-order subgroup other than the identity, as in a device-add
+entry; otherwise `verify` returns `EnrollerKey`. The enrolling device must have signed, checked with
+the enrollment's key, and at least
 `MIN_CHECKPOINT_SIGNERS` (2) different devices must have signed in all, each other one a device the
 key entries add. The result is a `VerifiedCheckpoint`.
 
@@ -423,7 +435,9 @@ and open fetched current versions with valid bodies, wraps and keys. `Log::accep
 Other entries before the checkpoint are refused as `BeforeStart`. `Log::compare` reports a head
 before the start as behind unless its hash conflicts with a recorded hash. `HeadBook::report`
 reports those conflicts as forks; a head before the start never confirms the view or counts as
-ahead. For a checkpoint from `Checkpoint::verify`, the entry the log takes at the enrolling
+ahead. A device whose fork is proved only by heads before the start, at sequences the new log holds
+no hash for, is not listed as forked for the new log. For a checkpoint from `Checkpoint::verify`, the
+entry the log takes at the enrolling
 device's head must have the head's hash, and `Log::holds` tells when the log has reached it. Up to
 that head, the log takes a device-add or recovery-key entry only when the enrollment lists it, and at
 each sequence the list names it takes only a device-add or recovery-key entry with the listed hash; it

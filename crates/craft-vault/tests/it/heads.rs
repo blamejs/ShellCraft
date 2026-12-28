@@ -1,9 +1,10 @@
 use craft_vault::{
-    Comparison, Entry, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, MAX_DEFERRED_HEADS, Position, Recorded,
-    SignedHead, VaultId, ViewCheck,
+    Comparison, Entry, EntryHash, FRESH_HEAD_MS, FUTURE_SKEW_MS, HEAD_LEN, HeadBook, HeadError, Log, MAX_DEFERRED_HEADS, MAX_FORK_PROOFS, Position,
+    Recorded, SIGNATURE_LEN, SignedHead, VaultId, ViewCheck,
 };
+use ed25519_dalek::{Signature, Verifier as _};
 
-use crate::support::{Device, VAULT, append, item, new_log, sign_next};
+use crate::support::{Device, VAULT, append, item, new_log, sign_next, small_order_key_and_signature};
 
 const NOW: u64 = 1_800_000_000_000;
 const HOUR: u64 = 60 * 60 * 1000;
@@ -44,6 +45,18 @@ fn a_head_reads_back_and_verifies_only_against_its_device() {
     assert_eq!(read, head);
     assert!(read.signed_by(&b.key.verifying_key()));
     assert!(!read.signed_by(&a.key.verifying_key()));
+}
+
+#[test]
+fn a_head_signed_with_a_small_order_key_does_not_verify() {
+    let (_, b, log, _) = two_devices();
+    let (weak, signature) = small_order_key_and_signature();
+    let mut bytes = head_of(&b, &log, NOW).to_bytes();
+    let signed_len = HEAD_LEN - SIGNATURE_LEN;
+    bytes[signed_len..].copy_from_slice(&signature);
+    let message = [b"craft-vault head signature v1\0", &bytes[..signed_len]].concat();
+    assert!(weak.verify(&message, &Signature::from_bytes(&signature)).is_ok(), "the plain check accepts it");
+    assert!(!SignedHead::from_bytes(&bytes).unwrap().signed_by(&weak));
 }
 
 #[test]
@@ -354,6 +367,159 @@ fn an_earlier_head_that_differs_from_the_log_is_a_fork_in_either_arrival_order()
         assert_eq!(r.forked, vec![b.id]);
         assert!(matches!(r.view, ViewCheck::Unconfirmed { .. }));
     }
+}
+
+/// `log`'s first `shared` entries, and after them items that `log` does not hold, up to `len`
+/// entries.
+fn branch_of(entries: &[Entry], a: &Device, shared: usize, len: u8) -> Log {
+    let (mut branch, _) = new_log(a);
+    for entry in &entries[1..shared] {
+        branch.accept(entry).unwrap();
+    }
+    while branch.len() < u64::from(len) {
+        let next = sign_next(&branch, a, &item(100, b"branch"));
+        branch.accept(&next).unwrap();
+    }
+    branch
+}
+
+/// `device`'s head at `sequence` of `log`.
+fn head_at(device: &Device, log: &Log, sequence: u64, time_ms: u64) -> SignedHead {
+    SignedHead::sign(VAULT, device.id, Position { sequence, hash: log.hash_at(sequence).unwrap() }, time_ms, &device.key)
+}
+
+#[track_caller]
+fn assert_forked(book: &HeadBook, log: &Log, own: &Device, device: &Device) {
+    let r = report(book, log, own, None);
+    assert_eq!(r.forked, vec![device.id]);
+    assert!(matches!(r.view, ViewCheck::Unconfirmed { .. }));
+}
+
+#[test]
+fn a_refused_head_that_went_back_still_proves_a_fork_in_either_arrival_order() {
+    let (a, b, log, entries) = two_devices();
+    let branch = branch_of(&entries, &a, 2, 5);
+    // The first pair differs from the log at the earlier entry, the second at the later one.
+    for (lower, higher) in [(&branch, &log), (&log, &branch)] {
+        let earlier = head_at(&b, lower, 3, NOW);
+        let later = head_at(&b, higher, 4, NOW - 1);
+        for (first, second) in [(later, earlier), (earlier, later)] {
+            let mut book = book_with(&log, first);
+            assert_eq!(record(&mut book, &log, second), Err(HeadError::WentBack(b.id)));
+            assert_eq!(book.get(b.id), Some(&first));
+            assert_forked(&book, &log, &a, &b);
+        }
+    }
+}
+
+#[test]
+fn two_heads_that_conflict_at_one_sequence_are_a_fork_in_every_log() {
+    let (a, b, log, entries) = two_devices();
+    let branch = branch_of(&entries, &a, 2, 5);
+    // The short log does not reach the entry that the two heads name.
+    let short = branch_of(&entries, &a, 2, 2);
+    let (matching, rival) = (head_at(&b, &log, 4, NOW), head_at(&b, &branch, 4, NOW));
+    for checked_against in [&log, &short] {
+        for (first, second) in [(matching, rival), (rival, matching)] {
+            let mut book = book_with(checked_against, first);
+            assert_eq!(record(&mut book, checked_against, second), Err(HeadError::Conflict(b.id)));
+            assert_eq!(book.get(b.id), Some(&first));
+            assert_forked(&book, &log, &a, &b);
+            assert_forked(&book, &branch, &a, &b);
+        }
+    }
+}
+
+#[test]
+fn a_head_that_conflicts_with_a_proof_of_a_fork_is_a_fork_in_every_log() {
+    let (a, b, log, entries) = two_devices();
+    let branch = branch_of(&entries, &a, 2, 5);
+    let mut book = book_with(&log, head_at(&b, &branch, 3, NOW - 2));
+    assert_eq!(record(&mut book, &log, head_at(&b, &branch, 4, NOW)), Ok(Recorded::Forked));
+    assert!(matches!(report(&book, &branch, &a, None).view, ViewCheck::Confirmed { .. }));
+    // Neither the log nor the branch holds this entry at the sequence of the first head.
+    let rival = Position { sequence: 3, hash: EntryHash([1; 32]) };
+    assert_eq!(record(&mut book, &log, SignedHead::sign(VAULT, b.id, rival, NOW - 1, &b.key)), Ok(Recorded::Forked));
+    assert_forked(&book, &branch, &a, &b);
+}
+
+#[test]
+fn a_fork_from_one_log_stays_when_a_later_head_forks_from_another() {
+    let (a, b, log, entries) = two_devices();
+    let branch = branch_of(&entries, &a, 2, 4);
+    let mut book = book_with(&log, head_at(&b, &log, 4, NOW));
+    assert_eq!(record(&mut book, &log, head_at(&b, &branch, 2, NOW - 2)), Ok(Recorded::Forked));
+    assert_eq!(record(&mut book, &branch, head_at(&b, &log, 3, NOW - 1)), Ok(Recorded::Forked));
+    assert_forked(&book, &log, &a, &b);
+    assert_forked(&book, &branch, &a, &b);
+}
+
+#[test]
+fn a_head_that_differs_from_a_log_is_a_fork_there_after_a_later_head_replaces_it() {
+    let (a, b, log, entries) = two_devices();
+    let branch = branch_of(&entries, &a, 2, 4);
+    let short = branch_of(&entries, &a, 2, 2);
+    let mut book = book_with(&log, head_at(&b, &branch, 3, NOW - 1));
+    assert_forked(&book, &log, &a, &b);
+    // The short log reaches neither head's entry, so it shows no fork itself.
+    assert_eq!(record(&mut book, &short, head_at(&b, &log, 4, NOW)), Ok(Recorded::Kept));
+    assert_forked(&book, &log, &a, &b);
+}
+
+#[test]
+fn a_kept_head_is_compared_again_once_the_log_reaches_its_entry() {
+    let (a, b, log, entries) = two_devices();
+    let branch = branch_of(&entries, &a, 2, 5);
+    let short = branch_of(&entries, &a, 2, 2);
+    let mut book = book_with(&short, head_at(&b, &branch, 4, NOW));
+    assert_eq!(report(&book, &short, &a, None).ahead, vec![b.id]);
+    // An earlier head that went back is refused, and the kept head is a fork from the grown log.
+    assert_eq!(record(&mut book, &log, head_at(&b, &log, 3, NOW + 1)), Err(HeadError::WentBack(b.id)));
+    // A later head recorded with a log that does not reach either entry replaces the kept one.
+    let mut grown = log.clone();
+    let extra = sign_next(&grown, &a, &item(9, b"later"));
+    grown.accept(&extra).unwrap();
+    assert_eq!(record(&mut book, &short, head_at(&b, &grown, 5, NOW + 2)), Ok(Recorded::Kept));
+    assert_forked(&book, &grown, &a, &b);
+}
+
+#[test]
+fn a_device_that_forks_from_one_log_only_confirms_the_log_its_heads_follow() {
+    let (a, b, log, entries) = two_devices();
+    let branch = branch_of(&entries, &a, 2, 5);
+    let mut book = book_with(&log, head_at(&b, &branch, 2, NOW - 2));
+    for sequence in [3, 4] {
+        assert_eq!(record(&mut book, &log, head_at(&b, &branch, sequence, NOW - 1)), Ok(Recorded::Forked));
+    }
+    assert_forked(&book, &log, &a, &b);
+    let r = report(&book, &branch, &a, None);
+    assert!(r.forked.is_empty());
+    assert_eq!(r.view, ViewCheck::Confirmed { device: b.id, age_ms: 1 });
+}
+
+#[test]
+fn a_device_stays_forked_from_every_log_its_heads_differed_from() {
+    let (a, b, mut log, mut entries) = two_devices();
+    while log.len() < MAX_FORK_PROOFS as u64 + 3 {
+        let next = sign_next(&log, &a, &item(1, b"more"));
+        append(&mut log, &mut entries, next);
+    }
+    let mut book = HeadBook::new(VAULT);
+    let mut branches: Vec<Log> = Vec::new();
+    // Each branch leaves the log one entry later, so each head differs from its own branch only.
+    for shared in 2..entries.len() {
+        if branches.len() == MAX_FORK_PROOFS {
+            assert!(matches!(report(&book, &log, &a, None).view, ViewCheck::Confirmed { .. }));
+        }
+        let branch = branch_of(&entries, &a, shared, entries.len() as u8);
+        assert_eq!(record(&mut book, &branch, head_at(&b, &log, shared as u64, NOW)), Ok(Recorded::Kept));
+        branches.push(branch);
+        for branch in &branches {
+            assert_forked(&book, branch, &a, &b);
+        }
+    }
+    assert!(branches.len() > MAX_FORK_PROOFS);
+    assert_forked(&book, &log, &a, &b);
 }
 
 fn book_with(log: &Log, head: SignedHead) -> HeadBook {

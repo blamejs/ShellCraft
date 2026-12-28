@@ -7,7 +7,8 @@ use craft_vault::{
     Accepted, Basis, BatchLimits, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class, Comparison, DecodeError,
     DeviceId, Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions,
     KeyEntryList, Log, LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, Position, SignedHead, TOMBSTONE_LEN, Tombstone,
-    VaultId, VaultKey, VerifiedCheckpoint, VersionId, ViewCheck, WrapSecretKey, WrapStore, check_wraps, open_item, seal_under_vault_key,
+    VaultId, VaultKey, VerifiedCheckpoint, VerifyingKey, VersionId, ViewCheck, WrapSecretKey, WrapStore, check_wraps, open_item,
+    seal_under_vault_key,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -504,6 +505,15 @@ fn a_new_device_needs_the_enrolling_devices_key_and_head() {
     let other_id = Enrollment { device: DeviceId([0x55; 16]), ..enrolled(&s.log, &s.b, head) };
     let one_key_twice = [cp.sign(DeviceId([0x55; 16]), &s.b.key), cp.sign(s.b.id, &s.b.key)];
     assert_eq!(cp.verify(&other_id, &one_key_twice).unwrap_err(), CheckpointError::EnrollerKey(DeviceId([0x55; 16])));
+    // Nor may the new id have b's key plus the point of order 2, (0, -1), which b can sign with. The
+    // key is refused before any signature is checked.
+    let mut order_two = [0xff; 32];
+    order_two[0] = 0xec;
+    order_two[31] = 0x7f;
+    let order_two = VerifyingKey::from_bytes(&order_two).unwrap().to_edwards();
+    let mixed = (s.b.key.verifying_key().to_edwards() + order_two).compress().to_bytes();
+    let mixed_key = Enrollment { key: VerifyingKey::from_bytes(&mixed).unwrap(), ..other_id };
+    assert_eq!(cp.verify(&mixed_key, &one_key_twice).unwrap_err(), CheckpointError::EnrollerKey(DeviceId([0x55; 16])));
     // A head at the checkpoint's sequence with another hash.
     let forked_head = Position { sequence: head.sequence, hash: EntryHash([7; 32]) };
     assert_eq!(

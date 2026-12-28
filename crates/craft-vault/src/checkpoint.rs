@@ -9,7 +9,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::codec::{DecodeError, Reader};
 use crate::entry::{DEVICE_ADD_BODY_LEN, DeviceId, Entry, EntryHash, EntryKind, HEADER_LEN, ItemId, SIGNATURE_LEN, VaultId};
-use crate::log::{ListedKeys, Log, LogError, MAX_DEVICES, Position};
+use crate::log::{ListedKeys, Log, LogError, MAX_DEVICES, Position, is_usable_key};
 use crate::merge::{ItemVersions, VersionId};
 
 /// How many entries a device lets the log grow by before it writes the next checkpoint. A device
@@ -198,8 +198,9 @@ impl Checkpoint {
     /// entries that list holds up to the checkpoint, with the same sequences and hashes, so a
     /// checkpoint that adds a device the enrolling device's log does not hold is refused, even when
     /// it is signed with the enrolling device's own key. When a key entry adds the enrolling
-    /// device, it must add it with the enrollment's key, and no other device may have that key. The
-    /// enrolling device must have signed, checked with the enrollment's key, and at least
+    /// device, it must add it with the enrollment's key, and no other device may have that key, which
+    /// must be one a device-add entry may add ([`LogError::BadDeviceAdd`]). The enrolling device
+    /// must have signed, checked with the enrollment's key, and at least
     /// [`MIN_CHECKPOINT_SIGNERS`] different devices must have signed in all, each other one a
     /// device the key entries add.
     ///
@@ -221,7 +222,10 @@ impl Checkpoint {
         }
         self.check_enrolled(enrollment)?;
         let enroller = enrollment.device;
-        if log.devices().any(|d| (d == enroller) != (log.device_key(d) == Some(&enrollment.key))) {
+        // A device-add entry for the enrolling device can be after the checkpoint, so the log has
+        // not always checked this key. Another device's key plus a small-order point is a different
+        // key that the other device can sign with, and would let one secret key count as two signers.
+        if !is_usable_key(&enrollment.key) || log.devices().any(|d| (d == enroller) != (log.device_key(d) == Some(&enrollment.key))) {
             return Err(CheckpointError::EnrollerKey(enroller));
         }
         let digest = self.digest();
@@ -702,7 +706,8 @@ pub enum CheckpointError {
     /// The checkpoint is after the enrolling device's head.
     PastEnrollmentHead,
     /// The key entries add the enrolling device with another key than the enrollment's, or add
-    /// another device with the enrollment's key.
+    /// another device with the enrollment's key, or that key is not a point of the prime-order
+    /// subgroup other than the identity.
     EnrollerKey(DeviceId),
     /// The enrolling device did not sign the checkpoint.
     EnrollerDidNotSign(DeviceId),
