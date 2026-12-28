@@ -304,7 +304,7 @@ does not exist yet. When it is added, it reads the modules listed here and fails
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `crates/craft-vt` | parsing PTY output |
+| `crates/craft-vt` | parsing PTY output and encoding pasted input |
 
 ### Translations
 
