@@ -12,10 +12,10 @@ use hyper::body::Incoming;
 use hyper::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use hyper::{Method, Uri};
 use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore, crypto, version};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto, version};
 use zeroize::Zeroizing;
 
 use crate::endpoints::{check_token_url, split_authority};
@@ -29,11 +29,12 @@ const MAX_HOSTS: usize = 64;
 /// Sends token requests over HTTPS to the hosts of one provider's allowlist.
 ///
 /// Each [`TokenClient::send`] opens one connection, checks the server's certificate against the
-/// Mozilla root store as `webpki-roots` ships it, with TLS 1.2 or 1.3 and the `ring` cryptography
-/// of `rustls`, sends one HTTP/1.1 `POST`, reads the answer and closes the connection. The client
-/// connects to the token endpoint directly, or through the [`Proxy`] that
-/// [`TokenClient::with_proxy`] sets; it reads no proxy from the environment. Cloning it is cheap;
-/// the clones share the TLS configuration and the proxy.
+/// Mozilla root store as `webpki-roots` ships it, with TLS 1.2 or 1.3 and the `aws-lc-rs`
+/// cryptography of `rustls`, sends one HTTP/1.1 `POST`, reads the answer and closes the
+/// connection. In TLS 1.3 it offers the server the post-quantum key exchange `X25519MLKEM768`
+/// first, then the classical ones. The client connects directly or through the [`Proxy`] set by
+/// [`TokenClient::with_proxy`]. It reads no proxy from the environment. Clones share the TLS
+/// configuration and the proxy.
 #[derive(Clone)]
 pub struct TokenClient {
     config: Arc<ClientConfig>,
@@ -85,7 +86,7 @@ impl TokenClient {
     pub fn trusting(allowed_hosts: &[&str], roots: &[&[u8]]) -> Result<Self, Error> {
         let mut store = RootCertStore::empty();
         for root in roots {
-            store.add(tokio_rustls::rustls::pki_types::CertificateDer::from(root.to_vec())).map_err(|_| Error::Tls)?;
+            store.add(rustls::pki_types::CertificateDer::from(root.to_vec())).map_err(|_| Error::Tls)?;
         }
         Self::build(allowed_hosts, store)
     }
@@ -95,7 +96,7 @@ impl TokenClient {
             return Err(Error::Invalid(Field::AllowedHost));
         }
         let hosts = allowed_hosts.iter().map(|host| Host::parse(host)).collect::<Option<Arc<[Host]>>>().ok_or(Error::Invalid(Field::AllowedHost))?;
-        let mut config = ClientConfig::builder_with_provider(Arc::new(crypto::ring::default_provider()))
+        let mut config = ClientConfig::builder_with_provider(Arc::new(crypto::aws_lc_rs::default_provider()))
             .with_protocol_versions(&[&version::TLS13, &version::TLS12])
             .map_err(|_| Error::Tls)?
             .with_root_certificates(roots)

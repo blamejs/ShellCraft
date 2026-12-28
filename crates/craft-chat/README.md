@@ -40,11 +40,12 @@ and ignores a stored copy.
 ## Features
 
 `http` adds `http::HttpTransport` and `http::HttpProvider`, which send each call on its own
-HTTP/1.1 connection with `hyper` on a Tokio runtime, over TLS from `rustls` with its `ring`
-cryptography and the `webpki-roots` certificates (`http::TlsConnector`). Each call runs as a task
-on the runtime the transport was given. Its events wait for the caller in a queue of 256; when the
-queue is full, the task stops reading the socket. The call fails with a timeout when the
-connection takes more than 10 seconds, when no event arrives within 120 seconds of sending, or
+HTTP/1.1 connection with `hyper` on a Tokio runtime, over TLS from `rustls` with its `aws-lc-rs`
+cryptography and the `webpki-roots` certificates (`http::TlsConnector`). In TLS 1.3 it offers the
+server the post-quantum key exchange `X25519MLKEM768` first, then the classical ones. Each call
+runs as a task on the runtime the transport was given. Its events wait for the caller in a queue of
+256; when the queue is full, the task stops reading the socket. The call fails with a timeout when
+the connection takes more than 10 seconds, when no event arrives within 120 seconds of sending, or
 when the connection is silent for 90 seconds after the first event. The clocks run only while the
 task waits on the socket, so a caller that stops reading for a while does not make the call time
 out. Every limit is in `http::Limits`.

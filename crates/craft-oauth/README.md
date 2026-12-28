@@ -48,8 +48,9 @@ or an IPv6 address, without a port. `send` then:
   it opens a connection. Names are compared without regard to ASCII case, and any port is allowed;
 - connects to the token endpoint directly, or through the proxy that `TokenClient::with_proxy`
   sets (see below), and checks the server's certificate against the Mozilla root store that
-  `webpki-roots` ships, with TLS 1.2 or 1.3 through `rustls` and its `ring` cryptography. A
-  certificate that does not chain to those roots fails with `Error::Tls`;
+  `webpki-roots` ships, with TLS 1.2 or 1.3 through `rustls` and its `aws-lc-rs` cryptography. In
+  TLS 1.3 it offers the server the post-quantum key exchange `X25519MLKEM768` first, then the
+  classical ones. A certificate that does not chain to those roots fails with `Error::Tls`;
 - sends one HTTP/1.1 `POST` with `Content-Type: application/x-www-form-urlencoded` and
   `Accept: application/json`, and closes the connection after the answer;
 - refuses a redirect (any 3xx status) with `Error::Redirect` and does not follow it;

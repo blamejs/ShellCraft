@@ -115,6 +115,24 @@ fn a_function_call_with_an_empty_delta_takes_its_arguments_from_the_done_item() 
     assert!(arguments < end && arguments.is_some(), "{events:?}");
 }
 
+// JSON white space is the space, tab, line feed and carriage return only (RFC 8259, section 2).
+#[test]
+fn arguments_of_other_white_space_in_the_done_item_are_passed_on() {
+    for (escape, sent) in [("\\u00a0", "\u{a0}"), ("\\u000b", "\u{b}"), ("\\u00a0{}", "\u{a0}{}")] {
+        let stream = [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"list","arguments":""}}"#,
+            &format!(
+                r#"{{"type":"response.output_item.done","output_index":0,"item":{{"type":"function_call","call_id":"call_a","name":"list","arguments":"{escape}"}}}}"#
+            ),
+        ]
+        .map(frame)
+        .concat();
+        let (events, error) = support::decode(&stream);
+        assert_eq!(error, None);
+        assert!(events.contains(&Event::ToolArguments { index: 0, delta: sent.into() }), "{escape}: {events:?}");
+    }
+}
+
 #[test]
 fn a_refusal_is_shown_and_stops_as_refused() {
     let (events, error) = support::decode(REFUSAL);
