@@ -1,7 +1,7 @@
 //! Tests of `craft-vt`'s actions, through its public API.
 
 use craft_testkit::hostile::{HammerConfig, hammer};
-use craft_vt::{Parser, Sink};
+use craft_vt::{Parser, SgrParams, Sink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -81,6 +81,51 @@ fn text_and_the_four_controls_arrive_in_order() {
 fn sgr_sequences_leave_only_the_text_around_them() {
     let got = actions(&[b"a\x1b[1;31mb\x1b[0mc\x1b[38:2::255:0:0md\x1b[m\x1b[38;5;196;48;5;21me"]);
     assert_eq!(got, "abcde".chars().map(Action::Print).collect::<Vec<_>>());
+}
+
+#[test]
+fn rendition_retains_parameter_groups_between_text_even_when_split() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Text(char),
+        Rendition(Vec<Vec<u16>>),
+    }
+
+    #[derive(Default)]
+    struct Styled(Vec<Event>);
+
+    impl Sink for Styled {
+        fn print(&mut self, c: char) {
+            self.0.push(Event::Text(c));
+        }
+        fn carriage_return(&mut self) {}
+        fn line_feed(&mut self) {}
+        fn backspace(&mut self) {}
+        fn tab(&mut self) {}
+        fn graphic_rendition(&mut self, params: SgrParams<'_>) {
+            self.0.push(Event::Rendition(params.groups().map(<[u16]>::to_vec).collect()));
+        }
+    }
+
+    let bytes = b"A\x1b[1;38:2::16:32:48mB\x1b[48;5;17m\x1b[mC\x1b[>4;2m\x1b[?25h\x1b[2 mD";
+    let expected = [
+        Event::Text('A'),
+        Event::Rendition(vec![vec![1], vec![38, 2, 0, 16, 32, 48]]),
+        Event::Text('B'),
+        Event::Rendition(vec![vec![48], vec![5], vec![17]]),
+        Event::Rendition(vec![vec![0]]),
+        Event::Text('C'),
+        Event::Text('D'),
+    ];
+
+    for split in 0..=bytes.len() {
+        let mut parser = Parser::new();
+        let mut styled = Styled::default();
+        let (first, last) = bytes.split_at(split);
+        parser.advance(&mut styled, first);
+        parser.advance(&mut styled, last);
+        assert_eq!(styled.0, expected, "split at {split}");
+    }
 }
 
 #[test]
