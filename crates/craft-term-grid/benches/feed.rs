@@ -16,7 +16,8 @@ fn main() -> Result<(), GridError> {
     measure("parser to grid within margins", passes, &input, b"\x1b[2;49r\x1b[49H")?;
     measure("parser to alternate grid", passes, &input, b"\x1b[?1049h")?;
     measure("parser and alternate-screen switches", passes, &"\x1b[?1049hpage\x1b[?1049l".repeat(512), b"")?;
-    measure("parser and terminal edits", passes, &"\x1b[3@progress\x1b[2P\x1b[7X\x1b[2L\x1b[2M\x1b[2S\x1b[2T".repeat(512), b"\x1b[2;49r\x1b[4H")
+    measure("parser and terminal edits", passes, &"\x1b[3@progress\x1b[2P\x1b[7X\x1b[2L\x1b[2M\x1b[2S\x1b[2T".repeat(512), b"\x1b[2;49r\x1b[4H")?;
+    measure("parser and programmable tabs", passes, &"\r\t\t\x1b[2Zitem\r\n".repeat(1024), b"\x1b[3g\x1b[6G\x1bH\x1b[101G\x1bH\r")
 }
 
 fn measure(label: &str, passes: i32, input: &str, setup: &[u8]) -> Result<(), GridError> {

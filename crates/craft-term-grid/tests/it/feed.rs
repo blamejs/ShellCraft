@@ -1,6 +1,48 @@
 use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel, TerminalQuery};
 
 #[test]
+fn programmable_tab_stops_move_across_words_in_both_directions() -> Result<(), GridError> {
+    let mut grid = Grid::new(140, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[3g\x1b[6G\x1bH\x1b[65G\x1bH\x1b[129G\x1bH\r");
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\t");
+    assert_eq!(grid.cursor().column, 5);
+    feed.advance(&mut grid, b"\x1b[2I");
+    assert_eq!(grid.cursor().column, 128);
+    feed.advance(&mut grid, b"\x1b[2Z");
+    assert_eq!(grid.cursor().column, 5);
+    feed.advance(&mut grid, b"\x1b[g\r\t");
+    assert_eq!(grid.cursor().column, 64);
+    feed.advance(&mut grid, b"\x1b[65535I");
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 139 });
+    feed.advance(&mut grid, b"\x1b[65535Z");
+    assert_eq!(grid.cursor(), Cursor::default());
+    assert_eq!(grid.changed_rows().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn tab_reset_restores_defaults_and_ignores_unrelated_parameters() -> Result<(), GridError> {
+    let mut grid = Grid::new(17, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[3g\x1b[?5;1W\t");
+    assert_eq!(grid.cursor().column, 16);
+    feed.advance(&mut grid, b"\r\x1b[?5W\x1b[0I");
+    assert_eq!(grid.cursor().column, 8);
+    feed.advance(&mut grid, b"\x1b[1g\r\t");
+    assert_eq!(grid.cursor().column, 8);
+    feed.advance(&mut grid, b"\x1b[9G\x1b[g\r\t");
+    assert_eq!(grid.cursor().column, 16);
+    feed.advance(&mut grid, b"\x1b[?5W\x1b[Z");
+    assert_eq!(grid.cursor().column, 8);
+    let mut narrow = Grid::new(1, 1, 0)?;
+    feed.advance(&mut narrow, b"\x1b[3g\t\x1b[65535Z\x1b[65535I");
+    assert_eq!(narrow.cursor(), Cursor::default());
+    Ok(())
+}
+
+#[test]
 fn character_edits_handle_wide_cell_cuts_and_keep_the_cursor() -> Result<(), GridError> {
     let mut grid = Grid::new(8, 2, 0)?;
     let mut feed = TerminalFeed::new();

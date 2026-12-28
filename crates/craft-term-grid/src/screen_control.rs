@@ -31,6 +31,7 @@ impl Grid {
             ScreenControl::DeleteLines(count) => self.shift_lines(count, true),
             ScreenControl::ScrollUp(count) => self.scroll_margin(count, true),
             ScreenControl::ScrollDown(count) => self.scroll_margin(count, false),
+            ScreenControl::Tabs(tab) => self.apply_tab_control(tab),
         }
     }
 
