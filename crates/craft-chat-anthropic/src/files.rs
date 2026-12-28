@@ -23,11 +23,16 @@
 //! string without control characters, and `expires_at`, when present, an RFC 3339 date and time.
 //! [`deleted`] reads `{"id": ..., "type": "file_deleted"}`,
 //! where `type` may be left out, and checks that the id is the one deleted. A reply that does not
-//! read fails with [`Fault::Malformed`]; the API may still have stored the file, so sending the
-//! upload again can store it twice. A reply that is not 2xx goes through
+//! read fails with [`Fault::Malformed`]. A reply that is not 2xx goes through
 //! [`classify`](crate::refusal::classify): a 404 that names the file is [`CallError::FileGone`],
 //! which for a delete means the file is already gone, and a 413 for a file over the limit is
 //! [`CallError::Invalid`] with that status.
+//!
+//! A malformed success reply or a transport failure can leave an upload's outcome unknown.
+//! The provider may have stored the file before the caller received its ID. Keep that attempt
+//! pending and require reconciliation before a replay. Check the provider's file list before
+//! offering another upload and recover the ID only when the existing file can be identified.
+//! A file name can match more than one entry. See the [List Files API](https://platform.claude.com/docs/en/api/files/list).
 //!
 //! The uploaded file's id is used in a message through [`Uploaded::file_ref`], which gives an
 //! image or document [`FileRef`] with [`FileSource::Uploaded`] for the media types the page maps
@@ -113,7 +118,8 @@ impl Uploaded {
 
 impl AnthropicWire {
     /// The head and form of an upload of `upload`. Fails with [`CallError::Invalid`] when the
-    /// upload breaks one of the limits in the module docs.
+    /// upload breaks one of the limits in the module docs. See the module's recovery guidance
+    /// when sending the form returns an error without a usable file ID.
     pub fn upload_file(&self, upload: &Upload) -> Result<(Head, Form), CallError> {
         if upload.len > MAX_FILE_BYTES {
             return Err(invalid("the file is larger than the 500 MB the Files API takes"));

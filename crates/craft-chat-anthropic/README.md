@@ -33,7 +33,9 @@ sends the bytes and reads the reply.
   U+0000 to U+001F, and an expiry from 3,600 to 7,776,000 seconds. `delete_file` gives the head of
   `DELETE /v1/files/{file_id}`, with the id percent-encoded. `uploaded` reads the file object of
   the reply, whose `file_ref` names the file by its id in a message, and `deleted` checks a
-  delete's reply. `craft-chat`'s `HttpTransport::send` sends both.
+  delete's reply. `craft-chat`'s `HttpTransport::send` sends both. If an upload returns a transport
+  error or a malformed success reply, check its outcome before offering another upload. The
+  provider can retain the original file even when the caller never received its ID.
 
 The format follows the provider's public documentation: the API overview, versions, the Messages
 API reference, streaming, thinking, prompt caching, files, errors and rate limits, each cited by
