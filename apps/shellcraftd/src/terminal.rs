@@ -85,7 +85,7 @@ impl Hosts {
             .arg(rows.to_string())
             .stdin(Stdio::from(fd))
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::null())
             .spawn()?;
         let process = HostProcess { child, cleanup: file.transfer(), registration };
         let response = json!({"session_id": id.to_string(), "endpoint": endpoint});
