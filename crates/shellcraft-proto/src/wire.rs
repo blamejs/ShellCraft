@@ -5,6 +5,9 @@
 
 use std::fmt;
 
+#[cfg(feature = "local-session")]
+pub mod terminal;
+
 /// The version of the native session wire format.
 pub const WIRE_VERSION: u16 = 1;
 /// Length, version, message kind and sequence, encoded little-endian.
@@ -30,6 +33,8 @@ pub enum FrameKind {
     Status = 6,
     /// Requests a complete viewport after a missed or incompatible delta.
     RequestKeyframe = 7,
+    /// Acknowledges one input frame, using the input frame's sequence.
+    InputAck = 8,
 }
 
 impl TryFrom<u16> for FrameKind {
@@ -44,6 +49,7 @@ impl TryFrom<u16> for FrameKind {
             5 => Ok(Self::Close),
             6 => Ok(Self::Status),
             7 => Ok(Self::RequestKeyframe),
+            8 => Ok(Self::InputAck),
             _ => Err(WireError::UnknownKind(kind)),
         }
     }

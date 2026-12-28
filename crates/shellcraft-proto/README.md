@@ -15,6 +15,7 @@ transport, or grid renderer.
 
 `cargo bench -p shellcraft-proto --bench damage_sequence -- --quick` measures delta commits and
 checks allocation counts.
+
 ## Native session framing
 
 Each frame starts with a 16-byte little-endian header containing a 32-bit payload length, a
@@ -25,3 +26,8 @@ oversized payloads as soon as the header arrives. An incomplete frame consumes n
 `wire::Frame` borrows from the caller's receive buffer and returns the unread suffix. Decoding
 takes constant time per frame and performs no allocation or I/O; the transport authenticates its
 peer, owns the buffers, and controls whether each operation is allowed in the current session.
+
+With `local-session` enabled, `wire::terminal` also provides fixed-size payloads for attachment,
+lifecycle status and input acknowledgments. The client attaches using the 16-byte session UUID.
+The server sends a status before streaming the first viewport. An input acknowledgment echoes
+the client's sequence so it can distinguish a queued input event from a known rejection.
