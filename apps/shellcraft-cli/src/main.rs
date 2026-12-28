@@ -15,7 +15,7 @@ const USAGE: &str = "\
 Usage: shellcraft-cli app version [--json OBJECT]
        shellcraft-cli app version --daemon
        shellcraft-cli app docs [--output DIR]
-       shellcraft-cli mcp [--daemon] --automation-read-root DIR --automation-write-root DIR
+       shellcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 
 The version command writes JSON. The docs command writes commands.md and mcp.md to DIR, or docs by default.
 The MCP command serves the registered tools over standard input and output.

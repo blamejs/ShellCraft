@@ -29,7 +29,7 @@ pub fn runtime_dir() -> Result<RuntimeDir, String> {
 }
 
 /// Read the optional development override without opening or creating a directory.
-pub fn explicit_runtime_root() -> Result<Option<PathBuf>, String> {
+fn explicit_runtime_root() -> Result<Option<PathBuf>, String> {
     let path = std::env::var_os("SHELLCRAFT_RUNTIME_DIR").filter(|path| !path.is_empty()).map(PathBuf::from);
     if path.as_ref().is_some_and(|path| !path.is_absolute()) {
         return Err("SHELLCRAFT_RUNTIME_DIR must be an absolute path.".into());
@@ -38,7 +38,7 @@ pub fn explicit_runtime_root() -> Result<Option<PathBuf>, String> {
 }
 
 /// Keep daemon discovery separate from other apps using the suite runtime.
-pub fn daemon_runtime_path(root: &Path) -> PathBuf {
+fn daemon_runtime_path(root: &Path) -> PathBuf {
     root.join(DAEMON_ID)
 }
 
@@ -81,7 +81,7 @@ pub fn app_version_in(directory: &RuntimeDir) -> Result<Value, String> {
 }
 
 /// Query an authorized discovery record within the caller's remaining time budget.
-pub fn app_version_from(record: &InstanceRecord, deadline: Instant) -> Result<Value, String> {
+fn app_version_from(record: &InstanceRecord, deadline: Instant) -> Result<Value, String> {
     if Instant::now() >= deadline {
         return Err("The ShellCraft daemon request timed out.".into());
     }

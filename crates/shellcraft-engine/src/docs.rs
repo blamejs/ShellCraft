@@ -36,9 +36,7 @@ fn mcp_reference() -> String {
         "ShellCraft and its generated commands pass only `mcp`. Automatic launch needs a Launcher update.\n\n",
         "For a manually configured development profile, register the app ID `shellcraft` with the absolute path to ",
         "`shellcraft-cli` and provide `mcp` and both root options as the command arguments. Each option can be repeated and ",
-        "each root must be an existing directory. The standalone version tool reports the installed CLI version.\n\n",
-        "Add `--daemon` to get the version from a running [local daemon](daemon.md). Set `SHELLCRAFT_RUNTIME_DIR` ",
-        "to a directory within an automation read root in both processes.\n\n",
+        "each root must be an existing directory. The version tool reads no files from those directories.\n\n",
         "## Registered tools\n\nTool names come from the command registry.\n",
     ));
     for spec in mcp_commands() {
