@@ -309,6 +309,20 @@ impl<'s> Lexer<'s> {
         Lexer { src, pos: 0, line: 1 }
     }
 
+    /// Starts at the first Rust token of a source file.
+    fn source(src: &'s str) -> Self {
+        let mut lexer = Self::new(src);
+        lexer.pos = src.len() - src.strip_prefix('\u{feff}').unwrap_or(src).len();
+        let start = &src[lexer.pos..];
+        if let Some(after_marker) = start.strip_prefix("#!")
+            && !starts_inner_attribute(after_marker)
+        {
+            let end = start.find('\n').map_or(src.len(), |offset| lexer.pos + offset + 1);
+            lexer.advance(end);
+        }
+        lexer
+    }
+
     fn byte(&self, at: usize) -> Option<u8> {
         self.src.as_bytes().get(at).copied()
     }
@@ -393,6 +407,32 @@ enum Lexed<'s> {
     },
 }
 
+/// Whether the comment starting at `at` is emitted as a Rust doc comment.
+fn is_doc_comment(bytes: &[u8], at: usize) -> bool {
+    match (bytes.get(at + 1), bytes.get(at + 2), bytes.get(at + 3)) {
+        (Some(b'/'), Some(b'/'), next) => next != Some(&b'/'),
+        (Some(b'*'), Some(b'*'), next) => next != Some(&b'*') && next != Some(&b'/'),
+        (Some(b'/' | b'*'), Some(b'!'), _) => true,
+        _ => false,
+    }
+}
+
+/// After an initial `#!`, only ordinary comments and Rust whitespace may precede
+/// the `[` of an inner attribute. See https://doc.rust-lang.org/reference/shebang.html.
+fn starts_inner_attribute(mut rest: &str) -> bool {
+    loop {
+        rest = rest.trim_start_matches(|c| matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'));
+        let bytes = rest.as_bytes();
+        if bytes.starts_with(b"//") && !is_doc_comment(bytes, 0) {
+            rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if bytes.starts_with(b"/*") && !is_doc_comment(bytes, 0) {
+            rest = &rest[block_comment_end(bytes, 0)..];
+        } else {
+            return rest.starts_with('[');
+        }
+    }
+}
+
 impl<'s> Lexer<'s> {
     /// The next token or doc comment. Other comments are skipped.
     fn next_lexed(&mut self) -> Option<Lexed<'s>> {
@@ -405,11 +445,7 @@ impl<'s> Lexer<'s> {
                 // A line comment runs to the line break. `///` (not `////`) and `//!` are doc comments.
                 b'/' if self.byte(at + 1) == Some(b'/') => {
                     let end = bytes.get(at..).and_then(|rest| rest.iter().position(|&c| c == b'\n')).map_or(bytes.len(), |p| at + p);
-                    let doc = match (self.byte(at + 2), self.byte(at + 3)) {
-                        (Some(b'/'), next) => next != Some(b'/'),
-                        (Some(b'!'), _) => true,
-                        _ => false,
-                    };
+                    let doc = is_doc_comment(bytes, at);
                     self.advance(end);
                     if doc {
                         return Some(Lexed::Doc { text: self.src.get(at + 3..end).unwrap_or_default(), line, block: false });
@@ -419,11 +455,7 @@ impl<'s> Lexer<'s> {
                 b'/' if self.byte(at + 1) == Some(b'*') => {
                     let end = block_comment_end(bytes, at);
                     // `/**` (not `/***` or `/**/`) and `/*!` are doc comments.
-                    let doc = match (self.byte(at + 2), self.byte(at + 3)) {
-                        (Some(b'*'), next) => next != Some(b'*') && next != Some(b'/'),
-                        (Some(b'!'), _) => true,
-                        _ => false,
-                    };
+                    let doc = is_doc_comment(bytes, at);
                     self.advance(end);
                     if doc {
                         let close = if bytes.get(end.saturating_sub(2)..end) == Some(b"*/") && end >= at + 5 { end - 2 } else { end };
@@ -595,7 +627,7 @@ pub fn scan(source: &str) -> Scan<'_> {
 /// Reads the tokens of the Rust file `source`, leaving [`Scan::doc_tests`] empty.
 fn scan_tokens(source: &str) -> Scan<'_> {
     let mut out = Scan::default();
-    let mut lexer = Lexer::new(source);
+    let mut lexer = Lexer::source(source);
     let mut depth = 0usize;
     // The depth of `(` and `[` groups outside attributes, such as a macro's arguments.
     let mut groups = 0usize;
@@ -753,7 +785,7 @@ fn attribute<'s>(lexer: &mut Lexer<'s>, uses: &mut Vec<(usize, &'s str)>, paths:
 /// Reports conservatively when more start states or following doc text exceed these bounds.
 fn doc_test_uses(source: &str) -> Vec<usize> {
     let mut lines = Vec::new();
-    let mut lexer = Lexer::new(source);
+    let mut lexer = Lexer::source(source);
     while let Some(lexed) = lexer.next_lexed() {
         if let Lexed::Doc { text, line, block } = lexed {
             if block {
@@ -962,12 +994,17 @@ impl fmt::Display for Setting {
 type Lint = (String, String, Option<Setting>);
 
 /// The lints of the `[lints]` or `[workspace.lints]` table `table`.
-fn lints_of(table: Option<&Item>) -> Vec<Lint> {
+fn lints_of(table: Option<&Item>) -> Result<Vec<Lint>, String> {
     let mut out = Vec::new();
-    let Some(tools) = table.and_then(Item::as_table_like) else { return out };
+    let mut seen = BTreeSet::new();
+    let Some(tools) = table.and_then(Item::as_table_like) else { return Ok(out) };
     for (tool, lints) in tools.iter() {
         let Some(lints) = lints.as_table_like() else { continue };
         for (lint, value) in lints.iter() {
+            let lint = lint.replace('-', "_").to_ascii_lowercase();
+            if !seen.insert((tool, lint.clone())) {
+                return Err(format!("duplicate lint `{tool}.{lint}`"));
+            }
             let setting = match value.as_str() {
                 Some(level) => Some(Setting { level: level.to_owned(), priority: 0 }),
                 None => value.get("level").and_then(Item::as_str).and_then(|level| {
@@ -978,10 +1015,10 @@ fn lints_of(table: Option<&Item>) -> Vec<Lint> {
                     priority.map(|priority| Setting { level: level.to_owned(), priority })
                 }),
             };
-            out.push((tool.to_owned(), lint.replace('-', "_").to_ascii_lowercase(), setting));
+            out.push((tool.to_owned(), lint, setting));
         }
     }
-    out
+    Ok(out)
 }
 
 /// A listed module whose crate is a `shellcraft` member with a library.
@@ -1005,9 +1042,10 @@ impl Module<'_> {
         path.strip_prefix(self.base.as_str()).is_some_and(|rest| rest == ".rs" || rest == "/mod.rs")
     }
 
-    /// Whether `path` is one of the module's files: its own file, or a file below its folder.
-    fn contains(&self, path: &str) -> bool {
-        path.strip_prefix(self.base.as_str()).is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+    /// Whether `path` is the module's own file or one below its folder. Cargo target roots
+    /// are separate source entry points.
+    fn contains(&self, path: &str, target_roots: &BTreeSet<&str>) -> bool {
+        !target_roots.contains(path) && path.strip_prefix(self.base.as_str()).is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
     }
 }
 
@@ -1021,7 +1059,13 @@ fn join(dir: &str, rest: &str) -> String {
 pub fn check(workspace_manifest: &str, listed: &[Listed], members: &[Member], sources: &[Source]) -> Vec<String> {
     let mut problems = Vec::new();
     let workspace_lints = match Document::parse(workspace_manifest) {
-        Ok(doc) => lints_of(doc.get("workspace").and_then(|w| w.get("lints"))),
+        Ok(doc) => match lints_of(doc.get("workspace").and_then(|w| w.get("lints"))) {
+            Ok(lints) => lints,
+            Err(e) => {
+                problems.push(format!("Cargo.toml: {e}"));
+                Vec::new()
+            }
+        },
         Err(e) => {
             problems.push(format!("Cargo.toml is not valid TOML: {e}"));
             Vec::new()
@@ -1035,8 +1079,9 @@ pub fn check(workspace_manifest: &str, listed: &[Listed], members: &[Member], so
         let holds = modules.iter().any(|md| md.listed.krate == m.name);
         problems.extend(check_lints(m, holds, &workspace_lints));
     }
+    let target_roots = members.iter().flat_map(|member| member.roots.iter().map(String::as_str)).collect();
     for s in sources {
-        check_source(s, members, &mut modules, &mut problems);
+        check_source(s, members, &target_roots, &mut modules, &mut problems);
     }
     for md in &modules {
         if !md.has_file {
@@ -1111,6 +1156,10 @@ fn check_lints(m: &Member, holds: bool, workspace: &[Lint]) -> Vec<String> {
         Err(e) => return vec![format!("`{name}`: Cargo.toml is not valid TOML: {e}")],
     };
     let lints = doc.get("lints");
+    let own = match lints_of(lints) {
+        Ok(own) => own,
+        Err(e) => return vec![format!("`{name}`: Cargo.toml: {e}")],
+    };
     let inherits = lints.and_then(|l| l.get("workspace")).and_then(Item::as_bool) == Some(true);
     match (holds, inherits) {
         (false, true) => Vec::new(),
@@ -1121,7 +1170,6 @@ fn check_lints(m: &Member, holds: bool, workspace: &[Lint]) -> Vec<String> {
             "`{name}` holds a module listed in AGENTS.md › `unsafe`, and a crate that holds one sets its own lints instead of `[lints] workspace = true`"
         )],
         (true, false) => {
-            let own = lints_of(lints);
             let setting = |tool: &str, lint: &str| own.iter().find(|(t, l, _)| t == tool && l == lint).map(|(_, _, s)| s.clone());
             let mut problems = Vec::new();
             for &(tool, lint, levels) in EXCEPTION_LINTS {
@@ -1161,10 +1209,10 @@ fn owner_of<'m>(members: &'m [Member], path: &str) -> Option<&'m Member> {
 }
 
 /// The rules for the Rust file `s`. Marks each listed module whose file or declaration it is.
-fn check_source(s: &Source, members: &[Member], modules: &mut [Module<'_>], problems: &mut Vec<String>) {
+fn check_source(s: &Source, members: &[Member], target_roots: &BTreeSet<&str>, modules: &mut [Module<'_>], problems: &mut Vec<String>) {
     let path = s.path.as_str();
     let owner = owner_of(members, path).map(|m| m.name.as_str());
-    let inside = modules.iter().any(|md| owner == Some(md.listed.krate.as_str()) && md.contains(path));
+    let listed_module = modules.iter().position(|md| owner == Some(md.listed.krate.as_str()) && md.contains(path, target_roots));
     for md in modules.iter_mut() {
         if owner == Some(md.listed.krate.as_str()) && md.is_file(path) {
             md.has_file = true;
@@ -1178,7 +1226,7 @@ fn check_source(s: &Source, members: &[Member], modules: &mut [Module<'_>], prob
             }
         }
     }
-    if !inside {
+    if listed_module.is_none() {
         for (line, word) in &scan.uses {
             problems.push(format!("{path}:{line}: `{word}` outside the modules listed in AGENTS.md › `unsafe`"));
         }
@@ -1222,7 +1270,7 @@ fn check_source(s: &Source, members: &[Member], modules: &mut [Module<'_>], prob
             ));
         }
     }
-    if let Some(md) = modules.iter().find(|md| owner == Some(md.listed.krate.as_str()) && md.contains(path)) {
+    if let Some(md) = listed_module.map(|index| &modules[index]) {
         for line in &scan.public_items {
             problems.push(format!(
                 "{path}:{line}: a plain `pub` in `{}`; its items, fields and methods are at most `pub(crate)`, so no `pub use` can export them",
@@ -1233,7 +1281,7 @@ fn check_source(s: &Source, members: &[Member], modules: &mut [Module<'_>], prob
             problems.push(format!("{path}:{line}: `macro_rules!` in `{}`", md.listed));
         }
     }
-    if inside || !holds {
+    if listed_module.is_some() || !holds {
         return;
     }
     for line in &scan.raw_pointers {
@@ -1733,6 +1781,47 @@ unsafe {}
                              all = { level = \"warn\", priority = -1 }\nundocumented_unsafe_blocks = \"deny\"\n";
 
     const WORKSPACE_LINTS: &str = "[lints]\nworkspace = true\n";
+
+    #[test]
+    fn a_shebang_does_not_start_rust_tokens_or_shift_their_lines() {
+        for source in ["#!/usr/bin/env -S rustx pub\npub fn entry() {}", "\u{feff}#!/usr/bin/env -S rustx pub\r\npub fn entry() {}"] {
+            assert_eq!(scan(source).public_items, [2], "{source:?}");
+        }
+
+        assert!(scan("#!/usr/bin/env -S rustx pub").public_items.is_empty());
+        assert_eq!(scan("#! /* ordinary */ [allow(dead_code)]\npub fn entry() {}").public_items, [2]);
+        assert_eq!(scan("#! /*! documentation */ pub\npub fn entry() {}").public_items, [2]);
+        let attribute = "#! /* ordinary */ [cfg_attr(any(), path = \"alternate.rs\")]\npub fn entry() {}";
+        assert_eq!(scan(attribute).paths, [1]);
+    }
+
+    #[test]
+    fn duplicate_normalized_lint_names_are_reported_in_both_manifests() {
+        let setting = "dead_code = \"warn\"\ndead-code = \"warn\"\n";
+        let workspace = WORKSPACE.replace("[workspace.lints.rust]\n", &format!("[workspace.lints.rust]\n{setting}"));
+        let problems = check(&workspace, &[], &[], &[]);
+        assert!(problems.iter().any(|problem| problem.contains("Cargo.toml") && problem.contains("duplicate") && problem.contains("dead_code")));
+
+        let listed = [parse_module("shellcraft-platform::macos::secure_input").unwrap()];
+        let lints = OWN_LINTS.replace("[lints.rust]\n", &format!("[lints.rust]\n{setting}"));
+        let problems = check(WORKSPACE, &listed, &[member("shellcraft-platform", &lints)], &[]);
+        assert!(
+            problems.iter().any(|problem| problem.contains("shellcraft-platform") && problem.contains("duplicate") && problem.contains("dead_code"))
+        );
+    }
+
+    #[test]
+    fn a_target_root_has_its_own_source_policy_inside_a_listed_modules_folder() {
+        let listed = [parse_module("shellcraft-platform::macos::secure_input").unwrap()];
+        let path = "crates/shellcraft-platform/src/macos/secure_input/standalone.rs";
+        let mut members = [member("shellcraft-platform", OWN_LINTS)];
+        let sources = [source(path, "pub fn entry() {}")];
+        let restricted_public_item = |problem: &String| problem.starts_with(path) && problem.contains("a plain `pub`");
+        assert!(check(WORKSPACE, &listed, &members, &sources).iter().any(restricted_public_item));
+
+        members[0].roots.push(path.to_owned());
+        assert!(!check(WORKSPACE, &listed, &members, &sources).iter().any(restricted_public_item));
+    }
 
     fn member(name: &str, lints: &str) -> Member {
         Member {
