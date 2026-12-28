@@ -13,9 +13,12 @@ it finds. It has no I/O, no `unsafe`, and builds for `wasm32-unknown-unknown`.
 | LF (0x0A), VT (0x0B) and FF (0x0C) | `line_feed` |
 | BS (0x08) | `backspace` |
 | HT (0x09) | `tab` |
+| unqualified Select Graphic Rendition (CSI ... m) | `graphic_rendition` |
 
-The parser reads Select Graphic Rendition (`CSI ... m`) and every other escape sequence and
-control string to its end and reports nothing for it. This version does not report OSC strings.
+The SGR callback borrows ordered numeric groups. Semicolons separate groups, colons separate
+subparameters in a group, and omitted values are zero. Sinks can leave the callback at its
+default to ignore rendition changes. Other escape sequences and control strings are consumed
+without an escape-sequence callback. This version does not report OSC strings.
 It also drops the other C0 controls, DEL (0x7F) and the C1 controls, whether written as UTF-8 or
 as a single byte from 0x80 to 0x9F. Other bytes that are not valid UTF-8 print U+FFFD. A character
 or a sequence may be split between two calls to `Parser::advance`.
