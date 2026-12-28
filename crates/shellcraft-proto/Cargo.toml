@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[dependencies]
+shellcraft-model = { path = "../shellcraft-model" }
+
 [dev-dependencies]
 stats_alloc.workspace = true
 

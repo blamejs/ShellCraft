@@ -6084,6 +6084,17 @@ name = "shellcraft-formats"
 version = "0.1.0"
 
 [[package]]
+name = "shellcraft-host-core"
+version = "0.1.0"
+dependencies = [
+ "craft-pty",
+ "craft-term-grid",
+ "shellcraft-model",
+ "shellcraft-proto",
+ "stats_alloc",
+]
+
+[[package]]
 name = "shellcraft-model"
 version = "0.1.0"
 dependencies = [
@@ -6095,6 +6106,7 @@ dependencies = [
 name = "shellcraft-proto"
 version = "0.1.0"
 dependencies = [
+ "shellcraft-model",
  "stats_alloc",
 ]
 
