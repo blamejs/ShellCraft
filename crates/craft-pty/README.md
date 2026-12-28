@@ -92,7 +92,9 @@ allocate.
 
 `cargo bench -p craft-pty` prints the throughput of `chunk_len` and `InputBuffer`, the mean
 round trip of one key press through `cat`, and the throughput of 64 MiB through `cat`.
-On Windows it measures input round trips through ConPTY.
+On Windows it measures input round trips and the throughput of 64 MiB of console output through
+ConPTY. It reports observed console bytes and verifies every complete output row. With --quick,
+the output workload is 8 MiB.
 Use `cargo bench -p craft-pty --bench pty -- --quick` for shorter workloads.
 
 ## License
