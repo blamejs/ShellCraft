@@ -28,7 +28,7 @@ pub use task::TaskWake;
 mod task {
     use std::task::Waker;
 
-    use crossbeam_queue::ArrayQueue;
+    use atomic_waker::AtomicWaker;
 
     use super::Wake;
 
@@ -62,18 +62,18 @@ mod task {
     /// ```
     #[derive(Debug)]
     pub struct TaskWake {
-        waker: ArrayQueue<Waker>,
+        waker: AtomicWaker,
     }
 
     impl TaskWake {
         /// A `TaskWake` with no waker registered.
         pub fn new() -> TaskWake {
-            TaskWake { waker: ArrayQueue::new(1) }
+            TaskWake { waker: AtomicWaker::new() }
         }
 
         /// Registers the waker of the task that will wait, in place of the one registered before.
         pub fn register(&self, waker: &Waker) {
-            drop(self.waker.force_push(waker.clone()));
+            self.waker.register(waker);
         }
     }
 
@@ -86,9 +86,7 @@ mod task {
     impl Wake for TaskWake {
         /// Wakes the registered waker and removes it.
         fn wake(&self) {
-            if let Some(waker) = self.waker.pop() {
-                waker.wake();
-            }
+            self.waker.wake();
         }
     }
 

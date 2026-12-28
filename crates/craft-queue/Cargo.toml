@@ -11,10 +11,11 @@ readme = "README.md"
 # `Wake` for `mio::Waker`. Native targets only: on `wasm32` the feature adds nothing.
 mio = ["dep:mio"]
 # `TaskWake`, a `Wake` that wakes an async task.
-async = []
+async = ["dep:atomic-waker"]
 
 [dependencies]
-# The bounded lock-free queue under every ring, coalescing queue and slot pool.
+atomic-waker = { version = "1.1.2", optional = true }
+# The bounded queue still used by the ring and coalescing implementations.
 crossbeam-queue = "0.3.14"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
