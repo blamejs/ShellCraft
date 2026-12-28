@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
@@ -16,8 +17,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut screen = preview::Screen::Terminal;
     let mut screenshot = None;
     if let Some(flag) = args.next() {
+        let usage = || text("Use shellcraft or shellcraft --screenshot <screen> <file.png>.");
+        if flag == "--help" || flag == "-h" {
+            if args.next().is_some() {
+                return Err(usage().into());
+            }
+            let mut output = io::stdout().lock();
+            writeln!(output, "{}", usage())?;
+            writeln!(output, "{}", text("Choose terminal, accounts, hosts, agent, palette, settings, or tools."))?;
+            return Ok(());
+        }
         if flag != "--screenshot" {
-            return Err(text("Use shellcraft or shellcraft --screenshot <screen> <file.png>.").into());
+            return Err(usage().into());
         }
         let name = args.next().and_then(|v| v.into_string().ok()).ok_or_else(|| text("A screen name is required."))?;
         screen = preview::Screen::parse(&name).ok_or_else(|| text("Choose terminal, accounts, hosts, agent, palette, settings, or tools."))?;

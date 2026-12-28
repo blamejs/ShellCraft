@@ -139,6 +139,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
 | `craft-keywrap` | L1 |
+| `craft-layered-file` | L2 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
@@ -298,13 +299,13 @@ the commit. Results are compared between runs and are never asserted in a unit t
 
 ### Hot-path modules
 
-The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check
-does not exist yet. When it is added, it reads the modules listed here and fails on `Mutex` and
-`RwLock` in them.
+A pull request that adds a hot-path module adds its row here. `cargo xtask hotpath` fails when it
+finds a `Mutex` or `RwLock` identifier in the listed Rust sources. It also warns about operations
+that may allocate. The counting allocator in each hot-path benchmark checks actual allocations.
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `crates/craft-vt` | parsing PTY output |
+| `crates/craft-vt/src` | parsing PTY output |
 
 ### Translations
 
@@ -410,6 +411,7 @@ failure:
 | `brands` | user-visible text names no other terminal app (see Assets and product names) |
 | `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
+| `hotpath` | fails on explicit lock identifiers in the declared hot-path modules and reports possible allocations |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`
