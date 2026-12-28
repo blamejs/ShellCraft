@@ -52,10 +52,8 @@ fn a_file_without_an_execute_bit_is_not_a_program() {
 #[test]
 fn a_file_only_its_group_may_execute_is_not_a_program_for_its_owner() {
     use std::os::unix::fs::PermissionsExt;
-    // root may execute a file with any execute bit set, so the check means nothing as root.
-    let uid = craft_process::Command::new("id").arg("-u").run().unwrap();
-    if uid.stdout.text().trim() == "0" {
-        return;
+    if rustix::process::getuid().is_root() {
+        return; // Root may execute a file with any execute bit set.
     }
     let dir = crate::scratch("which-group").unwrap();
     let path = dir.join("tool");

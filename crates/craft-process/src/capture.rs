@@ -344,6 +344,7 @@ mod tests {
     #[test]
     fn a_long_line_arrives_in_pieces_no_longer_than_the_limit() {
         let got = lines(4, &[b"abcdefgh\nxy\n"]);
+        assert!(!got.is_empty());
         assert!(got.iter().all(|l| l.len() <= 4));
         assert_eq!(got.concat(), b"abcdefghxy");
         // The line break right after a cut does not add an empty line.
