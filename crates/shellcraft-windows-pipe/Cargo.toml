@@ -1,0 +1,20 @@
+[package]
+name = "shellcraft-windows-pipe"
+description = "Windows session attachment pipes for ShellCraft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+compio = { version = "=0.19.2", default-features = false, features = ["fs", "time"] }
+getrandom = "0.4"
+interprocess = { version = "=2.4.4", default-features = false }
+widestring = "1"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true
