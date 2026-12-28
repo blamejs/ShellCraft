@@ -1174,7 +1174,7 @@ fn printed(line: &str, from: usize) -> bool {
             "&" if !shell_list_ampersand(line, i) => continue,
             _ if enclosing.last().is_some_and(|&(open, _, _)| Some(open) == shell_group_opener(token)) => {
                 if let Some(("(", open, before)) = enclosing.pop()
-                    && line[..open].ends_with(['$', '<', '>'])
+                    && (line[..open].ends_with(['$', '<', '>']) || shell_prints(&line[before..open]))
                 {
                     cut = before;
                     continue;
@@ -1184,10 +1184,7 @@ fn printed(line: &str, from: usize) -> bool {
         }
         cut = next;
     }
-    // `echo` or `printf` as an unquoted word of the command: its name, through a path or a
-    // wrapper (`/bin/echo`, `command -p echo`, `env -u X printf`, `time echo`), not a quoted value.
-    let command = unquoted(&line[cut..from]);
-    if ["echo", "printf"].iter().all(|w| words(&command, w.as_bytes(), 0, command.len()).is_empty()) {
+    if !shell_prints(&line[cut..from]) {
         return false;
     }
     // The pipeline goes on through a single `|` (`echo … | tee -a "$GITHUB_ENV"`), a line break
@@ -1250,8 +1247,14 @@ fn shell_list_ampersand(script: &str, at: usize) -> bool {
     !(script[..at].ends_with(['>', '<', '|']) || script[at + 1..].starts_with('>'))
 }
 
+/// Whether the shell command names a print utility, including a path or a wrapper.
+fn shell_prints(command: &str) -> bool {
+    let command = unquoted(command);
+    ["echo", "printf"].iter().any(|name| !words(&command, name.as_bytes(), 0, command.len()).is_empty())
+}
+
 /// The bytes of a shell command with the text inside quotes replaced by spaces, at the same offsets.
-/// A quoted `echo` or `printf` (`"echo" …`) is a command name and stays.
+/// A quoted name or path to `echo` or `printf` stays visible.
 fn unquoted(command: &str) -> Vec<u8> {
     let (mut out, mut quote, mut escaped) = (command.as_bytes().to_vec(), None, false);
     let mut opened = 0;
@@ -1263,7 +1266,8 @@ fn unquoted(command: &str) -> Vec<u8> {
             escaped = true;
         } else if quote == Some(c) {
             quote = None;
-            if matches!(&command[opened + 1..i], "echo" | "printf") && !command[..opened].ends_with('=') {
+            let name = command[opened + 1..i].rsplit('/').next().unwrap_or_default();
+            if matches!(name, "echo" | "printf") && !command[..opened].ends_with('=') {
                 out[opened + 1..i].copy_from_slice(&command.as_bytes()[opened + 1..i]);
             }
         } else if quote.is_none() && matches!(c, '\'' | '"') {
@@ -1306,7 +1310,7 @@ fn writes_env(region: &str, script: &str, region_at: usize) -> bool {
                 if let Some((_, target)) = tokens.next()
                     && stdout
                 {
-                    stdout_env = match copied_descriptor(target) {
+                    stdout_env = match copied_descriptor(unquote_shell_word(target)) {
                         Some("1") => stdout_env,
                         Some(source) => env_file_descriptor(script, source, region_at + at),
                         None => redirect.is_none() && env_file_path(target),
@@ -1323,11 +1327,7 @@ fn writes_env(region: &str, script: &str, region_at: usize) -> bool {
                 (command, wrapper, path_seen) = (None, "", false);
             }
             _ if command.is_none() => {
-                let word = token
-                    .strip_prefix('"')
-                    .and_then(|word| word.strip_suffix('"'))
-                    .or_else(|| token.strip_prefix('\'').and_then(|word| word.strip_suffix('\'')))
-                    .unwrap_or(token);
+                let word = unquote_shell_word(token);
                 let name = word.rsplit('/').next().unwrap_or(word);
                 if matches!((wrapper, token), ("command", "-v" | "-V") | ("sudo", "-l" | "-ll" | "--list")) {
                     command = Some(wrapper);
@@ -1415,7 +1415,8 @@ fn env_file_descriptor(script: &str, fd: &str, before: usize) -> bool {
             op @ (">" | ">>" | ">|" | ">&" | "<" | "&>" | "&>>") => {
                 let Some((_, target)) = tokens.next() else { break };
                 let number = redirect.map(|_| descriptor_number(token));
-                let copied = if op == ">&" { copied_descriptor(target) } else { None };
+                let descriptor = unquote_shell_word(target);
+                let copied = if op == ">&" { copied_descriptor(descriptor) } else { None };
                 let opens = match copied {
                     // Stdout from an earlier `exec` is left out, since a pipe can replace it.
                     Some(source) => {
@@ -1426,7 +1427,7 @@ fn env_file_descriptor(script: &str, fd: &str, before: usize) -> bool {
                     None => op != "<" && env_file_path(target),
                 };
                 // `&>` and a `>&` with a file and no number redirect stdout and stderr.
-                let both = op.starts_with('&') || (op == ">&" && copied.is_none() && target != "-");
+                let both = op.starts_with('&') || (op == ">&" && copied.is_none() && descriptor != "-");
                 let redirected = match &number {
                     Some(number) => std::slice::from_ref(number),
                     None if op == "<" => &["0"],
@@ -1435,7 +1436,7 @@ fn env_file_descriptor(script: &str, fd: &str, before: usize) -> bool {
                 };
                 let state = if exec_only { &mut kept } else { &mut own };
                 // `4>&3-` moves the descriptor: it closes the source.
-                if let Some(source) = copied.filter(|_| target.ends_with('-')) {
+                if let Some(source) = copied.filter(|_| descriptor.ends_with('-')) {
                     state.insert(source, false);
                 }
                 state.extend(redirected.iter().map(|&fd| (fd, opens)));
@@ -1454,6 +1455,14 @@ fn env_file_descriptor(script: &str, fd: &str, before: usize) -> bool {
         }
     }
     own.get(fd).or_else(|| kept.get(fd)).copied().unwrap_or(false)
+}
+
+/// Removes paired quotes from a shell word when interpreting its literal value.
+fn unquote_shell_word(word: &str) -> &str {
+    word.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| word.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')))
+        .unwrap_or(word)
 }
 
 /// The number of a descriptor without its leading zeros (`01` is `1`).
@@ -1606,7 +1615,7 @@ fn command_breaks(script: &str) -> Vec<(usize, &str)> {
                         if word == "case" {
                             cases.push(ShellCase::Value);
                         }
-                        command_start = matches!(word, "{" | "if" | "do") || shell_command_prefix(word);
+                        command_start = matches!(word, "{" | "if" | "do" | "time") || shell_command_prefix(word);
                     }
                     _ => {}
                 }
@@ -2713,11 +2722,21 @@ fn blank_discarded(m: &[u8], out: &mut [u8], t: &TestFn, drops: (bool, bool, boo
             && discarded_value(m, t, at, close, drops)
         {
             blank(out, at, close + 1);
+        } else if m.get(open) == Some(&b'|')
+            && let Some(params) = closure_params_end(&m[..t.close], open + 1)
+        {
+            let body = skip_ws(m, params + 1);
+            if m[body..].starts_with(b"->")
+                && let Some(close) = closure_block(m, body + 2, t.close).and_then(|block| matching(m, block))
+                && immediate_call_is_discarded(m, t, at, skip_ws(m, close + 1), drops)
+            {
+                blank(out, at, close + 1);
+            }
         }
     }
     for group in (t.open..t.close).filter(|&i| m[i] == b'(') {
         let start = skip_ws(m, group + 1);
-        let pipe = after_async_move(m, start).0;
+        let (pipe, asynchronous) = after_async_move(m, start);
         if m.get(pipe) != Some(&b'|') {
             continue;
         }
@@ -2729,10 +2748,17 @@ fn blank_discarded(m: &[u8], out: &mut [u8], t: &TestFn, drops: (bool, bool, boo
         // In a tuple (`(|| 1, check())`), the closure ends at the comma and the other elements run.
         let Some(&[(_, body_end)]) = body.map(|body| split_args(m, body, end)).as_deref() else { continue };
         let last = m[..body_end].trim_ascii_end().len() - 1;
-        if closure_uncalled(m, pipe, body_end) && discarded_value(m, t, start, last, drops) {
+        let call = skip_ws(m, end + 1);
+        let discarded_call = asynchronous && immediate_call_is_discarded(m, t, group, call, drops);
+        if discarded_call || (closure_uncalled(m, pipe, body_end) && discarded_value(m, t, start, last, drops)) {
             blank(out, start, last + 1);
         }
     }
+}
+
+/// Whether an immediate call of a closure is wholly inside the test and its result is discarded.
+fn immediate_call_is_discarded(m: &[u8], t: &TestFn, start: usize, call: usize, drops: (bool, bool, bool)) -> bool {
+    m.get(call) == Some(&b'(') && matching(m, call).is_some_and(|end| end < t.close && discarded_value(m, t, start, end, drops))
 }
 
 /// Replaces in `out` each `let` statement of the body of `t` that binds a closure, async closure
@@ -7712,20 +7738,31 @@ fn indexed_value(
     local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>,
     preserve_indirection: bool,
 ) -> Option<(String, usize)> {
+    indexed_value_at(expr, pos, local, preserve_indirection, 32)
+}
+
+fn indexed_value_at(
+    expr: &str,
+    pos: usize,
+    local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>,
+    preserve_indirection: bool,
+    budget: usize,
+) -> Option<(String, usize)> {
+    let remaining = budget.checked_sub(1)?;
     let expr = if preserve_indirection { expr } else { expr.trim_start_matches(['&', '*']) };
     let inner = without_grouping(expr);
     if inner != expr {
-        return indexed_value(inner, pos, local, preserve_indirection);
+        return indexed_value_at(inner, pos, local, preserve_indirection, remaining);
     }
     if preserve_indirection && expr.starts_with(['&', '*']) {
         return Some((expr.to_owned(), pos));
     }
     let b = expr.as_bytes();
     if !preserve_indirection && let Some(boxed) = boxed_argument(expr) {
-        return indexed_value(boxed, pos, local, false);
+        return indexed_value_at(boxed, pos, local, false, remaining);
     }
     if let Some(receiver) = expr.strip_suffix(".as_slice()").or_else(|| expr.strip_suffix(".as_ref()")) {
-        let (container, at) = indexed_value(receiver, pos, local, false)?;
+        let (container, at) = indexed_value_at(receiver, pos, local, false, remaining)?;
         fixture_elements(&container)?;
         return Some((container, at));
     }
@@ -7743,7 +7780,7 @@ fn indexed_value(
             return None;
         }
         if open > 0 && (is_ident(b[open - 1]) || b[open - 1] >= 0x80 || matches!(b[open - 1], b')' | b']' | b'}')) {
-            let (container, at) = indexed_value(&expr[..open], pos, local, false)?;
+            let (container, at) = indexed_value_at(&expr[..open], pos, local, false, remaining)?;
             let items = fixture_elements(&container)?;
             let subscript = without_grouping(&expr[open + 1..b.len() - 1]);
             if subscript == ".." {
@@ -7780,17 +7817,17 @@ fn indexed_value(
                 return None;
             }
             let &(from, to) = args.get(if repeat.is_some() { 0 } else { index })?;
-            return indexed_value(&items[from..to], at, local, preserve_indirection);
+            return indexed_value_at(&items[from..to], at, local, preserve_indirection, remaining);
         }
     }
     if let Some((base, field)) = last_field(expr) {
-        let (base, base_at) = indexed_value(base, pos, local, false)?;
+        let (base, base_at) = indexed_value_at(base, pos, local, false, remaining)?;
         let (value, at) = field_value(&base, field, base_at, local)?;
-        return indexed_value(&value, at, local, preserve_indirection);
+        return indexed_value_at(&value, at, local, preserve_indirection, remaining);
     }
     if plain_local(expr) {
         if let Some((_, init, at)) = local(expr, pos) {
-            return indexed_value(&init, at, local, preserve_indirection);
+            return indexed_value_at(&init, at, local, preserve_indirection, remaining);
         }
         if b[0].is_ascii_lowercase() || b[0] == b'_' {
             return None;
@@ -7886,7 +7923,7 @@ fn receiver_start(op: &[u8], dot: usize) -> usize {
 fn user_value(expr: &str, pos: usize, local: &dyn Fn(&str, usize) -> Option<(bool, String, usize)>) -> bool {
     let expr = expr.trim_start_matches(['&', '*']);
     if let Some((base, field)) = last_field(expr) {
-        return field_value(base, field, pos, local).is_some_and(|(v, at)| user_value(&v, at, local));
+        return field_value(base, field, pos, local).is_some_and(|(value, at)| user_value_not_constant(&value, at, local));
     }
     if expr.starts_with('(') {
         return matching(expr.as_bytes(), 0) == Some(expr.len() - 1) && user_value(&expr[1..expr.len() - 1], pos, local);
@@ -10312,6 +10349,10 @@ mod tests {
             "core::mem::drop(|| -> () { assert_eq!(f(), 1); });",
             "drop(|| -> Result<(), Error> { assert_eq!(f(), 1); Ok(()) });",
             "let _ = (|| assert_eq!(f(), 1));",
+            "let _ = (|| { assert_eq!(f(), 1); });",
+            "let _ = (async || { assert_eq!(f(), 1); })();",
+            "let _ = async || -> () { assert_eq!(f(), 1); }();",
+            "drop((async || { assert_eq!(f(), 1); })());",
         ] {
             let src = format!("#[test]\nfn t() {{\n    {dropped}\n}}\n");
             assert_eq!(hits(&src), [(2, "no-assertion")], "{dropped}");
@@ -10327,6 +10368,9 @@ mod tests {
             "drop((|| assert_eq!(f(), 1))());",
             "drop(async || -> () { assert_eq!(f(), 1); }().await);",
             "(|| assert_eq!(f(), 1))();",
+            "(async || { assert_eq!(f(), 1); })().await;",
+            "block_on((async || { assert_eq!(f(), 1); })());",
+            "let _ = (async |_| { assert_eq!(f(), 1); })(assert_eq!(g(), 2));",
             "let _ = (|| 1, assert_eq!(f(), 1));",
             "run(|| assert_eq!(f(), 1));",
             "let drop = runner; drop(async { assert_eq!(f(), 1); });",
@@ -11328,6 +11372,20 @@ mod tests {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
         }
         for line in ["  echo hi; MY_SAMPLES=x cargo test", "  printf 'MY_SAMPLES=x\\n' >> \"$GITHUB_ENV\""] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+    }
+
+    #[test]
+    fn print_arguments_and_a_quoted_print_executable_do_not_set_ci_variables() {
+        for line in ["run: echo (Get-Date) 'MY_SAMPLES=x'", "run: \"/usr/bin/printf\" 'MY_SAMPLES=x'", "run: echo 'MY_SAMPLES=x' < \"$GITHUB_ENV\""] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
+        }
+    }
+
+    #[test]
+    fn timed_groups_and_quoted_descriptors_record_real_ci_variable_writes() {
+        for line in ["run: (time { echo 'MY_SAMPLES=x'; } >> \"$GITHUB_ENV\")", "run: exec 3>>\"$GITHUB_ENV\"; echo 'MY_SAMPLES=x' >&\"3\""] {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
         }
     }
@@ -14799,6 +14857,26 @@ mod tests {
         assert_eq!(only("fixture-only", &container), [(2, "fixture-only")], "the length of the container itself");
         let constant = user.replace("[Table([5, 6])]", "[Table::VALUES]");
         assert_eq!(only("fixture-only", &constant), [(2, "fixture-only")], "the length of an associated array constant");
+    }
+
+    #[test]
+    fn a_method_on_a_tuple_field_that_reads_an_associated_fixture_is_constant() {
+        let source = "#[test]\nfn t() {\n    assert_eq!((Table::VALUES,).0.len(), 2);\n}\n";
+        assert_eq!(only("constant-echo", source), [(2, "constant-echo")]);
+        let constructed = source.replace("Table::VALUES", "Table([5, 6])");
+        assert_eq!(only("constant-echo", &constructed), []);
+    }
+
+    #[test]
+    fn receiver_resolution_stops_at_its_depth_limit() {
+        let no_locals = |_: &str, _: usize| None;
+        let shallow = "Box::new(Box::new(Table([5,6])))";
+        assert_eq!(indexed_value(shallow, 0, &no_locals, false), Some(("Table([5,6])".to_owned(), 0)));
+
+        let deep = format!("{}Table([5,6]){}", "Box::new(".repeat(64), ")".repeat(64));
+        assert_eq!(indexed_value(&deep, 0, &no_locals, false), None);
+        let chain = format!("[5,6]{}", ".as_ref()".repeat(64));
+        assert_eq!(indexed_value(&chain, 0, &no_locals, false), None);
     }
 
     #[test]
