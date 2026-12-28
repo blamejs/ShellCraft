@@ -57,7 +57,7 @@ impl InProcessSession {
     pub fn login_shell(id: SessionId, size: ScreenSize, history: usize, cwd: Option<&Path>, helper: &Path) -> io::Result<PendingSession> {
         let cwd = cwd.map(Path::to_path_buf);
         Self::begin_launch(id, size, history, helper, move || {
-            let spawn = Spawn::login_shell();
+            let spawn = Spawn::login_shell().env("TERM", "dumb").env_remove("COLORTERM");
             match cwd {
                 Some(directory) => spawn.current_dir(directory),
                 None => spawn,
@@ -175,7 +175,7 @@ impl TerminalSession for InProcessSession {
         {
             self.child = None;
             self.io.input().clear();
-            if let Some(reaper) = &self.reaper {
+            if let Some(reaper) = &mut self.reaper {
                 reaper.finish();
             }
             let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: status.code() }));
@@ -204,36 +204,52 @@ impl Drop for InProcessSession {
 struct Reaper {
     children: SyncSender<Child>,
     finished: Arc<AtomicBool>,
-    wake: Waker,
+    wake: Option<Arc<Waker>>,
 }
 
 impl Reaper {
     fn start() -> io::Result<Self> {
+        Self::start_worker(|| {})
+    }
+
+    fn start_worker(before_first_poll: impl FnOnce() + Send + 'static) -> io::Result<Self> {
         let (children, receive) = mpsc::sync_channel::<Child>(1);
         let mut poll = Poll::new()?;
-        let wake = Waker::new(poll.registry(), Token(0))?;
+        let wake = Arc::new(Waker::new(poll.registry(), Token(0))?);
         let finished = Arc::new(AtomicBool::new(false));
         let worker_finished = Arc::clone(&finished);
+        let worker_wake = Arc::clone(&wake);
         let mut events = Events::with_capacity(1);
         thread::Builder::new().name("shellcraft-terminal-reaper".into()).spawn(move || {
-            while !worker_finished.load(Ordering::Acquire) {
-                match poll.poll(&mut events, None) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => return,
+            if !worker_finished.load(Ordering::Acquire) {
+                before_first_poll();
+                loop {
+                    match poll.poll(&mut events, None) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => return,
+                    }
+                    if worker_finished.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
             }
+            // The descriptor must stay registered until the worker consumes the wakeup.
+            drop(poll);
+            drop(worker_wake);
             if let Ok(mut child) = receive.try_recv() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
         })?;
-        Ok(Self { children, finished, wake })
+        Ok(Self { children, finished, wake: Some(wake) })
     }
 
-    fn finish(&self) {
-        self.finished.store(true, Ordering::Release);
-        let _ = self.wake.wake();
+    fn finish(&mut self) {
+        if let Some(wake) = self.wake.take() {
+            self.finished.store(true, Ordering::Release);
+            let _ = wake.wake();
+        }
     }
 
     fn handoff(self, child: Child) {
@@ -273,6 +289,30 @@ mod tests {
         assert_ne!(started.recv_timeout(timeout)?, owner);
         assert!(pending.try_take()?.is_none());
         release.try_send(())?;
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_owner_wakes_a_delayed_reaper() -> Result<(), Box<dyn std::error::Error>> {
+        let (worker, entered_poll) = mpsc::sync_channel(1);
+        let (release, allow_poll) = mpsc::sync_channel(1);
+        let timeout = Duration::from_secs(5);
+        let reaper = Reaper::start_worker(move || {
+            let _ = worker.try_send(());
+            let _ = allow_poll.recv_timeout(timeout);
+        })?;
+        let wake = Arc::downgrade(reaper.wake.as_ref().ok_or_else(|| io::Error::other("missing reaper waker"))?);
+
+        entered_poll.recv_timeout(timeout)?;
+        drop(reaper);
+        assert!(wake.upgrade().is_some());
+        release.try_send(())?;
+
+        let deadline = std::time::Instant::now() + timeout;
+        while wake.strong_count() != 0 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(wake.upgrade().is_none());
         Ok(())
     }
 }
