@@ -98,8 +98,8 @@ fn parts_keep_their_order_across_messages_and_items() {
 fn empty_arguments_are_an_empty_object_and_bad_ones_fail_before_sending() {
     let body = body(&request(vec![assistant(vec![call("c1", "  ")])]));
     assert_eq!(body["input"][0]["arguments"], "{}");
-    for bad in ["[1]", "{", "\"text\"", "{} {}"] {
-        assert!(matches!(encode_err(&request(vec![assistant(vec![call("c1", bad)])])), CallError::Invalid { status: None, .. }), "{bad}");
+    for bad in ["[1]", "{", "\"text\"", "{} {}", "\u{a0}", "\u{b}"] {
+        assert!(matches!(encode_err(&request(vec![assistant(vec![call("c1", bad)])])), CallError::Invalid { status: None, .. }), "{bad:?}");
     }
 }
 
