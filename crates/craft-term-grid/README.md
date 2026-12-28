@@ -25,7 +25,8 @@ owns the feed and model and supplies the bytes directly.
 Newly exposed rows are blank. Scrolling keeps the last requested number of rows and
 discards the oldest when that space is full. Printing in the final column leaves wrapping
 pending until the next printable character. Carriage return, line feed, and backspace
-cancel the pending wrap. Tabs stop every eight columns up to the right margin.
+cancel the pending wrap. Tab stops start every eight columns. Programs can set or clear
+stops and move forward or backward by a counted number, staying within the viewport.
 
 Cursor controls set positions or move within the visible screen. Erase controls clear an
 inclusive range of cells and preserve the cursor position. Erasing either half of a wide

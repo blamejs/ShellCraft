@@ -14,13 +14,14 @@ mod feed;
 mod screen_buffer;
 mod screen_control;
 mod scroll_region;
+mod tab_stops;
 
 use screen_buffer::ScreenBuffer;
 use scroll_region::ScrollRegion;
+use tab_stops::TabStops;
 
 pub use feed::{OscTerminator, TerminalFeed, TerminalQuery};
 
-const TAB_WIDTH: usize = 8;
 const MAX_CELLS: usize = 1 << 26;
 
 /// A visible or historical terminal cell.
@@ -101,6 +102,7 @@ pub struct Grid {
     pending_wrap: bool,
     damage: RowDamage,
     scroll_region: ScrollRegion,
+    tab_stops: TabStops,
 }
 
 impl Grid {
@@ -112,6 +114,7 @@ impl Grid {
         let inactive_screen = ScreenBuffer::new(columns, rows, 0)?;
         let damage = RowDamage::new(rows)?;
         let scroll_region = ScrollRegion::full(rows);
+        let tab_stops = TabStops::new(columns)?;
         Ok(Self {
             columns,
             rows,
@@ -122,6 +125,7 @@ impl Grid {
             pending_wrap: false,
             damage,
             scroll_region,
+            tab_stops,
         })
     }
 
@@ -234,8 +238,7 @@ impl TerminalModel for Grid {
     }
 
     fn tab(&mut self) {
-        let next = (self.cursor.column / TAB_WIDTH + 1) * TAB_WIDTH;
-        self.cursor.column = next.min(self.columns - 1);
+        self.cursor.column = self.tab_stops.next(self.cursor.column, self.columns - 1);
     }
 
     fn screen_control(&mut self, control: craft_vt::ScreenControl) {

@@ -27,6 +27,17 @@ pub enum ScreenSwitch {
     SaveCursorAndClear,
 }
 
+/// Cursor travel and configuration for the terminal's tab stops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TabControl {
+    Forward(u16),
+    Backward(u16),
+    SetStop,
+    ClearStop,
+    ClearAll,
+    Reset,
+}
+
 /// Display actions that do not print a character or request a response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScreenControl {
@@ -56,10 +67,11 @@ pub enum ScreenControl {
     DeleteLines(u16),
     ScrollUp(u16),
     ScrollDown(u16),
+    Tabs(TabControl),
 }
 
 pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl> {
-    if !matches!(action, '@'..='H' | 'J'..='M' | 'P' | 'S' | 'T' | 'X' | '^' | '`' | 'a' | 'd' | 'e' | 'f' | 'r' | 's' | 'u') {
+    if !matches!(action, '@'..='M' | 'P' | 'S' | 'T' | 'X' | 'Z' | '^' | '`' | 'a' | 'd'..='g' | 'r' | 's' | 'u') {
         return None;
     }
     let mut groups = params.iter();
@@ -101,6 +113,10 @@ pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl
         'M' => return Some(ScreenControl::DeleteLines(edit_count)),
         'S' => return Some(ScreenControl::ScrollUp(edit_count)),
         'T' | '^' => return Some(ScreenControl::ScrollDown(edit_count)),
+        'I' => return Some(ScreenControl::Tabs(TabControl::Forward(edit_count))),
+        'Z' => return Some(ScreenControl::Tabs(TabControl::Backward(edit_count))),
+        'g' if first == 0 => return Some(ScreenControl::Tabs(TabControl::ClearStop)),
+        'g' if first == 3 => return Some(ScreenControl::Tabs(TabControl::ClearAll)),
         's' if first == 0 => return Some(ScreenControl::SaveCursor),
         'u' if first == 0 => return Some(ScreenControl::RestoreCursor),
         _ => return None,
