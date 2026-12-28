@@ -1,4 +1,4 @@
-use craft_vt::{Parser, Sink};
+use craft_vt::{Parser, ScreenControl, Sink};
 
 use crate::TerminalModel;
 
@@ -58,6 +58,10 @@ impl<M: TerminalModel, Q: FnMut(&M, TerminalQuery)> Sink for ModelSink<'_, M, Q>
 
     fn tab(&mut self) {
         self.model.tab();
+    }
+
+    fn screen_control(&mut self, control: ScreenControl) {
+        self.model.screen_control(control);
     }
 
     fn query(&mut self, query: TerminalQuery) {

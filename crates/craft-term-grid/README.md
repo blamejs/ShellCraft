@@ -2,7 +2,7 @@
 
 A fixed-size terminal screen and bounded scrollback behind the `TerminalModel` trait.
 The caller decodes terminal output and sends printable characters, carriage returns, line
-feeds, backspaces, and tabs to the model. Screen coordinates are zero-based. History is
+feeds, backspaces, tabs, and screen controls to the model. Screen coordinates are zero-based. History is
 read oldest first, and each row says whether printing automatically wrapped to the next.
 
 ```rust
@@ -26,6 +26,11 @@ Newly exposed rows are blank. Scrolling keeps the last requested number of rows 
 discards the oldest when that space is full. Printing in the final column leaves wrapping
 pending until the next printable character. Carriage return, line feed, and backspace
 cancel the pending wrap. Tabs stop every eight columns up to the right margin.
+
+Cursor controls set positions or move within the visible screen. Erase controls clear an
+inclusive range of cells and preserve the cursor position. Erasing either half of a wide
+character clears the whole character. Erasing saved lines clears scrollback and preserves
+the visible screen. These controls follow the [xterm control-sequence reference](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html).
 
 Two-column characters have a leading cell and a trailing spacer. Writing over either half
 clears both halves before storing the new character. A two-column character wraps before

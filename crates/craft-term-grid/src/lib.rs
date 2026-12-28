@@ -11,6 +11,7 @@ use damage::RowDamage;
 use unicode_width::UnicodeWidthChar;
 
 mod feed;
+mod screen_control;
 
 pub use feed::{OscTerminator, TerminalFeed, TerminalQuery};
 
@@ -64,6 +65,8 @@ pub trait TerminalModel {
     fn line_feed(&mut self);
     fn backspace(&mut self);
     fn tab(&mut self);
+    /// Applies a cursor move or an erase within the current screen.
+    fn screen_control(&mut self, _control: craft_vt::ScreenControl) {}
     fn columns(&self) -> usize;
     fn rows(&self) -> usize;
     fn cursor(&self) -> Cursor;
@@ -224,6 +227,10 @@ impl TerminalModel for Grid {
     fn tab(&mut self) {
         let next = (self.cursor.column / TAB_WIDTH + 1) * TAB_WIDTH;
         self.cursor.column = next.min(self.columns - 1);
+    }
+
+    fn screen_control(&mut self, control: craft_vt::ScreenControl) {
+        self.apply_screen_control(control);
     }
 
     fn columns(&self) -> usize {

@@ -1,4 +1,4 @@
-use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel};
+use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel, TerminalQuery};
 
 #[test]
 fn output_decoding_preserves_grid_content_at_every_split() -> Result<(), GridError> {
@@ -33,5 +33,60 @@ fn one_byte_reads_keep_editing_and_scrolling_in_order() -> Result<(), GridError>
     assert_eq!(grid.cell(0, 0), Some(Cell::Single('n')));
     assert_eq!(grid.cell(1, 0), Some(Cell::Single('l')));
     assert_eq!(grid.cursor(), Cursor { row: 1, column: 4 });
+    Ok(())
+}
+
+#[test]
+fn cursor_addressing_clips_to_the_screen_and_precedes_queries() -> Result<(), GridError> {
+    let bytes = b"12345\x1b[0;0H!\x1b[999;999fZ\x1b[6n\x1b[0FX\x1b[1:2H\x1b[1;2;3H\x1b[?1H\x1b[6n";
+    for split in 0..=bytes.len() {
+        let mut grid = Grid::new(5, 3, 1)?;
+        let mut feed = TerminalFeed::new();
+        let mut answers = Vec::new();
+        let (first, rest) = bytes.split_at(split);
+        for part in [first, rest] {
+            feed.advance_with_queries(&mut grid, part, |model, query| {
+                assert_eq!(query, TerminalQuery::CursorPosition);
+                answers.push(model.cursor());
+            });
+        }
+        assert_eq!(answers, [Cursor { row: 2, column: 4 }, Cursor { row: 1, column: 1 }], "split at {split}");
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single('!')));
+        assert_eq!(grid.cell(1, 0), Some(Cell::Single('X')));
+        assert_eq!(grid.cell(2, 4), Some(Cell::Single('Z')));
+        assert_eq!(grid.history_len(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn erase_preserves_the_cursor_and_damages_only_changed_rows() -> Result<(), GridError> {
+    let mut grid = Grid::new(6, 3, 3)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "ab文de\r\nuvwxyz\r\nlast".as_bytes());
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[1;4H\x1b[K");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0]);
+    assert_eq!(grid.cell(0, 1), Some(Cell::Single('b')));
+    assert_eq!(grid.cell(0, 2), Some(Cell::Blank));
+    assert_eq!(grid.cell(0, 3), Some(Cell::Blank));
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 3 });
+
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[2;3H\x1b[1J");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(grid.cell(0, 1), Some(Cell::Blank));
+    assert_eq!(grid.cell(1, 2), Some(Cell::Blank));
+    assert_eq!(grid.cell(1, 3), Some(Cell::Single('x')));
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('l')));
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 2 });
+
+    feed.advance(&mut grid, b"\x1b[3;1H\r\nnext");
+    assert_eq!(grid.history_len(), 1);
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[3J");
+    assert_eq!(grid.history_len(), 0);
+    assert_eq!(grid.changed_rows().next(), None);
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('n')));
     Ok(())
 }

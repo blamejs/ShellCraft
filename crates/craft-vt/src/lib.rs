@@ -1,8 +1,8 @@
 //! The escape-sequence front end of a terminal emulator, on [`vte`].
 //!
 //! [`Parser`] reads the bytes a program writes to a terminal and calls a [`Sink`] for each action
-//! it finds. This version passes on printable text, six C0 controls, graphic rendition, and
-//! terminal queries:
+//! it finds. The parser reports printable text, six C0 controls, graphic rendition, cursor and
+//! erase commands, and terminal queries:
 //!
 //! | Input | [`Sink`] method |
 //! |-------|-----------------|
@@ -12,6 +12,7 @@
 //! | BS (0x08) | [`Sink::backspace`] |
 //! | HT (0x09) | [`Sink::tab`] |
 //! | unqualified Select Graphic Rendition (CSI ... m) | [`Sink::graphic_rendition`] |
+//! | ordinary CSI cursor movement, position and erase commands | [`Sink::screen_control`] |
 //!
 //! The parser also reports primary device attributes, device status, cursor position, and
 //! background color queries in stream order. It reads other escape sequences and control strings
@@ -64,6 +65,10 @@ use std::fmt;
 
 use vte::Perform;
 
+mod screen;
+
+pub use screen::{CursorMove, EraseRange, ScreenControl};
+
 /// The actions a [`Parser`] reports.
 pub trait Sink {
     /// A printable character, in the order it was written.
@@ -85,6 +90,9 @@ pub trait Sink {
     ///
     /// Implement this to update the rendition of subsequent text. The default leaves it unchanged.
     fn graphic_rendition(&mut self, _params: SgrParams<'_>) {}
+
+    /// An ordinary CSI cursor or erase action, delivered in stream order.
+    fn screen_control(&mut self, _control: ScreenControl) {}
 
     /// A complete terminal query in stream order. The host owns the reply and its transport.
     fn query(&mut self, _query: Query) {}
@@ -235,21 +243,27 @@ impl<S: Sink> Actions<'_, S> {
     }
 }
 
+impl<S: Sink> Actions<'_, S> {
+    // Keep the larger cursor/erase decoder outside vte's streamed parser loop.
+    #[cold]
+    #[inline(never)]
+    fn screen_action(&mut self, params: &vte::Params, action: char) {
+        if let Some(control) = screen::decode(params, action) {
+            self.sink.screen_control(control);
+        }
+    }
+}
+
 impl<S: Sink> Perform for Actions<'_, S> {
+    #[inline(always)]
     fn print(&mut self, c: char) {
-        match c {
-            // vte reports DEL as a printed character.
-            '\x7f' => {}
-            // vte executes a C1 control written as UTF-8, but prints one that a read ended inside of.
-            '\u{80}'..='\u{9f}' => {
-                if let Ok(byte) = u8::try_from(c) {
-                    self.execute(byte);
-                }
-            }
-            _ => self.sink.print(c),
+        // vte can report DEL and a C1 split across reads as printed characters.
+        if !matches!(c, '\x7f'..='\u{9f}') {
+            self.sink.print(c);
         }
     }
 
+    #[inline(always)]
     fn execute(&mut self, byte: u8) {
         match byte {
             b'\r' => self.sink.carriage_return(),
@@ -268,6 +282,9 @@ impl<S: Sink> Perform for Actions<'_, S> {
             return;
         }
         if !matches!(action, 'c' | 'n') || ignore {
+            if !ignore && intermediates.is_empty() {
+                self.screen_action(params, action);
+            }
             return;
         }
         let mut groups = params.iter();
