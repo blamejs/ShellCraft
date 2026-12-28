@@ -404,7 +404,13 @@ impl Preview {
             if search.clicked() {
                 self.open_palette(ui.ctx(), Some(search.id));
             }
-            ui.weak(if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl+K" });
+            let palette_shortcut = if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl+K" };
+            ui.weak(palette_shortcut);
+            ui.ctx().accesskit_node_builder(search.id, |node| {
+                node.set_keyboard_shortcut(palette_shortcut);
+                // Native accessibility adapters can expose the shortcut as a description.
+                node.set_description(palette_shortcut);
+            });
             ui.horizontal_wrapped(|ui| {
                 if action(ui, words, "Claude 2 · 62% left", true) {
                     self.open_screen(Screen::Accounts);
