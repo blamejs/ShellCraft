@@ -38,6 +38,7 @@ cargo xtask ci
 | `brands` | user-visible text names no other terminal app |
 | `licenses` | every dependency's license is on the Craft license allowlist, or is MPL-2.0 for a crate that `deny.toml` names; every dependency comes from crates.io or a storytold Git repository at a pinned `rev`; no dependency is yanked or has a RustSec advisory, except the advisories that `deny.toml` ignores with a reason (`deny.toml`, through `cargo deny`) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources; `AGENTS.md` › Save formats lists the formats it does not find |
+| `docs` | the generated command and MCP reference match the command registry |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `licenses` step needs
@@ -45,6 +46,9 @@ the network and cargo-deny: `cargo install cargo-deny --locked`. The `wasm` step
 `rustup target add wasm32-unknown-unknown`. The crates it checks are listed in `xtask/src/wasm.rs`.
 `cargo xtask ci --report <file>` also writes the result
 of each step to `<file>` as JSON.
+
+Run `cargo run -p shellcraft-cli -- app version` to print the version as JSON. Run
+`cargo run -p shellcraft-cli -- app docs` to regenerate the command reference.
 
 `cargo xtask version` prints the workspace version, and `cargo xtask version set <version>` changes
 it in `Cargo.toml` and `Cargo.lock`.

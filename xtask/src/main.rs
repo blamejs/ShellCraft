@@ -25,7 +25,7 @@ use craft_xtask::runner::{self, RunOptions, Step, StepLog, TestMode};
 const XTASK_PACKAGE: &str = "xtask";
 
 /// The steps of `cargo xtask ci`, in the order they run.
-const CI_STEPS: &[&str] = &["fmt", "egui-fork", "clippy", "test", "test-lint", "layers", "assets", "brands", "licenses", "formats", "wasm"];
+const CI_STEPS: &[&str] = &["fmt", "egui-fork", "clippy", "test", "test-lint", "layers", "assets", "brands", "licenses", "formats", "docs", "wasm"];
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -46,9 +46,10 @@ commands:
              --locked check advisories bans licenses sources (needs cargo-deny and the network)
   formats    the format registry, the fixtures of each format version and the format tags in the
              sources (AGENTS.md)
+  docs       the command and MCP documentation match the engine's command registry
   wasm       cargo check --target wasm32-unknown-unknown for the crates that build for the web
-  ci         fmt, egui-fork, clippy, test, test-lint, layers, assets, brands, licenses, formats and
-             wasm in that order, stopping at the first failure (wasm is left out while no crate
+  ci         fmt, egui-fork, clippy, test, test-lint, layers, assets, brands, licenses, formats,
+             docs and wasm in that order, stopping at the first failure (wasm is left out while no crate
              builds for the web);
              `ci --report <file>` also writes the result of each step to <file> as JSON
   version    print the workspace version; `version set <version>` changes it and Cargo.lock
@@ -161,10 +162,23 @@ fn step<'a>(root: &'a Path, name: &str) -> Option<Step<'a>> {
         "brands" => Step::new("brands", move |log| scan::brands(root, log)),
         "licenses" => Step::new("licenses", move |log| licenses::run(root, log)),
         "formats" => Step::new("formats", move |log| formats::run(root, log)),
+        "docs" => Step::new("docs", move |log| check_command_docs(root, log)),
         "wasm" => Step::new("wasm", move |log| wasm::run(root, log, wasm::crates())),
         _ => return None,
     };
     Some(step)
+}
+
+fn check_command_docs(root: &Path, log: &mut StepLog) -> Result<(), String> {
+    log.command("verify generated ShellCraft command documentation");
+    for (name, expected) in shellcraft_engine::docs::pages() {
+        let path = root.join("docs").join(name);
+        let page = std::fs::read_to_string(&path).map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+        if page.replace("\r\n", "\n") != expected {
+            return Err(format!("docs/{name} is out of date. Run `cargo run -p shellcraft-cli -- app docs` from the workspace root."));
+        }
+    }
+    Ok(())
 }
 
 fn fmt(root: &Path, log: &mut StepLog) -> Result<(), String> {
@@ -214,7 +228,7 @@ mod tests {
 
     #[test]
     fn ci_leaves_the_wasm_step_out_only_with_no_crate_to_check() {
-        assert_eq!(ci_steps(&[]), ["fmt", "egui-fork", "clippy", "test", "test-lint", "layers", "assets", "brands", "licenses", "formats"]);
+        assert_eq!(ci_steps(&[]), ["fmt", "egui-fork", "clippy", "test", "test-lint", "layers", "assets", "brands", "licenses", "formats", "docs"]);
         assert_eq!(ci_steps(&["shellcraft-formats"]), CI_STEPS);
     }
 }
