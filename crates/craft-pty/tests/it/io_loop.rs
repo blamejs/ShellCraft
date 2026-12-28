@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use craft_pty::paste::{CANON_CHUNK, CANON_LINE_MAX};
+use craft_pty::paste::{CANON_CHUNK, CANON_LINE_MAX, chunk_len};
 use craft_pty::{Output, TermMode};
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
@@ -76,7 +76,7 @@ fn lines(count: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn in_canonical_mode_a_paste_goes_in_pieces_that_end_lines() {
+fn in_canonical_mode_a_paste_keeps_every_byte_through_short_writes() {
     let (mut lp, mut child) = sh("stty -echo; echo ready; exec cat");
     read_until(&mut lp, b"ready");
     let paste = lines(40, 100);
@@ -89,8 +89,10 @@ fn in_canonical_mode_a_paste_goes_in_pieces_that_end_lines() {
         let t = lp.turn(&mut buf, None).unwrap();
         assert!(!t.line_overflow);
         if t.written > 0 {
-            assert!(t.written <= CANON_CHUNK, "a write of {} bytes", t.written);
-            assert_eq!(paste[offset + t.written - 1], b'\n');
+            let offered = chunk_len(&paste[offset..], CANON_CHUNK);
+            assert_eq!(paste[offset + offered - 1], b'\n');
+            // The kernel may accept only a prefix of the chunk offered to it.
+            assert!(t.written <= offered, "wrote {} bytes from {offered} offered", t.written);
             offset += t.written;
         }
         match t.output {
@@ -309,35 +311,25 @@ fn erase_after_an_overflow_shortens_the_line_from_the_limit() {
 
 #[test]
 fn signal_characters_with_noflsh_keep_the_line_in_progress() {
-    let (mut lp, mut child) = sh("stty -echo noflsh intr '^C'; trap '' INT; echo ready; exec cat");
-    read_until(&mut lp, b"ready\r\n");
-    let mut line = Vec::new();
-    while line.len() < 2 * CANON_LINE_MAX {
-        line.extend_from_slice(&[b's'; 300]);
-        line.push(0x03);
-    }
-    lp.input().try_push(&line).unwrap();
-    let overflow = write_all(&mut lp);
-    lp.input().try_push(b"\n").unwrap();
-    let out = read_until(&mut lp, b"\n");
-    child.kill().unwrap();
-    read_to_close(&mut lp);
-    child.wait().unwrap();
-    assert!(overflow);
-    // Linux retains the line up to its capacity and consumes the signal characters.
-    #[cfg(target_os = "linux")]
-    assert_eq!(out, [vec![b's'; CANON_LINE_MAX - 1], b"\r\n".to_vec()].concat());
-    assert!(!out.contains(&0x03));
+    noflsh_preserves_input("stty -echo noflsh intr '^C'; trap '' INT; echo ready; exec cat", 0x03);
 }
 
 #[test]
 fn carriage_return_interrupts_with_noflsh_keep_the_line_in_progress() {
-    let (mut lp, mut child) = sh("stty -echo noflsh icrnl intr '^M'; trap '' INT; echo ready; exec cat");
+    noflsh_preserves_input("stty -echo noflsh icrnl intr '^M'; trap '' INT; echo ready; exec cat", b'\r');
+}
+
+fn noflsh_preserves_input(script: &str, signal: u8) {
+    let (mut lp, mut child) = sh(script);
     read_until(&mut lp, b"ready\r\n");
+    // Linux reserves room for the line delimiter. Darwin can drop it when the line fills
+    // its input queue, so exercise the interrupt there with a line that fits.
+    let fills_kernel_buffer = cfg!(any(target_os = "linux", target_os = "android"));
+    let pieces = if fills_kernel_buffer { (2 * CANON_LINE_MAX).div_ceil(300) } else { 2 };
     let mut line = Vec::new();
-    while line.len() < 2 * CANON_LINE_MAX {
+    for _ in 0..pieces {
         line.extend_from_slice(&[b's'; 300]);
-        line.push(b'\r');
+        line.push(signal);
     }
     lp.input().try_push(&line).unwrap();
     let overflow = write_all(&mut lp);
@@ -346,11 +338,9 @@ fn carriage_return_interrupts_with_noflsh_keep_the_line_in_progress() {
     child.kill().unwrap();
     read_to_close(&mut lp);
     child.wait().unwrap();
-    // Linux consumes each CR as an interrupt before ICRNL and retains the line up to its capacity.
-    #[cfg(target_os = "linux")]
-    assert_eq!(out, [vec![b's'; CANON_LINE_MAX - 1], b"\r\n".to_vec()].concat());
-    assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 1);
-    assert!(overflow);
+    let retained = if fills_kernel_buffer { CANON_LINE_MAX - 1 } else { pieces * 300 };
+    assert_eq!(out, [vec![b's'; retained], b"\r\n".to_vec()].concat());
+    assert_eq!(overflow, fills_kernel_buffer);
 }
 
 #[test]
@@ -425,7 +415,8 @@ fn mapped_line_feeds_do_not_map_back_to_line_endings() {
 
 #[test]
 fn output_written_before_the_program_ended_is_read_after_more_input_is_queued() {
-    let (mut lp, mut child) = sh("read x; echo goodbye");
+    let (mut lp, mut child) = sh("stty -echo; echo ready; read x; echo goodbye");
+    assert!(contains(&read_until(&mut lp, b"ready\r\n"), b"ready"));
     // With output paused, the loop writes the line the program waits for and reads nothing.
     lp.pause_output(true);
     lp.input().try_push(b"\n").unwrap();
@@ -433,14 +424,14 @@ fn output_written_before_the_program_ended_is_read_after_more_input_is_queued() 
     while !lp.input().is_empty() {
         assert_eq!(lp.turn(&mut buf, None).unwrap().output, Output::None);
     }
-    // The program ends; its output waits in the terminal. The next turn writes first. Where the
-    // system refuses that write because the terminal side has closed (Linux accepts it), the
-    // loop must still read the output.
-    assert!(child.wait().unwrap().success());
+    // Wait for final output without reading it. A terminal can drain its output before allowing
+    // the program to close, so collect the exit status only after reading the output.
+    while !lp.turn(&mut buf, None).unwrap().output_waiting {}
     lp.input().try_push(b"late input\n").unwrap();
     lp.pause_output(false);
     let out = read_to_close(&mut lp);
     assert!(contains(&out, b"goodbye"), "{}", String::from_utf8_lossy(&out));
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -503,16 +494,20 @@ fn a_program_that_does_not_read_leaves_input_queued_and_the_loop_free() {
     let paste = vec![b'q'; 1 << 20];
     assert_eq!(lp.input().push_partial(&paste), paste.len());
     let mut buf = [0u8; 256];
-    // The terminal takes what fits in its buffer; then a turn writes nothing and returns at its
-    // zero timeout instead of waiting for the program.
-    while lp.turn(&mut buf, Some(Duration::ZERO)).unwrap().written > 0 {}
-    let t = lp.turn(&mut buf, Some(Duration::ZERO)).unwrap();
-    assert_eq!(t.written, 0);
-    assert!(!lp.input().is_empty());
-    assert!(lp.input().len() < paste.len());
+    // The kernel may move data between its PTY buffers after a zero-write turn, so two adjacent
+    // polls need not agree. Check that a bounded turn runs out of room after making progress.
+    let mut saturated = false;
+    for _ in 0..64 {
+        let turn = lp.turn(&mut buf, Some(Duration::from_millis(10))).unwrap();
+        if turn.written == 0 && !lp.input().is_empty() && lp.input().len() < paste.len() {
+            saturated = true;
+            break;
+        }
+    }
     child.kill().unwrap();
     read_to_close(&mut lp);
     child.wait().unwrap();
+    assert!(saturated, "a non-reading child should leave part of the paste queued");
 }
 
 #[test]

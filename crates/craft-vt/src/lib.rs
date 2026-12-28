@@ -61,9 +61,14 @@
 //! assert_eq!(line.0, "red!");
 //! ```
 
+pub mod paste;
+pub mod rendition;
+
 use std::fmt;
 
 use vte::Perform;
+
+pub mod keys;
 
 mod screen;
 

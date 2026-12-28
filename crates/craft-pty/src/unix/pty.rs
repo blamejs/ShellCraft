@@ -8,32 +8,7 @@ use rustix::io::{Errno, FdFlags};
 use rustix::process::Pid;
 use rustix::termios::{InputModes, LocalModes, SpecialCodeIndex, Termios, Winsize};
 
-/// The size of a terminal in cells, and in pixels where the caller knows it (0 otherwise).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PtySize {
-    /// Rows of cells.
-    pub rows: u16,
-    /// Columns of cells.
-    pub cols: u16,
-    /// Width in pixels, or 0.
-    pub pixel_width: u16,
-    /// Height in pixels, or 0.
-    pub pixel_height: u16,
-}
-
-impl PtySize {
-    /// A size of `rows` by `cols` cells with no pixel size.
-    pub const fn cells(rows: u16, cols: u16) -> Self {
-        Self { rows, cols, pixel_width: 0, pixel_height: 0 }
-    }
-}
-
-impl Default for PtySize {
-    /// 24 rows of 80 columns.
-    fn default() -> Self {
-        Self::cells(24, 80)
-    }
-}
+use crate::PtySize;
 
 /// The input modes of the terminal, read from its attributes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

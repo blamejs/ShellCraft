@@ -14,9 +14,15 @@ workspace = true
 mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "pty", "stdio", "termios"] }
 
+[dev-dependencies]
+stats_alloc.workspace = true
+
 [target.'cfg(unix)'.dev-dependencies]
 craft-testkit.workspace = true
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "pipe", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+conpty-oxide = { version = "=0.1.2", default-features = false, features = ["blocking"] }
 
 [[test]]
 name = "it"
