@@ -1,0 +1,85 @@
+//! Command-line entry point for ShellCraft.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use craft_i18n::{Embedded, I18n, Word, WordTemplate, Words};
+use serde_json::{Value, json};
+
+const USAGE: &str = "\
+Usage: shellcraft-cli app version [--json OBJECT]
+       shellcraft-cli app docs [--output DIR]
+
+The version command writes JSON. The docs command writes commands.md and mcp.md to DIR, or docs by default.
+";
+
+// ShellCraft currently ships English source text without translated catalogs.
+const CATALOGS: &Embedded = &[];
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (catalog, _) = I18n::new(CATALOGS, &[]);
+    let language = catalog.system_lang();
+    let words = Words::from_i18n(Arc::new(catalog), language);
+    match run(&args, &mut io::stdout().lock(), &words) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "{error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(args: &[OsString], output: &mut impl Write, words: &Words) -> Result<(), String> {
+    let usage = || words.get(Word::plain(USAGE));
+    let output_error = |error: io::Error| {
+        WordTemplate::new(words.get(Word::plain("Could not write to standard output: {error}"))).fill(&[("error", &error.to_string())])
+    };
+    match args {
+        [] => return output.write_all(usage().as_bytes()).map_err(output_error),
+        [flag] if flag == "--help" || flag == "-h" => return output.write_all(usage().as_bytes()).map_err(output_error),
+        [area, verb, rest @ ..] if area == "app" && verb == "docs" => return generate_docs(rest, words),
+        _ => {}
+    }
+
+    let [area, verb, rest @ ..] = args else { return Err(usage().into_owned()) };
+    let spec = shellcraft_engine::commands().iter().find(|spec| area == spec.cli[0] && verb == spec.cli[1]).ok_or_else(|| {
+        let command = format!("{} {}", area.to_string_lossy(), verb.to_string_lossy());
+        let message = WordTemplate::new(words.get(Word::plain("Unknown command '{command}'."))).fill(&[("command", &command)]);
+        format!("{message}\n\n{}", usage())
+    })?;
+    let params: Value = match rest {
+        [] => json!({}),
+        [flag, value] if flag == "--json" => {
+            let value = value.to_str().ok_or_else(|| words.get(Word::plain("JSON arguments must be UTF-8.")).into_owned())?;
+            serde_json::from_str(value).map_err(|error| {
+                WordTemplate::new(words.get(Word::plain("Invalid JSON arguments: {error}"))).fill(&[("error", &error.to_string())])
+            })?
+        }
+        _ => return Err(usage().into_owned()),
+    };
+    let result = spec.execute(&params).map_err(|error| words.get(Word::plain(error.message())).into_owned())?;
+    writeln!(output, "{result}").map_err(output_error)
+}
+
+fn generate_docs(args: &[OsString], words: &Words) -> Result<(), String> {
+    let directory = match args {
+        [] => Path::new("docs"),
+        [flag, directory] if flag == "--output" && !directory.is_empty() => Path::new(directory),
+        [flag, _] if flag == "--output" => return Err(words.get(Word::plain("The documentation output directory cannot be empty.")).into_owned()),
+        _ => return Err(words.get(Word::plain(USAGE)).into_owned()),
+    };
+    std::fs::create_dir_all(directory).map_err(|error| path_error(words, "Could not create {path}: {error}", directory, &error))?;
+    for (name, text) in shellcraft_engine::docs::pages() {
+        let path = directory.join(name);
+        craft_atomic::atomic_write(&path, text.as_bytes()).map_err(|error| path_error(words, "Could not write {path}: {error}", &path, &error))?;
+    }
+    Ok(())
+}
+
+fn path_error(words: &Words, key: &'static str, path: &Path, error: &io::Error) -> String {
+    WordTemplate::new(words.get(Word::plain(key))).fill(&[("path", &path.to_string_lossy()), ("error", &error.to_string())])
+}
