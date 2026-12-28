@@ -1246,13 +1246,32 @@ mod tests {
     }
 
     #[test]
-    fn every_progress_bar_has_a_name() {
-        for screen in [Screen::Terminal, Screen::Accounts, Screen::Hosts, Screen::Agent] {
+    fn every_progress_bar_has_the_expected_accessible_name() {
+        let weekly = "Weekly limit · 59% left";
+        for (screen, expected) in [
+            (Screen::Terminal, &["0% left", "29% left", "62% left", "82% left", "91% left", "Build progress"][..]),
+            (
+                Screen::Accounts,
+                &[
+                    "5-hour limit · 0% left",
+                    "5-hour limit · 29% left",
+                    "5-hour limit · 62% left",
+                    "5-hour limit · 82% left",
+                    "5-hour limit · 91% left",
+                    weekly,
+                    weekly,
+                    weekly,
+                    weekly,
+                    weekly,
+                ],
+            ),
+            (Screen::Hosts, &["Disk", "Load", "Memory", "Swap"]),
+            (Screen::Agent, &["0% left", "29% left", "62% left", "62% left", "82% left", "91% left", "Running on build host", "Weekly · 59% left"]),
+        ] {
             let drawn = Drawn::of(screen, ModeChoice::Dark);
-            assert!(drawn.with_role(Role::ProgressIndicator).next().is_some(), "{}", screen.label());
-            for bar in drawn.with_role(Role::ProgressIndicator) {
-                assert!(!drawn.name(bar).is_empty(), "{}: {bar:?}", screen.label());
-            }
+            let mut names: Vec<_> = drawn.with_role(Role::ProgressIndicator).map(|bar| drawn.name(bar)).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "{}", screen.label());
         }
     }
 
