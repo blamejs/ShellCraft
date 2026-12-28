@@ -316,7 +316,7 @@ does not exist yet. When it is added, it reads the modules listed here and fails
 | `crates/craft-vt` | parsing PTY output |
 | `crates/craft-term-grid` | updating terminal cells and scrollback |
 | `shellcraft-host-core::unix` | nonblocking PTY input, output, and screen updates |
-| `crates/shellcraft-proto` | checking and applying screen frame sequence state |
+| `crates/shellcraft-proto` | decoding native frames and viewport parts, checking and applying screen frame sequence state |
 
 ### Translations
 

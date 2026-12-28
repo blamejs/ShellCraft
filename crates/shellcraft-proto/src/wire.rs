@@ -6,6 +6,8 @@
 use std::fmt;
 
 #[cfg(feature = "local-session")]
+pub mod screen;
+#[cfg(feature = "local-session")]
 pub mod terminal;
 
 /// The version of the native session wire format.

@@ -35,6 +35,9 @@ Both sides use `supports_native_size` to accept nonempty viewports of up to 512 
 
 A viewport update uses one or more consecutive keyframe or delta parts with the same screen
 sequence, followed by an empty `ScreenCommit` frame for that sequence. Each part stays within
-the frame limit, including when the entire viewport is larger. The client applies the collected
-parts as one update only after a complete, valid commit. It asks for a new keyframe when a
-part is missing or a delta does not match its current base.
+the frame limit. `wire::screen` checks each part's metadata and cell values. A row starts
+with its wrap flag and has one four-byte cell value for each column. `ScreenAssembly` checks
+consistent geometry, cursor and base sequence, contiguous part indices and disjoint row ranges.
+It requires a keyframe to cover every visible row and accepts a commit only after all parts
+arrive. The client applies staged rows after commit and requests a keyframe when the assembly
+fails or a delta does not match its current screen sequence.
