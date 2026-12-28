@@ -2,13 +2,16 @@
 
 mod transport;
 
-use std::io;
+use std::error::Error;
+use std::io::{self, Write};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use craft_i18n::{Embedded, I18n, Word, WordTemplate, Words};
 use craft_ipc::{Discovery, InstanceRecord};
 use serde_json::{Value, json};
-use shellcraft_daemon_client::{COMMAND_UNAVAILABLE, DAEMON_ID, MAX_LINE, VERSION_METHOD, lock_discovery};
+use shellcraft_daemon_client::{COMMAND_UNAVAILABLE, DAEMON_ID, DaemonError, MAX_LINE, VERSION_METHOD, lock_discovery};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -16,11 +19,34 @@ use tokio::time::{Instant, timeout, timeout_at};
 const MAX_CONNECTIONS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+const CATALOGS: &Embedded = &[];
+
+fn main() -> ExitCode {
+    let Err(error) = start() else { return ExitCode::SUCCESS };
+    let (catalog, _) = I18n::new(CATALOGS, &[]);
+    let language = catalog.system_lang();
+    let words = Words::from_i18n(Arc::new(catalog), language);
+    let _ = writeln!(io::stderr().lock(), "{}", startup_error(&words, error.as_ref()));
+    ExitCode::FAILURE
+}
+
+fn start() -> Result<(), Box<dyn Error>> {
     if std::env::args_os().len() != 1 {
-        return Err("Usage: shellcraftd".into());
+        return Err(DaemonError::Message("Usage: shellcraftd").into());
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    runtime.block_on(serve_daemon())
+}
+
+fn startup_error(words: &Words, error: &(dyn Error + 'static)) -> String {
+    let detail = match error.downcast_ref::<DaemonError>() {
+        Some(DaemonError::Message(key)) => words.get(Word::plain(key)).into_owned(),
+        _ => error.to_string(),
+    };
+    WordTemplate::new(words.get(Word::plain("Could not run the ShellCraft daemon: {error}"))).fill(&[("error", &detail)])
+}
+
+async fn serve_daemon() -> Result<(), Box<dyn Error>> {
     let runtime = shellcraft_daemon_client::runtime_dir()?;
     let (listener, token, discovery) = {
         let _lock = lock_discovery(&runtime)?;
@@ -97,5 +123,29 @@ fn command(method: &str, params: &Value) -> Value {
             Err(error) => json!({"ok": false, "error": error.message()}),
         },
         None => json!({"ok": false, "error": COMMAND_UNAVAILABLE}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_daemon_startup_diagnostics_and_keeps_system_details() {
+        let usage = "Usage: shellcraftd";
+        let invalid_root = "SHELLCRAFT_RUNTIME_DIR must be an absolute path.";
+        let text = format!(
+            "\t{usage}\tAufruf: shellcraftd\n\t{invalid_root}\tSHELLCRAFT_RUNTIME_DIR braucht einen absoluten Pfad.\n\tCould not run the ShellCraft daemon: {{error}}\tShellCraft-Daemon konnte nicht starten: {{error}}"
+        );
+        let (catalog, problems) = I18n::from_owned([("de".into(), String::new(), text)], &["de"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let language = catalog.languages()[1];
+        let words = Words::from_i18n(Arc::new(catalog), language);
+        assert_eq!(startup_error(&words, &DaemonError::Message(usage)), "ShellCraft-Daemon konnte nicht starten: Aufruf: shellcraftd");
+        assert_eq!(
+            startup_error(&words, &DaemonError::Message(invalid_root)),
+            "ShellCraft-Daemon konnte nicht starten: SHELLCRAFT_RUNTIME_DIR braucht einen absoluten Pfad."
+        );
+        assert_eq!(startup_error(&words, &io::Error::other(usage)), "ShellCraft-Daemon konnte nicht starten: Usage: shellcraftd");
     }
 }

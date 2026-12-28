@@ -6194,6 +6194,7 @@ name = "shellcraftd"
 version = "0.1.0"
 dependencies = [
  "craft-control-protocol",
+ "craft-i18n",
  "craft-ipc",
  "interprocess",
  "rustix 1.1.6",
