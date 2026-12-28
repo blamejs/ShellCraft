@@ -43,6 +43,13 @@ let mut parser = Parser::new();
 parser.advance(&mut Screen, b"\x1b[1mbold\x1b[0m\r\n");
 ```
 
+## Cursor keys
+
+`keys::encode_cursor_key` returns the bytes for an arrow, Home, or End in an
+xterm-compatible terminal. Ordinary keys use the requested normal or application
+cursor mode. Shift, Alt, and Control combine into a single modifier parameter.
+The caller resolves the platform key and profile binding before encoding.
+
 ## Threads and cost
 
 A `Parser` belongs to one stream and is owned by the thread that reads it. It is `Send` and holds
@@ -54,6 +61,9 @@ then fails.
 `cargo bench -p craft-vt` prints the throughput of `craft-vt` and of `vte` alone for plain text,
 text with SGR sequences, UTF-8 text and control-heavy input, and the allocations `craft-vt` made.
 It exits with an error when that count is above zero.
+
+Cursor key encoding does not allocate or perform I/O. The same benchmark measures
+the cost of encoding ordinary and modified keys.
 
 ## Tests
 

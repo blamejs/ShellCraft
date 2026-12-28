@@ -62,6 +62,8 @@ use std::fmt;
 
 use vte::Perform;
 
+pub mod keys;
+
 /// The actions a [`Parser`] reports.
 pub trait Sink {
     /// A printable character, in the order it was written.
