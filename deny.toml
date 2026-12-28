@@ -51,7 +51,8 @@ allow = [
 unused-allowed-license = "allow"
 # MPL-2.0 is allowed only for third-party crates used unmodified (standards/licences.md, MPL-2.0),
 # each named in its own entry: `{ allow = ["MPL-2.0"], crate = "<name>" }`.
-# `cargo xtask licenses` rejects an entry for `xtask`, a `shellcraft` crate, `craft` or a `craft-` crate.
+# `cargo xtask licenses` rejects an entry for `xtask`, a `shellcraft` crate, `craft` or a `craft-` crate,
+# and fails when the named crate does not come from crates.io.
 exceptions = [
     # craft-settings uses it through dirs and dirs-sys.
     { allow = ["MPL-2.0"], crate = "option-ext" },
