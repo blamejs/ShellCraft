@@ -1,3 +1,5 @@
+mod damage;
+
 use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalModel};
 
 fn write(grid: &mut impl TerminalModel, text: &str) {
