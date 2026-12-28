@@ -139,6 +139,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
 | `craft-keywrap` | L1 |
+| `craft-pty` | L2 |
 | `craft-term-grid` | L1 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
@@ -305,6 +306,10 @@ does not exist yet. When it is added, it reads the modules listed here and fails
 
 | Module | Part of the hot path |
 |--------|----------------------|
+| `craft-pty::input` | the input queue between a keystroke and the PTY write |
+| `craft-pty::paste` | the canonical-mode pieces of a PTY write |
+| `craft-pty::unix::io_loop` | PTY reads and writes |
+| `craft-pty::unix::pty` | PTY reads and writes |
 | `crates/craft-vt` | parsing PTY output |
 | `crates/craft-term-grid` | updating terminal cells and scrollback |
 

@@ -1,0 +1,31 @@
+[package]
+name = "craft-pty"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Pseudo-terminals for desktop apps: spawn a login shell on a PTY, adopt a master, non-blocking reads and writes, and paste chunking"
+publish = false
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "pty", "stdio", "termios"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+craft-testkit.workspace = true
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "pipe", "process"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[[bin]]
+name = "craft-pty-helper"
+path = "src/bin/craft-pty-helper.rs"
+
+[[bench]]
+name = "pty"
+harness = false

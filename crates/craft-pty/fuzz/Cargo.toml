@@ -1,0 +1,22 @@
+[package]
+name = "craft-pty-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[workspace]
+
+[[bin]]
+name = "launch_settings"
+path = "fuzz_targets/launch_settings.rs"
+test = false
+doc = false
+bench = false
