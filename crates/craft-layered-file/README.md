@@ -132,10 +132,23 @@ again while the user chose is a new conflict. `Adopt` and `Unmanage` write no fi
 again before carrying one out, and call `assess` again when it no longer holds what
 `Conflict::expect` says.
 
-A program that stops after a write and before it records the new text and hash calls `assess` with
-the old ones when it starts again. When the item already holds the file's text, the result is
-`Converged`, and the caller only records the text and its hash. Every other result is handled as
-in the table above.
+A program that stops after a same-scope write and before it records the new text and hash calls
+`assess` with the old ones when it starts again. When the item already holds the file's text, the
+result is `Converged`, and the caller only records the text and its hash. Every other result is
+handled as in the table above.
+
+`KeepBoth` can change the item's scope to `SharedBase` as well as rewriting the file. Persist a
+pending conversion before writing either resource. Record the expected old file hash and item
+revision, the intended item and scope, and the hash of this device's composed text. A caller can
+write the file first with `write_checked`, then save the item only if its revision still matches.
+Clear the pending conversion after both changes are durable.
+
+On restart, compare the file hash and item revision with the saved conversion. If both match the
+old state, retry the same checked write. If the file already matches the composed text and the
+item is still at its old revision, finish the checked item update using the saved `SharedBase`
+scope. If both match the intended state, clear the pending conversion. Any other combination
+requires review before writing either resource again. This lets the caller recognize the new
+section markers during recovery even when the stored item still has its old scope.
 
 ## Three-way diff
 
