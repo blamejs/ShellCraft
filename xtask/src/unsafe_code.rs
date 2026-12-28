@@ -553,7 +553,7 @@ pub struct Scan<'s> {
     /// The lines of the raw pointers: the types `*const T` and `*mut T`, `&raw const` and
     /// `&raw mut`, and the words `addr_of` and `addr_of_mut`.
     pub raw_pointers: Vec<usize>,
-    /// The lines of the `pub` keywords that are not followed by `(`, at most one per line.
+    /// The lines of the unrestricted `pub` keywords, at most one per line.
     pub public_items: Vec<usize>,
     /// The lines of `macro_rules!`, at most one per line.
     pub macro_rules: Vec<usize>,
@@ -577,6 +577,8 @@ pub struct Relaxed<'s> {
     pub lint: &'static str,
     /// An inner attribute, `#![...]`.
     pub inner: bool,
+    /// An allowance written directly on the item, outside `cfg_attr`.
+    pub direct: bool,
     /// The file module the attribute is on, when it is an outer attribute of the item
     /// `[pub[(...)]] mod <name>;` at the top level of the file: the name, and whether the
     /// declaration has a visibility (`pub` or `pub(...)`).
@@ -626,7 +628,7 @@ fn scan_tokens(source: &str) -> Scan<'_> {
                             }
                         }
                     };
-                    out.relaxed.extend(relaxing.into_iter().map(|(line, level, lint)| Relaxed { line, level, lint, inner, module }));
+                    out.relaxed.extend(relaxing.into_iter().map(|(line, level, lint, direct)| Relaxed { line, level, lint, inner, direct, module }));
                 }
                 prev = None;
                 prev2 = None;
@@ -693,7 +695,7 @@ fn guard_lint(tool: Option<&str>, name: &str) -> Option<&'static str> {
 /// Reads an attribute after its `[`, up to and including its `]`: adds the uses of `unsafe` code in
 /// it to `uses` and the lines of `path` attributes to `paths`, and gives the line, level and lint of
 /// each of [`GUARD_LINTS`] it relaxes.
-fn attribute<'s>(lexer: &mut Lexer<'s>, uses: &mut Vec<(usize, &'s str)>, paths: &mut Vec<usize>) -> Vec<(usize, &'s str, &'static str)> {
+fn attribute<'s>(lexer: &mut Lexer<'s>, uses: &mut Vec<(usize, &'s str)>, paths: &mut Vec<usize>) -> Vec<(usize, &'s str, &'static str, bool)> {
     let mut brackets = 1usize;
     // The name before each open `(`, such as the lint level whose list it is.
     let mut calls: Vec<&'s str> = Vec::new();
@@ -732,7 +734,7 @@ fn attribute<'s>(lexer: &mut Lexer<'s>, uses: &mut Vec<(usize, &'s str)>, paths:
                 if let Some(lint) = guard_lint(lint_tool(&recent), t.text)
                     && let Some(level) = calls.last().copied().filter(|level| RELAXING.contains(level))
                 {
-                    relaxed.push((t.line, level, lint));
+                    relaxed.push((t.line, level, lint, brackets == 1 && calls.len() == 1));
                 }
             }
             Kind::Other => {}
@@ -873,12 +875,25 @@ fn doc_line_uses(text: &str, following: &[(usize, String)]) -> bool {
     false
 }
 
-/// Whether the tokens after a `pub` that `lexer` has just read make it a restricted visibility:
-/// `(` followed by `crate`, `super`, `self` or `in`. Any other `(` starts a type, as in a tuple
-/// field `pub (u8, u8)`.
+/// Whether the tokens after `pub` form a restriction, rather than a parenthesized field type.
 fn restricted_visibility(mut lexer: Lexer<'_>) -> bool {
-    lexer.next().is_some_and(|t| t.is_punct("("))
-        && lexer.next().is_some_and(|t| t.kind == Kind::Word && matches!(t.text, "crate" | "super" | "self" | "in"))
+    if !lexer.next().is_some_and(|t| t.is_punct("(")) {
+        return false;
+    }
+    match lexer.next().filter(|token| token.kind == Kind::Word).map(|token| token.text) {
+        Some("crate" | "super" | "self") => lexer.next().is_some_and(|t| t.is_punct(")")),
+        Some("in") => loop {
+            if !lexer.next().is_some_and(|t| t.is_name()) {
+                return false;
+            }
+            match lexer.next() {
+                Some(token) if token.is_punct(")") => return true,
+                Some(token) if token.is_punct(":") && lexer.next().is_some_and(|t| t.is_punct(":")) => {}
+                _ => return false,
+            }
+        },
+        _ => false,
+    }
 }
 
 /// The item after the outer attribute that `lexer` has just read, skipping the item's other outer
@@ -1185,7 +1200,7 @@ fn check_source(s: &Source, members: &[Member], modules: &mut [Module<'_>], prob
         };
         match declared {
             Some((md, public)) => {
-                md.declared = true;
+                md.declared |= r.direct;
                 if r.level != "allow" {
                     problems.push(format!(
                         "{path}:{}: `{}(unsafe_code)` on the declaration of `{}`; a listed module is declared with `#[allow(unsafe_code)]`",
@@ -1610,6 +1625,7 @@ unsafe {}
         );
         assert_eq!(s.public_items, [1, 2, 10]);
         assert_eq!(scan("struct Pair(pub (u8, u8));\n").public_items, [1]);
+        assert_eq!(scan("struct Pair(pub (crate::Width, super::Height));\n").public_items, [1]);
     }
 
     /// Macro definitions and `include!` calls are recorded, with plain or raw names.
@@ -1794,6 +1810,7 @@ unsafe {}
             (MACOS, "mod secure_input;", "pub mod secure_input;", "`shellcraft-platform::macos::secure_input` is declared with `pub`"),
             (MACOS, "mod secure_input;", "pub(crate) mod secure_input;", "`shellcraft-platform::macos::secure_input` is declared with `pub`"),
             (MACOS, "#[allow(unsafe_code)]\n", "", "no `#[allow(unsafe_code)] mod secure_input;` declares it in"),
+            (MACOS, "#[allow(unsafe_code)]", "#[cfg_attr(unix, allow(unsafe_code))]", "no `#[allow(unsafe_code)] mod secure_input;` declares it in"),
             (MACOS, "#[allow(unsafe_code)]", "#[warn(unsafe_code)]", "`warn(unsafe_code)` on the declaration"),
             (MACOS, "#[allow(unsafe_code)]", "#[cfg_attr(unix, allow(unsafe_code), warn(unsafe_code))]", "`warn(unsafe_code)` on the declaration"),
             (MACOS, "pub fn enable", "pub fn raw(p: *const u8) {}\npub fn enable", "macos.rs:6: a raw pointer outside"),
