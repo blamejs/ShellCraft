@@ -13,15 +13,15 @@ const OWNER_SID: &str = "S-1-5-21-101-102-103-1001";
 #[test]
 fn discovery_names_must_be_local_shellcraft_attachment_endpoints() {
     for malformed in [
-        r"\\another-host\pipe\shellcraft-session-S-1-5-21-101.00000000000000000000000000000000",
+        r"\\another-host\pipe\shellcraft-session-S-1-5-21-101.00000000000000000000000000000000", // format-tag-ok: rejected Windows pipe address
         r"\\.\pipe\another-application-S-1-5-21-101.00000000000000000000000000000000",
-        r"\\.\pipe\shellcraft-session-S-1-5-21-.00000000000000000000000000000000",
-        r"\\.\pipe\shellcraft-session-S-1-5-21-101.0000000000000000000000000000000x",
+        r"\\.\pipe\shellcraft-session-S-1-5-21-.00000000000000000000000000000000", // format-tag-ok: rejected Windows pipe address
+        r"\\.\pipe\shellcraft-session-S-1-5-21-101.0000000000000000000000000000000x", // format-tag-ok: rejected Windows pipe address
     ] {
         assert!(Endpoint::parse(malformed).is_err(), "{malformed}");
     }
     let long_sid = format!("S-1-5-{}", "0".repeat(256));
-    let too_long = format!(r"\\.\pipe\shellcraft-session-{long_sid}.00000000000000000000000000000000");
+    let too_long = format!(r"\\.\pipe\shellcraft-session-{long_sid}.00000000000000000000000000000000"); // format-tag-ok: rejected Windows pipe address
     assert!(Endpoint::parse(&too_long).is_err());
 }
 

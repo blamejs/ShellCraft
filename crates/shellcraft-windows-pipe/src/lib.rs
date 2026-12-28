@@ -23,7 +23,7 @@ pub use compio::runtime::Runtime;
 /// The accepted end of a duplex attachment pipe.
 pub type ServerPipe = AsyncFd<File>;
 
-const PREFIX: &str = r"\\.\pipe\shellcraft-session-";
+const PREFIX: &str = r"\\.\pipe\shellcraft-session-"; // format-tag-ok: temporary Windows pipe address
 const DAEMON_PREFIX: &str = "craft-shellcraftd-";
 const MAX_ENDPOINT_LEN: usize = 256;
 const OWNER_ACL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)";
