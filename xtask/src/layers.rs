@@ -150,14 +150,30 @@ impl Targets {
 
 use Targets::{Release, ReleaseAndMusl, ReleaseAndWeb, Web};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DependencyScope {
+    TargetOnly,
+    WithTests,
+    WithBuild,
+}
+
+use DependencyScope::{TargetOnly, WithBuild, WithTests};
+
 /// A package, by the folder of its manifest relative to the workspace root, and what it must not link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct App {
     pub dir: &'static str,
     pub targets: Targets,
     pub banned: &'static [Banned],
+    scope: DependencyScope,
     /// What the release build, with the app's default features only, must not link either.
     pub release_banned: &'static [Banned],
+}
+
+impl App {
+    fn dependencies(self, tree: &str, name: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
+        linked_with(tree, name, self.scope)
+    }
 }
 
 /// The release ban of the GUI and the web app: the facade's `automation` is for development builds.
@@ -170,11 +186,12 @@ const CHAT_MODEL_ONLY: &[Banned] = &[Feature("craft-chat", "http")];
 /// Packages with additional production link rules (AGENTS.md › Layers). A folder without a
 /// workspace member is skipped.
 pub const MUST_NOT_LINK: &[App] = &[
-    App { dir: "crates/craft-chat-anthropic", targets: ReleaseAndWeb, banned: CHAT_MODEL_ONLY, release_banned: &[] },
-    App { dir: "crates/craft-chat-openai", targets: ReleaseAndWeb, banned: CHAT_MODEL_ONLY, release_banned: &[] },
+    App { dir: "crates/craft-chat-anthropic", targets: ReleaseAndWeb, banned: CHAT_MODEL_ONLY, scope: WithBuild, release_banned: &[] },
+    App { dir: "crates/craft-chat-openai", targets: ReleaseAndWeb, banned: CHAT_MODEL_ONLY, scope: WithBuild, release_banned: &[] },
     App {
         dir: "apps/shellcraft",
         targets: Release,
+        scope: TargetOnly,
         banned: &[
             Crate("tokio"),
             Crate("russh"),
@@ -194,23 +211,26 @@ pub const MUST_NOT_LINK: &[App] = &[
         ],
         release_banned: DEVELOPMENT_ONLY,
     },
-    App { dir: "apps/shellcraftd", targets: Release, banned: &[Ui], release_banned: &[] },
+    App { dir: "apps/shellcraftd", targets: Release, banned: &[Ui], scope: TargetOnly, release_banned: &[] },
     App {
         dir: "apps/shellcraft-host",
         targets: Release,
+        scope: TargetOnly,
         banned: &[Crate("russh"), Crate("tokio-postgres"), Crate("rusqlite"), Crate("tokio"), Crate("craft-vault"), Ui],
         release_banned: &[],
     },
-    App { dir: "apps/shellcraft-cli", targets: Release, banned: &[Ui], release_banned: &[] },
+    App { dir: "apps/shellcraft-cli", targets: Release, banned: &[Ui], scope: TargetOnly, release_banned: &[] },
     App {
         dir: "apps/shellcraft-agent",
         targets: ReleaseAndMusl,
+        scope: TargetOnly,
         banned: &[Crate("craft-keystore"), Crate("craft-vault"), Crate("tokio-postgres"), Ui],
         release_banned: &[],
     },
     App {
         dir: "apps/shellcraft-web",
         targets: Web,
+        scope: TargetOnly,
         banned: &[
             Crate("tokio"),
             Crate("rusqlite"),
@@ -236,6 +256,7 @@ pub const MUST_NOT_LINK: &[App] = &[
     App {
         dir: "apps/shellcraft-webgate",
         targets: Release,
+        scope: TargetOnly,
         banned: &[
             Crate("craft-vault"),
             Crate("craft-keystore"),
@@ -250,6 +271,7 @@ pub const MUST_NOT_LINK: &[App] = &[
     App {
         dir: "apps/shellcraft-vault-worker",
         targets: Web,
+        scope: TargetOnly,
         // `craft-vault` holds the vault's crypto.
         banned: &[ShellcraftCrates { except: &[] }, Crate("craft-vault"), Crate("craft-keywrap"), Crate("craft-keystore"), Crate("tokio")],
         release_banned: &[],
@@ -725,19 +747,19 @@ pub fn check_craft_paths(tree: &str, members: &[Member]) -> Vec<String> {
 /// package. The root itself is not in the list; another package with its name is. `None` when
 /// `app` is not a root of the output.
 pub fn linked(tree: &str, app: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
-    linked_with(tree, app, false)
+    linked_with(tree, app, TargetOnly)
 }
 
 /// [`linked`] for the test build of `app`: its own dev-dependencies built for the target are
 /// followed too.
 pub fn linked_in_tests(tree: &str, app: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
-    linked_with(tree, app, true)
+    linked_with(tree, app, WithTests)
 }
 
-fn linked_with(tree: &str, app: &str, root_dev: bool) -> Option<BTreeMap<String, BTreeSet<String>>> {
+fn linked_with(tree: &str, app: &str, scope: DependencyScope) -> Option<BTreeMap<String, BTreeSet<String>>> {
     let tree = Tree::parse(tree);
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for node in linked_nodes(&tree, app, root_dev)? {
+    for node in linked_nodes(&tree, app, scope)? {
         out.entry(node_name(node.label).to_owned()).or_default().extend(node_features(node.label).map(str::to_owned));
     }
     Some(out)
@@ -749,15 +771,14 @@ fn linked_with(tree: &str, app: &str, root_dev: bool) -> Option<BTreeMap<String,
 fn linked_members(tree: &str, app: &str, members: &[Member]) -> Option<BTreeSet<String>> {
     let tree = Tree::parse(tree);
     let mut out = BTreeSet::from([app.to_owned()]);
-    for node in linked_nodes(&tree, app, false)? {
+    for node in linked_nodes(&tree, app, TargetOnly)? {
         out.extend(members.iter().filter(|m| m.is(node.label)).map(|m| m.name.clone()));
     }
     Some(out)
 }
 
-/// The nodes the root `app` links in `tree`, without the root; with `root_dev`, through its own
-/// dev-dependencies too.
-fn linked_nodes<'t>(tree: &Tree<'t>, app: &str, root_dev: bool) -> Option<Vec<Node<'t>>> {
+/// The dependencies the root `app` builds in the selected scope, without the root.
+fn linked_nodes<'t>(tree: &Tree<'t>, app: &str, scope: DependencyScope) -> Option<Vec<Node<'t>>> {
     let root = *tree.roots.iter().find(|r| node_name(r.label) == app)?;
     let mut out = Vec::new();
     let mut seen = BTreeSet::from([root]);
@@ -767,8 +788,12 @@ fn linked_nodes<'t>(tree: &Tree<'t>, app: &str, root_dev: bool) -> Option<Vec<No
             out.push(node);
         }
         for &(child, kind) in tree.children(node) {
-            let followed = kind == Kind::Normal || (root_dev && kind == Kind::Dev && node == root);
-            if followed && !child.host && seen.insert(child) {
+            let followed = match scope {
+                TargetOnly => !child.host && kind == Kind::Normal,
+                WithTests => !child.host && (kind == Kind::Normal || (node == root && kind == Kind::Dev)),
+                WithBuild => kind != Kind::Dev,
+            };
+            if followed && seen.insert(child) {
                 queue.push_back(child);
             }
         }
@@ -1808,13 +1833,13 @@ fn check_workspace(root: &Path, wasm_crates: &[&str], targets: &[&str]) -> Resul
             if MUSL_TARGETS.contains(&target) {
                 musl_linked.extend(linked_members(&tree, &p.name, &members).into_iter().flatten());
             }
-            match linked(&tree, &p.name) {
+            match app.dependencies(&tree, &p.name) {
                 Some(linked) => on_target.extend(check_links(&p.name, app.banned, &linked)),
                 None => on_target.push(format!("`{}`: cargo tree did not list the app, so its dependencies could not be checked", p.name)),
             }
             if !app.release_banned.is_empty() {
                 let tree = package_tree(root, &p.name, &p.id, Features::Listed(&[]), target, "normal,build")?;
-                match linked(&tree, &p.name) {
+                match app.dependencies(&tree, &p.name) {
                     Some(linked) => {
                         on_target.extend(check_links(&p.name, app.release_banned, &linked).into_iter().map(|m| format!("{m} in a release build")))
                     }
@@ -2787,11 +2812,28 @@ shellcraft v0.1.0 (/w/apps/my | folder/shellcraft)|default|
             assert!(rule.targets.contains("x86_64-pc-windows-msvc"));
             assert!(rule.targets.contains(wasm::TARGET));
             let model = format!("{name} v0.1.0||\n└── craft-chat v0.1.0||\n");
-            assert!(check_links(name, rule.banned, &linked(&model, name).unwrap()).is_empty());
+            assert!(check_links(name, rule.banned, &rule.dependencies(&model, name).unwrap()).is_empty());
             let with_transport = model.replace("craft-chat v0.1.0||", "craft-chat v0.1.0|http|");
-            let found = check_links(name, rule.banned, &linked(&with_transport, name).unwrap());
+            let found = check_links(name, rule.banned, &rule.dependencies(&with_transport, name).unwrap());
             assert_eq!(found, [format!("`{name}` links `craft-chat` with its `http` feature, which it must not link")]);
         }
+    }
+
+    #[test]
+    fn a_provider_adapter_checks_its_build_helpers_but_ignores_test_dependencies() {
+        let name = "craft-chat-openai";
+        let rule = row("crates/craft-chat-openai");
+        let build_tree = "\
+craft-chat-openai v0.1.0||
+├── craft-chat v0.1.0||
+└── [build-dependencies]
+    └── adapter-codegen v0.1.0||
+        └── craft-chat v0.1.0|http|
+";
+        let forbidden = check_links(name, rule.banned, &rule.dependencies(build_tree, name).unwrap());
+        assert_eq!(forbidden, ["`craft-chat-openai` links `craft-chat` with its `http` feature, which it must not link"]);
+        let dev_tree = build_tree.replace("[build-dependencies]", "[dev-dependencies]");
+        assert!(check_links(name, rule.banned, &rule.dependencies(&dev_tree, name).unwrap()).is_empty());
     }
 
     #[test]
