@@ -479,7 +479,7 @@ or `password`; `xtask/src/secrets.rs` lists the shapes, the names it leaves out 
 line of each one and never the value. It reads no list of names. A file larger than 64 MiB, a
 tracked file a sparse checkout left off the disk, a file reached through a folder link that leads
 out of the repository, and a path that is neither a regular file nor a symbolic link fail the
-check. It stops at 1000 problems and says so. A test that needs a token shape builds it from pieces
+check. It reports at most 1000 problems and says when the reporting limit is reached. A test that needs a token shape builds it from pieces
 at run time and does not store it in a file.
 
 Each step also runs on its own, for example `cargo xtask clippy`. `cargo xtask version` prints the

@@ -41,7 +41,7 @@
 //! both byte orders, from its first and its second byte. The step reads each file whole, and a file
 //! larger than [`MAX_FILE_BYTES`] is a problem, as are a tracked file a sparse checkout left off the
 //! disk, a file reached through a folder link that leads out of the repository, and a path that is
-//! neither a regular file nor a symbolic link. The step stops at 1000 problems and says so.
+//! neither a regular file nor a symbolic link. The step reports at most 1000 problems.
 //!
 //! It runs on the calling thread, reads one file at a time into a buffer it reuses, and looks at
 //! each byte a fixed number of times.
@@ -158,8 +158,6 @@ const PREFIXED: &[Prefixed] = &[
     Prefixed { what: "access key id", prefixes: &["AKIA", "ASIA", "ABIA", "ACCA"], body: is_upper_or_digit, min: 16, exact: true, holds: anything },
     Prefixed { what: "API key", prefixes: &["AIza"], body: is_base64url, min: 35, exact: true, holds: anything },
     Prefixed { what: "access token", prefixes: &["ghp_", "gho_", "ghu_", "ghr_"], body: is_alphanumeric, min: 36, exact: true, holds: anything },
-    // The run ends at the first dot of a JSON Web Token.
-    Prefixed { what: "access token", prefixes: &["ghs_"], body: is_base64url, min: 36, exact: false, holds: installation_token },
     Prefixed { what: "fine-grained access token", prefixes: &["github_pat_"], body: is_word_byte, min: 82, exact: false, holds: anything },
     Prefixed { what: "personal access token", prefixes: &["glpat-"], body: is_base64url, min: 20, exact: false, holds: a_digit_or_uppercase },
     Prefixed { what: "access token", prefixes: &["hf_"], body: is_alphanumeric, min: 34, exact: true, holds: mixed_case },
@@ -281,13 +279,13 @@ fn mixed_case_and_digit(bytes: &[u8]) -> bool {
     mixed_case(bytes) && bytes.iter().any(u8::is_ascii_digit)
 }
 
-/// The body of an app's installation token: 36 letters and digits, or the app's id, `_` and a JSON
-/// Web Token.
-fn installation_token(bytes: &[u8]) -> bool {
-    let word = run_len(bytes, 0, is_alphanumeric);
-    match bytes.get(word..).unwrap_or_default() {
-        [b'_', token @ ..] => word > 0 && token.starts_with(JWT_START),
-        _ => word == 36,
+/// The end of an installation token: 36 alphanumeric bytes or an app ID and a full JWT.
+fn installation_token(text: &[u8], at: usize) -> Option<usize> {
+    let end = at + run_len(text, at, is_alphanumeric);
+    match text.get(end) {
+        Some(b'_') if end > at => json_web_token_end(text, end + 1),
+        tail if end - at == 36 && !tail.is_some_and(|b| is_base64url(*b)) => Some(end),
+        _ => None,
     }
 }
 
@@ -360,7 +358,10 @@ fn token_at(text: &[u8], at: usize) -> Option<(usize, String)> {
         return None;
     }
     if rest.starts_with(JWT_START) {
-        return json_web_token(text, at);
+        return json_web_token_end(text, at).map(|end| (end, "JSON Web Token".to_owned()));
+    }
+    if rest.starts_with(b"ghs_") {
+        return installation_token(text, at + 4).map(|end| (end, "access token starting with ghs_".to_owned()));
     }
     let (rule, prefix) = PREFIXED.iter().find_map(|rule| rule.prefixes.iter().find(|p| rest.starts_with(p.as_bytes())).map(|p| (rule, p)))?;
     let from = at + prefix.len();
@@ -431,12 +432,12 @@ fn private_key(text: &[u8], from: usize) -> Option<(usize, String)> {
     let label_end = from + run_len(text, from, |b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
     let label = text.get(from..label_end)?;
     let header = contains(label, b"PRIVATE KEY") && text.get(label_end..)?.starts_with(PEM_DASHES);
-    header.then(|| (label_end + PEM_DASHES.len(), format!("private key header ({})", String::from_utf8_lossy(label))))
+    header.then(|| (label_end + PEM_DASHES.len(), "private key header".to_owned()))
 }
 
 /// The JSON Web Token that starts at `at`: a header and a payload that start with `eyJ`, and a
 /// signature.
-fn json_web_token(text: &[u8], at: usize) -> Option<(usize, String)> {
+fn json_web_token_end(text: &[u8], at: usize) -> Option<usize> {
     let mut end = at;
     for (n, json) in [true, true, false].into_iter().enumerate() {
         if n > 0 {
@@ -457,7 +458,7 @@ fn json_web_token(text: &[u8], at: usize) -> Option<(usize, String)> {
         }
         end += len;
     }
-    Some((end, "JSON Web Token".to_owned()))
+    Some(end)
 }
 
 /// The range of the value assigned to the name at `start..end`, when the name holds one of
@@ -541,19 +542,38 @@ fn value_at(text: &[u8], at: usize, bare: bool, run: &mut BareRun) -> Option<(us
         return (closed && run.bytes.look_random()).then_some((value_start, run.end));
     };
     let quotes = if text.get(at..).is_some_and(|rest| rest.starts_with(&[quote; 3])) { 3 } else { 1 };
+    let continuations = quotes == 3 && quote == b'"';
     at += quotes;
     if quotes == 3 {
-        at = skip_line_break(text, at);
+        at = skip_line_break(text, at, continuations);
     }
     let value_start = skip_scheme(text, at);
-    let value_end = value_start + run_len(text, value_start, |b| is_value_byte(b) || QUOTED_VALUE_EXTRA.contains(&b));
+    let mut value_end = value_start + run_len(text, value_start, is_quoted_value_byte);
+    let mut continued = None;
+    if continuations {
+        while let Some(next) = continuation_end(text, value_end) {
+            let next = skip_line_break(text, next, true);
+            let end = next + run_len(text, next, is_quoted_value_byte);
+            if next == end {
+                break;
+            }
+            let first = text.get(value_start..value_end)?;
+            continued.get_or_insert_with(|| ByteCounts::of(first)).extend(text.get(next..end)?);
+            value_end = end;
+        }
+    }
     let close = match quotes {
-        3 => skip_line_break(text, value_end),
+        3 => skip_line_break(text, value_end, continuations),
         _ if escaped && text.get(value_end) == Some(&b'\\') => value_end + 1,
         _ => value_end,
     };
     let closed = text.get(close..close + quotes).is_some_and(|close| close.iter().all(|b| *b == quote));
-    (closed && looks_random(text.get(value_start..value_end)?)).then_some((value_start, value_end))
+    let random = || continued.map_or_else(|| text.get(value_start..value_end).is_some_and(looks_random), |bytes| bytes.look_random());
+    (closed && random()).then_some((value_start, value_end))
+}
+
+fn is_quoted_value_byte(b: u8) -> bool {
+    is_value_byte(b) || QUOTED_VALUE_EXTRA.contains(&b)
 }
 
 /// The value outside quotes that the scan read last. In `password=password=...` the value of each
@@ -658,9 +678,14 @@ impl Default for ByteCounts {
 
 impl ByteCounts {
     fn of(value: &[u8]) -> Self {
-        let mut bytes = Self { len: value.len(), ..Self::default() };
-        value.iter().for_each(|b| bytes.counts[usize::from(*b)] += 1);
+        let mut bytes = Self::default();
+        bytes.extend(value);
         bytes
+    }
+
+    fn extend(&mut self, value: &[u8]) {
+        self.len += value.len();
+        value.iter().for_each(|b| self.counts[usize::from(*b)] += 1);
     }
 
     /// Takes one `b` off the counts, which hold it.
@@ -767,14 +792,22 @@ fn skip_to_value(text: &[u8], at: usize) -> (usize, bool) {
 
 /// `at` past every space, tab, line break and TOML line continuation there.
 /// A continuation is a backslash followed by a line break with only spaces or tabs in between.
-fn skip_line_break(text: &[u8], mut at: usize) -> usize {
+fn skip_line_break(text: &[u8], mut at: usize, continuations: bool) -> usize {
     loop {
         at += run_len(text, at, |b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
-        if text.get(at) != Some(&b'\\') || !matches!(text.get(skip_blanks(text, at + 1)), Some(b'\r' | b'\n')) {
-            return at;
+        match continuations.then(|| continuation_end(text, at)).flatten() {
+            Some(next) => at = next,
+            None => return at,
         }
-        at += 1;
     }
+}
+
+fn continuation_end(text: &[u8], at: usize) -> Option<usize> {
+    if text.get(at) != Some(&b'\\') {
+        return None;
+    }
+    let line = skip_blanks(text, at + 1);
+    matches!(text.get(line), Some(b'\r' | b'\n')).then(|| line + run_len(text, line, |b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')))
 }
 
 /// `at` past the spaces and tabs there.
@@ -923,7 +956,7 @@ impl Reader {
 }
 
 /// Reads each of `files` (as [`layers::git_files`] lists them for `root`), at most `limit` bytes
-/// each: how many it read, and the problems. It stops at [`MAX_PROBLEMS`].
+/// each: how many it read, and at most [`MAX_PROBLEMS`] problems.
 fn check_files(root: &Path, files: &[GitFile], limit: u64) -> Result<(usize, Vec<String>), String> {
     let real_root = std::fs::canonicalize(root).map_err(|e| format!("read {}: {e}", root.display()))?;
     let mut reader = Reader { real_root, limit, folder: None, text: Vec::new() };
@@ -959,7 +992,7 @@ pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
         println!("secrets: {read} {} read, no token shape found", if read == 1 { "file" } else { "files" });
         Ok(())
     } else {
-        let stopped = if problems.len() == MAX_PROBLEMS { " (the check stops there, so there may be more)" } else { "" };
+        let stopped = if problems.len() == MAX_PROBLEMS { " (reporting limit reached; there may be more)" } else { "" };
         let noun = if problems.len() == 1 { "problem" } else { "problems" };
         Err(format!("secrets: {} {noun}{stopped}:\n  {}", problems.len(), problems.join("\n  ")))
     }
@@ -1101,6 +1134,7 @@ mod tests {
             "let line = \"private_key=Certificates2024ProductionEast\\\\server.pem\";".to_owned(),
             format!("spring.security.oauth2.client.registration.azure-active-directory.secret-id={value}"),
             format!("{}Installation_token_format_and_length_since_2026", ["gh", "s_"].concat()),
+            format!("{}Example_{}{}", ["gh", "s_"].concat(), ["ey", "J"].concat(), "A".repeat(40)),
         ];
         for line in &lines {
             for bare in [false, true] {
@@ -1187,6 +1221,7 @@ mod tests {
             (format!("password = '''\n\n{value}\r\n\r\n'''"), false, "password"),
             (format!("password = \"\"\"\\\n\n    {value}\\ \r\n    \"\"\""), false, "password"),
             (format!("password = \"\"\"\\\n    \\ \t\r\n    {value}\\\r\n    \\ \t\n    \"\"\""), false, "password"),
+            (format!("password = \"\"\"{}\\\n    {}\\ \r\n    {}\"\"\"", &value[..13], &value[13..26], &value[26..]), false, "password"),
         ];
         for (line, bare, name) in &cases {
             let found = scan(line.as_bytes(), *bare);
