@@ -1,7 +1,7 @@
 //! Tests of `craft-vt`'s actions, through its public API.
 
 use craft_testkit::hostile::{HammerConfig, hammer};
-use craft_vt::{Parser, SgrParams, Sink};
+use craft_vt::{Parser, Query, SgrParams, Sink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -10,6 +10,7 @@ enum Action {
     LineFeed,
     Backspace,
     Tab,
+    Query(Query),
 }
 
 #[derive(Default)]
@@ -30,6 +31,9 @@ impl Sink for Record {
     }
     fn tab(&mut self) {
         self.0.push(Action::Tab);
+    }
+    fn query(&mut self, query: Query) {
+        self.0.push(Action::Query(query));
     }
 }
 
@@ -134,6 +138,41 @@ fn other_sequences_and_controls_leave_only_the_text() {
     assert_eq!(text(&got), "$ lsbindocssorange caf\u{e9} \u{2192} \u{1f9a6}end");
     let controls = got.iter().filter(|a| !matches!(a, Action::Print(_))).count();
     assert_eq!(controls, 11, "three CR LF pairs, a tab, two backspaces, VT and FF: {got:?}");
+}
+
+#[test]
+fn terminal_queries_arrive_in_order_at_every_read_boundary() {
+    let bytes = b"a\x1b[c\x1b[0cb\x1b[5n\x1b[6n\x1b[?6n\x1b]11;?\x07c\x1b]11;?\x1b\\d";
+    let expected = [
+        Action::Print('a'),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Print('b'),
+        Action::Query(Query::DeviceStatus),
+        Action::Query(Query::CursorPosition),
+        Action::Query(Query::ExtendedCursorPosition),
+        Action::Query(Query::BackgroundColor),
+        Action::Print('c'),
+        Action::Query(Query::BackgroundColor),
+        Action::Print('d'),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split at {split}");
+    }
+}
+
+#[test]
+fn replies_other_queries_and_aborted_strings_do_not_report_queries() {
+    let bytes = b"a\x1b[1c\x1b[0;0c\x1b[0:0c\x1b[>c\x1b[?1;2c\
+        \x1b[0n\x1b[6;5n\x1b[6:0n\x1b[?5n\x1b[6 n\x1b[1;1R\
+        \x1b]10;?\x07\x1b]11;#ff0000\x07\x1b]11;?;?\x07\
+        \x1b]11;?\x18\x1b]11;?\x1a\x1b]11;?\x1b[0m\x1b]11;?\x1b\x1b\\b";
+    assert_eq!(actions(&[bytes]), [Action::Print('a'), Action::Print('b')]);
+    for (index, byte) in bytes.iter().enumerate() {
+        let (head, tail) = bytes.split_at(index);
+        assert_eq!(actions(&[head, tail]), [Action::Print('a'), Action::Print('b')], "split before {byte:#x} at {index}");
+    }
 }
 
 #[test]
