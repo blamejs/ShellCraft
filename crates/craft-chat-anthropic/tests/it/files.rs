@@ -64,6 +64,7 @@ fn a_delete_names_its_file_and_no_other_path() {
     for id in ["..", ".", "a/../b", "x?y=1", "a#b", "a%2Fb", "a b"] {
         let path = wire.delete_file(id).unwrap().path;
         let rest = path.strip_prefix(&format!("{FILES_PATH}/")).unwrap();
+        assert!(!rest.is_empty(), "the id {id:?} gives an empty segment in {path}");
         assert!(rest.chars().all(|c| c.is_ascii_alphanumeric() || "_-%".contains(c)), "the id {id:?} gives the path {path}");
     }
     assert!(wire.delete_file("").is_err());
