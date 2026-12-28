@@ -6309,6 +6309,7 @@ dependencies = [
 name = "shellcraft-proto"
 version = "0.1.0"
 dependencies = [
+ "shellcraft-model",
  "stats_alloc",
 ]
 
