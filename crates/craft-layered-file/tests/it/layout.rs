@@ -60,6 +60,40 @@ fn a_base_or_section_holding_a_marker_line_is_refused() {
 }
 
 #[test]
+fn an_indented_hash_line_in_the_marker_shape_stays_in_the_text() {
+    let (h, d) = (hash(), device("d1"));
+    let (base, section) = (format!("  {}\n*.log\n", h.begin(&d)), format!("\t{}\n", h.end(&d)));
+    let file = compose(Scope::SharedBase, &base, &section, &d, &h).unwrap();
+    let parts = read_file(Scope::SharedBase, &file, &d, &h).unwrap();
+    assert_eq!((parts.before.as_str(), parts.section.as_deref(), parts.after.as_str()), (base.as_str(), Some(section.as_str()), ""));
+    // A file without sections holds such a line too.
+    assert_eq!(compose(Scope::Synced, &base, "", &d, &h).unwrap(), base);
+    assert_eq!(read_file(Scope::Synced, &base, &d, &h).unwrap().before, base);
+}
+
+#[test]
+fn hash_markers_indented_by_hand_are_damage() {
+    let (h, d) = (hash(), device("d1"));
+    let (b, e) = (h.begin(&d), h.end(&d));
+    let cases = [
+        // One marker of the pair leaves the other without its pair.
+        (format!("base\n  {b}\nmine\n{e}\n"), DamageKind::EndWithoutBegin, 4),
+        (format!("base\n{b}\nmine\n\t{e}\n"), DamageKind::BeginWithoutEnd, 2),
+        // With both indented, the section would read as part of the base.
+        (format!("base\n  {b}\nmine\n  {e}\n"), DamageKind::Indented, 2),
+        ("\u{feff}\t# app:v2 machine d1 begin\nmine\n".to_owned(), DamageKind::Indented, 1),
+        ("base\n  #app:v1 machine d1 begin\nmine\n".to_owned(), DamageKind::Indented, 2),
+    ];
+    for (file, kind, line) in cases {
+        let err = read_file(Scope::SharedBase, &file, &d, &h).unwrap_err();
+        assert_eq!((err.kind, err.line), (kind, line), "{file:?}");
+    }
+    // Another indented `#` line does not stop the read.
+    let file = "  # apple: a pattern\n";
+    assert_eq!(read_file(Scope::SharedBase, file, &d, &h).unwrap().before, file);
+}
+
+#[test]
 fn a_file_larger_than_the_limit_is_not_composed() {
     let big = "x".repeat(MAX_FILE_BYTES);
     assert_eq!(compose(Scope::SharedBase, &big, "", &device("d1"), &md()), Err(ComposeError::TooLarge));
