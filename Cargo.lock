@@ -8396,6 +8396,7 @@ version = "0.1.0"
 dependencies = [
  "craft",
  "craft-xtask",
+ "proc-macro2",
  "serde_json",
  "shellcraft-formats",
  "toml_edit",

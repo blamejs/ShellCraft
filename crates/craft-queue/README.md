@@ -1,7 +1,7 @@
 # craft-queue
 
-Bounded queues that hand items from one thread to another without locks, and without allocating
-after they are built.
+Bounded queues that use preallocated storage and return the incoming value when a queue slot
+is contended.
 
 - `Ring::new(capacity)` builds a ring with one producer (`single_producer`) or several
   (`multi_producer`) and one consumer. `try_send` and `try_recv` return at once.
@@ -40,6 +40,7 @@ A producer that applies backpressure keeps a refused item and stops reading its 
 ring calls its wake. When a slot is reserved or the queue changes during an attempt, the send
 returns `Contended(item)`. The original item can be retried. A contended send leaves existing
 values and policy counters intact. `try_recv` can also return `Contended` without removing an item.
+A retry whose operation needs the same slot succeeds only after its reservation is released.
 A successful coalescing send replaces a waiting value for that key and increments
 `Counts::replaced`. The key keeps its original position.
 

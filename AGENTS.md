@@ -302,19 +302,14 @@ the commit. Results are compared between runs and are never asserted in a unit t
 
 ### Hot-path modules
 
-The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check
-does not exist yet. When it is added, it reads the modules listed here and fails on `Mutex` and
-`RwLock` in them.
+A pull request that adds a hot-path module adds its row here. `cargo xtask hotpath` fails when it
+finds a `Mutex` or `RwLock` identifier in the listed Rust sources. It also warns about operations
+that may allocate. The counting allocator in each hot-path benchmark checks actual allocations.
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `crates/craft-vt` | parsing PTY output |
-| `craft-queue::ring` | rings carrying terminal reads, input and screen updates between threads |
-| `craft-queue::pool` | slots that hold each terminal read until every reader releases it |
-| `craft-queue::coalesce` | queues that keep only the latest value per key |
-| `craft-queue::storage` | slot reservations and bounded queue state updates |
-| `craft-queue::signal` | the wake handshake on each send and receive |
-| `craft-queue::wake` | the wakes that the queues call |
+| `crates/craft-vt/src` | parsing PTY output |
+| `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 
 ### Translations
 
@@ -420,6 +415,7 @@ failure:
 | `brands` | user-visible text names no other terminal app (see Assets and product names) |
 | `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
+| `hotpath` | fails on explicit lock identifiers in the declared hot-path modules and reports possible allocations |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`

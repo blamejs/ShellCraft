@@ -1,6 +1,6 @@
 [package]
 name = "craft-queue"
-description = "Bounded lock-free rings with drop policies and wake hooks, a coalescing queue and a pool of shared slots"
+description = "Bounded rings with contention results and wake hooks, a coalescing queue and a pool of shared slots"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
