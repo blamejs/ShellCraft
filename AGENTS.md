@@ -143,6 +143,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-proto` | L0 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
 
@@ -305,6 +306,7 @@ does not exist yet. When it is added, it reads the modules listed here and fails
 | Module | Part of the hot path |
 |--------|----------------------|
 | `crates/craft-vt` | parsing PTY output |
+| `crates/shellcraft-proto` | checking and applying screen frame sequence state |
 
 ### Translations
 
