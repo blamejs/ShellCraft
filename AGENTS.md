@@ -141,6 +141,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
 | `craft-process` | L2 |
+| `craft-pty` | L2 |
 | `craft-term-grid` | L1 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
@@ -364,6 +365,10 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 
 | Module | Part of the hot path |
 |--------|----------------------|
+| `crates/craft-pty/src/input.rs` | the input queue between a keystroke and the PTY write |
+| `crates/craft-pty/src/paste.rs` | the canonical-mode pieces of a PTY write |
+| `crates/craft-pty/src/unix/io_loop.rs` | PTY reads and writes |
+| `crates/craft-pty/src/unix/pty.rs` | PTY reads and writes |
 | `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
 
