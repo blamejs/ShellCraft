@@ -48,7 +48,7 @@ fn a_retry_after_date_is_measured_from_the_response_date() {
 }
 
 #[test]
-fn a_retry_after_date_is_read_in_each_rfc_2822_form_and_a_malformed_one_is_no_hint() {
+fn a_retry_after_date_is_read_in_each_http_and_mail_form_and_a_malformed_one_is_no_hint() {
     let wait = |date: &str, when: &str| summary(&limit(classify(429, &[("date", date), ("retry-after", when)], RATE_LIMIT)));
     let date = "Wed, 02 Dec 2026 10:00:00 GMT";
     for (date, when) in [
@@ -64,6 +64,9 @@ fn a_retry_after_date_is_read_in_each_rfc_2822_form_and_a_malformed_one_is_no_hi
         (date, "Wed, 02 Dec 2026 10:00:30 Z"),
         (date, "Wed, 02 Dec 2026 10:00:30 A"),
         (date, "Wed, 02 Dec 2026 10:00:30 GMT (comment)"),
+        (date, "Wed, 02 Dec 2026 10:00:30 GMT(UTC) (comment)"),
+        (date, "Wednesday, 02-Dec-26 10:00:30 GMT"),
+        ("Wed Dec  2 10:00:00 2026", "Wed Dec  2 10:00:30 2026"),
         ("Wed, 02 Dec 2026 09:30:00 -0030", "Wed, 02 Dec 2026 10:00:30 GMT"),
         ("Wed, 02 Dec 2026 11:00:00 +0100", "Wed, 02 Dec 2026 10:00:30 GMT"),
     ] {
