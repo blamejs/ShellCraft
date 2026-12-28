@@ -56,20 +56,22 @@ fn main() {
     let elapsed = start.elapsed();
     println!("input: {:.1} MiB in {elapsed:?}, {:.0} MiB/s", moved as f64 / MIB, moved as f64 / MIB / elapsed.as_secs_f64());
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
     unix::run();
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
 mod unix {
+    use std::path::Path;
     use std::time::Instant;
 
-    use craft_pty::{Output, PtyLoop, Spawn};
+    use craft_pty::{FALLBACK_SHELL, Output, PtyLoop, Spawn};
 
     use super::MIB;
 
     fn cat() -> (PtyLoop, craft_pty::Child) {
-        let (pty, child) = Spawn::new("/bin/sh").arg("-c").arg("stty raw -echo; echo ready; exec cat").spawn().unwrap();
+        let helper = Path::new(env!("CARGO_BIN_EXE_craft-pty-helper"));
+        let (pty, child) = Spawn::new(FALLBACK_SHELL).arg("-c").arg("stty raw -echo; echo ready; exec cat").spawn(helper).unwrap();
         let mut lp = PtyLoop::new(pty, 1 << 20).unwrap();
         let mut buf = [0u8; 64];
         let mut seen = Vec::new();

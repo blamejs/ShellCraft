@@ -6,9 +6,11 @@
 mod input;
 mod paste;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
 mod io_loop;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
 mod spawn;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
 mod support;
+#[cfg(unix)]
+mod unix;

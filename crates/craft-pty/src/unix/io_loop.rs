@@ -168,11 +168,15 @@ impl PtyLoop {
     /// Runs one turn: waits up to `timeout` (`None` waits until something happens) for the
     /// master or the waker, then writes and reads. With an empty `out` it reads nothing. It does
     /// not wait when it already knows the master is ready for work it has, so input and output
-    /// are never left waiting on an event that has already been delivered.
+    /// are never left waiting on an event that has already been delivered. After reporting
+    /// `Output::Closed` once, subsequent turns return immediately with no work.
     pub fn turn(&mut self, out: &mut [u8], timeout: Option<Duration>) -> io::Result<Turn> {
         let mut turn = Turn { output: Output::None, written: 0, woken: false, output_waiting: false, line_overflow: false };
+        if self.closed {
+            return Ok(turn);
+        }
         let can_write = self.writable && !self.input_closed && !self.input.is_empty();
-        let ready = !self.closed && ((self.readable && !self.paused && !out.is_empty()) || can_write);
+        let ready = (self.readable && !self.paused && !out.is_empty()) || can_write;
         let wait = if ready { Some(Duration::ZERO) } else { timeout };
         match self.poll.poll(&mut self.events, wait) {
             Ok(()) => {}
@@ -193,13 +197,18 @@ impl PtyLoop {
                 _ => {}
             }
         }
-        if self.closed {
-            return Ok(turn);
-        }
         if self.writable && !self.input_closed && !self.input.is_empty() {
             self.refresh_mode();
-            let front = self.input.front();
             let canonical = self.mode.canonical;
+            let first = self.input.front();
+            let mut scratch;
+            let front = if canonical && first.len() < self.input.len().min(CANON_CHUNK + 1) {
+                // The extra byte tells chunk_len whether the last permitted byte splits UTF-8.
+                scratch = [0; CANON_CHUNK + 1];
+                self.input.prefix(&mut scratch)
+            } else {
+                first
+            };
             let n = if canonical { chunk_len(front, CANON_CHUNK) } else { front.len() };
             match self.pty.write(&front[..n])? {
                 WriteResult::Wrote(k) => {

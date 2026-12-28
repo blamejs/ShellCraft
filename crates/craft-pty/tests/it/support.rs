@@ -1,12 +1,18 @@
-use craft_pty::{Child, Output, PtyLoop, Spawn};
+use std::path::Path;
 
-/// Starts `script` under `/bin/sh -c` on a new PTY with a loop over it.
+use craft_pty::{Child, FALLBACK_SHELL, Output, PtyLoop, Spawn};
+
+pub fn helper() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_craft-pty-helper"))
+}
+
+/// Starts `script` in the platform's fallback shell on a new PTY with a loop over it.
 pub fn sh(script: &str) -> (PtyLoop, Child) {
-    start(Spawn::new("/bin/sh").arg("-c").arg(script))
+    start(Spawn::new(FALLBACK_SHELL).arg("-c").arg(script))
 }
 
 pub fn start(spawn: Spawn) -> (PtyLoop, Child) {
-    let (pty, child) = spawn.spawn().unwrap();
+    let (pty, child) = spawn.spawn(helper()).unwrap();
     (PtyLoop::new(pty, 64 * 1024).unwrap(), child)
 }
 

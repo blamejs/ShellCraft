@@ -5,8 +5,10 @@ without blocking, and paste into it in pieces the terminal's line buffer can tak
 
 ```rust
 use craft_pty::{Output, PtyLoop, PtySize, Spawn};
+use std::path::Path;
 
-let (pty, mut child) = Spawn::login_shell().size(PtySize::cells(24, 80)).spawn()?;
+let helper = Path::new("/path/to/installed/craft-pty-helper");
+let (pty, mut child) = Spawn::login_shell().size(PtySize::cells(24, 80)).spawn(helper)?;
 let mut io = PtyLoop::new(pty, 64 * 1024)?;
 io.input().try_push(b"echo hello\n").ok();
 let mut buf = [0u8; 64 * 1024];
@@ -24,12 +26,17 @@ child.wait()?;
 
 ## What it does
 
-- `Spawn` opens a new PTY with `openpt`, `grantpt`, `unlockpt` and `ptsname`, sets its size, and
-  starts a program on it as the leader of a new session with the PTY as its controlling terminal.
+- `Spawn` opens a new PTY with close-on-exec set, then sets its size. The app supplies an absolute
+  path to its packaged `craft-pty-helper` binary. The helper starts a session, sets the terminal
+  as its controlling terminal, then launches the requested program in place.
   The terminal's line discipline then sends `SIGINT` for Ctrl+C and `SIGHUP` on hangup to the
-  program and its jobs. `Spawn::login_shell` starts the shell `SHELL` names (when it is an
-  absolute path to an executable file, `/bin/sh` otherwise) with `-` before its name in
-  `argv[0]`. The parent keeps only the master.
+  program and its jobs. `Spawn::login_shell` uses `SHELL` if it names an absolute path to an
+  executable file. It falls back to `/system/bin/sh` on Android and `/bin/sh` elsewhere.
+  A login shell gets `-` before its name in `argv[0]`. The helper applies configured environment
+  changes only to the requested program.
+  The parent keeps only the master. Run `Spawn` away from the UI thread because it waits for the
+  helper's launch result. Startup has a 10-second deadline, which an app can change with
+  `launch_timeout`. If the deadline passes, the launch worker finishes any pending cleanup.
 - `Pty` is the master side, set to non-blocking and close-on-exec. `read` and `write` make one
   system call and report `WouldBlock` and `Closed` as results instead of errors; `read` fails
   with `InvalidInput` on an empty buffer. `resize` sets
@@ -64,8 +71,8 @@ child.wait()?;
   exceed the driver's, and `line_overflow` can then be reported for a line the driver still
   holds.
 
-`InputBuffer` and `paste` build on every platform. The PTY types are for Unix (Linux, macOS and
-the BSDs).
+`InputBuffer` and `paste` build on every platform. Launching a program in a PTY is supported
+on Linux, Android, macOS, and FreeBSD systems that provide `ptsname_r`.
 
 ## Threads and cost
 

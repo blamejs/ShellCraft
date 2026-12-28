@@ -40,6 +40,18 @@ fn a_waker_on_another_thread_ends_a_wait_without_a_timeout() {
 }
 
 #[test]
+fn a_closed_loop_returns_even_with_an_unconsumed_wake() {
+    let (mut lp, mut child) = sh("exit 0");
+    read_to_close(&mut lp);
+    assert!(child.wait().unwrap().success());
+    lp.waker().wake().unwrap();
+    let turn = lp.turn(&mut [], None).unwrap();
+    assert_eq!(turn.output, Output::None);
+    assert_eq!(turn.written, 0);
+    assert!(!turn.woken);
+}
+
+#[test]
 fn the_loop_tracks_echo_and_canonical_mode() {
     let (mut lp, mut child) = sh("echo start; read a; stty -echo; echo hidden; read b; stty raw; echo raw; read c");
     read_until(&mut lp, b"start");

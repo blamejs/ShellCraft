@@ -81,6 +81,21 @@ impl InputBuffer {
         &self.buf[self.head..end]
     }
 
+    /// The first `scratch.len()` queued bytes, or the whole queue when it is smaller.
+    /// A wrapped prefix is copied into the caller's scratch space.
+    #[cfg(unix)]
+    pub(crate) fn prefix<'a>(&'a self, scratch: &'a mut [u8]) -> &'a [u8] {
+        let first = self.front();
+        let count = self.len.min(scratch.len());
+        if first.len() >= count {
+            return &first[..count];
+        }
+        let (head, tail) = scratch[..count].split_at_mut(first.len());
+        head.copy_from_slice(first);
+        tail.copy_from_slice(&self.buf[..tail.len()]);
+        &scratch[..count]
+    }
+
     /// Removes the first `n` queued bytes, or every byte when fewer are queued.
     pub fn consume(&mut self, n: usize) {
         let n = n.min(self.len);
@@ -111,5 +126,23 @@ impl InputBuffer {
 impl fmt::Debug for InputBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InputBuffer").field("capacity", &self.capacity()).field("len", &self.len).finish()
+    }
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_canonical_prefix_keeps_queued_bytes_in_order_across_wrap() {
+        let mut buffer = InputBuffer::new(8);
+        buffer.try_push(b"012345a\xc3").unwrap();
+        buffer.consume(6);
+        buffer.try_push(b"\xa9\nb").unwrap();
+        let mut scratch = [0; 5];
+        let prefix = buffer.prefix(&mut scratch);
+        assert_eq!(prefix, "aé\nb".as_bytes());
+        assert_eq!(crate::paste::chunk_len(prefix, 2), 1);
+        assert_eq!(crate::paste::chunk_len(prefix, 4), 4);
     }
 }

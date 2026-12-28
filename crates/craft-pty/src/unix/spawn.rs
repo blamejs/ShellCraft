@@ -1,19 +1,29 @@
 //! Starting a program on a new PTY.
 
 use std::ffi::{OsStr, OsString};
-use std::io;
-use std::os::fd::OwnedFd;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, SendError};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use mio::unix::SourceFd;
+use mio::{Events, Interest, Poll, Token};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal};
 
 use super::pty::{Pty, PtySize};
 
 /// The shell used when `SHELL` does not name one.
+#[cfg(not(target_os = "android"))]
 pub const FALLBACK_SHELL: &str = "/bin/sh";
+/// The shell used when `SHELL` does not name one.
+#[cfg(target_os = "android")]
+pub const FALLBACK_SHELL: &str = "/system/bin/sh";
 
 /// The user's login shell: `SHELL` when it names an executable file by an absolute path, and
 /// [`FALLBACK_SHELL`] otherwise.
@@ -52,12 +62,21 @@ pub struct Spawn {
     cwd: Option<PathBuf>,
     env: Vec<(OsString, Option<OsString>)>,
     size: PtySize,
+    launch_timeout: Duration,
 }
 
 impl Spawn {
     /// Starts `program` with no arguments, not as a login shell.
     pub fn new(program: impl Into<PathBuf>) -> Self {
-        Self { program: program.into(), args: Vec::new(), login: false, cwd: None, env: Vec::new(), size: PtySize::default() }
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            login: false,
+            cwd: None,
+            env: Vec::new(),
+            size: PtySize::default(),
+            launch_timeout: Duration::from_secs(10),
+        }
     }
 
     /// Starts the user's [`login_shell`] as a login shell.
@@ -112,6 +131,12 @@ impl Spawn {
         self
     }
 
+    /// Sets the maximum time to wait for terminal startup. Cleanup can continue afterward.
+    pub fn launch_timeout(mut self, timeout: Duration) -> Self {
+        self.launch_timeout = timeout;
+        self
+    }
+
     /// The program's `argv[0]`.
     pub fn argv0(&self) -> OsString {
         if !self.login {
@@ -124,40 +149,191 @@ impl Spawn {
         OsString::from_vec(v)
     }
 
-    /// Opens a new PTY, sets its size and starts the program on it. The parent keeps only the
-    /// master; the terminal side is open only in the child, so the master reads
+    /// Opens a new PTY, sets its size and starts the program through the packaged
+    /// `craft-pty-helper` executable at the absolute path `helper`. Start the program off the UI
+    /// thread: this call waits for the helper to finish setting up and launch it. The parent keeps
+    /// only the master; the terminal side is open only in the child, so the master reads
     /// [`ReadResult::Closed`](crate::ReadResult::Closed) once the child and its jobs have closed
     /// it.
-    pub fn spawn(&self) -> io::Result<(Pty, Child)> {
-        let (pty, pts) = pty_process::blocking::open().map_err(from_pty_error)?;
-        let pty = Pty::from_master(OwnedFd::from(pty))?;
+    pub fn spawn(&self, helper: &Path) -> io::Result<(Pty, Child)> {
+        if !helper.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the terminal helper needs an absolute path"));
+        }
+        let deadline = Instant::now()
+            .checked_add(self.launch_timeout)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "terminal launch timeout is too large"))?;
+        let (reply, result) = mpsc::sync_channel(0);
+        let launch = self.clone();
+        let helper = helper.to_path_buf();
+        // The OS can block in spawn or reap. Keep those waits on the worker so an expired
+        // startup can return promptly and the worker still owns cleanup of any late child.
+        thread::Builder::new().name("craft-pty-launch".into()).spawn(move || {
+            if let Err(SendError(Ok((_pty, mut child)))) = reply.send(launch.start(&helper, deadline)) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        })?;
+        match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(launch_timeout()),
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("terminal launch worker stopped before returning a result")),
+        }
+    }
+
+    fn start(&self, helper: &Path, deadline: Instant) -> io::Result<(Pty, Child)> {
+        if Instant::now() >= deadline {
+            return Err(launch_timeout());
+        }
+        let (master, slave) = open_pair()?;
+        let pty = Pty::from_master(master)?;
         pty.resize(self.size)?;
-        let mut cmd = pty_process::blocking::Command::new(&self.program).args(&self.args).arg0(self.argv0());
+        let mut cmd = Command::new(helper);
+        cmd.arg(&self.program).arg(self.argv0()).args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(slave));
         if let Some(dir) = &self.cwd {
-            cmd = cmd.current_dir(dir);
+            cmd.current_dir(dir);
         }
-        for (key, value) in &self.env {
-            cmd = match value {
-                Some(v) => cmd.env(key, v),
-                None => cmd.env_remove(key),
-            };
+        let mut inner = cmd.spawn()?;
+        drop(cmd);
+        let settings = self.send_environment(&mut inner, deadline);
+        let launched = launch_result(&mut inner, deadline);
+        if let Err(error) = launched.and(settings) {
+            let _ = inner.kill();
+            let _ = inner.wait();
+            return Err(error);
         }
-        let inner = cmd.spawn(pts).map_err(from_pty_error)?;
         Ok((pty, Child { inner, reaped: false }))
+    }
+
+    /// The helper receives environment overrides on its input pipe, so only the target command
+    /// gets them. Lengths are native-endian because the helper always runs on the same host.
+    fn send_environment(&self, child: &mut std::process::Child, deadline: Instant) -> io::Result<()> {
+        let settings = child.stdin.take().ok_or_else(|| io::Error::other("the terminal helper settings pipe is missing"))?;
+        let mut settings = LaunchIo::new(settings, Interest::WRITABLE, deadline)?;
+        for (key, value) in &self.env {
+            write_os_string(&mut settings, key)?;
+            match value {
+                Some(value) => write_os_string(&mut settings, value)?,
+                None => settings.write_all(&u32::MAX.to_ne_bytes())?,
+            }
+        }
+        settings.write_all(&u32::MAX.to_ne_bytes())
     }
 }
 
-fn from_pty_error(e: pty_process::Error) -> io::Error {
-    match e {
-        pty_process::Error::Io(e) => e,
-        pty_process::Error::Rustix(e) => e.into(),
+fn launch_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the terminal helper did not finish launching in time")
+}
+
+fn write_os_string(settings: &mut impl Write, value: &OsStr) -> io::Result<()> {
+    let bytes = value.as_bytes();
+    let len = u32::try_from(bytes.len()).ok().filter(|&n| n != u32::MAX);
+    let len = len.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "terminal environment value is too long"))?;
+    settings.write_all(&len.to_ne_bytes())?;
+    settings.write_all(bytes)
+}
+
+/// The helper sends zero when setup finishes. A successful exec then closes the pipe, whereas
+/// a setup or exec failure sends its operating system error before the helper exits.
+fn launch_result(child: &mut std::process::Child, deadline: Instant) -> io::Result<()> {
+    let response = child.stdout.take().ok_or_else(|| io::Error::other("the terminal helper launch pipe is missing"))?;
+    let mut response = LaunchIo::new(response, Interest::READABLE, deadline)?;
+    let mut bytes = [0; std::mem::size_of::<i32>()];
+    response.read_exact(&mut bytes)?;
+    let setup = i32::from_ne_bytes(bytes);
+    if setup != 0 {
+        return Err(io::Error::from_raw_os_error(setup));
     }
+    match response.read_exact(&mut bytes[..1]) {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+        result => result?,
+    }
+    response.read_exact(&mut bytes[1..])?;
+    let code = i32::from_ne_bytes(bytes);
+    if code == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid terminal helper launch response"));
+    }
+    Err(io::Error::from_raw_os_error(code))
+}
+
+/// A single helper pipe. Operations wait for readiness only until the session's shared launch
+/// deadline. Starting a session can allocate; the PTY I/O loop never uses this wrapper.
+struct LaunchIo<F> {
+    fd: F,
+    poll: Poll,
+    events: Events,
+    deadline: Instant,
+}
+
+impl<F: AsFd + AsRawFd> LaunchIo<F> {
+    fn new(fd: F, interest: Interest, deadline: Instant) -> io::Result<Self> {
+        fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
+        let poll = Poll::new()?;
+        poll.registry().register(&mut SourceFd(&fd.as_raw_fd()), Token(0), interest)?;
+        Ok(Self { fd, poll, events: Events::with_capacity(1), deadline })
+    }
+}
+
+impl<F> LaunchIo<F> {
+    fn transfer(&mut self, mut operation: impl FnMut(&mut F) -> io::Result<usize>) -> io::Result<usize> {
+        loop {
+            let remaining = self.deadline.checked_duration_since(Instant::now()).filter(|time| !time.is_zero()).ok_or_else(launch_timeout)?;
+            match operation(&mut self.fd) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => match self.poll.poll(&mut self.events, Some(remaining)) {
+                    Err(error) if error.kind() != io::ErrorKind::Interrupted => return Err(error),
+                    _ => {}
+                },
+                result => return result,
+            }
+        }
+    }
+}
+
+impl<F: Read> Read for LaunchIo<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.transfer(|fd| fd.read(buf))
+    }
+}
+
+impl<F: Write> Write for LaunchIo<F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.transfer(|fd| fd.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.fd.flush()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
+fn open_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::pty::{grantpt, unlockpt};
+
+    #[cfg(target_os = "macos")]
+    let master = open("/dev/ptmx", OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())?;
+    #[cfg(not(target_os = "macos"))]
+    let master = {
+        use rustix::pty::{OpenptFlags, openpt};
+
+        openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?
+    };
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let name = rustix::pty::ptsname(&master, Vec::new())?;
+    let slave = open(name.as_c_str(), OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())?;
+    Ok((master, slave))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")))]
+fn open_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    Err(rustix::io::Errno::NOTSUP.into())
 }
 
 /// A program started with [`Spawn::spawn`].
 ///
-/// Dropping a `Child` does not stop the program. When the last master descriptor closes, the
-/// terminal hangs up and the kernel sends `SIGHUP` to the program's session.
+/// Dropping a `Child` does not stop or reap the program. The caller must collect its status with
+/// `wait` or `try_wait`. Closing the last master descriptor hangs up the terminal.
 #[derive(Debug)]
 pub struct Child {
     inner: std::process::Child,
@@ -185,7 +361,7 @@ impl Child {
         Ok(status)
     }
 
-    /// Sends `SIGHUP` to the program's process group, as a terminal does when its window closes.
+    /// Sends `SIGHUP` to the program's process group. A job in another group does not receive it.
     /// It signals the group even after the program ends, until [`wait`](Self::wait) or
     /// [`try_wait`](Self::try_wait) returns its exit status. After that it sends nothing, so the
     /// signal cannot reach a later process that reuses the id.
@@ -193,7 +369,7 @@ impl Child {
         self.signal_group(Signal::HUP)
     }
 
-    /// Sends `SIGKILL` to the program's process group, including jobs that survive its exit,
+    /// Sends `SIGKILL` to the program's process group, including members that survive its exit,
     /// until [`wait`](Self::wait) or [`try_wait`](Self::try_wait) returns its exit status.
     /// After that it sends nothing, so the signal cannot reach a later process that reuses the id.
     pub fn kill(&mut self) -> io::Result<()> {

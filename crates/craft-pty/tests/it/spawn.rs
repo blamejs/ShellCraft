@@ -1,30 +1,31 @@
 use std::ffi::OsStr;
+use std::io;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::Path;
+use std::time::Duration;
 
-use craft_pty::{FALLBACK_SHELL, Pty, PtySize, Spawn, shell_from};
+use craft_pty::{FALLBACK_SHELL, Pty, PtyLoop, PtySize, Spawn};
 use rustix::fs::OFlags;
 use rustix::io::FdFlags;
 use rustix::process::Pid;
 
-use crate::support::{contains, read_to_close, read_until, sh, start};
+use crate::support::{contains, helper, read_to_close, read_until, sh, start};
 
 #[test]
-fn shell_from_takes_an_absolute_executable_and_falls_back_otherwise() {
-    assert_eq!(shell_from(Some(OsStr::new("/bin/sh"))), PathBuf::from("/bin/sh"));
-    assert_eq!(shell_from(None), PathBuf::from(FALLBACK_SHELL));
-    assert_eq!(shell_from(Some(OsStr::new("sh"))), PathBuf::from(FALLBACK_SHELL));
-    assert_eq!(shell_from(Some(OsStr::new(""))), PathBuf::from(FALLBACK_SHELL));
-    assert_eq!(shell_from(Some(OsStr::new("/no/such/shell"))), PathBuf::from(FALLBACK_SHELL));
-    // A folder is not a shell.
-    assert_eq!(shell_from(Some(OsStr::new("/"))), PathBuf::from(FALLBACK_SHELL));
+fn a_failed_launch_is_returned_by_spawn() {
+    let invalid = Spawn::new(FALLBACK_SHELL).spawn(Path::new("craft-pty-helper")).err().unwrap();
+    assert_eq!(invalid.kind(), io::ErrorKind::InvalidInput);
+    let missing = Spawn::new("/dev/null/not-a-program").spawn(helper()).err().unwrap();
+    assert_eq!(missing.kind(), io::ErrorKind::NotADirectory);
+    let other = Spawn::new("/dev/null").spawn(Path::new(FALLBACK_SHELL)).err().unwrap();
+    assert_eq!(other.kind(), io::ErrorKind::UnexpectedEof);
 }
 
 #[test]
 fn a_login_shell_gets_a_dash_before_its_name() {
     assert_eq!(Spawn::new("/bin/zsh").login(true).argv0(), OsStr::new("-zsh"));
     assert_eq!(Spawn::new("/bin/zsh").argv0(), OsStr::new("/bin/zsh"));
-    let (mut lp, mut child) = start(Spawn::new("/bin/sh").login(true).arg("-c").arg("echo \"argv0=$0.\""));
+    let (mut lp, mut child) = start(Spawn::new(FALLBACK_SHELL).login(true).arg("-c").arg("echo \"argv0=$0.\""));
     let out = read_to_close(&mut lp);
     assert!(contains(&out, b"argv0=-sh."), "{}", String::from_utf8_lossy(&out));
     assert!(child.wait().unwrap().success());
@@ -55,7 +56,7 @@ fn ctrl_c_interrupts_the_foreground_program() {
 
 #[test]
 fn the_environment_folder_and_size_reach_the_program() {
-    let spawn = Spawn::new("/bin/sh")
+    let spawn = Spawn::new(FALLBACK_SHELL)
         .arg("-c")
         .arg("echo \"v=$CRAFT_PTY_TEST.\"; echo \"gone=${HOME-unset}.\"; pwd; stty size")
         .env("CRAFT_PTY_TEST", "on")
@@ -69,6 +70,47 @@ fn the_environment_folder_and_size_reach_the_program() {
     assert!(out.lines().any(|l| l == "/"), "{out}");
     assert!(out.contains("33 101"), "{out}");
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn environment_overrides_reach_only_the_target_program() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let pid = std::process::id();
+    let key = format!("CRAFT_PTY_TARGET_{pid}");
+    let dir = std::env::temp_dir().join(format!("craft-pty-helper-env-{pid}"));
+    std::fs::create_dir(&dir).unwrap();
+    let wrapper = dir.join("wrapper");
+    symlink(helper(), dir.join("real")).unwrap();
+    let mut script = format!("#!{FALLBACK_SHELL}\nif printenv {key} >/dev/null; then exit 17; fi\n");
+    script.push_str("exec \"${0%/*}/real\" \"$@\"\n");
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let shell = Spawn::new(FALLBACK_SHELL).arg("-c").arg(format!("printenv {key}")).env(key, "target-only");
+    let (pty, mut child) = shell.spawn(&wrapper).unwrap();
+    let mut lp = PtyLoop::new(pty, 4096).unwrap();
+    assert!(contains(&read_to_close(&mut lp), b"target-only"));
+    assert!(child.wait().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_helper_that_does_not_read_or_answer_times_out() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("craft-pty-helper-timeout-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let helper = dir.join("helper");
+    std::fs::write(&helper, format!("#!{FALLBACK_SHELL}\nwhile :; do :; done\n")).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let error = Spawn::new(FALLBACK_SHELL)
+        .env("CRAFT_PTY_TEST_INPUT", "x".repeat(128 * 1024))
+        .launch_timeout(Duration::from_millis(100))
+        .spawn(&helper)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -142,11 +184,4 @@ fn a_master_handed_to_another_owner_keeps_the_session() {
     let out = read_to_close(&mut lp);
     assert!(contains(&out, b"second"), "{}", String::from_utf8_lossy(&out));
     assert!(child.wait().unwrap().success());
-}
-
-#[test]
-fn adopt_refuses_a_descriptor_that_is_not_a_pty_master() {
-    let (read, _write) = rustix::pipe::pipe().unwrap();
-    let err = Pty::adopt(read).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
