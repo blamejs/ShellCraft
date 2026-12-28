@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 
@@ -132,7 +133,7 @@ const GIT_TRANSCRIPT: &str = concat!(
     "$",
 );
 
-fn text(words: &Env, key: &'static str) -> std::borrow::Cow<'static, str> {
+fn text(words: &Env, key: &'static str) -> Cow<'static, str> {
     words.view().resolve(&Label::Word(Word::plain(key))).into()
 }
 
@@ -187,7 +188,11 @@ impl Metrics {
 }
 
 fn action(ui: &mut Ui, words: &Env, label: &'static str, enabled: bool) -> bool {
-    let response = ui.add_enabled(enabled, egui::Button::new(text(words, label)));
+    action_button(ui, words, text(words, label), enabled)
+}
+
+fn action_button(ui: &mut Ui, words: &Env, label: Cow<'static, str>, enabled: bool) -> bool {
+    let response = ui.add_enabled(enabled, egui::Button::new(label));
     if !enabled {
         response.on_disabled_hover_text(text(words, "Unavailable in this preview"));
         return false;
@@ -873,8 +878,8 @@ impl Preview {
             }
             ui.separator();
             ScrollArea::vertical().max_height(screen.y * 0.65).show(ui, |ui| {
-                let query = self.filter.to_ascii_lowercase();
-                for (label, command) in [
+                let query = self.filter.trim().to_lowercase();
+                let commands = [
                     ("Run on build host: tests of changed crates", None),
                     ("Run on build host: clippy on changed crates", None),
                     ("Run on build host: cargo xtask ci", None),
@@ -888,20 +893,22 @@ impl Preview {
                     ("Open settings", Some(PaletteAction::Screen(Screen::Settings))),
                     ("Open accounts", Some(PaletteAction::Screen(Screen::Accounts))),
                     ("Open hosts and lanes", Some(PaletteAction::Screen(Screen::Hosts))),
-                ] {
-                    if label.to_ascii_lowercase().contains(&query) && action(ui, words, label, command.is_some()) {
-                        selection = command;
+                ];
+                let command_labels = commands.into_iter().map(|(label, action)| (text(words, label), action));
+                let tabs = TABS.iter().enumerate().skip(1).map(|(index, label)| (text(words, label), Some(PaletteAction::Tab(index))));
+                let hosts = HOSTS.into_iter().map(|(host, _)| (Cow::Borrowed(host), Some(PaletteAction::Host(host))));
+                let mut has_match = false;
+                for (label, command) in command_labels.chain(tabs).chain(hosts) {
+                    if label.to_lowercase().contains(&query) {
+                        has_match = true;
+                        if action_button(ui, words, label, command.is_some()) {
+                            selection = command;
+                        }
                     }
                 }
-                for (index, label) in TABS.iter().enumerate().skip(1) {
-                    if label.to_ascii_lowercase().contains(&query) && action(ui, words, label, true) {
-                        selection = Some(PaletteAction::Tab(index));
-                    }
-                }
-                for (host, _) in HOSTS {
-                    if host.contains(&query) && ui.button(host).clicked() {
-                        selection = Some(PaletteAction::Host(host));
-                    }
+                if !has_match {
+                    let message = ui.label(text(words, "No matching commands, sessions, or hosts"));
+                    ctx.accesskit_node_builder(message.id, |node| node.set_live(egui::accesskit::Live::Polite));
                 }
             });
         });
