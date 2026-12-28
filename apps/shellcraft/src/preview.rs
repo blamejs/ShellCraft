@@ -173,6 +173,41 @@ fn actions(ui: &mut Ui, words: &Env, labels: &[&'static str]) {
     });
 }
 
+/// Gives the label `response` the heading role in the accessibility tree. Level 1 titles a screen, and level 2 titles a
+/// card, a dialog or a group of the sidebar.
+fn mark_heading(ui: &Ui, response: &egui::Response, level: usize) {
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        // A label keeps its text in the node's value, and a heading keeps it in the node's name.
+        if let Some(text) = node.value().map(str::to_owned) {
+            node.set_label(text);
+            node.clear_value();
+        }
+        node.set_role(egui::accesskit::Role::Heading);
+        // AccessKit counts heading levels from 0.
+        node.set_level(level - 1);
+    });
+}
+
+fn heading(ui: &mut Ui, title: impl Into<RichText>, level: usize) {
+    let response = ui.heading(title);
+    mark_heading(ui, &response, level);
+}
+
+fn group_heading(ui: &mut Ui, words: &Env, title: &'static str) {
+    let response = ui.label(RichText::new(text(words, title)).strong().weak());
+    mark_heading(ui, &response, 2);
+}
+
+/// Adds a text field with an outline in the control edge color, or the wider focus outline while it has the keyboard.
+/// egui draws no outline at rest, and outlines a focused field in the color of selected text.
+fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> egui::Response {
+    let response = ui.add(edit);
+    let widgets = &ui.visuals().widgets;
+    let look = if response.has_focus() { &widgets.active } else { &widgets.hovered };
+    ui.painter().rect_stroke(response.rect, look.corner_radius, look.bg_stroke, egui::StrokeKind::Inside);
+    response
+}
+
 fn meter(ui: &mut Ui, label: impl Into<egui::WidgetText>, value: f32) {
     let height = 2.0 * Metrics::of(ui.ctx()).size.groove;
     let label = ui.label(label);
@@ -185,7 +220,7 @@ fn card(ui: &mut Ui, title: impl Into<RichText>, show: impl FnOnce(&mut Ui)) {
     ui.push_id(title.text().to_owned(), |ui| {
         Frame::group(ui.style()).fill(ui.visuals().window_fill()).inner_margin(space.pad.dialog).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.heading(title);
+            heading(ui, title, 2);
             ui.add_space(space.gap.stack);
             show(ui);
         });
@@ -360,7 +395,7 @@ impl Preview {
         let words = &Env::of(ui);
         let Metrics { size, space, .. } = Metrics::of(ui.ctx());
         ScrollArea::vertical().show(ui, |ui| {
-            ui.label(RichText::new(text(words, "Projects")).strong().weak());
+            group_heading(ui, words, "Projects");
             ui.horizontal(|ui| {
                 ui.strong(PROJECT);
                 ui.weak(text(words, "3 rules"));
@@ -371,7 +406,7 @@ impl Preview {
             }
             let _ = action(ui, words, "Add project", false);
             ui.add_space(space.gap.section);
-            ui.label(RichText::new(text(words, "Sessions in VectorCraft")).strong().weak());
+            group_heading(ui, words, "Sessions in VectorCraft");
             for (index, label, state) in [
                 (0, "cargo test on build host", "Running"),
                 (1, "vectorcraft-b: git", "Idle"),
@@ -384,7 +419,7 @@ impl Preview {
                 ui.indent((label, "status"), |ui| ui.weak(text(words, state)));
             }
             ui.add_space(space.gap.section);
-            ui.label(RichText::new(text(words, "Hosts")).strong().weak());
+            group_heading(ui, words, "Hosts");
             for (name, state) in HOSTS {
                 ui.horizontal(|ui| {
                     if ui.button(name).clicked() {
@@ -394,7 +429,7 @@ impl Preview {
                 });
             }
             ui.add_space(space.gap.section);
-            ui.label(RichText::new(text(words, "Accounts")).strong().weak());
+            group_heading(ui, words, "Accounts");
             for (name, value, label) in ACCOUNTS {
                 let quota = ui
                     .horizontal(|ui| {
@@ -510,7 +545,8 @@ impl Preview {
                     }
                 });
                 if building {
-                    ui.add(egui::ProgressBar::new(0.77).desired_height(size.groove));
+                    let bar = ui.add(egui::ProgressBar::new(0.77).desired_height(size.groove));
+                    ui.ctx().accesskit_node_builder(bar.id, |node| node.set_label(text(words, "Build progress")));
                 }
             });
         });
@@ -518,7 +554,7 @@ impl Preview {
 
     fn accounts(&self, ui: &mut Ui) {
         let words = &Env::of(ui);
-        ui.heading(text(words, "Accounts and usage"));
+        heading(ui, text(words, "Accounts and usage"), 1);
         ui.weak(text(words, "Sample usage · Last poll 14:46"));
         actions(ui, words, &["Add account", "Add provider", "Refresh"]);
         ui.columns(2, |cols| {
@@ -592,7 +628,7 @@ impl Preview {
 
     fn hosts(&self, ui: &mut Ui) {
         let words = &Env::of(ui);
-        ui.heading(text(words, "Hosts and lanes"));
+        heading(ui, text(words, "Hosts and lanes"), 1);
         if self.host != "cargo-build" {
             card(ui, self.host, |ui| {
                 if let Some((_, state)) = HOSTS.iter().find(|(host, _)| *host == self.host) {
@@ -657,7 +693,7 @@ impl Preview {
 
     fn agent(&self, ui: &mut Ui) {
         let words = &Env::of(ui);
-        ui.heading(text(words, "Agent session"));
+        heading(ui, text(words, "Agent session"), 1);
         ui.label("Claude 2 · ~/src/vectorcraft-b · fix/issue-4412");
         actions(ui, words, &["Hand off", "Session options"]);
         ui.columns(2, |cols| {
@@ -673,9 +709,9 @@ impl Preview {
                 ui.label(text(words, "Claude 1 reached its limit. This sample session continues on Claude 2."));
                 actions(ui, words, &["Account details", "Keep on Claude 2"]);
                 ui.separator();
-                ui.strong(text(words, "Running on build host"));
+                let running = ui.strong(text(words, "Running on build host"));
                 ui.monospace("cargo test -p vectorcraft-engine --test import_fuzz");
-                ui.add(egui::ProgressBar::new(0.77));
+                ui.add(egui::ProgressBar::new(0.77)).labelled_by(running.id);
                 ui.separator();
                 ui.strong(text(words, "Approve this command?"));
                 ui.monospace("git push -u origin fix/issue-4412");
@@ -699,7 +735,7 @@ impl Preview {
 
     fn settings(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
-        ui.heading(text(words, self.settings));
+        heading(ui, text(words, self.settings), 1);
         match self.settings {
             "Vault" => self.vault(ui),
             "Profiles" => project_profile(ui, words),
@@ -730,7 +766,7 @@ impl Preview {
             card(left, text(words, "Items"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let filter = egui::TextEdit::singleline(&mut self.vault_filter).desired_width(size.length.field.sm);
-                    ui.add(filter.hint_text(text(words, "Filter items")));
+                    field(ui, filter.hint_text(text(words, "Filter items")));
                     for (label, kind) in VAULT_FILTERS {
                         if ui.selectable_label(self.vault_kind == kind, text(words, label)).clicked() {
                             self.vault_kind = kind;
@@ -794,13 +830,13 @@ impl Preview {
         let dialog = egui::Modal::new(egui::Id::unique("command-palette")).show(ctx, |ui| {
             ui.set_width(size.dialog.least.min((screen.x - space.inset.screen).max(0.0)));
             ui.horizontal_wrapped(|ui| {
-                ui.heading(text(words, "Command palette"));
+                heading(ui, text(words, "Command palette"), 2);
                 if ui.button(text(words, "Close")).clicked() {
                     ui.close();
                 }
             });
-            let field = egui::TextEdit::singleline(&mut self.filter).desired_width(f32::INFINITY).hint_text(text(words, "Search commands"));
-            let input = ui.add(field);
+            let filter = egui::TextEdit::singleline(&mut self.filter).desired_width(f32::INFINITY).hint_text(text(words, "Search commands"));
+            let input = field(ui, filter);
             if self.focus_palette {
                 input.request_focus();
                 self.focus_palette = false;
@@ -911,18 +947,21 @@ impl eframe::App for Preview {
             visuals.error_fg_color = rgba_color(colors.status.bad.fg);
             visuals.window_stroke.color = rgba_color(colors.line.border);
             visuals.weak_text_color = Some(rgba_color(colors.text.muted));
-            for (widgets, fill) in [
-                (&mut visuals.widgets.noninteractive, colors.surface.background),
-                (&mut visuals.widgets.inactive, colors.surface.control),
-                (&mut visuals.widgets.hovered, colors.state.hover),
-                (&mut visuals.widgets.active, colors.state.pressed),
-                (&mut visuals.widgets.open, colors.state.selected),
+            // `line.border` is for containers and separators. egui draws a widget that has the keyboard as active, and
+            // gives a button at rest an outline of zero width: its label identifies it.
+            for (widgets, fill, edge) in [
+                (&mut visuals.widgets.noninteractive, colors.surface.background, colors.line.border),
+                (&mut visuals.widgets.inactive, colors.surface.control, colors.line.control_edge),
+                (&mut visuals.widgets.hovered, colors.state.hover, colors.line.control_edge),
+                (&mut visuals.widgets.active, colors.state.pressed, colors.line.focus),
+                (&mut visuals.widgets.open, colors.state.selected, colors.line.control_edge),
             ] {
                 widgets.bg_fill = rgba_color(fill);
                 widgets.weak_bg_fill = rgba_color(fill);
                 widgets.fg_stroke.color = rgba_color(colors.text.normal);
-                widgets.bg_stroke.color = rgba_color(colors.line.border);
+                widgets.bg_stroke.color = rgba_color(edge);
             }
+            visuals.widgets.active.bg_stroke.width = metrics.stroke.focus;
             for (role, token) in [
                 (egui::TextStyle::Small, typography.caption),
                 (egui::TextStyle::Body, typography.body),
@@ -979,7 +1018,7 @@ impl eframe::App for Preview {
         if self.screen == Screen::Settings {
             egui::Panel::left("settings-nav").exact_size(size.popup_min).frame(chrome_frame).show(ui, |ui| {
                 let words = &Env::of(ui);
-                ui.heading(text(words, "Settings"));
+                heading(ui, text(words, "Settings"), 2);
                 ui.add_space(space.gap.item);
                 for page in SETTINGS {
                     let button = egui::Button::selectable(self.settings == page, text(words, page));
@@ -1054,6 +1093,7 @@ impl eframe::App for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::{Node, NodeId, Role};
 
     /// The egui text sizes, spacing and layout sizes the preview applies under the size overrides `sizes`.
     fn applied(sizes: &str) -> Vec<f32> {
@@ -1081,5 +1121,110 @@ mod tests {
             }}"#,
         );
         assert!(base.iter().zip(&larger).all(|(base, larger)| larger > base), "{base:?} {larger:?}");
+    }
+
+    /// The nodes of the accessibility tree and the painted shapes of `screen` in the window's default size, once its
+    /// layout has settled, with the visuals it was drawn in.
+    struct Drawn {
+        nodes: Vec<(NodeId, Node)>,
+        shapes: Vec<egui::Shape>,
+        visuals: egui::Visuals,
+    }
+
+    impl Drawn {
+        fn of(screen: Screen, mode: ModeChoice) -> Self {
+            let ctx = egui::Context::default();
+            let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
+            craft::ui::install(&ctx, spec).unwrap();
+            ctx.enable_accesskit();
+            // A dialog fades in, which dims its colors.
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            let logo = ctx.load_texture("logo", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
+            let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json")).unwrap().theme);
+            let sizes = Arc::new(AppSizes::parse(include_bytes!("shellcraft-sizes.json")).unwrap());
+            let mut preview = Preview::new(screen, None, logo, theme, sizes);
+            preview.root.mode = mode;
+            let mut output = egui::FullOutput::default();
+            for _ in 0..4 {
+                let mut input =
+                    egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 900.0))), ..Default::default() };
+                eframe::App::raw_input_hook(&mut preview, &ctx, &mut input);
+                output = ctx.run_ui(input, |ui| eframe::App::ui(&mut preview, ui, &mut eframe::Frame::_new_kittest()));
+                output.textures_delta.clear();
+            }
+            Self {
+                nodes: output.platform_output.accesskit_update.unwrap().nodes,
+                shapes: output.shapes.into_iter().map(|clipped| clipped.shape).collect(),
+                visuals: ctx.global_style().visuals.clone(),
+            }
+        }
+
+        fn with_role(&self, role: Role) -> impl Iterator<Item = &Node> {
+            self.nodes.iter().map(|(_, node)| node).filter(move |node| node.role() == role)
+        }
+
+        /// What a screen reader calls `node`: its own name, else the text of the labels it points to.
+        fn name(&self, node: &Node) -> String {
+            let text = |id: &NodeId| self.nodes.iter().find(|(other, _)| other == id).and_then(|(_, label)| label.value()).unwrap_or_default();
+            node.label().map_or_else(|| node.labelled_by().iter().map(text).collect(), str::to_owned)
+        }
+    }
+
+    #[test]
+    fn every_progress_bar_has_a_name() {
+        for screen in [Screen::Terminal, Screen::Accounts, Screen::Hosts, Screen::Agent] {
+            let drawn = Drawn::of(screen, ModeChoice::Dark);
+            assert!(drawn.with_role(Role::ProgressIndicator).next().is_some(), "{}", screen.label());
+            for bar in drawn.with_role(Role::ProgressIndicator) {
+                assert!(!drawn.name(bar).is_empty(), "{}: {bar:?}", screen.label());
+            }
+        }
+    }
+
+    #[test]
+    fn titles_are_headings_in_the_accessibility_tree() {
+        for (screen, titles) in [
+            (Screen::Terminal, &["Projects", "Hosts"][..]),
+            (Screen::Accounts, &["Accounts and usage", "Upcoming resets"]),
+            (Screen::Hosts, &["Hosts and lanes", "Machines"]),
+            (Screen::Agent, &["Agent session", "Conversation"]),
+            (Screen::Palette, &["Command palette"]),
+            (Screen::Settings, &["Settings", "Vault sync"]),
+        ] {
+            let drawn = Drawn::of(screen, ModeChoice::Dark);
+            for &title in titles {
+                assert!(drawn.with_role(Role::Heading).any(|node| drawn.name(node) == title), "{}: {title}", screen.label());
+            }
+        }
+    }
+
+    #[test]
+    fn control_and_focus_outlines_stand_out_in_both_themes() {
+        let contrast = |a: Color32, b: Color32| craft::theme::contrast_ratio(a.into(), b.into());
+        for mode in [ModeChoice::Dark, ModeChoice::Light] {
+            let settings = Drawn::of(Screen::Settings, mode);
+            let visuals = &settings.visuals;
+            let widgets = &visuals.widgets;
+            for surface in [visuals.panel_fill, visuals.faint_bg_color, visuals.window_fill] {
+                for (state, widget) in [("hovered", &widgets.hovered), ("active", &widgets.active), ("open", &widgets.open)] {
+                    let ratio = contrast(widget.bg_stroke.color, surface);
+                    assert!(ratio >= 3.0, "{mode:?} {state} outline on {surface:?}: {ratio}");
+                }
+            }
+            // The palette's field has the keyboard, and the vault's does not.
+            let [focused, resting] = [("focused", Drawn::of(Screen::Palette, mode)), ("resting", settings)].map(|(state, drawn)| {
+                let bounds = drawn.with_role(Role::TextInput).next().and_then(Node::bounds).unwrap();
+                let corner = egui::pos2(bounds.x0 as f32, bounds.y0 as f32);
+                let outline = drawn.shapes.iter().rev().find_map(|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.stroke.width > 0.0 && rect.rect.min.distance(corner) < 1.0 => Some(rect.stroke),
+                    _ => None,
+                });
+                let outline = outline.unwrap_or(Stroke::new(0.0, drawn.visuals.window_fill));
+                let ratio = contrast(outline.color, drawn.visuals.window_fill);
+                assert!(ratio >= 3.0, "{mode:?} {state} field: {ratio}");
+                outline.width
+            });
+            assert!(focused > resting, "{mode:?}: a focused field's outline is {focused} wide and a resting one's {resting}");
+        }
     }
 }
