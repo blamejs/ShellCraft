@@ -7,6 +7,9 @@ license = "MIT OR Apache-2.0"
 description = "OAuth 2.0 sign-in for desktop apps: the authorization code flow with PKCE, a loopback redirect or a pasted code"
 autotests = false
 
+[features]
+fuzzing = []
+
 [dependencies]
 base64 = "0.22"
 form_urlencoded = "1"
