@@ -97,7 +97,7 @@ impl<'a> ScreenPart<'a> {
             return Err(PayloadError::Length);
         }
         for row in data.chunks_exact(row_bytes) {
-            if row[0] > 1 || !row[1..].as_chunks::<CELL_BYTES>().0.iter().all(|cell| decode_cell(cell).is_some()) {
+            if row[0] > 1 || !valid_cells(row[1..].as_chunks::<CELL_BYTES>().0) {
                 return Err(PayloadError::Value);
             }
         }
@@ -140,6 +140,18 @@ fn decode_cell(bytes: &[u8; CELL_BYTES]) -> Option<ScreenCell> {
     }
 }
 
+fn valid_cells(cells: &[[u8; CELL_BYTES]]) -> bool {
+    let mut expects_continuation = false;
+    for cell in cells {
+        let Some(cell) = decode_cell(cell) else { return false };
+        if expects_continuation != matches!(cell, ScreenCell::Continuation) {
+            return false;
+        }
+        expects_continuation = matches!(cell, ScreenCell::Wide(_));
+    }
+    !expects_continuation
+}
+
 fn row_bytes(size: ScreenSize) -> usize {
     1 + usize::from(size.columns) * CELL_BYTES
 }
@@ -149,6 +161,18 @@ fn row_bytes(size: ScreenSize) -> usize {
 #[derive(Debug, Default)]
 pub struct ScreenAssembly {
     pending: Option<Pending>,
+}
+
+/// The state to apply after a valid commit. Check the logical frame with the screen sequence
+/// tracker before applying its staged rows, size or cursor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScreenUpdate {
+    /// A full viewport or change relative to an applied sequence.
+    pub frame: ScreenFrame,
+    /// The viewport dimensions used by the staged rows.
+    pub size: ScreenSize,
+    /// The zero-based row and column after applying the update.
+    pub cursor: (u16, u16),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,8 +207,8 @@ impl ScreenAssembly {
         Ok(())
     }
 
-    /// Verifies the bodyless commit and returns the logical frame for screen sequence tracking.
-    pub fn commit(&mut self, frame: Frame<'_>) -> Result<ScreenFrame, PayloadError> {
+    /// Verifies the bodyless commit. A delta must match the size of the already applied viewport.
+    pub fn commit(&mut self, frame: Frame<'_>, applied_size: Option<ScreenSize>) -> Result<ScreenUpdate, PayloadError> {
         let pending = self.pending.take().ok_or(PayloadError::Value)?;
         let keyframe = matches!(pending.identity.frame, ScreenFrame::Keyframe { .. });
         let sequence = match pending.identity.frame {
@@ -196,10 +220,11 @@ impl ScreenAssembly {
             || frame.header.sequence() != sequence
             || pending.next_part != pending.identity.parts
             || (keyframe && pending.next_row != pending.identity.size.rows)
+            || (!keyframe && applied_size != Some(pending.identity.size))
         {
             return Err(PayloadError::Value);
         }
-        Ok(pending.identity.frame)
+        Ok(ScreenUpdate { frame: pending.identity.frame, size: pending.identity.size, cursor: pending.identity.cursor })
     }
 
     /// Discards the current part sequence after a disconnect or invalid frame.
@@ -237,11 +262,14 @@ mod tests {
 
         let mut assembly = ScreenAssembly::default();
         assembly.accept(&head)?;
-        assert_eq!(assembly.commit(commit), Err(PayloadError::Value));
+        assert_eq!(assembly.commit(commit, None), Err(PayloadError::Value));
         assert_eq!(assembly.accept(&tail), Err(PayloadError::Value));
         assembly.accept(&head)?;
         assembly.accept(&tail)?;
-        assert_eq!(assembly.commit(commit), Ok(ScreenFrame::Keyframe { sequence: 10 }));
+        assert_eq!(
+            assembly.commit(commit, None),
+            Ok(ScreenUpdate { frame: ScreenFrame::Keyframe { sequence: 10 }, size: metadata.size, cursor: metadata.cursor })
+        );
         Ok(())
     }
 
@@ -255,6 +283,22 @@ mod tests {
         body[PART_HEADER_BYTES] = 0;
         body[PART_HEADER_BYTES + 1..PART_HEADER_BYTES + 5].copy_from_slice(&(SINGLE | 0xd800).to_le_bytes());
         assert!(matches!(ScreenPart::decode(Frame { header, payload: &body }), Err(PayloadError::Value)));
+        let unpaired = make_part(metadata, ScreenCell::Continuation, ScreenCell::Wide('界'));
+        assert!(matches!(ScreenPart::decode(Frame { header, payload: &unpaired }), Err(PayloadError::Value)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_delta_cannot_expand_the_already_applied_viewport() -> Result<(), Box<dyn std::error::Error>> {
+        let size = ScreenSize { columns: 2, rows: 1 };
+        let metadata = PartHeader { base: 0, size, cursor: (0, 1), index: 0, parts: 1, first_row: 0, rows: 0 }.encode();
+        let update = ScreenPart::decode(Frame { header: FrameHeader::new(FrameKind::Delta, 1, metadata.len())?, payload: &metadata })?;
+        let commit = Frame { header: FrameHeader::new(FrameKind::ScreenCommit, 1, 0)?, payload: &[] };
+        let mut assembly = ScreenAssembly::default();
+        assembly.accept(&update)?;
+        assert_eq!(assembly.commit(commit, Some(ScreenSize { columns: 1, rows: 1 })), Err(PayloadError::Value));
+        assembly.accept(&update)?;
+        assert_eq!(assembly.commit(commit, Some(size))?.cursor, (0, 1));
         Ok(())
     }
 }
