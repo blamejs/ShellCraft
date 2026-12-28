@@ -1,4 +1,5 @@
 //! `cargo bench -p craft-pty`: the cost of paste chunking, the input buffer and a PTY round trip.
+//! Pass `--quick` after `--` for shorter workloads.
 //!
 //! - `chunk_len`: cuts 16 MiB of 80-column lines into canonical pieces; prints the throughput.
 //! - `input`: pushes 16 MiB through a 64 KiB `InputBuffer` in 4 KiB pieces; prints the
@@ -19,8 +20,10 @@ use craft_pty::paste::{CANON_CHUNK, chunk_len};
 const MIB: f64 = 1024.0 * 1024.0;
 
 fn main() {
-    let mut paste = Vec::with_capacity(16 << 20);
-    while paste.len() < 16 << 20 {
+    let quick = std::env::args_os().skip(1).any(|arg| arg == "--quick");
+    let paste_bytes = if quick { 1 << 20 } else { 16 << 20 };
+    let mut paste = Vec::with_capacity(paste_bytes);
+    while paste.len() < paste_bytes {
         paste.extend_from_slice(&[b'l'; 79]);
         paste.push(b'\n');
     }
@@ -57,7 +60,7 @@ fn main() {
     println!("input: {:.1} MiB in {elapsed:?}, {:.0} MiB/s", moved as f64 / MIB, moved as f64 / MIB / elapsed.as_secs_f64());
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
-    unix::run();
+    unix::run(quick);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
@@ -89,12 +92,12 @@ mod unix {
         (lp, child)
     }
 
-    pub fn run() {
+    pub fn run(quick: bool) {
         let (mut lp, mut child) = cat();
         let mut buf = [0u8; 64 * 1024];
-        const KEYS: u32 = 5_000;
+        let keys = if quick { 250 } else { 5_000 };
         let start = Instant::now();
-        for _ in 0..KEYS {
+        for _ in 0..keys {
             lp.input().try_push(b"k").unwrap();
             let mut got = 0;
             while got == 0 {
@@ -103,23 +106,23 @@ mod unix {
                 }
             }
         }
-        let per_key = start.elapsed() / KEYS;
-        println!("keystroke: {KEYS} round trips through `cat`, {per_key:?} per round trip");
+        let per_key = start.elapsed() / keys;
+        println!("keystroke: {keys} round trips through `cat`, {per_key:?} per round trip");
 
-        const BYTES: usize = 64 << 20;
+        let bytes = if quick { 4 << 20 } else { 64 << 20 };
         let block = vec![b't'; 64 * 1024];
         let start = Instant::now();
         let (mut sent, mut read) = (0usize, 0usize);
-        while read < BYTES {
-            if sent < BYTES {
-                sent += lp.input().push_partial(&block[..block.len().min(BYTES - sent)]);
+        while read < bytes {
+            if sent < bytes {
+                sent += lp.input().push_partial(&block[..block.len().min(bytes - sent)]);
             }
             if let Output::Data(n) = lp.turn(&mut buf, None).unwrap().output {
                 read += n;
             }
         }
         let elapsed = start.elapsed();
-        println!("throughput: {:.0} MiB through `cat` in {elapsed:?}, {:.0} MiB/s", BYTES as f64 / MIB, BYTES as f64 / MIB / elapsed.as_secs_f64());
+        println!("throughput: {:.0} MiB through `cat` in {elapsed:?}, {:.0} MiB/s", bytes as f64 / MIB, bytes as f64 / MIB / elapsed.as_secs_f64());
         child.kill().unwrap();
         let _ = child.wait();
     }

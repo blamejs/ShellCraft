@@ -1,5 +1,4 @@
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use craft_pty::paste::{CANON_CHUNK, CANON_LINE_MAX};
 use craft_pty::{Output, TermMode};
@@ -22,31 +21,16 @@ fn a_turn_with_nothing_to_do_returns_at_its_timeout() {
 }
 
 #[test]
-fn a_waker_on_another_thread_ends_a_wait_before_the_timeout() {
+fn a_wake_from_another_thread_is_delivered_without_pty_activity() {
     let (mut lp, mut child) = sh("read x");
     let waker = lp.waker();
-    let (go, wait_for_go) = mpsc::channel::<()>();
-    let t = std::thread::spawn(move || {
-        wait_for_go.recv().unwrap();
-        waker.wake().unwrap();
-    });
-    go.send(()).unwrap();
+    std::thread::spawn(move || waker.wake().unwrap()).join().unwrap();
     let mut buf = [0u8; 64];
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let woken = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break false;
-        }
-        if lp.turn(&mut buf, Some(remaining)).unwrap().woken {
-            break true;
-        }
-    };
-    t.join().unwrap();
+    let turn = lp.turn(&mut buf, Some(Duration::ZERO)).unwrap();
     child.kill().unwrap();
     read_to_close(&mut lp);
     child.wait().unwrap();
-    assert!(woken, "the terminal wait did not report the wake");
+    assert!(turn.woken, "the terminal wait did not report the cross-thread wake");
 }
 
 #[test]

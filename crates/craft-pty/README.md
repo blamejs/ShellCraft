@@ -86,6 +86,7 @@ allocate.
 
 `cargo bench -p craft-pty` prints the throughput of `chunk_len` and `InputBuffer`, the mean
 round trip of one key press through `cat`, and the throughput of 64 MiB through `cat`.
+Use `cargo bench -p craft-pty --bench pty -- --quick` for shorter workloads.
 
 ## License
 

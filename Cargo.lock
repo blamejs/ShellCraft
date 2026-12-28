@@ -1529,6 +1529,7 @@ dependencies = [
 name = "craft-pty"
 version = "0.1.0"
 dependencies = [
+ "craft-testkit",
  "mio",
  "rustix 1.1.6",
 ]

@@ -7,7 +7,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError, SendError};
+use std::sync::mpsc::{self, RecvTimeoutError, SendError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -167,12 +167,7 @@ impl Spawn {
         let helper = helper.to_path_buf();
         // The OS can block in spawn or reap. Keep those waits on the worker so an expired
         // startup can return promptly and the worker still owns cleanup of any late child.
-        thread::Builder::new().name("craft-pty-launch".into()).spawn(move || {
-            if let Err(SendError(Ok((_pty, mut child)))) = reply.send(launch.start(&helper, deadline)) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        })?;
+        thread::Builder::new().name("craft-pty-launch".into()).spawn(move || deliver_launch(reply, launch.start(&helper, deadline)))?;
         match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => Err(launch_timeout()),
@@ -217,6 +212,13 @@ impl Spawn {
             }
         }
         settings.write_all(&u32::MAX.to_ne_bytes())
+    }
+}
+
+fn deliver_launch(reply: SyncSender<io::Result<(Pty, Child)>>, result: io::Result<(Pty, Child)>) {
+    if let Err(SendError(Ok((_pty, mut child)))) = reply.send(result) {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -385,5 +387,26 @@ impl Child {
             Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")))]
+mod tests {
+    use std::os::unix::process::CommandExt;
+
+    use super::*;
+
+    #[test]
+    fn a_child_started_after_its_caller_leaves_is_reaped() {
+        let (master, _slave) = open_pair().unwrap();
+        let terminal = Pty::from_master(master).unwrap();
+        let inner = Command::new(FALLBACK_SHELL).arg("-c").arg("exec sleep 5").process_group(0).spawn().unwrap();
+        let pid = Pid::from_child(&inner);
+        let (reply, caller) = mpsc::sync_channel(0);
+        drop(caller);
+
+        deliver_launch(reply, Ok((terminal, Child { inner, reaped: false })));
+
+        assert_eq!(rustix::process::test_kill_process(pid), Err(rustix::io::Errno::SRCH));
     }
 }
