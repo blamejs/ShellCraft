@@ -6205,6 +6205,7 @@ dependencies = [
  "craft-control-protocol",
  "craft-ipc",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
