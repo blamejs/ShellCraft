@@ -146,6 +146,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-windows-pipe` | L2 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
 
