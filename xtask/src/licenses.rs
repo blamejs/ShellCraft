@@ -4,7 +4,9 @@
 //! The step first checks `deny.toml` itself:
 //!
 //! - `[graph]` covers the whole workspace: `all-features` is `true`, and `targets`, `exclude`,
-//!   `exclude-dev` and `exclude-unpublished` leave nothing out.
+//!   `exclude-dev` and `exclude-unpublished` leave nothing out. `targets`, `exclude`,
+//!   `all-features` and `exclude-dev` are not set at the top level, where cargo-deny still reads
+//!   them and lets them replace the ones in `[graph]`.
 //! - `[licenses] allow` names exactly the identifiers on [`CRAFT_ALLOWLIST`], the list in
 //!   storytold/craft-contrib `standards/licences.md`, and `confidence-threshold` is at least
 //!   [`MIN_CONFIDENCE`]. `[licenses] clarify` is empty. `[licenses] include-dev` is `true` and
@@ -20,11 +22,13 @@
 //!   names one advisory with `id` and gives a `reason`, and no other setting narrows the check.
 //!
 //! The step fails when a supplemental exceptions file that cargo-deny would merge into `deny.toml`
-//! exists ([`supplemental_exceptions`]), and when a dependency comes from a path and is not a
-//! workspace member ([`path_dependencies`]): cargo-deny's `sources` check skips packages without a
-//! source. It then runs `cargo deny --locked check advisories bans licenses sources` over the whole
-//! workspace. The advisories check fetches the RustSec advisory database. The step fails when
-//! `cargo-deny` is not installed or does not run.
+//! exists ([`supplemental_exceptions`]), when a dependency comes from a path and is not a
+//! workspace member ([`path_dependencies`]), because cargo-deny's `sources` check skips packages
+//! without a source, and when a crate with an MPL-2.0 exception does not come from crates.io
+//! ([`exceptions_not_from_crates_io`]). It then runs
+//! `cargo deny --locked check advisories bans licenses sources` over the whole workspace. The
+//! advisories check fetches the RustSec advisory database. The step fails when `cargo-deny` is not
+//! installed or does not run.
 
 use std::path::Path;
 
@@ -92,11 +96,19 @@ pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
             list.join("\n  ")
         ));
     }
-    let paths = path_dependencies(&workspace::resolved_metadata(root)?)?;
+    let metadata = workspace::resolved_metadata(root)?;
+    let paths = path_dependencies(&metadata)?;
     if !paths.is_empty() {
         return Err(format!(
             "licenses: these dependencies come from a path and are not workspace members; dependencies come only from crates.io and storytold Git repositories:\n  {}",
             paths.join("\n  ")
+        ));
+    }
+    let altered = exceptions_not_from_crates_io(&text, &metadata)?;
+    if !altered.is_empty() {
+        return Err(format!(
+            "licenses: MPL-2.0 is allowed only for crates used unmodified, and these crates with an MPL-2.0 exception do not come from crates.io:\n  {}",
+            altered.join("\n  ")
         ));
     }
     deny_runs(root)?;
@@ -130,6 +142,38 @@ pub fn path_dependencies(metadata: &[u8]) -> Result<Vec<String>, String> {
         }
         let field = |key: &str| package.get(key).and_then(serde_json::Value::as_str).unwrap_or("?");
         found.push(format!("{} ({})", field("name"), field("manifest_path")));
+    }
+    Ok(found)
+}
+
+/// The packages in resolved `cargo metadata` output that have the name of a crate an MPL-2.0
+/// exception in the text of `deny.toml` names and do not come from crates.io, each as its name,
+/// version and source. An exception holds a name and versions but no source, so cargo-deny also
+/// applies it to a changed copy of the crate in an allowed Git repository. A package counts at
+/// every version, including one that the exception's own version requirement leaves out: another
+/// version of an MPL-2.0 crate from a Git repository is a changed copy too.
+pub fn exceptions_not_from_crates_io(deny_toml: &str, metadata: &[u8]) -> Result<Vec<String>, String> {
+    let parsed = Document::parse(deny_toml).map_err(|e| format!("deny.toml is not valid TOML: {e}"))?;
+    let entries: Vec<&dyn TableLike> = match at(parsed.as_item(), &["licenses", "exceptions"]) {
+        Some(Item::Value(Value::Array(entries))) => entries.iter().filter_map(|entry| entry.as_inline_table().map(|t| t as &dyn TableLike)).collect(),
+        Some(Item::ArrayOfTables(entries)) => entries.iter().map(|table| table as &dyn TableLike).collect(),
+        _ => Vec::new(),
+    };
+    let names: Vec<&str> = entries
+        .into_iter()
+        .filter(|entry| strings(entry.get("allow")).is_some_and(|ids| ids.iter().any(|id| BY_NAME_ONLY.contains(id))))
+        .filter_map(|entry| entry.get("crate").or_else(|| entry.get("name")).and_then(Item::as_str).map(crate_name))
+        .collect();
+    let value: serde_json::Value = serde_json::from_slice(metadata).map_err(|e| format!("cargo metadata: {e}"))?;
+    let packages = value.get("packages").and_then(serde_json::Value::as_array).ok_or("cargo metadata: no `packages` list")?;
+    let crates_io = format!("registry+{CRATES_IO}");
+    let mut found = Vec::new();
+    for package in packages {
+        let field = |key: &str| package.get(key).and_then(serde_json::Value::as_str);
+        let name = field("name").ok_or("cargo metadata: a package has no name")?;
+        if names.contains(&name) && field("source") != Some(crates_io.as_str()) {
+            found.push(format!("{name} {} ({})", field("version").unwrap_or("?"), field("source").unwrap_or("no source")));
+        }
     }
     Ok(found)
 }
@@ -197,6 +241,11 @@ fn check_graph(doc: &Item, problems: &mut Vec<String>) {
             problems.push(format!("`[graph] {key}` leaves crates out of the graph"));
         }
     }
+    for key in ["targets", "exclude", "all-features", "exclude-dev"] {
+        if at(doc, &[key]).is_some() {
+            problems.push(format!("`{key}` at the top level replaces `[graph] {key}`; remove it"));
+        }
+    }
 }
 
 fn check_licenses(doc: &Item, problems: &mut Vec<String>) {
@@ -262,11 +311,15 @@ fn check_licenses(doc: &Item, problems: &mut Vec<String>) {
     }
 }
 
-/// Whether the crate `spec` names (`name`, `name@version` or `name:version`) is one of the
-/// workspace's own crates (`xtask` and the `shellcraft` crates) or a Craft crate (the `craft`
-/// facade and the `craft-` crates).
+/// The crate name in `spec` (`name`, `name@version` or `name:version`).
+fn crate_name(spec: &str) -> &str {
+    spec.split(['@', ':']).next().unwrap_or(spec)
+}
+
+/// Whether the crate `spec` names is one of the workspace's own crates (`xtask` and the
+/// `shellcraft` crates) or a Craft crate (the `craft` facade and the `craft-` crates).
 fn first_party(spec: &str) -> bool {
-    let name = spec.split(['@', ':']).next().unwrap_or(spec);
+    let name = crate_name(spec);
     ["shellcraft", "xtask", "craft"].contains(&name) || name.starts_with("shellcraft-") || name.starts_with("craft-")
 }
 
@@ -502,6 +555,15 @@ mod tests {
     }
 
     #[test]
+    fn graph_settings_at_the_top_level_are_rejected() {
+        for setting in ["targets = [\"x86_64-unknown-linux-gnu\"]", "exclude = [\"x\"]", "all-features = false", "exclude-dev = true"] {
+            one(&with("[graph]\n", &format!("{setting}\n[graph]\n")), "at the top level");
+        }
+        let table = check_config(&format!("{}\n[[targets]]\ntriple = \"x86_64-unknown-linux-gnu\"\n", valid())).unwrap();
+        one(&table, "`targets` at the top level");
+    }
+
+    #[test]
     fn sources_are_crates_io_and_storytold_pinned_by_rev() {
         one(&with("unknown-git = \"deny\"", "unknown-git = \"allow\""), "unknown-git");
         one(&with("unknown-registry = \"deny\"", "unknown-registry = \"warn\""), "unknown-registry");
@@ -553,6 +615,27 @@ mod tests {
         assert_eq!(path_dependencies(metadata(local).as_bytes()).unwrap(), ["helper (/elsewhere/helper/Cargo.toml)"]);
         assert!(path_dependencies(br#"{"packages":[]}"#).is_err());
         assert!(path_dependencies(br#"{"workspace_members":[]}"#).is_err());
+    }
+
+    #[test]
+    fn a_crate_with_an_mpl_exception_comes_from_crates_io() {
+        let metadata = |name: &str, source: &str| format!(r#"{{"packages":[{{"name":"{name}","version":"0.2.0","source":{source}}}]}}"#);
+        let found = |deny: &str, name: &str, source: &str| exceptions_not_from_crates_io(deny, metadata(name, source).as_bytes()).unwrap();
+        let mpl = "[licenses]\nexceptions = [{ allow = [\"MPL-2.0\"], crate = \"option-ext\" }]\n";
+        let crates_io = format!("\"registry+{CRATES_IO}\"");
+        let fork = "\"git+https://github.com/storytold/craft-libs?rev=1#1\"";
+        assert!(found(mpl, "option-ext", &crates_io).is_empty());
+        assert!(found(mpl, "other", fork).is_empty());
+        for deny in [
+            mpl,
+            "[licenses]\nexceptions = [{ allow = [\"MIT\", \"MPL-2.0+\"], crate = \"option-ext@0.2.0\" }]\n",
+            "[[licenses.exceptions]]\nallow = [\"MPL-2.0\"]\nname = \"option-ext\"\nversion = \"0.2\"\n",
+        ] {
+            one(&found(deny, "option-ext", fork), "option-ext 0.2.0 (git+https://github.com/storytold/craft-libs?rev=1#1)");
+        }
+        one(&found(mpl, "option-ext", "null"), "no source");
+        assert!(found("[licenses]\nexceptions = [{ allow = [\"MIT\"], crate = \"option-ext\" }]\n", "option-ext", fork).is_empty());
+        assert!(exceptions_not_from_crates_io(mpl, br#"{"workspace_members":[]}"#).is_err());
     }
 
     #[test]
