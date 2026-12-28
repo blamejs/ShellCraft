@@ -432,7 +432,14 @@ fn private_key(text: &[u8], from: usize) -> Option<(usize, String)> {
     let label_end = from + run_len(text, from, |b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
     let label = text.get(from..label_end)?;
     let header = contains(label, b"PRIVATE KEY") && text.get(label_end..)?.starts_with(PEM_DASHES);
-    header.then(|| (label_end + PEM_DASHES.len(), "private key header".to_owned()))
+    let description = match label {
+        b"RSA PRIVATE KEY" => "private key header (RSA PRIVATE KEY)",
+        b"OPENSSH PRIVATE KEY" => "private key header (OPENSSH PRIVATE KEY)",
+        b"ENCRYPTED PRIVATE KEY" => "private key header (ENCRYPTED PRIVATE KEY)",
+        b"PGP PRIVATE KEY BLOCK" => "private key header (PGP PRIVATE KEY BLOCK)",
+        _ => "private key header",
+    };
+    header.then(|| (label_end + PEM_DASHES.len(), description.to_owned()))
 }
 
 /// The JSON Web Token that starts at `at`: a header and a payload that start with `eyJ`, and a
@@ -1090,6 +1097,14 @@ mod tests {
             assert_eq!(found.line, n + 1, "{found:?}");
             assert!(found.what.contains(name), "line {}: {found:?}", n + 1);
         }
+    }
+
+    #[test]
+    fn unknown_private_key_labels_use_a_fixed_description() {
+        let label = format!("{} PRIVATE KEY", "EXAMPLE ".repeat(256));
+        let text = ["-----BEGIN ", &label, "-----"].concat();
+        let found = scan(text.as_bytes(), false);
+        assert_eq!(found, [Finding { at: 0, line: 1, what: "private key header".into() }]);
     }
 
     #[test]
