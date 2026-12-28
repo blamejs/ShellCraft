@@ -1,7 +1,9 @@
 //! Tests of `craft-vt`'s actions, through its public API.
 
+mod paste;
+
 use craft_testkit::hostile::{HammerConfig, hammer};
-use craft_vt::{Parser, SgrParams, Sink};
+use craft_vt::{Parser, Query, SgrParams, Sink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -10,6 +12,7 @@ enum Action {
     LineFeed,
     Backspace,
     Tab,
+    Query(Query),
 }
 
 #[derive(Default)]
@@ -30,6 +33,9 @@ impl Sink for Record {
     }
     fn tab(&mut self) {
         self.0.push(Action::Tab);
+    }
+    fn query(&mut self, query: Query) {
+        self.0.push(Action::Query(query));
     }
 }
 
@@ -137,10 +143,68 @@ fn other_sequences_and_controls_leave_only_the_text() {
 }
 
 #[test]
+fn terminal_queries_arrive_in_order_at_every_read_boundary() {
+    let bytes = b"a\x1b[c\x1b[0cb\x1b[5n\x1b[6n\x1b[?6n\x1b]11;?\x07c\x1b]11;?\x1b\\d";
+    let expected = [
+        Action::Print('a'),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Print('b'),
+        Action::Query(Query::DeviceStatus),
+        Action::Query(Query::CursorPosition),
+        Action::Query(Query::ExtendedCursorPosition),
+        Action::Query(Query::BackgroundColor),
+        Action::Print('c'),
+        Action::Query(Query::BackgroundColor),
+        Action::Print('d'),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split at {split}");
+    }
+}
+
+#[test]
+fn replies_other_queries_and_aborted_strings_do_not_report_queries() {
+    let bytes = b"a\x1b[1c\x1b[0;0c\x1b[0:0c\x1b[>c\x1b[?1;2c\
+        \x1b[0n\x1b[6;5n\x1b[6:0n\x1b[?5n\x1b[6 n\x1b[1;1R\
+        \x1b]10;?\x07\x1b]11;#ff0000\x07\x1b]11;?;?\x07\
+        \x1b]11;?\x18\x1b]11;?\x1a\x1b]11;?\x1b[0m\x1b]11;?\x1b\x1b\\b";
+    assert_eq!(actions(&[bytes]), [Action::Print('a'), Action::Print('b')]);
+    for (index, byte) in bytes.iter().enumerate() {
+        let (head, tail) = bytes.split_at(index);
+        assert_eq!(actions(&[head, tail]), [Action::Print('a'), Action::Print('b')], "split before {byte:#x} at {index}");
+    }
+}
+
+#[test]
 fn vt_and_ff_are_line_feeds() {
     let got = actions(&[b"a\x0bb\x0cc"]);
     let want = [Action::Print('a'), Action::LineFeed, Action::Print('b'), Action::LineFeed, Action::Print('c')];
     assert_eq!(got, want);
+}
+
+mod cursor_keys {
+    use craft_vt::keys::{CursorKey, CursorKeyMode, CursorModifiers, encode_cursor_key};
+
+    #[test]
+    fn unmodified_cursor_keys_follow_the_application_mode() {
+        let modifiers = CursorModifiers::default();
+        assert_eq!(encode_cursor_key(CursorKey::Up, CursorKeyMode::Normal, modifiers).as_bytes(), b"\x1b[A");
+        assert_eq!(encode_cursor_key(CursorKey::Up, CursorKeyMode::Application, modifiers).as_bytes(), b"\x1bOA");
+        assert_eq!(encode_cursor_key(CursorKey::Home, CursorKeyMode::Application, modifiers).as_bytes(), b"\x1bOH");
+        assert_eq!(encode_cursor_key(CursorKey::End, CursorKeyMode::Normal, modifiers).as_bytes(), b"\x1b[F");
+    }
+
+    #[test]
+    fn modified_cursor_keys_send_the_same_combination_in_either_mode() {
+        let alt_control = CursorModifiers { shift: false, alt: true, control: true };
+        let all = CursorModifiers { shift: true, ..alt_control };
+        for mode in [CursorKeyMode::Normal, CursorKeyMode::Application] {
+            assert_eq!(encode_cursor_key(CursorKey::Left, mode, alt_control).as_bytes(), b"\x1b[1;7D");
+            assert_eq!(encode_cursor_key(CursorKey::End, mode, all).as_bytes(), b"\x1b[1;8F");
+        }
+    }
 }
 
 #[test]
