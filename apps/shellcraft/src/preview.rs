@@ -61,6 +61,7 @@ pub struct Preview {
     tab: usize,
     host: &'static str,
     focus_screen: bool,
+    tools_id: Option<egui::Id>,
     root: RootEnv,
     theme: Arc<ThemeDef>,
     applied_mode: Option<ModeChoice>,
@@ -208,6 +209,7 @@ impl Preview {
             tab: if screen == Screen::Agent { 2 } else { 0 },
             host: "cargo-build",
             focus_screen: false,
+            tools_id: None,
             root,
             theme,
             applied_mode: None,
@@ -259,11 +261,19 @@ impl Preview {
 
     fn close_palette(&mut self, ctx: &egui::Context) {
         self.palette = false;
-        if let Some(id) = self.palette_return_focus.take() {
-            ctx.memory_mut(|memory| memory.request_focus(id));
+        self.focus_screen |= self.palette_return_focus.is_none();
+        ctx.request_repaint();
+    }
+
+    fn open_palette_from_shortcut(&mut self, ctx: &egui::Context) {
+        let return_focus = if self.palette_return_focus.is_some() || self.focus_screen {
+            self.palette_return_focus
+        } else if egui::Popup::is_any_open(ctx) {
+            None
         } else {
-            self.focus_screen = true;
-        }
+            ctx.memory(|memory| memory.focused())
+        };
+        self.open_palette(ctx, return_focus);
     }
 
     fn theme_button(&mut self, ui: &mut Ui, words: &Env) {
@@ -289,6 +299,7 @@ impl Preview {
                 let _ = action(ui, words, "Add project", false);
             });
             let tools = ui.button(text(words, "Tools"));
+            self.tools_id = Some(tools.id);
             let menu = egui::Popup::menu(&tools);
             let menu = if self.show_tools_in_capture { menu.open(true) } else { menu };
             menu.show(|ui| {
@@ -349,10 +360,6 @@ impl Preview {
                     self.open_screen(Screen::Settings);
                 }
             });
-            if self.focus_screen {
-                tools.request_focus();
-                self.focus_screen = false;
-            }
         });
     }
 
@@ -885,6 +892,16 @@ fn project_profile(ui: &mut Ui, words: &Env) {
 
 impl eframe::App for Preview {
     fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
+        // Restore focus before egui handles keyboard traversal for this pass.
+        let return_focus = if self.focus_screen { self.tools_id } else { self.palette_return_focus };
+        if !self.palette
+            && let Some(id) = return_focus
+            && ctx.memory(|memory| memory.top_modal_layer().is_none())
+        {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            self.palette_return_focus = None;
+            self.focus_screen = false;
+        }
         let _ = frame::take_output(ctx);
         frame::set_input(ctx, FrameInput::new(self.root.clone()));
         if self.applied_mode == Some(self.root.mode) {
@@ -947,8 +964,7 @@ impl eframe::App for Preview {
             if self.palette {
                 self.close_palette(&ctx);
             } else {
-                let return_focus = if egui::Popup::is_any_open(&ctx) { None } else { ctx.memory(|memory| memory.focused()) };
-                self.open_palette(&ctx, return_focus);
+                self.open_palette_from_shortcut(&ctx);
             }
         }
 
@@ -1035,7 +1051,7 @@ impl eframe::App for Preview {
                 ui.label(text(words, "No live notifications in this preview."));
             });
         }
-        if self.focus_screen {
+        if !self.palette && (self.focus_screen || self.palette_return_focus.is_some()) {
             ctx.request_repaint();
         }
         if self.capture.is_some() && self.capture_frames < 3 {
@@ -1048,6 +1064,56 @@ impl eframe::App for Preview {
                 close.send_viewport_cmd(egui::ViewportCommand::Close);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod palette_focus_tests {
+    use super::*;
+
+    #[test]
+    fn closing_the_palette_after_a_quick_reopen_restores_opener_focus() {
+        let ctx = egui::Context::default();
+        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
+        craft::ui::install(&ctx, spec).unwrap();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let logo = ctx.load_texture("logo", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
+        let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json")).unwrap().theme);
+        let sizes = Arc::new(AppSizes::parse(b"{}").unwrap());
+        let mut preview = Preview::new(Screen::Terminal, None, logo, theme, sizes);
+        let opener = egui::Id::unique("palette-test-opener");
+        let frame = |preview: &mut Preview, events| {
+            let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 900.0));
+            let mut input = egui::RawInput { screen_rect: Some(screen_rect), events, ..Default::default() };
+            eframe::App::raw_input_hook(preview, &ctx, &mut input);
+            let mut output = ctx.run_ui(input, |ui| {
+                let opener_rect = egui::Rect::from_min_size(ui.min_rect().min, vec2(1.0, 1.0));
+                ui.interact(opener_rect, opener, egui::Sense::focusable_noninteractive());
+                eframe::App::ui(preview, ui, &mut eframe::Frame::_new_kittest());
+            });
+            output.textures_delta.clear();
+        };
+        let escape = || {
+            let key = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            vec![key(true), key(false)]
+        };
+
+        frame(&mut preview, Vec::new());
+        preview.open_palette(&ctx, Some(opener));
+        frame(&mut preview, Vec::new());
+        frame(&mut preview, escape());
+        assert!(!preview.palette);
+
+        // Reopen before the pass that would return focus to the opener.
+        preview.open_palette_from_shortcut(&ctx);
+        frame(&mut preview, Vec::new());
+        assert!(preview.palette);
+        frame(&mut preview, escape());
+        assert!(!preview.palette);
+        frame(&mut preview, Vec::new());
+        frame(&mut preview, Vec::new());
+
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(opener));
     }
 }
 
