@@ -101,3 +101,19 @@ fn commit_ids() {
         }
     });
 }
+
+#[test]
+fn raw_commit_ids() {
+    for seed in [b"0123456789abcdefghij".as_slice(), b"0123456789abcdefghijklmnopqrstuv".as_slice()] {
+        hammer(&HammerConfig::new("raw commit id", 2_000), seed, |data| {
+            let parsed = CommitId::from_bytes(data);
+            if matches!(data.len(), 20 | 32) {
+                let id = parsed.unwrap();
+                assert_eq!(id.as_bytes(), data);
+                assert_eq!(CommitId::parse_hex(&id.to_string()).ok(), Some(id));
+            } else {
+                assert!(parsed.is_err());
+            }
+        });
+    }
+}

@@ -173,9 +173,11 @@ root would pass the length limit below. `record` ignores the letter case of Wind
 caller that supports case-sensitive Windows folders has to tell `C:\src\app` from `C:\src\APP` before
 it records a path. `StoredPath::resolve` resolves a stored `RelPath` under the root the project has on
 the reading machine, in either style, and refuses a machine-specific path of the other style. `join`
-and `resolve` refuse a result longer than 32 KiB when written out, the limit the parsers read. In the
-Windows style they refuse names Windows paths cannot hold (`<>:"|?*`, characters U+0001 to U+001F, a
-trailing dot or space, and device names such as `CON`, `COM1` and `LPT²`).
+and `resolve` refuse a result longer than 32 KiB when written out, the limit the parsers read. A
+Windows project-relative join also refuses names such as `CON`, `COM1` and `LPT²`, names with a
+trailing dot or space, and names containing `<>:"|?*` or characters U+0001 to U+001F. This applies
+to `AbsPath::join` and to project-relative paths passed to `StoredPath::resolve`. A machine-specific
+stored path follows the rules of `AbsPath::parse` so it can round-trip on its original path style.
 
 ## Tests and fuzzing
 

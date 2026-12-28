@@ -1,6 +1,6 @@
 //! Time per call of the crate's operations, printed as nanoseconds per call.
 //!
-//! Run with `cargo bench -p craft-project-id`.
+//! Run with `cargo bench -p craft-project-id --bench identity`. Pass `-- --quick` for a short run.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -11,6 +11,7 @@ use craft_project_id::{
 };
 
 fn bench(name: &str, iterations: u32, mut f: impl FnMut()) {
+    let iterations = if std::env::args_os().any(|arg| arg == "--quick") { (iterations / 20).max(1) } else { iterations };
     for _ in 0..iterations / 10 {
         f();
     }
