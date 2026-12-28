@@ -1,11 +1,14 @@
 use std::io;
-use std::path::Path;
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::Duration;
 
 use craft_pty::{Child, Output, PtyLoop, PtySize, Spawn};
 use craft_term_grid::{Cell, Grid, GridError, TerminalFeed, TerminalModel};
+use mio::{Events, Poll, Token, Waker};
 use shellcraft_model::{SessionEvent, SessionLifecycle};
 use shellcraft_proto::session::{
     InputRejected, ScreenCell, ScreenPosition, ScreenSize, SessionEnd, SessionId, SessionPhase, SessionProgress, TerminalSession,
@@ -13,6 +16,27 @@ use shellcraft_proto::session::{
 
 const BURST_BYTES: usize = 64 * 1024;
 const INPUT_BYTES: usize = 64 * 1024;
+
+/// A launch waiting for the native startup worker to finish.
+pub struct PendingSession(Option<Receiver<io::Result<InProcessSession>>>);
+
+impl PendingSession {
+    /// Takes the launch result once available. The owner can keep processing other work meanwhile.
+    pub fn try_take(&mut self) -> io::Result<Option<InProcessSession>> {
+        let Some(receiver) = &self.0 else { return Ok(None) };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.0 = None;
+                result.map(Some)
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.0 = None;
+                Err(io::Error::other("terminal startup worker stopped"))
+            }
+        }
+    }
+}
 
 /// A fixed-size local shell with one owner, running independently of the window.
 pub struct InProcessSession {
@@ -29,17 +53,42 @@ pub struct InProcessSession {
 impl InProcessSession {
     /// Starts the user's login shell through the packaged PTY helper at an absolute path.
     ///
-    /// Launch and teardown belong on the host thread. Polling the session is nonblocking.
-    pub fn login_shell(id: SessionId, size: ScreenSize, history: usize, cwd: Option<&Path>, helper: &Path) -> io::Result<Self> {
-        let mut spawn = Spawn::login_shell();
-        if let Some(directory) = cwd {
-            spawn = spawn.current_dir(directory);
-        }
-        Self::launch(id, size, history, spawn, helper)
+    /// The startup worker owns the launch while the caller can continue polling existing sessions.
+    pub fn login_shell(id: SessionId, size: ScreenSize, history: usize, cwd: Option<&Path>, helper: &Path) -> io::Result<PendingSession> {
+        let cwd = cwd.map(Path::to_path_buf);
+        Self::begin_launch(id, size, history, helper, move || {
+            let spawn = Spawn::login_shell();
+            match cwd {
+                Some(directory) => spawn.current_dir(directory),
+                None => spawn,
+            }
+        })
     }
 
     /// Starts a locally configured program with the same PTY and screen dimensions.
-    pub fn launch(id: SessionId, size: ScreenSize, history: usize, spawn: Spawn, helper: &Path) -> io::Result<Self> {
+    pub fn launch(id: SessionId, size: ScreenSize, history: usize, spawn: Spawn, helper: &Path) -> io::Result<PendingSession> {
+        Self::begin_launch(id, size, history, helper, || spawn)
+    }
+
+    fn begin_launch(
+        id: SessionId,
+        size: ScreenSize,
+        history: usize,
+        helper: &Path,
+        resolve: impl FnOnce() -> Spawn + Send + 'static,
+    ) -> io::Result<PendingSession> {
+        let (send, receive) = mpsc::sync_channel(1);
+        let helper = PathBuf::from(helper);
+        thread::Builder::new().name("shellcraft-terminal-launch".into()).spawn(move || {
+            let result = Self::launch_on_worker(id, size, history, resolve(), &helper);
+            // A dropped pending handle cancels delivery. A ready session then drops here and
+            // its reaper takes responsibility for the child.
+            let _ = send.try_send(result);
+        })?;
+        Ok(PendingSession(Some(receive)))
+    }
+
+    fn launch_on_worker(id: SessionId, size: ScreenSize, history: usize, spawn: Spawn, helper: &Path) -> io::Result<Self> {
         let grid = Grid::new(usize::from(size.columns), usize::from(size.rows), history).map_err(|error| {
             let kind = match error {
                 GridError::Empty | GridError::TooLarge => io::ErrorKind::InvalidInput,
@@ -119,6 +168,18 @@ impl TerminalSession for InProcessSession {
     }
 
     fn poll(&mut self) -> io::Result<SessionProgress> {
+        // A descendant can keep the terminal open after the shell exits. Reap the shell
+        // independently. Then discard unsent input and keep reading terminal output.
+        if let Some(child) = &mut self.child
+            && let Some(status) = child.try_wait()?
+        {
+            self.child = None;
+            self.io.input().clear();
+            if let Some(reaper) = &self.reaper {
+                reaper.finish();
+            }
+            let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: status.code() }));
+        }
         let turn = self.io.turn(&mut self.output, Some(Duration::ZERO))?;
         let bytes_read = match turn.output {
             Output::Data(count) => {
@@ -127,15 +188,6 @@ impl TerminalSession for InProcessSession {
             }
             Output::None | Output::Closed => 0,
         };
-        // A descendant can keep the terminal open after the shell exits. Reap the shell
-        // independently and continue to expose output through subsequent turns.
-        if let Some(child) = &mut self.child
-            && let Some(status) = child.try_wait()?
-        {
-            self.child = None;
-            self.reaper = None;
-            let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: status.code() }));
-        }
         Ok(SessionProgress { bytes_read, bytes_written: turn.written, input_line_overflow: turn.line_overflow, output_closed: self.io.is_closed() })
     }
 }
@@ -148,27 +200,79 @@ impl Drop for InProcessSession {
     }
 }
 
-/// Sleeps until the owner transfers its one child or closes the sender after reaping it.
-struct Reaper(SyncSender<Child>);
+/// Sleeps until the owner transfers its child or reports that it already reaped it.
+struct Reaper {
+    children: SyncSender<Child>,
+    finished: Arc<AtomicBool>,
+    wake: Waker,
+}
 
 impl Reaper {
     fn start() -> io::Result<Self> {
-        let (send, receive) = mpsc::sync_channel::<Child>(1);
+        let (children, receive) = mpsc::sync_channel::<Child>(1);
+        let mut poll = Poll::new()?;
+        let wake = Waker::new(poll.registry(), Token(0))?;
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = Arc::clone(&finished);
+        let mut events = Events::with_capacity(1);
         thread::Builder::new().name("shellcraft-terminal-reaper".into()).spawn(move || {
-            if let Ok(mut child) = receive.recv() {
+            while !worker_finished.load(Ordering::Acquire) {
+                match poll.poll(&mut events, None) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            }
+            if let Ok(mut child) = receive.try_recv() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
         })?;
-        Ok(Self(send))
+        Ok(Self { children, finished, wake })
+    }
+
+    fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+        let _ = self.wake.wake();
     }
 
     fn handoff(self, child: Child) {
         // A single owner can transfer only once. If the worker exited unexpectedly, signal
         // the child and attempt a nonblocking reap on the owner as a fallback.
-        if let Err(TrySendError::Full(mut child) | TrySendError::Disconnected(mut child)) = self.0.try_send(child) {
+        if let Err(TrySendError::Full(mut child) | TrySendError::Disconnected(mut child)) = self.children.try_send(child) {
             let _ = child.kill();
             let _ = child.try_wait();
         }
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_program_resolution_stays_off_the_owner_thread() -> Result<(), Box<dyn std::error::Error>> {
+        let id = "40fd6499-7058-4776-99fe-bc11ec342166".parse::<SessionId>()?;
+        let (worker, started) = mpsc::sync_channel(1);
+        let (release, allow_resolution) = mpsc::sync_channel(1);
+        let timeout = Duration::from_secs(5);
+        let owner = thread::current().id();
+        let size = ScreenSize { columns: 0, rows: 24 };
+        let mut pending = InProcessSession::begin_launch(id, size, 0, Path::new("/unused/pty-helper"), move || {
+            let _ = worker.try_send(thread::current().id());
+            let _ = allow_resolution.recv_timeout(timeout);
+            Spawn::new(craft_pty::FALLBACK_SHELL)
+        })?;
+
+        assert_ne!(started.recv_timeout(timeout)?, owner);
+        assert!(pending.try_take()?.is_none());
+        release.try_send(())?;
+        Ok(())
     }
 }

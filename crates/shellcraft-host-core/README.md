@@ -5,11 +5,11 @@
 and reads visible screen changes. The shell's exit status and the end of terminal output are
 independent. The client can keep polling to draw remaining output after the shell exits.
 
-Start and drop the session on its owner thread, away from the window's event loop. Starting a
-program invokes the packaged `craft-pty-helper` at the caller's absolute path. Dropping a live
-session hands its child to a reaper that can stop and wait for it. One poll is nonblocking and
-allocation-free. The first host
-supports a fixed screen size on the Unix platforms supported by `craft-pty`.
+Starting a program gives the caller a pending handle. Its worker invokes the packaged
+`craft-pty-helper` at the caller's absolute path, while the owner continues servicing existing
+sessions. Dropping a live session hands its child to a reaper that can stop and wait for it.
+One poll is nonblocking and allocation-free. The first host supports a fixed screen size on the
+Unix platforms supported by `craft-pty`.
 
 `cargo xtask bench --platform --quick` runs the native round trip on Linux. The benchmark builds
 the packaged PTY helper before measuring, or takes its absolute path after `cargo bench -p
