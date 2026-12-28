@@ -165,12 +165,7 @@ impl Spawn {
     /// [`ReadResult::Closed`](crate::ReadResult::Closed) once the child and its jobs have closed
     /// it.
     pub fn spawn(&self, helper: &Path) -> io::Result<(Pty, Child)> {
-        if !helper.is_absolute() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the terminal helper needs an absolute path"));
-        }
-        let deadline = Instant::now()
-            .checked_add(self.launch_timeout)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "terminal launch timeout is too large"))?;
+        let deadline = self.launch_deadline(helper)?;
         let (reply, result) = mpsc::sync_channel(0);
         let launch = self.clone();
         let helper = helper.to_path_buf();
@@ -182,6 +177,23 @@ impl Spawn {
             Err(RecvTimeoutError::Timeout) => Err(launch_timeout()),
             Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("terminal launch worker stopped before returning a result")),
         }
+    }
+
+    /// Opens a new PTY and launches the program on the caller's dedicated startup worker.
+    ///
+    /// The timeout bounds the helper's I/O. OS startup and cleanup can take longer. Use this
+    /// when a nonblocking handoff already lets the session owner poll for a launch result.
+    pub fn spawn_on_worker(&self, helper: &Path) -> io::Result<(Pty, Child)> {
+        self.start(helper, self.launch_deadline(helper)?)
+    }
+
+    fn launch_deadline(&self, helper: &Path) -> io::Result<Instant> {
+        if !helper.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the terminal helper needs an absolute path"));
+        }
+        Instant::now()
+            .checked_add(self.launch_timeout)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "terminal launch timeout is too large"))
     }
 
     fn start(&self, helper: &Path, deadline: Instant) -> io::Result<(Pty, Child)> {

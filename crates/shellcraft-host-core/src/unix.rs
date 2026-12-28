@@ -15,6 +15,7 @@ use shellcraft_proto::session::{
 
 const BURST_BYTES: usize = 64 * 1024;
 const INPUT_BYTES: usize = 64 * 1024;
+const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A launch waiting for the native startup worker to finish.
 pub struct PendingSession(Option<Receiver<io::Result<InProcessSession>>>);
@@ -104,7 +105,8 @@ impl InProcessSession {
         let output = output.into_boxed_slice();
         let reaper = Reaper::start()?;
         let initial_size = PtySize { rows: size.rows, cols: size.columns, pixel_width: 0, pixel_height: 0 };
-        let (pty, child) = spawn.env_default("TERM", Some(OsStr::new("dumb"))).env_default("COLORTERM", None).size(initial_size).spawn(helper)?;
+        let (pty, child) =
+            spawn.env_default("TERM", Some(OsStr::new("dumb"))).env_default("COLORTERM", None).size(initial_size).spawn_on_worker(helper)?;
         let io = match PtyLoop::new(pty, INPUT_BYTES) {
             Ok(io) => io,
             Err(error) => {
@@ -193,10 +195,15 @@ impl InProcessSession {
     ///
     /// A host worker can use a positive deadline to sleep while the PTY has no work. A shell that
     /// exits while a descendant holds the PTY is detected no later than the end of the turn.
+    /// After the PTY closes, a live child is checked at most every 10 ms when waiting is allowed.
     pub fn poll_for(&mut self, max_wait: Duration) -> io::Result<SessionProgress> {
         let Some(io) = &mut self.io else { return Ok(SessionProgress { output_closed: true, ..SessionProgress::default() }) };
         let ended = Self::observe_child(&mut self.lifecycle, self.child.as_ref(), io)?;
         let wait = if ended { Duration::ZERO } else { max_wait };
+        if !wait.is_zero() && io.is_closed() && self.lifecycle.phase() == SessionPhase::Live {
+            // The closed descriptor no longer supplies readiness. Pace the non-reaping exit check.
+            thread::sleep(wait.min(EXIT_CHECK_INTERVAL));
+        }
         let turn = io.turn(&mut self.output, Some(wait))?;
         let bytes_read = match turn.output {
             Output::Data(count) => {

@@ -32,6 +32,7 @@ mod unix {
         let id = "40fd6499-7058-4776-99fe-bc11ec342166".parse::<SessionId>()?;
         round_trips(id, &helper, samples)?;
         late_output(id, &helper)?;
+        close_output_before_exit(id, &helper)?;
         Ok(())
     }
 
@@ -107,6 +108,29 @@ mod unix {
             std::thread::yield_now();
         }
         Err(io::Error::new(io::ErrorKind::TimedOut, "terminal did not launch"))
+    }
+
+    fn close_output_before_exit(id: SessionId, helper: &Path) -> io::Result<()> {
+        let signal_dir = tempfile::tempdir()?;
+        let release = signal_dir.path().join("release");
+        let spawn = Spawn::new(FALLBACK_SHELL)
+            .arg("-c")
+            .arg("exec 0<&- 1>&- 2>&-; attempts=200; while [ ! -e \"$1\" ]; do attempts=$((attempts-1)); [ \"$attempts\" -gt 0 ] || exit 1; sleep 0.025; done; exit 8")
+            .arg("closed-output")
+            .arg(&release);
+        let mut session = launch(id, spawn, helper)?;
+        poll_until(&mut session, Duration::from_millis(10), |session, progress| progress.output_closed && session.phase() == SessionPhase::Live)?;
+        let start = Instant::now();
+        let wait = Duration::from_millis(8);
+        let progress = session.poll_for(wait)?;
+        if start.elapsed() < wait || !progress.output_closed || session.phase() != SessionPhase::Live {
+            return Err(io::Error::other("a live child with closed terminal output did not honor its poll wait"));
+        }
+        std::fs::write(release, b"")?;
+        let expected = SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(8) });
+        poll_until(&mut session, Duration::from_millis(10), |session, progress| progress.output_closed && session.phase() == expected)?;
+        println!("closed output: waited without spinning and preserved the child's exit code");
+        Ok(())
     }
 
     fn poll_until(
