@@ -1728,6 +1728,7 @@ dependencies = [
 name = "craft-term-grid"
 version = "0.1.0"
 dependencies = [
+ "craft-vt",
  "stats_alloc",
  "unicode-width",
 ]

@@ -18,6 +18,10 @@ assert_eq!(grid.cell(0, 0), Some(Cell::Single('h')));
 
 ## Screen behavior
 
+`TerminalFeed` connects one output stream to a `TerminalModel`. It retains parser state between
+reads, so a partial UTF-8 character or escape sequence can finish on the next read. The caller
+owns the feed and model and supplies the bytes directly.
+
 Newly exposed rows are blank. Scrolling keeps the last requested number of rows and
 discards the oldest when that space is full. Printing in the final column leaves wrapping
 pending until the next printable character. Carriage return, line feed, and backspace
@@ -29,11 +33,20 @@ printing when only one cell remains. A one-column screen stores it in one cell. 
 drops zero-width characters. Resize, grapheme clusters, styles, and alternate screens are
 outside this first fixed-size model.
 
+## Changed screen rows
+
+`Grid::changed_rows` lists visible rows whose cells or wrapping metadata may have changed.
+A new grid and a scroll report every visible row. Multiple changes to one row coalesce, and
+cursor-only moves are reported separately through `TerminalModel::cursor`. A frame producer
+can read the changed rows again until it consumes them and calls `Grid::clear_row_damage`.
+
 ## Threads and cost
 
 The caller owns the model on one thread. The constructor allocates a fixed row ring and
 rejects dimensions exceeding the cell limit. Printing changes at most a fixed number of
-cells, and scrolling clears one row. Updates do not allocate, acquire locks, or perform I/O.
+cells, and scrolling clears one row. The row damage set uses one preallocated bit per visible
+row. Writes to the current row share one flag until the cursor changes rows. Marking a row or a
+full screen takes constant time. Updates and iteration do not allocate, acquire locks, or perform I/O.
 
 `cargo bench -p craft-term-grid --bench grid -- --quick` measures throughput for short
 lines, wrapping text, wide characters, and editing controls on a 120 by 50 grid with 2,000
