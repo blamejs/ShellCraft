@@ -585,6 +585,12 @@ fn item_bytes(item: u8, deleted_below: u64, latest: &[(u8, u64)], current: &[(u8
     out
 }
 
+// These fixtures end with the target version and its two-byte all-devices scope.
+fn final_all_devices_entry_hash(bytes: &[u8]) -> std::ops::Range<usize> {
+    let end = bytes.len() - 2 - 32;
+    end - 32..end
+}
+
 #[test]
 fn item_states_in_another_form_than_a_tracker_writes_are_refused() {
     let s = scene();
@@ -671,15 +677,17 @@ fn a_current_version_hash_that_conflicts_with_a_held_sequence_is_refused() {
     // A current version that names a key entry with its own hash, before the checkpoint and at it.
     for (sequence, head) in [(2, &e[11]), (3, &e[3])] {
         let mut item = item_bytes(1, 0, &[(1, 1)], &[(1, 1, sequence)]);
-        let hash_at = item.len() - 32 - 32;
-        item[hash_at..hash_at + 32].copy_from_slice(&e[sequence as usize].hash().0);
+        let hash = e[sequence as usize].hash().0;
+        let field = final_all_devices_entry_hash(&item);
+        item[field.clone()].copy_from_slice(&hash);
+        assert_eq!(item[field], hash);
         let cp = Checkpoint::from_bytes(&with_items(head, &keys, &[item])).unwrap();
         assert_eq!(verified_by_a_and_b(&s, &cp).err(), Some(CheckpointError::KeyChain(LogError::Fork { sequence })));
     }
     // Two current versions at sequence 5 name different entry hashes.
     let mut item = item_bytes(1, 0, &[(1, 1), (2, 1)], &[(1, 1, 5), (2, 1, 5)]);
-    let second_hash_at = item.len() - 32 - 32;
-    item[second_hash_at] = 1;
+    let field = final_all_devices_entry_hash(&item);
+    item[field.start] = 1;
     assert_eq!(key_chain_error(&s, &with_items(&e[11], &keys, &[item])), CheckpointError::KeyChain(LogError::Fork { sequence: 5 }));
 
     // Y's current version is also the checkpoint's head at sequence 8.
@@ -690,8 +698,8 @@ fn a_current_version_hash_that_conflicts_with_a_held_sequence_is_refused() {
     }
     let cp = Checkpoint::build(&log, [&y]).unwrap();
     let mut bytes = cp.to_bytes();
-    let hash_at = bytes.len() - 32 - 32;
-    bytes[hash_at] ^= 1;
+    let field = final_all_devices_entry_hash(&bytes);
+    bytes[field.start] ^= 1;
     assert_eq!(key_chain_error(&s, &bytes), CheckpointError::KeyChain(LogError::Fork { sequence: 8 }));
 }
 
@@ -1262,6 +1270,59 @@ fn a_checkpoint_keeps_the_item_scope_for_deletes() {
         assert_eq!(tracked.apply(log, &allowed), Ok(()));
         assert!(tracked.current().is_empty());
         assert_eq!(tracked.deleted_below(), allowed.header().sequence);
+    }
+}
+
+#[test]
+fn tracker_refuses_scopes_with_the_wrong_writer_or_unenrolled_devices() {
+    let mut s = scene();
+    let mut tracker = s.track(&s.log, X);
+    let before = tracker.clone();
+    let later = Device::new(4);
+    let unknown = Device::new(5);
+    let context = ItemContext { vault: VAULT, item: X, counter: 3, basis: tracker.basis() };
+    let item_key = ItemKey::generate(&mut s.rng);
+    let mut versions = Vec::new();
+    for scope in [Scope::ThisDevice(s.b.id), Scope::Devices([unknown.id].into()), Scope::Devices([later.id].into())] {
+        let body = seal_wrapped(&mut s.rng, &context, Class::Settings, 1, &scope, &item_key, b"example").unwrap();
+        let version = sign_next(&s.log, &s.a, &EntryDraft::item(X, 3, EntryHash([7; 32]), body, 0).unwrap());
+        s.log.accept(&version).unwrap();
+        versions.push(version);
+    }
+    let add = sign_next(&s.log, &s.a, &later.add(0));
+    s.log.accept(&add).unwrap();
+
+    for version in versions {
+        assert_eq!(tracker.apply(&s.log, &version), Err(MergeError::InvalidScope));
+        assert_eq!(tracker, before);
+    }
+    let body = seal_wrapped(&mut s.rng, &context, Class::Settings, 1, &Scope::Devices([later.id].into()), &item_key, b"example").unwrap();
+    let version = sign_next(&s.log, &s.a, &EntryDraft::item(X, 3, EntryHash([7; 32]), body, 0).unwrap());
+    s.log.accept(&version).unwrap();
+    tracker.apply(&s.log, &version).unwrap();
+    assert!(tracker.can_delete(&s.log, later.id));
+}
+
+#[test]
+fn checkpoint_refuses_scopes_with_the_wrong_writer_or_unenrolled_devices() {
+    let mut s = scene();
+    let later = Device::new(4);
+    let add = sign_next(&s.log, &s.a, &later.add(0));
+    append(&mut s.log, &mut s.entries, add);
+    let entries = &s.entries;
+    let keys = [&entries[0], &entries[1], &entries[2], &entries[3], &entries[12]];
+    let mut item = item_bytes(1, 0, &[(1, 1)], &[(1, 1, 4)]);
+    let field = final_all_devices_entry_hash(&item);
+    item[field].copy_from_slice(&entries[4].hash().0);
+    item.truncate(item.len() - 2);
+
+    for (scope_tag, member) in [(3, s.b.id), (2, Device::new(5).id), (2, later.id)] {
+        let mut version = item.clone();
+        version.extend_from_slice(&[scope_tag, 1]);
+        version.extend_from_slice(&member.0);
+        let cp = Checkpoint::from_bytes(&with_items(&entries[12], &keys, &[version])).unwrap();
+        let error = verified_by_a_and_b(&s, &cp).err();
+        assert_eq!(error, Some(CheckpointError::InvalidScope(VersionId { device: s.a.id, counter: 1 })));
     }
 }
 

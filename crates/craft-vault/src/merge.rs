@@ -282,7 +282,8 @@ impl ItemVersions {
     /// applied before.
     ///
     /// For an item version, it applies the version with the basis its sealed body's header names.
-    /// The body must be in the form the seal functions write, and the counter higher than its
+    /// The body must be in the form the seal functions write, with a scope valid at that
+    /// log position, and the counter higher than its
     /// writer's earlier versions of the item and than every version its basis names, and at most
     /// one higher than every version applied before. A writer takes its counter from versions
     /// earlier in the log, so the caller applies every version of the item in log order, those
@@ -330,6 +331,9 @@ impl ItemVersions {
         let basis = item.basis;
         if self.last.is_some_and(|last| header.sequence <= last.sequence) {
             return Err(MergeError::OutOfOrder);
+        }
+        if !item.scope.is_valid_at(log, header.device, header.sequence) {
+            return Err(MergeError::InvalidScope);
         }
         if self.latest.get(&header.device).is_some_and(|&c| header.counter <= c) || header.counter == 0 {
             return Err(MergeError::CounterNotIncreasing);
@@ -412,6 +416,8 @@ pub enum MergeError {
     DeleteOutsideScope,
     /// The writer lacks access to a current version the entry would replace.
     ReplaceOutsideScope,
+    /// A private scope names a different device, or an explicit scope names a device that had not enrolled.
+    InvalidScope,
     /// The entry is for another item.
     OtherItem,
     /// The log does not hold the entry.
@@ -452,6 +458,7 @@ impl fmt::Display for MergeError {
             Self::NotAnItem => f.write_str("the entry is neither an item version nor a delete"),
             Self::DeleteOutsideScope => f.write_str("the signing device cannot delete an item outside its scope"),
             Self::ReplaceOutsideScope => f.write_str("the signing device cannot replace an item version outside its scope"),
+            Self::InvalidScope => f.write_str("the item scope does not match the writer or the devices enrolled at that entry"),
             Self::OtherItem => f.write_str("the entry is for another item"),
             Self::NotInLog => f.write_str("the log does not hold the entry"),
             Self::OtherLog => f.write_str("the log does not hold the versions already applied"),

@@ -103,7 +103,7 @@ pub struct Enrollment {
 }
 
 /// What a checkpoint records of one item: the delete bound, each writer's latest counter, and the
-/// current versions with their entries' sequences, entry hashes and wrap-set hashes.
+/// current versions with their entries' sequences, entry hashes, wrap-set hashes and scopes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ItemState {
     pub(crate) deleted_below: u64,
@@ -114,7 +114,7 @@ pub(crate) struct ItemState {
 /// The log at one entry, as a device has verified it: the entry's position, the vault's
 /// device-add and recovery-key entries, and, for every item the caller tracks, what its
 /// [`ItemVersions`] tracker holds: the current versions with their sequences, entry hashes and
-/// wrap-set hashes, each writer's latest counter, and the sequence below which a delete removed
+/// wrap-set hashes and scopes, each writer's latest counter, and the sequence below which a delete removed
 /// the item's versions.
 ///
 /// Every device that holds the log up to the same entry and tracks the same items builds the same
@@ -192,7 +192,9 @@ impl Checkpoint {
     /// own sequence must have the checkpoint's hash. No current version may be at a key entry's
     /// sequence, and one at the sequence of the checkpoint's head or of another current version must
     /// have the same entry hash. Every writer an item's state names must be a device those entries
-    /// add. More than [`MAX_DEVICES`] signatures are refused before the key entries are replayed.
+    /// add. A private scope must name the version's writer, and an explicit scope must name only
+    /// devices already enrolled at that version. More than [`MAX_DEVICES`] signatures are refused
+    /// before the key entries are replayed.
     /// The checkpoint must be at or before the enrolling device's head, and a hash the checkpoint holds at the head's sequence must be the
     /// head's hash. The enrollment's key-entry list may hold no entry after that head, and none at
     /// the head's sequence with another hash. The checkpoint's key entries must be exactly the
@@ -392,6 +394,11 @@ impl Checkpoint {
         for state in self.items.values() {
             if let Some(&device) = state.latest.keys().find(|&&d| log.device_key(d).is_none()) {
                 return Err(CheckpointError::UnknownWriter(device));
+            }
+            for (id, version) in &state.current {
+                if !version.scope.is_valid_at(&log, id.device, version.position.sequence) {
+                    return Err(CheckpointError::InvalidScope(*id));
+                }
             }
         }
         Ok(log)
@@ -697,6 +704,8 @@ pub enum CheckpointError {
     KeyEntryPastHead(u64),
     /// An item's state names a writer that no key entry adds.
     UnknownWriter(DeviceId),
+    /// The scope of a current version does not match its writer or the devices enrolled at that version.
+    InvalidScope(VersionId),
     /// More signatures were supplied than a vault has devices.
     TooManySignatures(usize),
     /// A signature is from a device that no key entry adds.
@@ -730,6 +739,7 @@ impl fmt::Display for CheckpointError {
             Self::KeyEntryOrder(sequence) => write!(f, "entry {sequence} is out of order in the key-entry list"),
             Self::KeyEntryPastHead(sequence) => write!(f, "the key-entry list holds entry {sequence}, after the enrolling device's head"),
             Self::UnknownWriter(_) => f.write_str("an item names a writer that is not in the vault"),
+            Self::InvalidScope(_) => f.write_str("a current version's scope does not match its writer or the devices enrolled at that version"),
             Self::TooManySignatures(n) => write!(f, "{n} signatures were supplied, more than {MAX_DEVICES}"),
             Self::UnknownSigner(_) => f.write_str("a signature is from a device that is not in the vault"),
             Self::BadSignature(_) => f.write_str("a checkpoint signature does not verify"),

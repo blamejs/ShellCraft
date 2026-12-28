@@ -200,6 +200,14 @@ impl Scope {
         }
     }
 
+    pub(crate) fn is_valid_at(&self, log: &Log, writer: DeviceId, sequence: u64) -> bool {
+        match self {
+            Self::AllDevices => true,
+            Self::Devices(devices) => devices.iter().all(|&device| log.device_added_at(device).is_some_and(|added| added < sequence)),
+            Self::ThisDevice(device) => *device == writer,
+        }
+    }
+
     fn check(&self) -> Result<(), ItemError> {
         match self {
             Self::Devices(list) if list.is_empty() => Err(ItemError::EmptyScope),
