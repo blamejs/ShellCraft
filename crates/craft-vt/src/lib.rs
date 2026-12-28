@@ -61,6 +61,7 @@
 //! ```
 
 pub mod paste;
+pub mod rendition;
 
 use std::fmt;
 
