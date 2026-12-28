@@ -16,7 +16,8 @@ use mio::{Events, Interest, Poll, Token};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal};
 
-use super::pty::{Pty, PtySize};
+use super::pty::Pty;
+use crate::PtySize;
 
 /// The shell used when `SHELL` does not name one.
 #[cfg(not(target_os = "android"))]
