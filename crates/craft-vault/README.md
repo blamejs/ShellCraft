@@ -87,7 +87,9 @@ submission and drafts together as one durable update. On restart, it loads the d
 same entries. After catching up to the back end, `Outbox::settle_submission` removes only the proven
 prefix. If the log has yet to reach later entries, the caller can retry those same signed entries
 from the confirmed prefix length. If another device wrote at the next sequence first, the caller can
-batch the remaining drafts again after the new head.
+batch the remaining drafts again after the new head. Route every staged completion through
+`settle_submission`, including delayed or repeated responses. `acknowledge` takes only a count and
+requires the caller to have already identified and deduplicated the accepted entries.
 
 A checkpoint can omit older entries that an unanswered submission may have written. If reconciliation
 requires replay, the caller keeps the earlier log and fetches its missing entries, using tombstones

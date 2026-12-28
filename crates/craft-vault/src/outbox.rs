@@ -277,8 +277,8 @@ impl Outbox {
                 }
             }
         }
+        self.retire_prefix(accepted)?;
         self.submitted.clear();
-        self.acknowledge(accepted)?;
         Ok(SubmissionProgress::Settled { accepted })
     }
 
@@ -435,10 +435,16 @@ impl Outbox {
 
     /// Removes the `count` oldest drafts, which a back end has accepted. Each accepted entry is
     /// acknowledged once: a second call for the same entries removes the drafts after them.
+    /// For a staged submission, route every completion and retry through
+    /// [`Self::settle_submission`], which identifies the accepted entries in the log.
     pub fn acknowledge(&mut self, count: usize) -> Result<(), OutboxError> {
         if !self.submitted.is_empty() {
             return Err(OutboxError::SubmissionPending);
         }
+        self.retire_prefix(count)
+    }
+
+    fn retire_prefix(&mut self, count: usize) -> Result<(), OutboxError> {
         if count > self.drafts.len() {
             return Err(OutboxError::AcknowledgedTooMany { acknowledged: count, held: self.drafts.len() });
         }
