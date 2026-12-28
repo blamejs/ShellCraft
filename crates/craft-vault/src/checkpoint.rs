@@ -9,15 +9,16 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::codec::{DecodeError, Reader};
 use crate::entry::{DEVICE_ADD_BODY_LEN, DeviceId, Entry, EntryHash, EntryKind, HEADER_LEN, ItemId, SIGNATURE_LEN, VaultId};
+use crate::item::Scope;
 use crate::log::{ListedKeys, Log, LogError, MAX_DEVICES, Position, is_usable_key};
-use crate::merge::{ItemVersions, VersionId};
+use crate::merge::{ItemVersions, TrackedVersion, VersionId};
 
 /// How many entries a device lets the log grow by before it writes the next checkpoint. A device
 /// also writes one when the user asks.
 pub const CHECKPOINT_INTERVAL: u64 = 10_000;
 
 /// The format version of checkpoints and checkpoint signatures.
-pub const CHECKPOINT_FORMAT_VERSION: u16 = 1;
+pub const CHECKPOINT_FORMAT_VERSION: u16 = 2;
 
 /// The fewest devices whose signatures make a checkpoint one that a device starts from: the device
 /// that wrote it and another enrolled device that built the same checkpoint from its own log. A
@@ -107,7 +108,7 @@ pub struct Enrollment {
 pub(crate) struct ItemState {
     pub(crate) deleted_below: u64,
     pub(crate) latest: BTreeMap<DeviceId, u64>,
-    pub(crate) current: BTreeMap<VersionId, (u64, EntryHash, EntryHash)>,
+    pub(crate) current: BTreeMap<VersionId, TrackedVersion>,
 }
 
 /// The log at one entry, as a device has verified it: the entry's position, the vault's
@@ -376,7 +377,7 @@ impl Checkpoint {
 
     /// The positions of the current versions.
     fn current_positions(&self) -> impl Iterator<Item = Position> + '_ {
-        self.items.values().flat_map(|state| state.current.values().map(|&(sequence, hash, _)| Position { sequence, hash }))
+        self.items.values().flat_map(|state| state.current.values().map(|version| version.position))
     }
 
     /// The log the key entries make, replayed from `first_device` adding itself with `first_key`,
@@ -399,7 +400,7 @@ impl Checkpoint {
     /// The checkpoint's byte form: the format version, the vault, the position, the key entries
     /// (a count byte, then each entry's length and bytes), and the items (a 4-byte count, then each
     /// item's id, delete bound, latest counters and current versions, in ascending order). Each
-    /// current version holds its device, counter, sequence, 32-byte entry hash and 32-byte wrap-set hash.
+    /// current version holds its device, counter, sequence, entry hash, wrap-set hash and scope.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&CHECKPOINT_FORMAT_VERSION.to_be_bytes());
@@ -426,12 +427,13 @@ impl Checkpoint {
                 out.extend_from_slice(&counter.to_be_bytes());
             }
             out.push(state.current.len() as u8);
-            for (version, (sequence, hash, wrap_set)) in &state.current {
-                out.extend_from_slice(&version.device.0);
-                out.extend_from_slice(&version.counter.to_be_bytes());
-                out.extend_from_slice(&sequence.to_be_bytes());
-                out.extend_from_slice(&hash.0);
-                out.extend_from_slice(&wrap_set.0);
+            for (id, version) in &state.current {
+                out.extend_from_slice(&id.device.0);
+                out.extend_from_slice(&id.counter.to_be_bytes());
+                out.extend_from_slice(&version.position.sequence.to_be_bytes());
+                out.extend_from_slice(&version.position.hash.0);
+                out.extend_from_slice(&version.wrap_set.0);
+                version.scope.write(&mut out);
             }
         }
         out
@@ -521,12 +523,13 @@ fn read_item_state(r: &mut Reader<'_>, at: u64) -> Result<ItemState, DecodeError
         let sequence = r.u64()?;
         let hash = EntryHash(r.array()?);
         let wrap_set = EntryHash(r.array()?);
+        let scope = Scope::read(r)?;
         // Ascending ids, each its writer's latest version, so at most one per device.
         if last.is_some_and(|l| l >= version) || latest.get(&version.device) != Some(&version.counter) || sequence > at || sequence < deleted_below {
             return Err(malformed);
         }
         last = Some(version);
-        current.insert(version, (sequence, hash, wrap_set));
+        current.insert(version, TrackedVersion { position: Position { sequence, hash }, wrap_set, scope });
     }
     Ok(ItemState { deleted_below, latest, current })
 }

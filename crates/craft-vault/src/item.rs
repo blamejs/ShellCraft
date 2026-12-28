@@ -187,14 +187,17 @@ impl Scope {
     /// holds, and the recovery key when this scope leaves the device and `narrower` does not. A
     /// narrowing deletes each one's wraps with [`WrapStore::remove_recipient`].
     pub fn removed_by(&self, narrower: &Scope, log: &Log) -> BTreeSet<Recipient> {
-        let covers = |scope: &Scope, d: DeviceId| match scope {
-            Scope::AllDevices => true,
-            Scope::Devices(list) => list.contains(&d),
-            Scope::ThisDevice(this) => *this == d,
-        };
         let recovery = log.recovery_key().is_some() && self.leaves_device() && !narrower.leaves_device();
-        let devices = log.devices().filter(|&d| covers(self, d) && !covers(narrower, d)).map(Recipient::Device);
+        let devices = log.devices().filter(|&d| self.includes_device(d) && !narrower.includes_device(d)).map(Recipient::Device);
         devices.chain(recovery.then_some(Recipient::Recovery)).collect()
+    }
+
+    pub(crate) fn includes_device(&self, device: DeviceId) -> bool {
+        match self {
+            Scope::AllDevices => true,
+            Scope::Devices(list) => list.contains(&device),
+            Scope::ThisDevice(this) => *this == device,
+        }
     }
 
     fn check(&self) -> Result<(), ItemError> {
@@ -205,7 +208,7 @@ impl Scope {
         }
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
+    pub(crate) fn write(&self, out: &mut Vec<u8>) {
         match self {
             Self::AllDevices => out.extend_from_slice(&[1, 0]),
             Self::Devices(list) => {
@@ -222,7 +225,7 @@ impl Scope {
         }
     }
 
-    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let kind = r.u8()?;
         let count = usize::from(r.u8()?);
         match (kind, count) {

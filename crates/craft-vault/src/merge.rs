@@ -8,7 +8,7 @@ use std::fmt;
 use crate::checkpoint::{ItemState, VerifiedCheckpoint};
 use crate::codec::{DecodeError, Reader};
 use crate::entry::{DeviceId, Entry, EntryHash, EntryKind, ItemId};
-use crate::item::read_item_header;
+use crate::item::{Scope, read_item_header};
 use crate::log::{Log, LogError, MAX_DEVICES, Position};
 
 /// The most versions a [`Basis`] names: one current version for each of [`MAX_DEVICES`] devices.
@@ -180,26 +180,33 @@ pub fn merge_fields<K: Ord + Clone, V: Clone>(versions: &[BTreeMap<K, Stamped<V>
 /// highest counter seen, and each writer's latest counter.
 ///
 /// A version replaces the versions its [`Basis`] names and every earlier version from its own
-/// device. Naming a version that has not been applied yet, or one already replaced, has no
+/// device, provided the writer is in each scope it replaces. Naming a version that has not been applied yet, or one already replaced, has no
 /// effect. The basis is read from the sealed body's unencrypted header, so every device that holds
 /// the log applies the same versions in the same way and keeps the same current versions, also
 /// when it cannot open some of them, for example after a narrowing that left it out. The tracker
 /// keeps at most one current version per device, so at most [`MAX_DEVICES`], and one counter per
 /// device; replaced versions stay only in the log.
 ///
-/// A delete entry for the item removes the current versions earlier in the log than the sequence
-/// it names. Once a checkpoint that two devices signed holds the delete, a back end may serve
+/// A delete signed by a device in the scope of each current version removes the current versions
+/// earlier in the log than the sequence it names. Once a checkpoint that two devices signed holds the delete, a back end may serve
 /// those versions as tombstones, which carry no basis; a tracker therefore never applies a
 /// tombstone, and a device that reaches one starts its trackers from the checkpoint instead
 /// ([`ItemVersions::from_checkpoint`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemVersions {
     item: ItemId,
-    current: BTreeMap<VersionId, (u64, EntryHash, EntryHash)>,
+    current: BTreeMap<VersionId, TrackedVersion>,
     latest: BTreeMap<DeviceId, u64>,
     max_counter: u64,
     deleted_below: u64,
     last: Option<Position>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrackedVersion {
+    pub(crate) position: Position,
+    pub(crate) wrap_set: EntryHash,
+    pub(crate) scope: Scope,
 }
 
 impl ItemVersions {
@@ -225,8 +232,8 @@ impl ItemVersions {
         checkpoint.check_for(log).map_err(MergeError::CheckpointNotForLog)?;
         let mut tracker = Self::new(item);
         if let Some(state) = checkpoint.item_state(item) {
-            for &(sequence, hash, _) in state.current.values() {
-                log.check_known(Position { sequence, hash }).map_err(MergeError::CheckpointNotForLog)?;
+            for version in state.current.values() {
+                log.check_known(version.position).map_err(MergeError::CheckpointNotForLog)?;
             }
             tracker.current = state.current.clone();
             tracker.latest = state.latest.clone();
@@ -262,6 +269,15 @@ impl ItemVersions {
         self.deleted_below
     }
 
+    /// Whether an enrolled device has access to every current scope of this item. A caller
+    /// can check before queuing a delete. An item without a current version has no scope to grant.
+    pub fn can_delete(&self, log: &Log, device: DeviceId) -> bool {
+        self.last.is_some_and(|position| log.holds(position))
+            && log.device_key(device).is_some()
+            && !self.current.is_empty()
+            && self.current.values().all(|version| version.scope.includes_device(device))
+    }
+
     /// Applies `entry`, an entry for this item that `log` holds, later in the log than every entry
     /// applied before.
     ///
@@ -272,8 +288,8 @@ impl ItemVersions {
     /// earlier in the log, so the caller applies every version of the item in log order, those
     /// this device cannot open included.
     ///
-    /// For a delete entry, it removes the current versions whose entries are below the sequence
-    /// the delete names. The writers' counters stay, so a later version still takes a higher one.
+    /// A delete may remove earlier versions only when its signer has access to every current
+    /// scope. The writers' counters stay, so a later version still takes a higher one.
     ///
     /// A refused entry changes nothing, and every device refuses the same entries.
     ///
@@ -302,12 +318,16 @@ impl ItemVersions {
             }
             // The log accepted the entry, so its body names a sequence from 1 up to its own.
             let below = entry.deleted_below().ok_or(MergeError::NotAnItem)?;
-            self.current.retain(|_, &mut (sequence, _, _)| sequence >= below);
+            if !self.can_delete(log, header.device) {
+                return Err(MergeError::DeleteOutsideScope);
+            }
+            self.current.retain(|_, version| version.position.sequence >= below);
             self.deleted_below = self.deleted_below.max(below);
             self.last = Some(position);
             return Ok(());
         }
-        let basis = read_item_header(entry.body()).map_err(MergeError::Body)?.basis;
+        let item = read_item_header(entry.body()).map_err(MergeError::Body)?;
+        let basis = item.basis;
         if self.last.is_some_and(|last| header.sequence <= last.sequence) {
             return Err(MergeError::OutOfOrder);
         }
@@ -320,11 +340,18 @@ impl ItemVersions {
         if header.counter > self.max_counter.saturating_add(1) {
             return Err(MergeError::CounterSkipsAhead);
         }
+        if self
+            .current
+            .iter()
+            .any(|(id, version)| (id.device == header.device || basis.0.contains(id)) && !version.scope.includes_device(header.device))
+        {
+            return Err(MergeError::ReplaceOutsideScope);
+        }
         self.current.retain(|v, _| v.device != header.device);
         for v in basis.versions() {
             self.current.remove(&v);
         }
-        self.current.insert(VersionId::of(entry), (header.sequence, entry.hash(), header.wrap_set));
+        self.current.insert(VersionId::of(entry), TrackedVersion { position, wrap_set: header.wrap_set, scope: item.scope });
         self.latest.insert(header.device, header.counter);
         self.max_counter = self.max_counter.max(header.counter);
         self.last = Some(position);
@@ -334,7 +361,8 @@ impl ItemVersions {
     /// The current versions: the higher counter first, and with equal counters the lower device
     /// id first, so the first is the one [`MergeRule::LastWriter`] picks.
     pub fn current(&self) -> Vec<Current> {
-        let mut list: Vec<Current> = self.current.iter().map(|(&id, &(sequence, _, wrap_set))| Current { id, sequence, wrap_set }).collect();
+        let mut list: Vec<Current> =
+            self.current.iter().map(|(&id, version)| Current { id, sequence: version.position.sequence, wrap_set: version.wrap_set }).collect();
         list.sort_by_key(|c| c.id.rank());
         list
     }
@@ -380,6 +408,10 @@ impl ItemVersions {
 pub enum MergeError {
     /// The entry is neither an item version nor a delete.
     NotAnItem,
+    /// The signing device lacks access to the item's current scope.
+    DeleteOutsideScope,
+    /// The writer lacks access to a current version the entry would replace.
+    ReplaceOutsideScope,
     /// The entry is for another item.
     OtherItem,
     /// The log does not hold the entry.
@@ -418,6 +450,8 @@ impl fmt::Display for MergeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAnItem => f.write_str("the entry is neither an item version nor a delete"),
+            Self::DeleteOutsideScope => f.write_str("the signing device cannot delete an item outside its scope"),
+            Self::ReplaceOutsideScope => f.write_str("the signing device cannot replace an item version outside its scope"),
             Self::OtherItem => f.write_str("the entry is for another item"),
             Self::NotInLog => f.write_str("the log does not hold the entry"),
             Self::OtherLog => f.write_str("the log does not hold the versions already applied"),

@@ -4,11 +4,11 @@
 //! checkpoint.
 
 use craft_vault::{
-    Accepted, Basis, BatchLimits, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class, Comparison, DecodeError,
-    DeviceId, Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId, ItemKey, ItemVersions,
-    KeyEntryList, Log, LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, Position, SignedHead, TOMBSTONE_LEN, Tombstone,
-    VaultId, VaultKey, VerifiedCheckpoint, VerifyingKey, VersionId, ViewCheck, WrapSecretKey, WrapStore, check_wraps, open_item,
-    seal_under_vault_key,
+    Accepted, Basis, BatchLimits, CHECKPOINT_FORMAT_VERSION, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class,
+    Comparison, DecodeError, DeviceId, Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId,
+    ItemKey, ItemVersions, KeyEntryList, Log, LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, Position, Scope, SignedHead,
+    TOMBSTONE_LEN, Tombstone, VaultId, VaultKey, VerifiedCheckpoint, VerifyingKey, VersionId, ViewCheck, WrapSecretKey, WrapStore, check_wraps,
+    open_item, seal_under_vault_key, seal_wrapped,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -545,7 +545,7 @@ fn checkpoint_bytes(head: &Entry, key_entries: &[&Entry]) -> Vec<u8> {
 /// The byte form of a checkpoint at `head` with `key_entries` and `items`, each in the form
 /// [`item_bytes`] writes.
 fn with_items(head: &Entry, key_entries: &[&Entry], items: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = 1u16.to_be_bytes().to_vec();
+    let mut out = CHECKPOINT_FORMAT_VERSION.to_be_bytes().to_vec();
     out.extend_from_slice(&VAULT.0);
     out.extend_from_slice(&head.header().sequence.to_be_bytes());
     out.extend_from_slice(&head.hash().0);
@@ -564,7 +564,7 @@ fn with_items(head: &Entry, key_entries: &[&Entry], items: &[Vec<u8>]) -> Vec<u8
 
 /// One item's state in a checkpoint's byte form: its id byte, delete bound, the latest counter of
 /// each (device number, counter) and each current (device number, counter, sequence), with zero
-/// entry and wrap-set hashes.
+/// entry and wrap-set hashes and a scope of all devices.
 fn item_bytes(item: u8, deleted_below: u64, latest: &[(u8, u64)], current: &[(u8, u64, u64)]) -> Vec<u8> {
     let mut out = [item; 16].to_vec();
     out.extend_from_slice(&deleted_below.to_be_bytes());
@@ -580,6 +580,7 @@ fn item_bytes(item: u8, deleted_below: u64, latest: &[(u8, u64)], current: &[(u8
         out.extend_from_slice(&sequence.to_be_bytes());
         out.extend_from_slice(&[0; 32]);
         out.extend_from_slice(&[0; 32]);
+        out.extend_from_slice(&[1, 0]);
     }
     out
 }
@@ -736,9 +737,9 @@ fn an_item_state_that_names_a_writer_outside_the_vault_is_refused() {
     let cp = s.checkpoint();
     let mut bytes = cp.to_bytes();
     // Y precedes Z, whose state has one latest counter and no current version. Y has one
-    // current record: device, counter, sequence, entry hash and wrap-set hash.
+    // current record: device, counter, sequence, entry hash, wrap-set hash and all-device scope.
     let y_end = bytes.len() - (16 + 8 + 1 + 16 + 8 + 1);
-    let current_at = y_end - (16 + 8 + 8 + 32 + 32);
+    let current_at = y_end - (16 + 8 + 8 + 32 + 32 + 2);
     let writer_at = current_at - 1 - 8 - 16;
     assert_eq!(&bytes[writer_at..writer_at + 16], &s.a.id.0);
     assert_eq!(&bytes[current_at..current_at + 16], &s.a.id.0);
@@ -1183,6 +1184,44 @@ fn a_delete_removes_the_versions_below_its_bound_and_keeps_the_counters() {
     let mut t = z.clone();
     assert_eq!(t.apply(&s.log, &again), Err(MergeError::CounterNotIncreasing));
     assert_eq!(t, z);
+}
+
+#[test]
+fn a_checkpoint_keeps_the_item_scope_for_deletes() {
+    let mut s = scene();
+    let mut tracker = s.track(&s.log, X);
+    let context = ItemContext { vault: VAULT, item: X, counter: 3, basis: tracker.basis() };
+    let scope = Scope::ThisDevice(s.a.id);
+    let item_key = ItemKey::generate(&mut s.rng);
+    let body = seal_wrapped(&mut s.rng, &context, Class::Settings, 1, &scope, &item_key, b"example").unwrap();
+    let version = sign_next(&s.log, &s.a, &EntryDraft::item(X, 3, EntryHash([7; 32]), body, 0).unwrap());
+    s.log.accept(&version).unwrap();
+    tracker.apply(&s.log, &version).unwrap();
+    let checkpoint = Checkpoint::build(&s.log, [&tracker]).unwrap();
+    let decoded = Checkpoint::from_bytes(&checkpoint.to_bytes()).unwrap();
+    let verified = verified_by_a_and_b(&s, &decoded).unwrap();
+    let mut restored_log = Log::from_checkpoint(&verified);
+    let mut restored = ItemVersions::from_checkpoint(&verified, &restored_log, X).unwrap();
+    for (log, tracked) in [(&mut s.log, &mut tracker), (&mut restored_log, &mut restored)] {
+        let before = tracked.clone();
+        let context = ItemContext { vault: VAULT, item: X, counter: 4, basis: tracked.basis() };
+        let body = seal_under_vault_key(&mut s.rng, &s.vault_key, &context, Class::Settings, 1, &item_key, b"example").unwrap();
+        let replacement = sign_next(log, &s.c, &EntryDraft::item(X, 4, EntryHash::ZERO, body, 0).unwrap());
+        log.accept(&replacement).unwrap();
+        assert_eq!(tracked.apply(log, &replacement), Err(MergeError::ReplaceOutsideScope));
+        assert_eq!(*tracked, before);
+
+        let denied = sign_next(log, &s.c, &EntryDraft::delete(X, log.len(), 0));
+        log.accept(&denied).unwrap();
+        assert_eq!(tracked.apply(log, &denied), Err(MergeError::DeleteOutsideScope));
+        assert_eq!(*tracked, before);
+
+        let allowed = sign_next(log, &s.a, &EntryDraft::delete(X, log.len(), 0));
+        log.accept(&allowed).unwrap();
+        assert_eq!(tracked.apply(log, &allowed), Ok(()));
+        assert!(tracked.current().is_empty());
+        assert_eq!(tracked.deleted_below(), allowed.header().sequence);
+    }
 }
 
 #[test]
