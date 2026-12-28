@@ -142,6 +142,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-layered-file` | L2 |
 | `craft-process` | L2 |
 | `craft-pty` | L2 |
+| `craft-queue` | L0 |
 | `craft-term-grid` | L1 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
@@ -153,6 +154,8 @@ check, and CI runs it on Linux, macOS and Windows.
 | `shellcraft-proto` | L0 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
+
+`craft-queue`'s `mio` feature links an OS poller. Only crates at L2 or above turn it on.
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
 `craft-keywrap`, `craft-scrub`, `craft-term-grid`, `craft-oauth`, `craft-chat`'s `http` feature or
@@ -372,6 +375,7 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 | `crates/craft-pty/src/unix/io_loop.rs` | PTY reads and writes |
 | `crates/craft-pty/src/unix/pty.rs` | PTY reads and writes |
 | `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
+| `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
 | `crates/shellcraft-proto/src` | checking and applying screen frame sequence state |
 
