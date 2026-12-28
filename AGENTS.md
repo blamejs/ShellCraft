@@ -140,6 +140,8 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat-openai` | L1 |
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
+| `craft-process` | L2 |
+| `craft-term-grid` | L1 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
@@ -340,8 +342,8 @@ folder, and stops with an error when one of them cannot be removed. The report n
 value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
 to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
 request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
-row names a bench target the workspace does not have or a set lists a row twice. No benchmark exists
-in either set yet, so both write a report with no benchmarks and say so.
+row names a bench target the workspace does not have or a set lists a row twice. The platform set
+writes an empty report until its first benchmark is added.
 
 CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
 `cargo xtask bench --platform` on each operating system it measures and list the results in its
@@ -360,7 +362,8 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `crates/craft-vt/src` | parsing PTY output |
+| `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
+| `crates/craft-term-grid/src` | updating terminal cells and scrollback |
 
 ### Translations
 

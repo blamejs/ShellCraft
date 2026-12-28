@@ -1,7 +1,9 @@
 //! Tests of `craft-vt`'s actions, through its public API.
 
+mod paste;
+
 use craft_testkit::hostile::{HammerConfig, hammer};
-use craft_vt::{Parser, SgrParams, Sink};
+use craft_vt::{Parser, Query, SgrParams, Sink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -10,6 +12,7 @@ enum Action {
     LineFeed,
     Backspace,
     Tab,
+    Query(Query),
 }
 
 #[derive(Default)]
@@ -30,6 +33,9 @@ impl Sink for Record {
     }
     fn tab(&mut self) {
         self.0.push(Action::Tab);
+    }
+    fn query(&mut self, query: Query) {
+        self.0.push(Action::Query(query));
     }
 }
 
@@ -137,14 +143,49 @@ fn other_sequences_and_controls_leave_only_the_text() {
 }
 
 #[test]
+fn terminal_queries_arrive_in_order_at_every_read_boundary() {
+    let bytes = b"a\x1b[c\x1b[0cb\x1b[5n\x1b[6n\x1b[?6n\x1b]11;?\x07c\x1b]11;?\x1b\\d";
+    let expected = [
+        Action::Print('a'),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Print('b'),
+        Action::Query(Query::DeviceStatus),
+        Action::Query(Query::CursorPosition),
+        Action::Query(Query::ExtendedCursorPosition),
+        Action::Query(Query::BackgroundColor),
+        Action::Print('c'),
+        Action::Query(Query::BackgroundColor),
+        Action::Print('d'),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split at {split}");
+    }
+}
+
+#[test]
+fn replies_other_queries_and_aborted_strings_do_not_report_queries() {
+    let bytes = b"a\x1b[1c\x1b[0;0c\x1b[0:0c\x1b[>c\x1b[?1;2c\
+        \x1b[0n\x1b[6;5n\x1b[6:0n\x1b[?5n\x1b[6 n\x1b[1;1R\
+        \x1b]10;?\x07\x1b]11;#ff0000\x07\x1b]11;?;?\x07\
+        \x1b]11;?\x18\x1b]11;?\x1a\x1b]11;?\x1b[0m\x1b]11;?\x1b\x1b\\b";
+    assert_eq!(actions(&[bytes]), [Action::Print('a'), Action::Print('b')]);
+    for (index, byte) in bytes.iter().enumerate() {
+        let (head, tail) = bytes.split_at(index);
+        assert_eq!(actions(&[head, tail]), [Action::Print('a'), Action::Print('b')], "split before {byte:#x} at {index}");
+    }
+}
+
+#[test]
 fn vt_and_ff_are_line_feeds() {
     let got = actions(&[b"a\x0bb\x0cc"]);
     let want = [Action::Print('a'), Action::LineFeed, Action::Print('b'), Action::LineFeed, Action::Print('c')];
     assert_eq!(got, want);
 }
 
-mod cursor_keys {
-    use craft_vt::keys::{CursorKey, CursorKeyMode, CursorModifiers, encode_cursor_key};
+mod key_encoding {
+    use craft_vt::keys::{CursorKey, CursorKeyMode, CursorModifiers, LegacyKey, encode_cursor_key, encode_legacy_key};
 
     #[test]
     fn unmodified_cursor_keys_follow_the_application_mode() {
@@ -162,6 +203,49 @@ mod cursor_keys {
         for mode in [CursorKeyMode::Normal, CursorKeyMode::Application] {
             assert_eq!(encode_cursor_key(CursorKey::Left, mode, alt_control).as_bytes(), b"\x1b[1;7D");
             assert_eq!(encode_cursor_key(CursorKey::End, mode, all).as_bytes(), b"\x1b[1;8F");
+        }
+    }
+
+    #[test]
+    fn plain_editing_and_function_keys_have_the_expected_sequences() {
+        let cases: [(LegacyKey, &[u8]); 16] = [
+            (LegacyKey::Insert, b"\x1b[2~"),
+            (LegacyKey::Delete, b"\x1b[3~"),
+            (LegacyKey::PageUp, b"\x1b[5~"),
+            (LegacyKey::PageDown, b"\x1b[6~"),
+            (LegacyKey::F1, b"\x1bOP"),
+            (LegacyKey::F2, b"\x1bOQ"),
+            (LegacyKey::F3, b"\x1bOR"),
+            (LegacyKey::F4, b"\x1bOS"),
+            (LegacyKey::F5, b"\x1b[15~"),
+            (LegacyKey::F6, b"\x1b[17~"),
+            (LegacyKey::F7, b"\x1b[18~"),
+            (LegacyKey::F8, b"\x1b[19~"),
+            (LegacyKey::F9, b"\x1b[20~"),
+            (LegacyKey::F10, b"\x1b[21~"),
+            (LegacyKey::F11, b"\x1b[23~"),
+            (LegacyKey::F12, b"\x1b[24~"),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(encode_legacy_key(key, CursorModifiers::default()).as_bytes(), expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_sequences_encode_all_modifier_combinations() {
+        let cases = [
+            (CursorModifiers { shift: true, alt: false, control: false }, b'2'),
+            (CursorModifiers { shift: false, alt: true, control: false }, b'3'),
+            (CursorModifiers { shift: true, alt: true, control: false }, b'4'),
+            (CursorModifiers { shift: false, alt: false, control: true }, b'5'),
+            (CursorModifiers { shift: true, alt: false, control: true }, b'6'),
+            (CursorModifiers { shift: false, alt: true, control: true }, b'7'),
+            (CursorModifiers { shift: true, alt: true, control: true }, b'8'),
+        ];
+        for (modifiers, parameter) in cases {
+            assert_eq!(encode_legacy_key(LegacyKey::F3, modifiers).as_bytes(), &[0x1B, b'[', b'1', b';', parameter, b'R']);
+            assert_eq!(encode_legacy_key(LegacyKey::Insert, modifiers).as_bytes(), &[0x1B, b'[', b'2', b';', parameter, b'~']);
+            assert_eq!(encode_legacy_key(LegacyKey::F12, modifiers).as_bytes(), &[0x1B, b'[', b'2', b'4', b';', parameter, b'~']);
         }
     }
 }

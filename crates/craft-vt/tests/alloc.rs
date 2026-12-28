@@ -3,9 +3,11 @@
 //! test runs without the test harness, so no other thread allocates while it counts.
 
 use std::alloc::System;
+use std::hint::black_box;
 use std::process::ExitCode;
 
-use craft_vt::{Parser, SgrParams, Sink};
+use craft_vt::keys::{CursorModifiers, LegacyKey, encode_legacy_key};
+use craft_vt::{Parser, Query, SgrParams, Sink};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
@@ -16,6 +18,7 @@ static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 struct Count {
     actions: u64,
     rendition_groups: usize,
+    queries: usize,
 }
 
 impl Sink for Count {
@@ -37,13 +40,16 @@ impl Sink for Count {
     fn graphic_rendition(&mut self, params: SgrParams<'_>) {
         self.rendition_groups += params.groups().count();
     }
+    fn query(&mut self, _: Query) {
+        self.queries += 1;
+    }
 }
 
 fn main() -> ExitCode {
     let mut input = b"$ ls\r\n\x1b[1;34mbin\x1b[0m\tdocs\x08 caf\xc3\xa9 \xe2\x86\x92 \xf0\x9f\xa6\xa6\x0c\xff\xc2\x85".to_vec();
     input.extend_from_slice(b"\x1b]0;");
     input.extend(std::iter::repeat_n(b'x', 4096));
-    input.extend_from_slice(b"\x07\x1bPq#0;2;0;0;0\x1b\\end\r\n");
+    input.extend_from_slice(b"\x07\x1bPq#0;2;0;0;0\x1b\\\x1b[c\x1b[6n\x1b]11;?\x1b\\end\r\n");
     let mut parser = Parser::new();
     let mut sink = Count::default();
 
@@ -51,13 +57,22 @@ fn main() -> ExitCode {
     for chunk in input.chunks(7) {
         parser.advance(&mut sink, chunk);
     }
+    let modifiers = CursorModifiers { shift: true, alt: true, control: true };
+    let shortcut = encode_legacy_key(black_box(LegacyKey::F12), black_box(modifiers));
+    black_box(shortcut.as_bytes());
     let change = region.change();
 
     let allocations = change.allocations + change.reallocations;
-    if allocations > 0 || sink.actions == 0 || sink.rendition_groups == 0 {
-        eprintln!("craft-vt alloc: {allocations} allocations while parsing, {} actions, {} rendition groups", sink.actions, sink.rendition_groups);
+    if allocations > 0 || sink.actions == 0 || sink.rendition_groups == 0 || sink.queries != 3 {
+        eprintln!(
+            "craft-vt alloc: {allocations} allocations while parsing and encoding, {} actions, {} rendition groups, {} queries",
+            sink.actions, sink.rendition_groups, sink.queries
+        );
         return ExitCode::FAILURE;
     }
-    println!("craft-vt alloc: 0 allocations while parsing, {} actions, {} rendition groups", sink.actions, sink.rendition_groups);
+    println!(
+        "craft-vt alloc: 0 allocations while parsing and encoding, {} actions, {} rendition groups, {} queries",
+        sink.actions, sink.rendition_groups, sink.queries
+    );
     ExitCode::SUCCESS
 }
