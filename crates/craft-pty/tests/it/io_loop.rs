@@ -494,16 +494,20 @@ fn a_program_that_does_not_read_leaves_input_queued_and_the_loop_free() {
     let paste = vec![b'q'; 1 << 20];
     assert_eq!(lp.input().push_partial(&paste), paste.len());
     let mut buf = [0u8; 256];
-    // The terminal takes what fits in its buffer; then a turn writes nothing and returns at its
-    // zero timeout instead of waiting for the program.
-    while lp.turn(&mut buf, Some(Duration::ZERO)).unwrap().written > 0 {}
-    let t = lp.turn(&mut buf, Some(Duration::ZERO)).unwrap();
-    assert_eq!(t.written, 0);
-    assert!(!lp.input().is_empty());
-    assert!(lp.input().len() < paste.len());
+    // The kernel may move data between its PTY buffers after a zero-write turn, so two adjacent
+    // polls need not agree. Check that a bounded turn runs out of room after making progress.
+    let mut saturated = false;
+    for _ in 0..64 {
+        let turn = lp.turn(&mut buf, Some(Duration::from_millis(10))).unwrap();
+        if turn.written == 0 && !lp.input().is_empty() && lp.input().len() < paste.len() {
+            saturated = true;
+            break;
+        }
+    }
     child.kill().unwrap();
     read_to_close(&mut lp);
     child.wait().unwrap();
+    assert!(saturated, "a non-reading child should leave part of the paste queued");
 }
 
 #[test]
