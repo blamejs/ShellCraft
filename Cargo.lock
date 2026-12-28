@@ -6261,6 +6261,7 @@ name = "shellcraft-host-core"
 version = "0.1.0"
 dependencies = [
  "craft-pty",
+ "craft-queue",
  "craft-term-grid",
  "mio",
  "serde_json",

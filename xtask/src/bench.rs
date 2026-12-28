@@ -56,7 +56,7 @@ const END_TO_END: &[Bench] = &[
 /// and target.
 const PLATFORM: &[PlatformBench] = &[
     PlatformBench { bench: Bench { package: "craft-pty", target: "pty" }, os: &["linux", "macos", "windows"] },
-    PlatformBench { bench: Bench { package: "shellcraft-host-core", target: "session" }, os: &["linux"] },
+    PlatformBench { bench: Bench { package: "shellcraft-host-core", target: "session" }, os: &["linux", "windows"] },
 ];
 
 /// The environment variable whose value the report records as the host's name.

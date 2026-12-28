@@ -8,3 +8,9 @@ mod unix;
 
 #[cfg(unix)]
 pub use unix::{InProcessSession, PendingSession};
+
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::{PendingWindowsSession, WindowsCommand, WindowsSession};
