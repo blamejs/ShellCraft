@@ -14,6 +14,9 @@ use shellcraft_proto::session::{
     InputRejected, ScreenCell, ScreenPosition, ScreenSize, SessionEnd, SessionId, SessionPhase, SessionProgress, TerminalSession,
 };
 
+#[cfg(target_os = "linux")]
+mod terminate;
+
 const BURST_BYTES: usize = 64 * 1024;
 const INPUT_BYTES: usize = 64 * 1024;
 const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
@@ -50,7 +53,7 @@ pub struct InProcessSession {
     io: Option<PtyLoop>,
     child: Option<Child>,
     reaper: Option<Reaper>,
-    reaper_done: Option<thread::JoinHandle<bool>>,
+    reaper_done: Option<thread::JoinHandle<io::Result<bool>>>,
     lifecycle: SessionLifecycle,
     size: ScreenSize,
     grid: Grid,
@@ -153,8 +156,9 @@ impl InProcessSession {
         self.finish_resources();
         if let Some(worker) = self.reaper_done.take() {
             match worker.join() {
-                Ok(true) => {}
-                Ok(false) => return Err(io::Error::other("terminal cleanup handoff failed")),
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return Err(io::Error::other("terminal cleanup handoff failed")),
+                Ok(Err(error)) => return Err(error),
                 Err(_) => return Err(io::Error::other("terminal cleanup worker stopped")),
             }
         }
@@ -306,22 +310,27 @@ struct Reaper {
 }
 
 impl Reaper {
-    fn start_worker(wait: impl FnOnce(PipeReader) -> io::Result<bool> + Send + 'static) -> io::Result<(Self, thread::JoinHandle<bool>)> {
+    fn start_worker(wait: impl FnOnce(PipeReader) -> io::Result<bool> + Send + 'static) -> io::Result<(Self, thread::JoinHandle<io::Result<bool>>)> {
         let (receiver, signal) = io::pipe()?;
         let resources = Arc::new(OnceLock::<Resources>::new());
         let worker_resources = Arc::clone(&resources);
         let worker = thread::Builder::new().name("shellcraft-terminal-reaper".into()).spawn(move || {
-            let ready = wait(receiver).unwrap_or(false);
+            let ready = wait(receiver)?;
             if ready && let Some(Resources { io, mut child }) = Arc::into_inner(worker_resources).and_then(OnceLock::into_inner) {
                 if let Some(child) = &mut child {
                     let _ = child.kill();
                 }
                 drop(io);
                 if let Some(mut child) = child {
-                    let _ = child.wait();
+                    #[cfg(target_os = "linux")]
+                    let jobs = terminate::remaining_jobs(child.pid());
+                    let exit = child.wait();
+                    #[cfg(target_os = "linux")]
+                    jobs?;
+                    exit?;
                 }
             }
-            ready
+            Ok(ready)
         })?;
         Ok((Self { resources: Some(resources), signal: Some(signal) }, worker))
     }
@@ -410,7 +419,7 @@ mod tests {
         entered_poll.recv()?;
         drop(reaper);
         release.try_send(())?;
-        assert!(reaper_worker.join().map_err(|_| io::Error::other("reaper worker panicked"))?);
+        assert!(reaper_worker.join().map_err(|_| io::Error::other("reaper worker panicked"))??);
         Ok(())
     }
 }

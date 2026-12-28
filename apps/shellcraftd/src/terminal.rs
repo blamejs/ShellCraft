@@ -2,6 +2,7 @@
 
 mod attachment;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -10,7 +11,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use craft_ipc::{Endpoint, RuntimeDir};
@@ -20,17 +21,18 @@ use shellcraft_proto::session::{ScreenSize, SessionId};
 use shellcraft_proto::wire::terminal::supports_native_size;
 use tokio::process::{Child, Command};
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot};
 
 pub(crate) const OPEN_METHOD: &str = "terminal_open";
 pub(crate) const HOST_ARGUMENT: &str = "--native-terminal-host";
 const MAX_SESSIONS: usize = 64;
 const MAX_STARTS: usize = 2;
+const SOCKET_ATTEMPTS: usize = 8;
 
 #[derive(Clone)]
 pub(crate) struct Hosts {
     directory: Arc<Path>,
-    capacity: Arc<Semaphore>,
+    sessions: Arc<Mutex<HashSet<SessionId>>>,
     starting: Arc<Semaphore>,
 }
 
@@ -38,7 +40,7 @@ impl Hosts {
     pub(crate) fn new(runtime: &RuntimeDir) -> Self {
         Self {
             directory: Arc::from(runtime.path()),
-            capacity: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            sessions: Arc::new(Mutex::new(HashSet::with_capacity(MAX_SESSIONS))),
             starting: Arc::new(Semaphore::new(MAX_STARTS)),
         }
     }
@@ -69,16 +71,12 @@ impl Hosts {
         if id.as_uuid().is_nil() || !supports_native_size(size) {
             return Err(DaemonError::Message("Session UUID or terminal dimensions are out of range."));
         }
-        let permit = Arc::clone(&self.capacity).try_acquire_owned().map_err(|_| DaemonError::Message("Too many active terminal sessions."))?;
-        let [a, b, c, d, ..] = *id.as_uuid().as_bytes();
-        let prefix = u32::from_be_bytes([a, b, c, d]);
-        let path = socket_path(&self.directory, prefix)?;
-        let endpoint = Endpoint::Unix { path: path.to_str().ok_or(DaemonError::Message("The terminal socket path must be Unicode."))?.to_owned() };
+        let registration = SessionRegistration::reserve(&self.sessions, id)?;
         let executable = std::env::current_exe()?;
         if !executable.with_file_name("craft-pty-helper").is_file() {
             return Err(DaemonError::Message("The local terminal helper is missing."));
         }
-        let (socket, file) = SocketFile::bind(path)?;
+        let (socket, file, endpoint) = allocate_socket(&self.directory)?;
         let fd: OwnedFd = socket.into();
         let child = Command::new(executable)
             .arg(HOST_ARGUMENT)
@@ -87,9 +85,9 @@ impl Hosts {
             .arg(rows.to_string())
             .stdin(Stdio::from(fd))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()?;
-        let process = HostProcess { child, cleanup: file.transfer(), permit };
+        let process = HostProcess { child, cleanup: file.transfer(), registration };
         let response = json!({"session_id": id.to_string(), "endpoint": endpoint});
         Ok(Launch { response, process: Some(process) })
     }
@@ -98,7 +96,7 @@ impl Hosts {
 struct HostProcess {
     child: Child,
     cleanup: Option<SocketIdentity>,
-    permit: OwnedSemaphorePermit,
+    registration: SessionRegistration,
 }
 
 struct Launch {
@@ -108,17 +106,59 @@ struct Launch {
 
 impl Launch {
     fn accept(mut self) -> Value {
-        if let Some(HostProcess { mut child, cleanup, permit }) = self.process.take() {
+        if let Some(HostProcess { mut child, cleanup, registration }) = self.process.take() {
             tokio::spawn(async move {
-                let _permit = permit;
                 let _ = child.wait().await;
                 if let Some(cleanup) = cleanup {
                     cleanup.remove();
                 }
+                drop(registration);
             });
         }
         self.response.take()
     }
+}
+
+struct SessionRegistration {
+    sessions: Arc<Mutex<HashSet<SessionId>>>,
+    id: SessionId,
+}
+
+impl SessionRegistration {
+    fn reserve(sessions: &Arc<Mutex<HashSet<SessionId>>>, id: SessionId) -> Result<Self, DaemonError> {
+        let mut active = sessions.lock().map_err(|_| io::Error::other("terminal session registration failed"))?;
+        if active.contains(&id) {
+            return Err(DaemonError::Message("This terminal session is already open."));
+        }
+        if active.len() == MAX_SESSIONS {
+            return Err(DaemonError::Message("Too many active terminal sessions."));
+        }
+        active.insert(id);
+        Ok(Self { sessions: Arc::clone(sessions), id })
+    }
+}
+
+impl Drop for SessionRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.sessions.lock() {
+            active.remove(&self.id);
+        }
+    }
+}
+
+fn allocate_socket(directory: &Path) -> Result<(UnixListener, SocketFile, Endpoint), DaemonError> {
+    for _ in 0..SOCKET_ATTEMPTS {
+        let nonce = craft_ipc::random_uuid().map_err(io::Error::other)?;
+        let nonce = nonce.get(..8).ok_or_else(|| invalid("Invalid terminal socket name."))?;
+        let path = socket_path(directory, nonce)?;
+        let endpoint = Endpoint::Unix { path: path.to_str().ok_or(DaemonError::Message("The terminal socket path must be Unicode."))?.to_owned() };
+        match SocketFile::bind(path) {
+            Ok((socket, file)) => return Ok((socket, file, endpoint)),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(DaemonError::Message("Could not allocate a terminal socket."))
 }
 
 impl Drop for Launch {
@@ -154,8 +194,8 @@ pub(crate) fn run_host(mut args: impl Iterator<Item = OsString>) -> io::Result<(
     attachment::run(listener, id, size)
 }
 
-fn socket_path(root: &Path, prefix: u32) -> io::Result<PathBuf> {
-    let name = format!("h-{prefix:08x}.sock");
+fn socket_path(root: &Path, nonce: &str) -> io::Result<PathBuf> {
+    let name = format!("h-{nonce}.sock");
     let path = root.join(&name);
     #[cfg(target_os = "macos")]
     if path.as_os_str().as_encoded_bytes().len() >= 104 {

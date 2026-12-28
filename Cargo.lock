@@ -6227,6 +6227,7 @@ dependencies = [
  "craft-pty",
  "craft-term-grid",
  "mio",
+ "rustix 1.1.6",
  "serde_json",
  "shellcraft-model",
  "shellcraft-proto",
