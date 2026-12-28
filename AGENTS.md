@@ -306,7 +306,7 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `crates/craft-vt/src` | parsing PTY output |
+| `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
 
 ### Translations
 

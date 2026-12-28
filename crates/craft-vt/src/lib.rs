@@ -58,6 +58,8 @@
 //! assert_eq!(line.0, "red!");
 //! ```
 
+pub mod paste;
+
 use std::fmt;
 
 use vte::Perform;
