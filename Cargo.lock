@@ -1624,6 +1624,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-term-grid"
+version = "0.1.0"
+dependencies = [
+ "stats_alloc",
+ "unicode-width",
+]
+
+[[package]]
 name = "craft-testkit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
