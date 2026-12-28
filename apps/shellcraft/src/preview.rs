@@ -62,6 +62,7 @@ pub struct Preview {
     tab: usize,
     host: &'static str,
     focus_screen: bool,
+    tools_id: Option<egui::Id>,
     root: RootEnv,
     theme: Arc<ThemeDef>,
     applied_mode: Option<ModeChoice>,
@@ -278,6 +279,7 @@ impl Preview {
             tab: if screen == Screen::Agent { 2 } else { 0 },
             host: "cargo-build",
             focus_screen: false,
+            tools_id: None,
             root,
             theme,
             applied_mode: None,
@@ -329,11 +331,19 @@ impl Preview {
 
     fn close_palette(&mut self, ctx: &egui::Context) {
         self.palette = false;
-        if let Some(id) = self.palette_return_focus.take() {
-            ctx.memory_mut(|memory| memory.request_focus(id));
+        self.focus_screen |= self.palette_return_focus.is_none();
+        ctx.request_repaint();
+    }
+
+    fn open_palette_from_shortcut(&mut self, ctx: &egui::Context) {
+        let return_focus = if self.palette_return_focus.is_some() || self.focus_screen {
+            self.palette_return_focus
+        } else if egui::Popup::is_any_open(ctx) {
+            None
         } else {
-            self.focus_screen = true;
-        }
+            ctx.memory(|memory| memory.focused())
+        };
+        self.open_palette(ctx, return_focus);
     }
 
     fn theme_button(&mut self, ui: &mut Ui, words: &Env) {
@@ -359,6 +369,7 @@ impl Preview {
                 let _ = action(ui, words, "Add project", false);
             });
             let tools = ui.button(text(words, "Tools"));
+            self.tools_id = Some(tools.id);
             let menu = egui::Popup::menu(&tools);
             let menu = if self.show_tools_in_capture { menu.open(true) } else { menu };
             menu.show(|ui| {
@@ -404,7 +415,13 @@ impl Preview {
             if search.clicked() {
                 self.open_palette(ui.ctx(), Some(search.id));
             }
-            ui.weak(if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl+K" });
+            let palette_shortcut = if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl+K" };
+            ui.weak(palette_shortcut);
+            ui.ctx().accesskit_node_builder(search.id, |node| {
+                node.set_keyboard_shortcut(palette_shortcut);
+                // Native accessibility adapters can expose the shortcut as a description.
+                node.set_description(palette_shortcut);
+            });
             ui.horizontal_wrapped(|ui| {
                 if action(ui, words, "Claude 2 · 62% left", true) {
                     self.open_screen(Screen::Accounts);
@@ -419,10 +436,6 @@ impl Preview {
                     self.open_screen(Screen::Settings);
                 }
             });
-            if self.focus_screen {
-                tools.request_focus();
-                self.focus_screen = false;
-            }
         });
     }
 
@@ -599,13 +612,14 @@ impl Preview {
             {
                 card(left, provider, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(text(words, "Rotation"));
+                        let rotation = ui.label(text(words, "Rotation"));
                         ui.add_enabled_ui(false, |ui| {
-                            egui::ComboBox::from_id_salt(provider).selected_text(text(words, choices)).show_ui(ui, |ui| {
+                            let menu = egui::ComboBox::from_id_salt(provider).selected_text(text(words, choices)).show_ui(ui, |ui| {
                                 for label in ["In order", "Balanced", "First account only"] {
                                     ui.label(text(words, label));
                                 }
                             });
+                            menu.response.labelled_by(rotation.id);
                         });
                     });
                     for &(name, value, label) in entries {
@@ -682,7 +696,7 @@ impl Preview {
                     ("Disk", "812 / 1024 GiB", 0.79),
                 ]) {
                     let metric = col.strong(text(words, label));
-                    col.label(amount);
+                    col.label(text(words, amount));
                     col.add(egui::ProgressBar::new(value)).labelled_by(metric.id);
                 }
             });
@@ -704,7 +718,7 @@ impl Preview {
                         ui.monospace(job);
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.weak(resource);
+                        ui.weak(text(words, resource));
                         let _ = action(ui, words, "Stop job", false);
                     });
                 }
@@ -752,7 +766,8 @@ impl Preview {
                 ui.monospace("git push -u origin fix/issue-4412");
                 actions(ui, words, &["Approve once", "Always for this project", "Deny"]);
                 let mut sample = String::new();
-                ui.add_enabled(false, egui::TextEdit::multiline(&mut sample).hint_text(text(words, "Message the agent")));
+                let message = egui::TextEdit::multiline(&mut sample).hint_text(text(words, "Message the agent"));
+                ui.add_enabled(false, message).accessible_name(text(words, "Message the agent"));
                 actions(ui, words, &["Attach", "Send"]);
             });
             card(right, text(words, "This session"), |ui| {
@@ -801,7 +816,7 @@ impl Preview {
             card(left, text(words, "Items"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let filter = egui::TextEdit::singleline(&mut self.vault_filter).desired_width(size.length.field.sm);
-                    field(ui, filter.hint_text(text(words, "Filter items")));
+                    field(ui, filter.hint_text(text(words, "Filter items"))).accessible_name(text(words, "Filter items"));
                     for (label, kind) in VAULT_FILTERS {
                         if ui.selectable_label(self.vault_kind == kind, text(words, label)).clicked() {
                             self.vault_kind = kind;
@@ -876,6 +891,7 @@ impl Preview {
                 input.request_focus();
                 self.focus_palette = false;
             }
+            input.accessible_name(text(words, "Search commands"));
             ui.separator();
             ScrollArea::vertical().max_height(screen.y * 0.65).show(ui, |ui| {
                 let query = self.filter.trim().to_lowercase();
@@ -958,6 +974,16 @@ fn project_profile(ui: &mut Ui, words: &Env) {
 
 impl eframe::App for Preview {
     fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
+        // Restore focus before egui handles keyboard traversal for this pass.
+        let return_focus = if self.focus_screen { self.tools_id } else { self.palette_return_focus };
+        if !self.palette
+            && let Some(id) = return_focus
+            && ctx.memory(|memory| memory.top_modal_layer().is_none())
+        {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            self.palette_return_focus = None;
+            self.focus_screen = false;
+        }
         let _ = frame::take_output(ctx);
         frame::set_input(ctx, FrameInput::new(self.root.clone()));
         if self.applied_mode == Some(self.root.mode) {
@@ -1023,8 +1049,7 @@ impl eframe::App for Preview {
             if self.palette {
                 self.close_palette(&ctx);
             } else {
-                let return_focus = if egui::Popup::is_any_open(&ctx) { None } else { ctx.memory(|memory| memory.focused()) };
-                self.open_palette(&ctx, return_focus);
+                self.open_palette_from_shortcut(&ctx);
             }
         }
 
@@ -1111,7 +1136,7 @@ impl eframe::App for Preview {
                 ui.label(text(words, "No live notifications in this preview."));
             });
         }
-        if self.focus_screen {
+        if !self.palette && (self.focus_screen || self.palette_return_focus.is_some()) {
             ctx.request_repaint();
         }
         if self.capture.is_some() && self.capture_frames < 3 {
@@ -1128,9 +1153,131 @@ impl eframe::App for Preview {
 }
 
 #[cfg(test)]
+mod palette_focus_tests {
+    use super::*;
+
+    #[test]
+    fn closing_the_palette_after_a_quick_reopen_restores_opener_focus() {
+        let ctx = egui::Context::default();
+        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
+        craft::ui::install(&ctx, spec).unwrap();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let logo = ctx.load_texture("logo", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
+        let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json")).unwrap().theme);
+        let sizes = Arc::new(AppSizes::parse(b"{}").unwrap());
+        let mut preview = Preview::new(Screen::Terminal, None, logo, theme, sizes);
+        let opener = egui::Id::unique("palette-test-opener");
+        let frame = |preview: &mut Preview, events| {
+            let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 900.0));
+            let mut input = egui::RawInput { screen_rect: Some(screen_rect), events, ..Default::default() };
+            eframe::App::raw_input_hook(preview, &ctx, &mut input);
+            let mut output = ctx.run_ui(input, |ui| {
+                let opener_rect = egui::Rect::from_min_size(ui.min_rect().min, vec2(1.0, 1.0));
+                ui.interact(opener_rect, opener, egui::Sense::focusable_noninteractive());
+                eframe::App::ui(preview, ui, &mut eframe::Frame::_new_kittest());
+            });
+            output.textures_delta.clear();
+        };
+        let escape = || {
+            let key = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            vec![key(true), key(false)]
+        };
+
+        frame(&mut preview, Vec::new());
+        preview.open_palette(&ctx, Some(opener));
+        frame(&mut preview, Vec::new());
+        frame(&mut preview, escape());
+        assert!(!preview.palette);
+
+        // Reopen before the pass that would return focus to the opener.
+        preview.open_palette_from_shortcut(&ctx);
+        frame(&mut preview, Vec::new());
+        assert!(preview.palette);
+        frame(&mut preview, escape());
+        assert!(!preview.palette);
+        frame(&mut preview, Vec::new());
+        frame(&mut preview, Vec::new());
+
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(opener));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use egui::accesskit::{Node, NodeId, Role};
+
+    /// The nodes of the accessibility tree after `show` draws a preview without a window, in the pseudo locale: text
+    /// that went through translation reads as `⟦text⟧`.
+    fn accessibility_nodes(show: impl Fn(&mut Preview, &mut Ui)) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+        use craft::i18n::{I18n, Lang};
+        let ctx = egui::Context::default();
+        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
+        craft::ui::install(&ctx, spec).unwrap();
+        let (i18n, _) = I18n::from_owned([], &[]);
+        let app = craft::host::AppInfo { id: "shellcraft", name: "ShellCraft", version: "0" };
+        let host = Arc::new(craft::host::Host::builder(app).i18n(Arc::new(i18n)).lang(Lang::PSEUDO).build());
+        ctx.enable_accesskit();
+        let logo = ctx.load_texture("logo", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
+        let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json")).unwrap().theme);
+        let mut preview = Preview::new(Screen::Terminal, None, logo, theme, Arc::new(AppSizes::parse(b"{}").unwrap()));
+        let mut output = egui::FullOutput::default();
+        // A dialog's first frame only measures it.
+        for _ in 0..2 {
+            let mut input = egui::RawInput::default();
+            eframe::App::raw_input_hook(&mut preview, &ctx, &mut input);
+            frame::set_input(&ctx, FrameInput::new(preview.root.clone()).host(Arc::clone(&host)));
+            output = ctx.run_ui(input, |ui| show(&mut preview, ui));
+            output.textures_delta.clear();
+        }
+        output.platform_output.accesskit_update.unwrap().nodes
+    }
+
+    #[test]
+    fn a_field_or_menu_is_named_by_its_visible_text_when_it_holds_a_value() {
+        use egui::accesskit::Role;
+        // A hint alone is not a name: assistive technology no longer gets it once the field has text.
+        let vault = accessibility_nodes(|preview, ui| {
+            preview.vault_filter = "key".into();
+            preview.vault(ui);
+        });
+        let palette = accessibility_nodes(|preview, ui| {
+            preview.filter = "run".into();
+            preview.command_palette(ui.ctx());
+        });
+        let accounts = accessibility_nodes(|preview, ui| preview.accounts(ui));
+        let agent = accessibility_nodes(|preview, ui| preview.agent(ui));
+        let mut unnamed = Vec::new();
+        for (screen, nodes, role) in [
+            ("vault", vault, Role::TextInput),
+            ("palette", palette, Role::TextInput),
+            ("accounts", accounts, Role::ComboBox),
+            ("agent", agent, Role::MultilineTextInput),
+        ] {
+            let controls: Vec<_> = nodes.iter().map(|(_, node)| node).filter(|node| node.role() == role).collect();
+            assert!(!controls.is_empty(), "{screen}");
+            for control in controls {
+                let label = control.labelled_by().first().and_then(|id| nodes.iter().find(|(other, _)| other == id));
+                let name = control.label().or(label.and_then(|(_, label)| label.value()));
+                // The visible text of a field is its hint, and that of a rotation menu is the label before it.
+                if name != control.placeholder().or(Some("⟦Rotation⟧")) || !name.is_some_and(|name| name.starts_with('⟦')) {
+                    unnamed.push((screen, name.map(str::to_owned)));
+                }
+            }
+        }
+        assert!(unnamed.is_empty(), "{unnamed:?}");
+    }
+
+    #[test]
+    fn resource_amounts_are_translated() {
+        let nodes = accessibility_nodes(|preview, ui| preview.hosts(ui));
+        // A meter shows "used / total", the load without a unit, and a job shows its share of the CPU.
+        for form in [" / ", "% CPU"] {
+            let amounts: Vec<_> = nodes.iter().filter_map(|(_, node)| node.value()).filter(|text| text.contains(form)).collect();
+            assert!(!amounts.is_empty(), "{form}");
+            assert!(amounts.iter().all(|text| text.starts_with('⟦')), "{amounts:?}");
+        }
+    }
 
     /// The egui text sizes, spacing and layout sizes the preview applies under the size overrides `sizes`.
     fn applied(sizes: &str) -> Vec<f32> {
@@ -1208,13 +1355,32 @@ mod tests {
     }
 
     #[test]
-    fn every_progress_bar_has_a_name() {
-        for screen in [Screen::Terminal, Screen::Accounts, Screen::Hosts, Screen::Agent] {
+    fn every_progress_bar_has_the_expected_accessible_name() {
+        let weekly = "Weekly limit · 59% left";
+        for (screen, expected) in [
+            (Screen::Terminal, &["0% left", "29% left", "62% left", "82% left", "91% left", "Build progress"][..]),
+            (
+                Screen::Accounts,
+                &[
+                    "5-hour limit · 0% left",
+                    "5-hour limit · 29% left",
+                    "5-hour limit · 62% left",
+                    "5-hour limit · 82% left",
+                    "5-hour limit · 91% left",
+                    weekly,
+                    weekly,
+                    weekly,
+                    weekly,
+                    weekly,
+                ],
+            ),
+            (Screen::Hosts, &["Disk", "Load", "Memory", "Swap"]),
+            (Screen::Agent, &["0% left", "29% left", "62% left", "62% left", "82% left", "91% left", "Running on build host", "Weekly · 59% left"]),
+        ] {
             let drawn = Drawn::of(screen, ModeChoice::Dark);
-            assert!(drawn.with_role(Role::ProgressIndicator).next().is_some(), "{}", screen.label());
-            for bar in drawn.with_role(Role::ProgressIndicator) {
-                assert!(!drawn.name(bar).is_empty(), "{}: {bar:?}", screen.label());
-            }
+            let mut names: Vec<_> = drawn.with_role(Role::ProgressIndicator).map(|bar| drawn.name(bar)).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "{}", screen.label());
         }
     }
 
