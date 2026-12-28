@@ -136,6 +136,36 @@ fn text(words: &Env, key: &'static str) -> std::borrow::Cow<'static, str> {
     words.view().resolve(&Label::Word(Word::plain(key))).into()
 }
 
+fn consume_palette_shortcut(input: &mut egui::InputState) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key { key: Key::K, modifiers, pressed: true, repeat, .. } = event
+            && modifiers.matches_logically(egui::Modifiers::COMMAND)
+        {
+            pressed |= !*repeat;
+            return false;
+        }
+        true
+    });
+    pressed
+}
+
+#[cfg(test)]
+mod palette_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn holding_the_palette_shortcut_does_not_toggle_it_again() {
+        let mut input = egui::InputState::default();
+        let shortcut = |repeat| egui::Event::Key { key: Key::K, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::COMMAND };
+        input.events.push(shortcut(false));
+        assert!(consume_palette_shortcut(&mut input));
+        input.events.extend([shortcut(true), egui::Event::Text("search".to_owned())]);
+        assert!(!consume_palette_shortcut(&mut input));
+        assert_eq!(input.events, [egui::Event::Text("search".to_owned())]);
+    }
+}
+
 /// The resolved size tokens the screens lay out with, kept in egui's memory beside the style they belong to.
 #[derive(Clone, Copy, Default)]
 struct Metrics {
@@ -982,7 +1012,7 @@ impl eframe::App for Preview {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::K)) {
+        if ctx.input_mut(consume_palette_shortcut) {
             if self.palette {
                 self.close_palette(&ctx);
             } else {
