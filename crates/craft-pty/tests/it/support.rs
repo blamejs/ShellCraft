@@ -16,7 +16,7 @@ pub fn start(spawn: Spawn) -> (PtyLoop, Child) {
     (PtyLoop::new(pty, 64 * 1024).unwrap(), child)
 }
 
-/// Runs turns, waiting as long as it takes, until the output holds `needle` or the PTY closes.
+/// Runs turns until the output holds `needle` or the PTY closes.
 /// Returns everything read.
 pub fn read_until(lp: &mut PtyLoop, needle: &[u8]) -> Vec<u8> {
     let mut seen = Vec::new();

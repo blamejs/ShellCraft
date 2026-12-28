@@ -64,12 +64,12 @@ pub struct OpenAiDecoder {
     refused: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Item {
     Message,
     Call { streamed: bool },
     Reasoning,
-    Skipped,
+    Skipped(Box<str>),
 }
 
 impl OpenAiDecoder {
@@ -105,7 +105,7 @@ impl OpenAiDecoder {
                 Item::Call { streamed: false }
             }
             "reasoning" => Item::Reasoning,
-            _ => Item::Skipped,
+            _ => Item::Skipped(wire.kind.into_owned().into_boxed_str()),
         };
         self.open.push((index, item));
         Ok(())
@@ -115,10 +115,9 @@ impl OpenAiDecoder {
         let at = self.open.iter().position(|(i, _)| *i == index).ok_or(MALFORMED)?;
         let (_, item) = self.open.swap_remove(at);
         let text = object(raw)?;
-        if item == Item::Skipped {
-            // An item opened as a type this decoder does not know cannot end as one it knows.
+        if let Item::Skipped(expected) = &item {
             let skipped: AddedItem<'_> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
-            return if KNOWN_ITEMS.contains(&skipped.kind.as_ref()) { Err(MALFORMED) } else { Ok(()) };
+            return if skipped.kind.as_ref() == expected.as_ref() { Ok(()) } else { Err(MALFORMED) };
         }
         let wire: WireItem<'_> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
         match (item, wire.kind.as_ref()) {
@@ -185,7 +184,7 @@ impl StreamDecoder for OpenAiDecoder {
                 let delta = frame.delta.ok_or(MALFORMED)?;
                 match self.item(index)? {
                     Item::Message => {}
-                    Item::Skipped => return Ok(()),
+                    Item::Skipped(_) => return Ok(()),
                     Item::Call { .. } | Item::Reasoning => return Err(MALFORMED),
                 }
                 if kind == "response.refusal.delta" {
@@ -204,7 +203,7 @@ impl StreamDecoder for OpenAiDecoder {
                             *streamed = true;
                         }
                     }
-                    Item::Skipped => return Ok(()),
+                    Item::Skipped(_) => return Ok(()),
                     Item::Message | Item::Reasoning => return Err(MALFORMED),
                 }
                 if !delta.is_empty() {

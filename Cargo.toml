@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/shellcraft", "apps/shellcraft-cli", "apps/shellcraftd", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-keywrap", "crates/craft-layered-file", "crates/craft-process", "crates/craft-pty", "crates/craft-term-grid", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-daemon-client", "crates/shellcraft-engine", "crates/shellcraft-formats", "crates/shellcraft-host-core", "crates/shellcraft-model", "crates/shellcraft-proto", "xtask"]
+members = ["apps/shellcraft", "apps/shellcraft-cli", "apps/shellcraftd", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-keywrap", "crates/craft-layered-file", "crates/craft-process", "crates/craft-pty", "crates/craft-queue", "crates/craft-term-grid", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-daemon-client", "crates/shellcraft-engine", "crates/shellcraft-formats", "crates/shellcraft-host-core", "crates/shellcraft-model", "crates/shellcraft-proto", "xtask"]
 
 # Inherited by the `shellcraft-*` crates and `xtask`. The standalone `craft-<name>` crates set their own
 # package fields (AGENTS.md › `craft-<name>` crates).
@@ -40,6 +40,8 @@ interprocess = "=2.4.4"
 tokio = { version = "1.54", default-features = false }
 # `cargo xtask version set`: changes the workspace version and keeps the rest of Cargo.toml as it is.
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+# `cargo xtask unsafe`: the XID_Start and XID_Continue properties of Rust identifiers.
+unicode-ident = "1"
 # The counting global allocator of `craft-vt`'s allocation test and bench.
 stats_alloc = "0.1"
 # Terminal cell width is part of the on-screen layout contract.

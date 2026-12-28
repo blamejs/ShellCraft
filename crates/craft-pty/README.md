@@ -74,6 +74,12 @@ child.wait()?;
 `InputBuffer` and `paste` build on every platform. Launching a program in a PTY is supported
 on Linux, Android, macOS, and FreeBSD systems that provide `ptsname_r`.
 
+On Windows, `windows::ConPty` uses the native system pseudoconsole through `conpty-oxide`.
+Each session starts with a fresh cursor. The host answers cursor queries it receives from the
+program. Run each synchronous pipe on its own worker and keep the output worker draining while
+the host resizes or closes the console. The session handle can resize the console, check the
+attached child's exit status, or stop the processes in its job.
+
 ## Threads and cost
 
 `PtyLoop` belongs to one thread, and `LoopWaker` can be cloned to any thread. A turn makes one
@@ -86,6 +92,7 @@ allocate.
 
 `cargo bench -p craft-pty` prints the throughput of `chunk_len` and `InputBuffer`, the mean
 round trip of one key press through `cat`, and the throughput of 64 MiB through `cat`.
+On Windows it measures input round trips through ConPTY.
 Use `cargo bench -p craft-pty --bench pty -- --quick` for shorter workloads.
 
 ## License
