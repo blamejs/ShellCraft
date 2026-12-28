@@ -1,7 +1,7 @@
 //! Measures the cost of the log's operations: signing and accepting entries, decoding them,
 //! recording heads and building a report, signing outbox batches, sealing, wrapping, checking
 //! and opening items, merging an item's versions, and building, decoding, verifying and starting
-//! from a checkpoint.
+//! from a checkpoint and catching up on removed versions.
 //!
 //! ```sh
 //! cargo run --release -p craft-vault --example throughput
@@ -31,10 +31,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (first, first_key) = &devices[0];
     let mut log = Log::new(vault, *first, first_key.verifying_key());
 
-    let sign_next = |log: &Log, device: DeviceId, key: &SigningKey, draft: &EntryDraft| {
-        let (sequence, previous) = log.head().map_or((0, EntryHash::ZERO), |h| (h.sequence + 1, h.hash));
-        Entry::sign(vault, sequence, previous, device, key, draft)
-    };
     // The recovery key is set in the entry after the first device's add, when the vault is created.
     let recovery = WrapSecretKey::from_seed(&[0xEE; 32]);
     for (n, (device, key)) in (1..=16u8).zip(&devices) {
@@ -315,6 +311,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         per_op(decode, rounds),
         per_op(verify, rounds),
         per_op(start.elapsed(), rounds)
+    );
+    benchmark_tombstone_catchup(&scratch, &trackers, &devices[0], &devices[1])?;
+    Ok(())
+}
+
+fn sign_next(log: &Log, device: DeviceId, key: &SigningKey, draft: &EntryDraft) -> Entry {
+    let (sequence, previous) = log.head().map_or((0, EntryHash::ZERO), |head| (head.sequence + 1, head.hash));
+    Entry::sign(log.vault(), sequence, previous, device, key, draft)
+}
+
+fn benchmark_tombstone_catchup(
+    prefix: &Log,
+    retained: &[ItemVersions],
+    (writer, signing_key): &(DeviceId, SigningKey),
+    (cosigner, cosigner_key): &(DeviceId, SigningKey),
+) -> Result<(), Box<dyn std::error::Error>> {
+    const TOMBSTONES: usize = 64;
+    const ROUNDS: usize = 40;
+
+    let mut latest = prefix.clone();
+    let item = ItemId([0xFD; 16]);
+    let mut versions = ItemVersions::new(item);
+    let mut tombstones = Vec::with_capacity(TOMBSTONES);
+    let mut rng = ExampleRng(blake3::Hasher::new_derive_key("craft-vault catch-up fixture").finalize_xof());
+    let vault_key = VaultKey::from_bytes(&[0x13; 32]);
+    let item_key = ItemKey::generate(&mut rng);
+    for _ in 0..TOMBSTONES {
+        let counter = versions.next_counter(None)?;
+        let context = ItemContext { vault: latest.vault(), item, counter, basis: versions.basis() };
+        let body = seal_under_vault_key(&mut rng, &vault_key, &context, Class::Settings, 0, &item_key, &[0; 64])?;
+        let entry = sign_next(&latest, *writer, signing_key, &EntryDraft::item(item, counter, EntryHash::ZERO, body, 0)?);
+        latest.accept(&entry)?;
+        versions.apply(&latest, &entry)?;
+        tombstones.push(entry.tombstone());
+    }
+    let delete = sign_next(&latest, *writer, signing_key, &EntryDraft::delete(item, latest.len(), 0));
+    latest.accept(&delete)?;
+    versions.apply(&latest, &delete)?;
+    let checkpoint = craft_vault::Checkpoint::build(&latest, retained.iter().chain([&versions]))?;
+    let signatures = [checkpoint.sign(*writer, signing_key), checkpoint.sign(*cosigner, cosigner_key)];
+    let verified = checkpoint.verify_with_log(prefix, &signatures)?;
+    let (first, remaining) = tombstones.split_first().ok_or("the benchmark contains no tombstones")?;
+    let (mut binding, mut replay) = (Duration::ZERO, Duration::ZERO);
+    for _ in 0..ROUNDS {
+        let mut catching_up = prefix.clone();
+        let start = Instant::now();
+        catching_up.accept_tombstone(first, &verified)?;
+        binding += start.elapsed();
+        let start = Instant::now();
+        for tombstone in remaining {
+            catching_up.accept_tombstone(tombstone, &verified)?;
+        }
+        replay += start.elapsed();
+        catching_up.accept(&delete)?;
+        if catching_up.head() != Some(checkpoint.position()) {
+            return Err("the replay did not reach the checkpoint".into());
+        }
+    }
+    println!(
+        "checkpoint catch-up ({} retained items, {TOMBSTONES} tombstones): first {}, subsequent {} each",
+        retained.len(),
+        per_op(binding, ROUNDS),
+        per_op(replay, ROUNDS * remaining.len()),
     );
     Ok(())
 }
