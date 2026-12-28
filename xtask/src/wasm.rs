@@ -23,6 +23,7 @@ const CRATES: &[&str] = &[
     "craft-vt",
     "shellcraft-formats",
     "shellcraft-model",
+    "shellcraft-proto",
 ];
 
 /// The crates the step checks.

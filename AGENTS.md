@@ -146,6 +146,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
 | `shellcraft-model` | L0 |
+| `shellcraft-proto` | L0 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
 
@@ -313,6 +314,7 @@ does not exist yet. When it is added, it reads the modules listed here and fails
 | `craft-pty::unix::pty` | PTY reads and writes |
 | `crates/craft-vt` | parsing PTY output |
 | `crates/craft-term-grid` | updating terminal cells and scrollback |
+| `crates/shellcraft-proto` | checking and applying screen frame sequence state |
 
 ### Translations
 
