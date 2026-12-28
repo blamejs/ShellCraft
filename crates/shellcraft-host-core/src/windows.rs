@@ -54,6 +54,7 @@ pub struct WindowsSession {
     input_slots: SlotPool<Block>,
     output: Option<Consumer<Output>>,
     io_state: Arc<WorkerState>,
+    wake_owner: Arc<dyn Wake>,
     lifecycle: SessionLifecycle,
     size: ScreenSize,
     grid: Grid,
@@ -86,9 +87,13 @@ impl WindowsSession {
         let grid = Grid::new(usize::from(size.columns), usize::from(size.rows), history).map_err(io::Error::other)?;
         let read_wake = Arc::new(ThreadWake::default());
         let write_wake = Arc::new(ThreadWake::default());
-        let input_slots = Pool::new(INPUT_SLOTS + 1).map_err(io::Error::other)?.build(Block::new);
+        let input_slots = input_pool(&wake_owner)?;
         let output_slots = Pool::new(OUTPUT_SLOTS + 1).map_err(io::Error::other)?.wake(read_wake.clone()).build(Block::new);
-        let (input, to_write) = Ring::new(INPUT_SLOTS).map_err(io::Error::other)?.wake_consumer(write_wake.clone()).single_producer();
+        let (input, to_write) = Ring::new(INPUT_SLOTS)
+            .map_err(io::Error::other)?
+            .wake_consumer(write_wake.clone())
+            .wake_producer(Arc::clone(&wake_owner))
+            .single_producer();
         let (to_read, output) = Ring::new(OUTPUT_SLOTS)
             .map_err(io::Error::other)?
             .wake_producer(read_wake.clone())
@@ -105,9 +110,10 @@ impl WindowsSession {
             return Err(error);
         }
         let written = Arc::clone(&io_state);
+        let writer_owner = Arc::clone(&wake_owner);
         if let Err(error) = thread::Builder::new().name("shellcraft-conpty-write".into()).spawn(move || {
             write_wake.bind();
-            write_input(pipes.input, to_write, &written, wake_owner.as_ref());
+            write_input(pipes.input, to_write, &written, writer_owner.as_ref());
         }) {
             let _ = shutdown.send(console);
             return Err(error);
@@ -122,6 +128,7 @@ impl WindowsSession {
             input_slots,
             output: Some(output),
             io_state,
+            wake_owner,
             lifecycle,
             size,
             grid,
@@ -219,21 +226,8 @@ impl TerminalSession for WindowsSession {
 
     fn poll(&mut self) -> io::Result<SessionProgress> {
         let Some(output) = &self.output else { return Ok(SessionProgress { output_closed: true, ..SessionProgress::default() }) };
-        let mut bytes_read = 0;
-        for _ in 0..OUTPUT_SLOTS {
-            match output.try_recv() {
-                Ok(Output::Data(block)) => {
-                    self.feed.advance(&mut self.grid, &block.bytes[..block.len]);
-                    bytes_read += block.len;
-                }
-                Ok(Output::Failed(error)) => return Err(error),
-                Err(TryRecvError::Closed) => {
-                    self.output_closed = true;
-                    break;
-                }
-                Err(TryRecvError::Empty | TryRecvError::Contended) => break,
-            }
-        }
+        let (bytes_read, output_closed) = drain_output(output, &mut self.feed, &mut self.grid, self.wake_owner.as_ref())?;
+        self.output_closed |= output_closed;
         if let Some(console) = &mut self.console
             && self.lifecycle.phase() == SessionPhase::Live
             && let Some(status) = console.try_wait()?
@@ -247,6 +241,28 @@ impl TerminalSession for WindowsSession {
             input_line_overflow: false,
         })
     }
+}
+
+fn input_pool(wake_owner: &Arc<dyn Wake>) -> io::Result<SlotPool<Block>> {
+    Ok(Pool::new(INPUT_SLOTS + 1).map_err(io::Error::other)?.wake(Arc::clone(wake_owner)).build(Block::new))
+}
+
+fn drain_output(output: &Consumer<Output>, feed: &mut TerminalFeed, grid: &mut Grid, wake_owner: &dyn Wake) -> io::Result<(usize, bool)> {
+    let mut bytes_read = 0;
+    for _ in 0..OUTPUT_SLOTS {
+        match output.try_recv() {
+            Ok(Output::Data(block)) => {
+                feed.advance(grid, &block.bytes[..block.len]);
+                bytes_read += block.len;
+            }
+            Ok(Output::Failed(error)) => return Err(error),
+            Err(TryRecvError::Closed) => return Ok((bytes_read, true)),
+            Err(TryRecvError::Empty | TryRecvError::Contended) => return Ok((bytes_read, false)),
+        }
+    }
+    // A full budget never tried an empty receive, so the ring may not have armed a wake.
+    wake_owner.wake();
+    Ok((bytes_read, false))
 }
 
 impl Drop for WindowsSession {
@@ -378,5 +394,75 @@ fn screen_cell(cell: Cell) -> ScreenCell {
         Cell::Single(c) => ScreenCell::Single(c),
         Cell::Wide(c) => ScreenCell::Wide(c),
         Cell::Continuation => ScreenCell::Continuation,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct CountWake(AtomicUsize);
+
+    impl Wake for CountWake {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_full_output_turn_requests_a_poll_before_the_reader_publishes_again() -> Result<(), Box<dyn std::error::Error>> {
+        let wake = Arc::new(CountWake::default());
+        let (producer, consumer) = Ring::new(OUTPUT_SLOTS)?.wake_consumer(wake.clone()).single_producer();
+        let mut pool = Pool::new(OUTPUT_SLOTS + 1)?.build(Block::new);
+        for byte in std::iter::repeat_n(b'x', OUTPUT_SLOTS) {
+            let slot = pool
+                .try_fill(|slot| {
+                    slot.bytes[0] = byte;
+                    slot.len = 1;
+                    Ok::<_, Infallible>(())
+                })?
+                .unwrap();
+            assert!(producer.try_send(Output::Data(slot)).is_ok());
+        }
+        let mut grid = Grid::new(40, 3, 0)?;
+        let mut feed = TerminalFeed::new();
+        assert_eq!(drain_output(&consumer, &mut feed, &mut grid, wake.as_ref())?, (OUTPUT_SLOTS, false));
+        assert_eq!(wake.0.load(Ordering::Relaxed), 1);
+        let late = pool
+            .try_fill(|slot| {
+                slot.bytes[0] = b'y';
+                slot.len = 1;
+                Ok::<_, Infallible>(())
+            })?
+            .unwrap();
+        assert!(producer.try_send(Output::Data(late)).is_ok());
+        assert_eq!(drain_output(&consumer, &mut feed, &mut grid, wake.as_ref())?, (1, false));
+        assert_eq!(grid.cell(0, OUTPUT_SLOTS), Some(Cell::Single('y')));
+        Ok(())
+    }
+
+    #[test]
+    fn input_retries_are_woken_after_a_delayed_slot_release() -> Result<(), Box<dyn std::error::Error>> {
+        let wake = Arc::new(CountWake::default());
+        let signal: Arc<dyn Wake> = wake.clone();
+        let mut pool = input_pool(&signal)?;
+        let mut slots = Vec::new();
+        for _ in 0..=INPUT_SLOTS {
+            slots.push(pool.try_fill(|_| Ok::<_, Infallible>(()))?.unwrap());
+        }
+        let released = slots.pop().unwrap();
+        let (allow_release, before_release) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            assert!(before_release.recv().is_ok());
+            drop(released);
+        });
+        assert!(pool.try_fill(|_| Ok::<_, Infallible>(()))?.is_none());
+        assert_eq!(wake.0.load(Ordering::Relaxed), 0);
+        allow_release.send(())?;
+        assert!(worker.join().is_ok());
+        assert_eq!(wake.0.load(Ordering::Relaxed), 1);
+        assert!(pool.try_fill(|_| Ok::<_, Infallible>(()))?.is_some());
+        Ok(())
     }
 }
