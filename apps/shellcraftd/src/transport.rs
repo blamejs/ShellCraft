@@ -28,6 +28,7 @@ mod unix {
     }
 
     impl Listener {
+        /// The discovery worker binds the socket and sets its permissions before publication.
         pub(crate) fn bind(runtime: &RuntimeDir) -> io::Result<Self> {
             let pid = std::process::id();
             let path = runtime.socket_file(DAEMON_ID, pid);
@@ -54,6 +55,7 @@ mod unix {
 
     impl Drop for Listener {
         fn drop(&mut self) {
+            // Startup errors and normal shutdown drop the listener on the discovery worker.
             let _ = std::fs::remove_file(&self.path);
         }
     }

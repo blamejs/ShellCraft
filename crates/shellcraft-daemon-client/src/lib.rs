@@ -77,12 +77,28 @@ fn runtime_dir_at(root: &Path) -> Result<RuntimeDir, DaemonError> {
     RuntimeDir::at(daemon_runtime_path(base.path())).map_err(|error| DaemonError::Detail(error.to_string()))
 }
 
+/// Run one discovery filesystem operation off the async executor. Lifecycle callers await each
+/// operation before starting the next, and the worker returns at most one result.
+pub async fn discovery_io<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, DaemonError> {
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("shellcraft-discovery".into()).spawn(move || {
+        let _ = reply.send(work());
+    })?;
+    receive.await.map_err(|error| DaemonError::Detail(error.to_string()))
+}
+
 /// Serialize publication, discovery scans and stale cleanup within the daemon directory.
 pub async fn lock_discovery(runtime: &RuntimeDir) -> Result<File, DaemonError> {
     let path = runtime.path().join(".discovery");
-    let lock = tokio::task::spawn_blocking(move || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path))
-        .await
-        .map_err(|error| DaemonError::Detail(error.to_string()))??;
+    let lock = discovery_io(move || open_lock(&path)).await??;
+    wait_for_lock(lock).await
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+}
+
+async fn wait_for_lock(lock: File) -> Result<File, DaemonError> {
     let deadline = Instant::now() + IO_TIMEOUT;
     loop {
         match lock.try_lock() {
@@ -98,24 +114,34 @@ pub async fn lock_discovery(runtime: &RuntimeDir) -> Result<File, DaemonError> {
 
 /// Ask the running local daemon for its version.
 pub fn app_version() -> Result<Value, DaemonError> {
-    app_version_in(&runtime_dir()?)
+    client_runtime()?.block_on(async {
+        let directory = discovery_io(runtime_dir).await??;
+        version_in(directory).await
+    })
 }
 
 /// Query the daemon in a runtime directory selected by the caller.
 pub fn app_version_in(directory: &RuntimeDir) -> Result<Value, DaemonError> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
-    runtime.block_on(async {
-        let records = {
-            let _lock = lock_discovery(directory).await?;
-            Discovery::scan(directory).map_err(|error| DaemonError::Detail(error.to_string()))?
-        };
-        let record = records
-            .iter()
-            .filter(|record| record.app == DAEMON_ID)
-            .max_by_key(|record| (record.started, record.pid))
-            .ok_or(DaemonError::Message("No ShellCraft daemon is running."))?;
-        app_version_from(record, Instant::now() + IO_TIMEOUT).await
+    client_runtime()?.block_on(version_in(directory.clone()))
+}
+
+fn client_runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()
+}
+
+async fn version_in(directory: RuntimeDir) -> Result<Value, DaemonError> {
+    let lock = lock_discovery(&directory).await?;
+    let records = discovery_io(move || {
+        let _lock = lock;
+        Discovery::scan(&directory).map_err(|error| DaemonError::Detail(error.to_string()))
     })
+    .await??;
+    let record = records
+        .iter()
+        .filter(|record| record.app == DAEMON_ID)
+        .max_by_key(|record| (record.started, record.pid))
+        .ok_or(DaemonError::Message("No ShellCraft daemon is running."))?;
+    app_version_from(record, Instant::now() + IO_TIMEOUT).await
 }
 
 /// Query an authorized discovery record within the caller's remaining time budget.
@@ -183,6 +209,10 @@ async fn exchange(endpoint: &Endpoint, request: &[u8]) -> Result<Vec<u8>, Daemon
 
 #[cfg(test)]
 mod tests {
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
+    use std::task::Poll;
+
     use super::*;
 
     #[test]
@@ -192,17 +222,19 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("single-thread executor");
         runtime.block_on(async {
             let held = lock_discovery(&discovery).await.expect("first discovery lock");
-            let release = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                held.set_len(7).expect("write to the discovery lock before releasing it");
-                drop(held);
-            });
-            let next = tokio::time::timeout(Duration::from_secs(2), lock_discovery(&discovery))
-                .await
-                .expect("executor kept running")
-                .expect("acquire the lock after the release task runs");
+            let next = open_lock(&discovery.path().join(".discovery")).expect("second lock handle");
+            tokio::time::pause();
+            let mut waiting = pin!(wait_for_lock(next));
+            poll_fn(|cx| {
+                assert!(matches!(waiting.as_mut().poll(cx), Poll::Pending));
+                Poll::Ready(())
+            })
+            .await;
+            held.set_len(7).expect("write to the discovery lock before releasing it");
+            drop(held);
+            tokio::time::advance(LOCK_RETRY).await;
+            let next = waiting.await.expect("acquire the lock after the holder releases it");
             assert_eq!(next.metadata().unwrap().len(), 7);
-            release.await.expect("release task finished");
         });
     }
 
