@@ -87,7 +87,7 @@ cargo-fuzz target, `lines`, in `fuzz/`: run `cargo +nightly fuzz run lines` from
 
 ## Platforms
 
-Linux, macOS, FreeBSD, NetBSD and illumos use ustix. Windows uses process-wrap for job
+Linux, macOS, FreeBSD, NetBSD and illumos use `rustix`. Windows uses `process-wrap` for job
 ownership and Compio for interruptible output reads. The crate
 does not build on OpenBSD, Redox or Cygwin, where `rustix` has no `waitid`. On other targets only
 the program itself is stopped, and on `wasm32-unknown-unknown` the standard library cannot start
