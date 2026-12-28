@@ -98,8 +98,8 @@ fn vt_and_ff_are_line_feeds() {
     assert_eq!(got, want);
 }
 
-mod cursor_keys {
-    use craft_vt::keys::{CursorKey, CursorKeyMode, CursorModifiers, encode_cursor_key};
+mod key_encoding {
+    use craft_vt::keys::{CursorKey, CursorKeyMode, CursorModifiers, LegacyKey, encode_cursor_key, encode_legacy_key};
 
     #[test]
     fn unmodified_cursor_keys_follow_the_application_mode() {
@@ -117,6 +117,49 @@ mod cursor_keys {
         for mode in [CursorKeyMode::Normal, CursorKeyMode::Application] {
             assert_eq!(encode_cursor_key(CursorKey::Left, mode, alt_control).as_bytes(), b"\x1b[1;7D");
             assert_eq!(encode_cursor_key(CursorKey::End, mode, all).as_bytes(), b"\x1b[1;8F");
+        }
+    }
+
+    #[test]
+    fn plain_editing_and_function_keys_have_the_expected_sequences() {
+        let cases: [(LegacyKey, &[u8]); 16] = [
+            (LegacyKey::Insert, b"\x1b[2~"),
+            (LegacyKey::Delete, b"\x1b[3~"),
+            (LegacyKey::PageUp, b"\x1b[5~"),
+            (LegacyKey::PageDown, b"\x1b[6~"),
+            (LegacyKey::F1, b"\x1bOP"),
+            (LegacyKey::F2, b"\x1bOQ"),
+            (LegacyKey::F3, b"\x1bOR"),
+            (LegacyKey::F4, b"\x1bOS"),
+            (LegacyKey::F5, b"\x1b[15~"),
+            (LegacyKey::F6, b"\x1b[17~"),
+            (LegacyKey::F7, b"\x1b[18~"),
+            (LegacyKey::F8, b"\x1b[19~"),
+            (LegacyKey::F9, b"\x1b[20~"),
+            (LegacyKey::F10, b"\x1b[21~"),
+            (LegacyKey::F11, b"\x1b[23~"),
+            (LegacyKey::F12, b"\x1b[24~"),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(encode_legacy_key(key, CursorModifiers::default()).as_bytes(), expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_sequences_encode_all_modifier_combinations() {
+        let cases = [
+            (CursorModifiers { shift: true, alt: false, control: false }, b'2'),
+            (CursorModifiers { shift: false, alt: true, control: false }, b'3'),
+            (CursorModifiers { shift: true, alt: true, control: false }, b'4'),
+            (CursorModifiers { shift: false, alt: false, control: true }, b'5'),
+            (CursorModifiers { shift: true, alt: false, control: true }, b'6'),
+            (CursorModifiers { shift: false, alt: true, control: true }, b'7'),
+            (CursorModifiers { shift: true, alt: true, control: true }, b'8'),
+        ];
+        for (modifiers, parameter) in cases {
+            assert_eq!(encode_legacy_key(LegacyKey::F3, modifiers).as_bytes(), &[0x1B, b'[', b'1', b';', parameter, b'R']);
+            assert_eq!(encode_legacy_key(LegacyKey::Insert, modifiers).as_bytes(), &[0x1B, b'[', b'2', b';', parameter, b'~']);
+            assert_eq!(encode_legacy_key(LegacyKey::F12, modifiers).as_bytes(), &[0x1B, b'[', b'2', b'4', b';', parameter, b'~']);
         }
     }
 }

@@ -5,6 +5,9 @@
 use std::alloc::System;
 use std::process::ExitCode;
 
+use std::hint::black_box;
+
+use craft_vt::keys::{CursorModifiers, LegacyKey, encode_legacy_key};
 use craft_vt::{Parser, Sink};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -44,13 +47,16 @@ fn main() -> ExitCode {
     for chunk in input.chunks(7) {
         parser.advance(&mut sink, chunk);
     }
+    let modifiers = CursorModifiers { shift: true, alt: true, control: true };
+    let shortcut = encode_legacy_key(black_box(LegacyKey::F12), black_box(modifiers));
+    black_box(shortcut.as_bytes());
     let change = region.change();
 
     let allocations = change.allocations + change.reallocations;
     if allocations > 0 || sink.0 == 0 {
-        eprintln!("craft-vt alloc: {allocations} allocations while parsing, {} actions", sink.0);
+        eprintln!("craft-vt alloc: {allocations} allocations while parsing and encoding, {} actions", sink.0);
         return ExitCode::FAILURE;
     }
-    println!("craft-vt alloc: 0 allocations while parsing, {} actions", sink.0);
+    println!("craft-vt alloc: 0 allocations while parsing and encoding, {} actions", sink.0);
     ExitCode::SUCCESS
 }
