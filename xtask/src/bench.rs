@@ -44,7 +44,9 @@ pub struct PlatformBench {
     pub os: &'static [&'static str],
 }
 
-/// End-to-end and component benchmarks in order by package and target.
+/// The end-to-end set. It is for throughput into the grid, keystroke latency under a flood, idle
+/// CPU with many sessions, damage-frame encoding and journal sealing. The pull request that
+/// adds one adds its row here, in order by package and target.
 const END_TO_END: &[Bench] = &[
     Bench { package: "craft-term-grid", target: "feed" },
     Bench { package: "craft-term-grid", target: "grid" },

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/shellcraft", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-keywrap", "crates/craft-pty", "crates/craft-term-grid", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-formats", "crates/shellcraft-host-core", "crates/shellcraft-model", "crates/shellcraft-proto", "xtask"]
+members = ["apps/shellcraft", "apps/shellcraft-cli", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-keywrap", "crates/craft-layered-file", "crates/craft-process", "crates/craft-pty", "crates/craft-queue", "crates/craft-term-grid", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-engine", "crates/shellcraft-formats", "crates/shellcraft-host-core", "crates/shellcraft-model", "crates/shellcraft-proto", "xtask"]
 
 # Inherited by the `shellcraft-*` crates and `xtask`. The standalone `craft-<name>` crates set their own
 # package fields (AGENTS.md › `craft-<name>` crates).
@@ -15,18 +15,25 @@ repository = "https://github.com/blamejs/ShellCraft"
 # Shared Craft crates: storytold/craft-libs, MIT OR Apache-2.0, pinned to one rev. `xtask` uses the
 # `craft` facade, which has one feature per craft-libs crate. `craft-xtask` is not in the facade and
 # has its own entry at the same rev. `cargo xtask egui-fork` reads the `craft` entry's `rev`.
+# The `craft-<name>` crates of this workspace do not depend on the facade, so `craft-atomic` has its own
+# entry too, for `craft-layered-file`.
 craft = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6", default-features = false }
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
+craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
 craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6", features = ["report"] }
 craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
 
 # The workspace's own crates.
 craft-keywrap = { path = "crates/craft-keywrap" }
+shellcraft-engine = { path = "crates/shellcraft-engine" }
 shellcraft-formats = { path = "crates/shellcraft-formats" }
 
 # The `cargo metadata` output that xtask reads.
 serde_json = "1"
 # `cargo xtask version set`: changes the workspace version and keeps the rest of Cargo.toml as it is.
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+# `cargo xtask unsafe`: the XID_Start and XID_Continue properties of Rust identifiers.
+unicode-ident = "1"
 # The counting global allocator of `craft-vt`'s allocation test and bench.
 stats_alloc = "0.1"
 # Terminal cell width is part of the on-screen layout contract.
