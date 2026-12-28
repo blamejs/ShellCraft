@@ -1,0 +1,25 @@
+[package]
+name = "craft-vt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+craft-vt = { path = ".." }
+
+# Its own workspace: cargo-fuzz needs nightly and sanitizer flags, so this crate stays out of the
+# root workspace and its lockfile.
+[workspace]
+
+[[bin]]
+name = "advance"
+path = "fuzz_targets/advance.rs"
+test = false
+doc = false
+bench = false

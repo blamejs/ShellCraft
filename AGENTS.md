@@ -81,6 +81,30 @@ the maintainer.
 - `assets/`: the app icon and other files listed in `ASSETS.md`.
 - `docs/`: the documentation.
 
+### Assets and product names
+
+`cargo xtask assets` and `cargo xtask brands` read the files that Git tracks or would add.
+
+- Every asset file has a row in `ASSETS.md`. A file is an asset when its extension is on
+  `craft-xtask`'s asset list (images, icons, fonts, sound, video, documents and others) or when it
+  holds a NUL byte in its first 8,000 bytes, as a binary test fixture does. The first cell of the
+  row spells the file's path in backticks. A path in backticks that holds a `/` in the License cell
+  names a license file, which must be a file that Git tracks or would add. A binary file at the
+  repository root needs an extension or a folder, even when it has a row.
+- User-visible text names no other terminal app: the string literals and doc comments of Rust
+  sources outside test code, the `description` and `keywords` of each `Cargo.toml`, and every line
+  of the other text files, Markdown included. Test code is the items under `#[cfg(test)]`, a file
+  under `#![cfg(test)]`, and the files in a `tests` or `benches` folder or named `tests.rs`,
+  `tests_*.rs` or `*_tests.rs`. An item with `#![cfg(test)]` inside its braces is read as production
+  code: put `#[cfg(test)]` above the item instead. A file with a NUL byte in its first 8,000 bytes, a
+  file that starts with a UTF-16 byte order mark, and the `Cargo.lock` files that Cargo writes are
+  not read, and any other file larger than 8 MiB fails the check. The names are `NAMES` in
+  `xtask/src/scan.rs`.
+- A format identifier that the code must match, such as another app's settings key or file
+  extension, stays in a Rust source as a string literal on one line, the only literal of any kind
+  on that line, with a comment on the line that holds `brand-ok`. In a text file other than a manifest
+  or Markdown, a line that holds `brand-ok` is not checked.
+
 ### Layers
 
 Each crate belongs to one layer and depends only on crates in its own layer or a lower one.
@@ -93,7 +117,7 @@ Each crate belongs to one layer and depends only on crates in its own layer or a
 | L3 | Services: the session host, stores, remote hosts |
 | L4 | The engine: the command registry and the session manager |
 | L5 | Hosts of the engine: the daemon and the MCP server |
-| L6 | The UI. Only L6 crates may depend on `egui`, `eframe`, `winit` or `rfd` |
+| L6 | The UI. Only L6 crates may depend on a UI crate (the list follows this table): `egui`, `eframe`, `winit`, `rfd`, `craft-ui` and the others |
 
 Every crate has a row in the table below, added by the pull request that adds the crate.
 `cargo xtask layers` reads this table and fails on a crate without a row, a dependency on a crate in
@@ -110,11 +134,20 @@ check, and CI runs it on Linux, macOS and Windows.
 
 | Crate | Layer |
 |-------|-------|
+| `craft-accounts` | L0 |
+| `craft-chat` | L0 |
+| `craft-chat-anthropic` | L1 |
+| `craft-chat-openai` | L1 |
+| `craft-keywrap` | L1 |
 | `craft-queue` | L0 |
+| `craft-vault` | L1 |
+| `craft-vault-relay` | L0 |
+| `craft-vt` | L0 |
+| `shellcraft-formats` | L0 |
+| `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
 
-`craft-queue`'s `mio` feature links an OS poller and counts as L2: only a crate at L2 or above turns
-it on.
+`craft-queue`'s `mio` feature links an OS poller. Only crates at L2 or above turn it on.
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
 `craft-keywrap`, `craft-scrub`, `craft-term-grid`, `craft-oauth`, `craft-chat`'s `http` feature or
@@ -197,6 +230,15 @@ check `unsafe`, the hostile-input sweep or the fuzz targets.
 craft-libs crates are git dependencies, all pinned to one `rev` in the root `Cargo.toml`. No
 craft-libs source is copied into this repository.
 
+`xtask` depends on the `craft` facade with `default-features = false` and turns on the facade feature
+of each craft-libs crate it uses (the crate `craft-<x>` is the feature `<x>`, such as `atomic` for
+`craft-atomic`). A craft-libs crate that has no facade feature, such as `craft-xtask`, gets its own
+entry at the same rev. `cargo xtask layers` does not check which form a crate uses. At the pinned
+rev the facade always builds `craft-behavior`, `craft-host`, `craft-i18n` and `craft-theme`, and
+these depend on `craft-ui-macros`, `emath` and `ecolor`, so a crate below L6 that depends on the
+facade fails `layers` even with no feature on. The root `Cargo.toml` copies craft-libs'
+`[patch.crates-io]` at that rev, and the pull request that moves the rev updates the copy.
+
 ### `unsafe`
 
 Every crate forbids `unsafe_code` through the workspace lints. The allowlist of modules that may
@@ -223,16 +265,52 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 - Every design states its thread model and its cost per operation, and every pull request carries
   benchmark results.
 
+### Benchmarks
+
+A crate with a hot path keeps its benchmarks in `benches/`, as bench targets with
+`harness = false` on a Criterion-style harness that reads `--quick` as a short run. Run one with
+`cargo bench --package <crate> --bench <target>`.
+
+`cargo xtask bench` runs the end-to-end set, which is for throughput into the grid, keystroke
+latency under a flood, idle CPU with many sessions, damage-frame encoding and journal sealing.
+`cargo xtask bench --platform` runs instead the benchmarks that measure what only this operating
+system can, such as a full disk sync on macOS or ConPTY throughput on Windows. `--quick` passes
+`--quick` to every benchmark. Each benchmark is built first and then run on its own, and the run
+goes on after a benchmark fails and exits with an error at the end. The standard output and
+standard error of each one go to `bench/<crate>.<target>.txt` in Cargo's target folder (`target/`
+unless `CARGO_TARGET_DIR` or `build.target-dir` in the Cargo configuration names another), and
+`bench/report.json` there records the set, the host's operating system, architecture and CPU count,
+the commit, and each benchmark's status and run time. When a benchmark fails to build, the build's
+output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. Before the first
+build, the run removes the report and the files of its benchmarks that an earlier run left in the
+folder, and stops with an error when one of them cannot be removed. The report names the host by the
+value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
+to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
+request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
+row names a bench target the workspace does not have or a set lists a row twice. No benchmark exists
+in either set yet, so both write a report with no benchmarks and say so.
+
+CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
+`cargo xtask bench --platform` on each operating system it measures and list the results in its
+body.
+
+Every pull request has a "Benchmarks" section in its body. A pull request that touches a hot path
+or adds a component lists the affected benchmarks before and after the change. Every other pull
+request lists `cargo xtask bench --quick` on its base and its head. Each result names the host and
+the commit. Results are compared between runs and are never asserted in a unit test.
+
 ### Hot-path modules
 
-The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check,
-which does not exist yet, reads the modules listed here and fails on `Mutex` and `RwLock` in them.
+The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check
+does not exist yet. When it is added, it reads the modules listed here and fails on `Mutex` and
+`RwLock` in them.
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `craft-queue::ring` | the rings that carry terminal reads, input and screen updates between threads |
-| `craft-queue::pool` | the slots that hold each terminal read until every reader releases it |
-| `craft-queue::coalesce` | the queues that keep only the latest value per key, such as a screen's damage |
+| `crates/craft-vt` | parsing PTY output |
+| `craft-queue::ring` | rings carrying terminal reads, input and screen updates between threads |
+| `craft-queue::pool` | slots that hold each terminal read until every reader releases it |
+| `craft-queue::coalesce` | queues that keep only the latest value per key |
 | `craft-queue::signal` | the wake handshake on each send and receive |
 | `craft-queue::wake` | the wakes that the queues call |
 
@@ -244,6 +322,82 @@ ShellCraft catalogs carry, and the i18n test fails on a string without a row in 
 locale. A pull request that changes an English string marks that string's rows in the other locales
 as needing a new translation.
 
+### Licenses
+
+`deny.toml` allows every identifier on the allowlist of standards/licences.md, and no other.
+MPL-2.0 is allowed only for a third-party crate used unmodified, named in its own
+`[licenses] exceptions` entry (with `crate` or `name`), and the pull request that adds such a
+crate adds its entry. Dependencies come only from crates.io and the storytold repositories on
+GitHub, and every Git dependency names a `rev`.
+
+`cargo xtask licenses` checks `deny.toml` first. It fails when:
+
+- `[licenses] allow` differs from the allowlist (identifiers compare exactly, case included), or
+  names MPL-2.0;
+- an exception names no crate, names `xtask`, a `shellcraft` crate, `craft` or a `craft-` crate, or
+  allows a license that is neither on the allowlist nor MPL-2.0;
+- `[licenses] confidence-threshold` is missing or below 0.93, `[licenses] clarify` has an entry,
+  `[licenses] include-dev` is not `true`, `[licenses] include-build` is set to anything but
+  `true`, `[licenses.private] ignore` is set to anything but `false`, or `[licenses.private]`
+  sets `ignore-sources` or `registries`;
+- `[graph] all-features` is not `true`, or `targets`, `exclude`, `exclude-dev` or
+  `exclude-unpublished` leaves crates out;
+- `[sources]` does not deny unknown registries and Git repositories, allows another registry, an
+  `allow-git` or `private` entry or another organization, or does not set
+  `required-git-spec = "rev"`;
+- `[bans] wildcards` is not `"deny"`;
+- `[advisories] yanked` is not `"deny"`, `unmaintained` or `unsound` is not `"all"`, an `ignore`
+  entry does not name one advisory with `id` and give a `reason`, or `[advisories]` has any other
+  setting except `unused-ignored-advisory`.
+
+It also fails when a `deny.exceptions.toml`, `.deny.exceptions.toml` or
+`.cargo/deny.exceptions.toml` exists in the workspace root or one of its parent folders.
+cargo-deny adds the exceptions in such a file to those in `deny.toml`. It fails too when a
+dependency comes from a path and is not a workspace member, because cargo-deny does not check the
+source of such a package. It then runs
+`cargo deny --locked check advisories bans licenses sources` over the whole workspace. The advisories
+check fetches the RustSec advisory database, so the step needs the network. It fails when cargo-deny
+is not installed (`cargo install cargo-deny --locked`).
+
+### Save formats
+
+Every format ShellCraft writes has a row in `FORMATS` in `crates/shellcraft-formats/src/lib.rs`,
+added by the pull request that first writes the format. The row holds the format's name, the crate
+that writes it, how a file records its version (a JSON `format` tag, a TOML key, magic bytes or
+SQLite's `user_version`) and the version this build writes. Code that writes a format takes its tag,
+key or magic bytes and its version from the row. A format's tag is `shellcraft-<name>-` followed by
+the version.
+
+Each version from 1 to the current one has fixtures in `tests/fixtures/<name>/v<N>/` in the crate
+that writes the format, and a test in that crate opens each fixture with the current build. A pull
+request that raises a version adds the new version's fixtures and the code that handles files of the
+earlier versions.
+
+`cargo xtask formats` fails when:
+
+- a row's name is not lowercase ASCII letters and digits in groups joined by single dashes or ends
+  with a group of digits only, two rows have the same name, the version is 0, the owner is not a
+  `shellcraft-<name>` workspace member, a tag prefix is not `shellcraft-<name>-`, a key is not a bare
+  TOML key, or magic bytes are empty or start with another row's magic bytes;
+- the crate that writes a format has no `tests/fixtures/<name>/v<N>/` folder with a file in it for a
+  version from 1 to the current one, or holds anything else in `tests/fixtures/<name>/`;
+- another crate holds a `tests/fixtures/<name>/v<N>/` folder for a format without a row or for a
+  format that a different crate writes;
+- a string literal in a `.rs` file holds a format tag (`shellcraft-`, a format name and a dash, then
+  a version or nothing), except the tags of the registry's own rows in `shellcraft-formats` with a
+  version from 1 to the row's current one or none.
+
+A name that has the shape of a format tag but is not one, such as a thread name or a file name
+prefix, goes on a line with a `// format-tag-ok` line comment; the tag scan does not read string
+literals that start on such a line. The tag scan decodes escapes in cooked string literals.
+
+The fixture and tag scans leave out `xtask` and the `craft-<name>` crates, the folders of other
+packages, Cargo's output folders, symbolic links, and names that start with a dot. The step finds a
+format written without a row only through its tag, so a format whose version is in a TOML key,
+magic bytes or SQLite's `user_version` and that has no row is not found. It does not check that the
+fixture tests exist or that a raised version has code for the earlier ones, and it finds a tag only
+when a single string literal holds the whole tag.
+
 ### Checks
 
 Run `cargo xtask ci` before every commit. It runs these steps in order and stops at the first
@@ -252,9 +406,15 @@ failure:
 | Step | What it checks |
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
+| `egui-fork` | every egui package in `Cargo.lock` comes from the egui fork at `craft::egui_fork::REV` of the pinned craft-libs rev (`craft::egui_fork::check_lockfile`), every other package from the fork's repository is at that rev too, every craft-libs package is at the rev `craft` pins, `winit` comes from the repository and rev of its `[patch.crates-io]` entry, and `Cargo.lock` holds one version of `windows` at most |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `test` | the workspace tests, then the tests of the `xtask` package |
+| `test-lint` | tests that a wrong result can pass, in the lines changed since a base (see Tests) |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `assets` | every asset file has a row in `ASSETS.md` (see Assets and product names) |
+| `brands` | user-visible text names no other terminal app (see Assets and product names) |
+| `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
+| `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`
@@ -263,9 +423,55 @@ that adds such a crate adds it to `xtask/src/wasm.rs`.
 
 Each step also runs on its own, for example `cargo xtask clippy`. `cargo xtask version` prints the
 workspace version, and `cargo xtask version set <version>` changes it and `Cargo.lock`.
+`cargo xtask bench` runs the benchmarks (see Benchmarks); it is not a step of `ci`.
 `cargo xtask` builds with `--locked`, so it stops when `Cargo.lock` does not match `Cargo.toml`.
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
 `cargo update --workspace`, then run `version set` again.
 
+`cargo xtask release-ready` counts the pull requests merged into `main` since the previous alpha
+tag, or since the root commit while there is no alpha tag, and exits 0 when 50 or more have merged,
+1 below that and 2 on an error. Before the first alpha tag it exits 1 at any count. It reads the
+pull requests with `gh`, and without `--ref` it stops when `origin/main` differs from `main` on
+GitHub. It is not a step of `ci`.
+
 Clippy denies `unwrap_used`, `expect_used` and `panic` outside tests, and `todo`, `unimplemented`
 and `unreachable` everywhere.
+
+### Tests
+
+These rules add to shared rules 27 to 32:
+
+- A new test fails without the change it comes with. Break the code, run the test, see it fail,
+  then restore the code.
+- A test checks one or a few representative entries of a table and its edge cases. It does not
+  loop over every entry of a table to check that each one exists or parses.
+- A layout test checks relationships: inside its container, not overlapping, in order, a gap of at
+  least a spacing token. It does not compare a rect with numbers written out.
+- A test waits on a handshake (a channel or a barrier) or a controllable clock. It does not sleep,
+  and it has no wall-clock bound.
+- A test compares a result with an expected value written out or with an independent computation,
+  never with itself or with a second call of the same function.
+
+`cargo xtask test-lint` checks the tests in the lines and tests a change touches, and fails on a hit
+of any of its rules: `self-compare`, `ignore-without-reason`, `sleep`, `reads-source`, `never-run`,
+`census`, `mirror`, `no-assertion`, `all-unguarded`, `early-return`, `only-weak`, `env-gate-unset`,
+`exact-pixel`, `constant-echo`, `fixture-only` and `exit-status-only`. `xtask/src/test_lint.rs`
+describes each rule. `never-run` counts the targets CI tests on: Linux and Windows on x86_64 and
+macOS on aarch64. It lists a test that builds only on another release target (Linux or Windows on
+aarch64, macOS on x86_64) without failing.
+
+The base is `--base <rev>` or `TEST_LINT_BASE`. In CI it is the first parent of the checked-out
+commit, and elsewhere it is the merge base with `upstream/main` or `origin/main`. Uncommitted and
+untracked files count as changed. Hits on unchanged lines are counted but do not fail the check,
+with one exception: when a change edits the `mod` declaration or the `cfg` gate that loads a file
+(for example a `#[cfg(target_os = "freebsd")]` added above `mod child;`), a `never-run` hit for a
+test that the edit newly leaves without a CI target counts as changed in that file even though the
+file itself is unchanged. It fails when the test also does not build on any other supported release
+target, as in the FreeBSD example; a test that still builds on one (an edit that loads `child.rs`
+only on Linux on aarch64) is listed without failing. The fix then belongs in the parent's
+declaration.
+`cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
+
+A comment `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it. For
+a rule about a whole test, it can be on any line from the line above the test attribute to the `fn`
+line. An allow without a reason exempts nothing.

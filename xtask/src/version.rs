@@ -77,7 +77,7 @@ pub fn validate(version: &str) -> Result<(), String> {
 /// Replaces the manifest at `path` with `text` atomically, so a failed write leaves the old
 /// manifest in place.
 fn write_manifest(path: &Path, text: &str) -> Result<(), String> {
-    craft_atomic::atomic_write(path, text.as_bytes()).map_err(|e| format!("replace {}: {e}", path.display()))
+    craft::atomic::atomic_write(path, text.as_bytes()).map_err(|e| format!("replace {}: {e}", path.display()))
 }
 
 /// Sets the version in the manifest at `path` (whose text is `text`) to `new`, then runs
