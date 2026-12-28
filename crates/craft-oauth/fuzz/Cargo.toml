@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-craft-oauth = { path = "..", features = ["https"] }
+craft-oauth = { path = "..", features = ["fuzzing", "https"] }
 form_urlencoded = "1"
 
 [[bin]]
@@ -22,6 +22,13 @@ bench = false
 [[bin]]
 name = "redirect"
 path = "fuzz_targets/redirect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "loopback_path"
+path = "fuzz_targets/loopback_path.rs"
 test = false
 doc = false
 bench = false

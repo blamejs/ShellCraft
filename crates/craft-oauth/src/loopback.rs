@@ -142,7 +142,7 @@ impl LoopbackListener {
 
 /// A path that a browser does not rewrite: `/`, or non-empty segments of unreserved characters
 /// (RFC 3986 section 2.3) that are not `.` or `..`.
-fn is_canonical_path(path: &str) -> bool {
+pub(crate) fn is_canonical_path(path: &str) -> bool {
     let unreserved = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
     let Some(rest) = path.strip_prefix('/') else { return false };
     path.len() <= MAX_PATH
