@@ -21,8 +21,8 @@ atomicbox = "0.4"
 mio = { version = "1.2", optional = true, features = ["os-poll"] }
 
 [dev-dependencies]
-# The crate's own tests and benchmarks build it with its optional features.
-craft-queue = { path = ".", features = ["mio", "async"] }
+# The portable async wake is covered without enabling the platform poller.
+craft-queue = { path = ".", features = ["async"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # The counting global allocator of the benchmarks' allocation check.
 stats_alloc = "0.1.10"

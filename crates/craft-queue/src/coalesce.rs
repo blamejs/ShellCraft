@@ -4,10 +4,10 @@ use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
-use crate::signal::{QueueClose, Signal};
-use crate::storage::{Contended, Queue, Slot};
+use crate::signal::Signal;
+use crate::storage::{Contended, PushError, Queue, QueueStatus, Slot, discard_slots};
 use crate::{CapacityError, Counts, TryRecvError, Wake, check_capacity};
 
 /// The settings a coalescing queue is built from: its number of keys and its consumer's wake.
@@ -59,7 +59,6 @@ impl Coalesce {
             waiting: Queue::new(self.keys),
             readable: Signal::new(self.wake),
             producers: AtomicUsize::new(1),
-            close: QueueClose::default(),
             replaced: AtomicU64::new(0),
         });
         (CoalesceProducer { shared: Arc::clone(&shared) }, CoalesceConsumer { shared, _one_thread: PhantomData })
@@ -81,7 +80,6 @@ struct Shared<T> {
     /// The consumer's side: it waits for a value.
     readable: Signal,
     producers: AtomicUsize,
-    close: QueueClose,
     replaced: AtomicU64,
 }
 
@@ -91,24 +89,37 @@ impl<T> Shared<T> {
     }
 
     fn send_open(&self, key: usize, slot: &Slot<T>, value: T) -> Result<(), CoalesceError<T>> {
-        let Ok(mut reserved) = slot.reserve() else { return Err(CoalesceError::Contended(value)) };
-        if reserved.get().is_none() && self.waiting.push(key, false).is_err() {
-            // No value changed. Release the key before waking a consumer.
+        let Ok(mut reserved) = slot.reserve() else {
+            return Err(if self.waiting.is_closed() { CoalesceError::Closed(value) } else { CoalesceError::Contended(value) });
+        };
+        if self.waiting.is_closed() {
             drop(reserved);
-            self.publish_release();
-            return Err(CoalesceError::Contended(value));
+            self.publish_release(slot);
+            return Err(CoalesceError::Closed(value));
+        }
+        if reserved.get().is_none()
+            && let Err(error) = self.waiting.push(key, false)
+        {
+            drop(reserved);
+            self.publish_release(slot);
+            return Err(if matches!(error, PushError::Closed(_)) { CoalesceError::Closed(value) } else { CoalesceError::Contended(value) });
         }
         let displaced = reserved.replace(value);
         drop(reserved);
         if displaced.is_some() {
             self.replaced.fetch_add(1, Ordering::Relaxed);
         }
-        self.publish_release();
+        self.publish_release(slot);
         Ok(())
     }
 
-    fn publish_release(&self) {
-        self.readable.notify();
+    fn publish_release(&self, slot: &Slot<T>) {
+        fence(Ordering::SeqCst);
+        match self.waiting.status() {
+            QueueStatus::Open => self.readable.notify_fenced(),
+            QueueStatus::AnnouncingClose => {}
+            QueueStatus::Draining => slot.discard(),
+        }
     }
 
     /// Reserves the value before committing the ready-key removal. A producer in the middle of
@@ -123,11 +134,6 @@ impl<T> Shared<T> {
             Ok(slot)
         })?;
         Ok(entry.and_then(|(key, mut slot)| slot.take().map(|value| (key, value))))
-    }
-
-    /// Drops every waiting key and value, once the consumer is gone.
-    fn drain(&self) {
-        while let Ok(Some(_)) = self.take() {}
     }
 }
 
@@ -147,8 +153,7 @@ impl<T> CoalesceProducer<T> {
     /// reservation can return [`CoalesceError::Contended`] with the untouched value.
     pub fn send(&self, key: usize, value: T) -> Result<(), CoalesceError<T>> {
         let s = &*self.shared;
-        let sending = s.close.enter(|| s.drain());
-        if !sending.allowed {
+        if s.waiting.is_closed() {
             return Err(CoalesceError::Closed(value));
         }
         let Some(slot) = s.values.get(key) else { return Err(CoalesceError::UnknownKey(value)) };
@@ -167,7 +172,7 @@ impl<T> CoalesceProducer<T> {
 
     /// Whether the consumer is gone, so that every send fails with [`CoalesceError::Closed`].
     pub fn is_closed(&self) -> bool {
-        self.shared.close.is_closed()
+        self.shared.waiting.is_closed()
     }
 }
 
@@ -267,7 +272,8 @@ impl<T> CoalesceConsumer<T> {
 impl<T> Drop for CoalesceConsumer<T> {
     /// Closes the queue and drops the waiting values.
     fn drop(&mut self) {
-        self.shared.close.close(|| {}, || self.shared.drain());
+        self.shared.waiting.close(|| {});
+        discard_slots(&self.shared.values);
     }
 }
 
@@ -426,13 +432,13 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = Coalesce::new(2).unwrap().build::<Counted>();
         let s = &*tx.shared;
-        let sending = s.close.enter(|| s.drain());
-        assert!(sending.allowed);
-        drop(rx);
-        // The send passed the closed check before the drop and queues its value after it.
         let slot = s.values.get(1).unwrap();
-        s.send_open(1, slot, Counted(drops.clone())).unwrap();
-        drop(sending);
+        let mut pending = slot.reserve().unwrap();
+        s.waiting.push(1, false).unwrap();
+        drop(rx);
+        pending.replace(Counted(drops.clone()));
+        drop(pending);
+        s.publish_release(slot);
         assert!(slot.reserve().unwrap().get().is_none() && s.waiting.is_empty());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }

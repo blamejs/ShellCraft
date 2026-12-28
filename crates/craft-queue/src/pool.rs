@@ -249,7 +249,7 @@ impl FreeSlots {
     }
 
     fn take(&self) -> Option<usize> {
-        if self.len() == 0 {
+        if self.count.load(Ordering::Relaxed) == 0 {
             return None;
         }
         for (index, word) in self.words.iter().enumerate() {
@@ -273,7 +273,7 @@ impl FreeSlots {
     }
 
     fn len(&self) -> usize {
-        self.count.load(Ordering::Relaxed)
+        self.words.iter().map(|word| word.load(Ordering::Acquire).count_ones() as usize).sum()
     }
 }
 
@@ -291,6 +291,7 @@ mod free_slot_tests {
 
         // Pause the first release after updating the count but before publishing its bit.
         free.count.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(free.len(), 0);
         free.release(later);
         assert_eq!(free.take(), Some(later));
         assert_eq!(free.take(), None);

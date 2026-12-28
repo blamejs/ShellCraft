@@ -6,8 +6,8 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
-use crate::signal::{QueueClose, Signal};
-use crate::storage::{Contended, PushError, Queue};
+use crate::signal::Signal;
+use crate::storage::{Contended, PushError, Queue, QueueStatus};
 use crate::{CapacityError, Counts, Wake, check_capacity};
 
 /// What a send to a full ring does. A ring has one policy, set when it is built.
@@ -97,7 +97,6 @@ impl Ring {
             readable: Signal::new(self.consumer_wake),
             writable: Signal::new(self.producer_wake),
             producers: AtomicUsize::new(1),
-            close: QueueClose::default(),
             refused: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         })
@@ -124,15 +123,13 @@ struct Shared<T> {
     /// The producers' side: they wait for room.
     writable: Signal,
     producers: AtomicUsize,
-    close: QueueClose,
     refused: AtomicU64,
     dropped: AtomicU64,
 }
 
 impl<T> Shared<T> {
     fn send(&self, item: T) -> Result<(), TrySendError<T>> {
-        let sending = self.close.enter(|| self.drain());
-        if !sending.allowed {
+        if self.queue.is_closed() {
             return Err(TrySendError::Closed(item));
         }
         self.send_open(item)
@@ -147,7 +144,7 @@ impl<T> Shared<T> {
         };
         if self.writable.has_wake() {
             self.writable.arm();
-            if self.close.is_closed() {
+            if self.queue.is_closed() {
                 return Err(TrySendError::Closed(error.into_inner()));
             }
             error = match self.attempt(error.into_inner()) {
@@ -155,7 +152,7 @@ impl<T> Shared<T> {
                 Err(error) => error,
             };
         }
-        if self.close.is_closed() {
+        if self.queue.is_closed() {
             return Err(TrySendError::Closed(error.into_inner()));
         }
         if matches!(error, TrySendError::Full(_)) {
@@ -178,6 +175,10 @@ impl<T> Shared<T> {
                 Ok(())
             }
             Err(PushError::Full(item)) => Err(TrySendError::Full(item)),
+            Err(PushError::Closed(item)) => {
+                self.publish_release();
+                Err(TrySendError::Closed(item))
+            }
             Err(PushError::Contended(item, contention)) => {
                 if contention == Contended::Released {
                     self.publish_release();
@@ -189,9 +190,12 @@ impl<T> Shared<T> {
 
     fn publish_release(&self) {
         fence(Ordering::SeqCst);
-        if !self.close.is_closed() {
-            self.readable.notify_fenced();
-            self.writable.notify_fenced();
+        match self.queue.status() {
+            QueueStatus::Open => {
+                self.readable.notify_fenced();
+                self.writable.notify_fenced();
+            }
+            QueueStatus::AnnouncingClose | QueueStatus::Draining => {}
         }
     }
 
@@ -201,10 +205,6 @@ impl<T> Shared<T> {
             self.writable.notify();
         }
         result
-    }
-
-    fn drain(&self) {
-        while let Ok(Some(_)) = self.queue.pop() {}
     }
 
     fn counts(&self) -> Counts {
@@ -255,7 +255,7 @@ macro_rules! sender_methods {
 
         /// Whether the consumer is gone, so that every send fails with [`TrySendError::Closed`].
         pub fn is_closed(&self) -> bool {
-            self.shared.close.is_closed()
+            self.shared.queue.is_closed()
         }
     };
 }
@@ -385,7 +385,8 @@ impl<T> Drop for Consumer<T> {
     /// Closes the ring and wakes producers before dropping the items left in it.
     fn drop(&mut self) {
         let s = &*self.shared;
-        s.close.close(|| s.writable.notify(), || s.drain());
+        s.queue.close(|| s.writable.notify());
+        s.queue.discard();
     }
 }
 
@@ -577,36 +578,39 @@ mod tests {
     #[test]
     fn dropping_the_consumer_wakes_a_producer_before_dropping_items() {
         #[derive(Debug)]
-        struct Item(bool);
+        struct Item(bool, Arc<AtomicUsize>);
 
         impl Drop for Item {
             fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
                 assert!(!self.0, "a user payload panics on drop");
             }
         }
 
         let wake = Arc::new(CountWake::default());
-        let (tx, rx) = Ring::new(1).unwrap().wake_producer(wake.clone()).single_producer();
-        tx.try_send(Item(true)).unwrap();
-        assert!(matches!(tx.try_send(Item(false)), Err(TrySendError::Full(_))));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = Ring::new(2).unwrap().wake_producer(wake.clone()).single_producer();
+        tx.try_send(Item(true, dropped.clone())).unwrap();
+        tx.try_send(Item(false, dropped.clone())).unwrap();
+        assert!(matches!(tx.try_send(Item(false, dropped.clone())), Err(TrySendError::Full(_))));
 
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rx)));
         assert!(outcome.is_err());
         assert!(tx.is_closed());
         assert_eq!(wake.calls(), 1, "the producer sees closure even when an item panics on drop");
+        assert_eq!(dropped.load(Ordering::SeqCst), 3, "the remaining queued payload also dropped before the producer");
     }
 
     #[test]
-    fn a_send_that_finds_the_ring_full_after_the_consumer_dropped_is_closed() {
+    fn a_send_after_close_returns_its_item_even_with_a_reserved_slot() {
         let wake = Arc::new(CountWake::default());
         let (tx, rx) = Ring::new(1).unwrap().wake_producer(wake.clone()).multi_producer::<u32>();
-        let sending = tx.shared.close.enter(|| tx.shared.drain());
-        assert!(sending.allowed);
+        let mut pending = tx.shared.queue.reserve_committed_push();
         drop(rx);
-        // Another producer's send passed the closed check before the drop and filled the ring after it.
-        tx.shared.queue.push(1, false).unwrap();
         assert_eq!(tx.shared.send_open(2), Err(TrySendError::Closed(2)));
-        drop(sending);
+        pending.replace(1);
+        tx.shared.queue.finish_publication(pending);
+        assert!(tx.is_empty());
         assert_eq!(tx.counts().refused, 0);
         assert_eq!(wake.calls(), 0, "the consumer's drop found no producer waiting");
     }
@@ -624,12 +628,11 @@ mod tests {
             drops.store(0, Ordering::SeqCst);
             let (tx, rx) = Ring::new(2).unwrap().policy(policy).single_producer::<Counted>();
             tx.try_send(Counted(drops.clone())).unwrap();
-            let sending = tx.shared.close.enter(|| tx.shared.drain());
-            assert!(sending.allowed);
+            let mut pending = tx.shared.queue.reserve_committed_push();
             drop(rx);
-            assert_eq!(drops.load(Ordering::SeqCst), 0, "the closing owner releases the queue to the in-flight send");
-            assert!(tx.shared.send_open(Counted(drops.clone())).is_ok(), "{policy:?}");
-            drop(sending);
+            assert_eq!(drops.load(Ordering::SeqCst), 1, "the consumer drains up to the reserved slot");
+            pending.replace(Counted(drops.clone()));
+            tx.shared.queue.finish_publication(pending);
             assert!(tx.is_empty(), "{policy:?}");
             assert_eq!(drops.load(Ordering::SeqCst), 2, "{policy:?}");
         }
