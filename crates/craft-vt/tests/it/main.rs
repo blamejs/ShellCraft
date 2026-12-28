@@ -143,6 +143,29 @@ fn vt_and_ff_are_line_feeds() {
     assert_eq!(got, want);
 }
 
+mod cursor_keys {
+    use craft_vt::keys::{CursorKey, CursorKeyMode, CursorModifiers, encode_cursor_key};
+
+    #[test]
+    fn unmodified_cursor_keys_follow_the_application_mode() {
+        let modifiers = CursorModifiers::default();
+        assert_eq!(encode_cursor_key(CursorKey::Up, CursorKeyMode::Normal, modifiers).as_bytes(), b"\x1b[A");
+        assert_eq!(encode_cursor_key(CursorKey::Up, CursorKeyMode::Application, modifiers).as_bytes(), b"\x1bOA");
+        assert_eq!(encode_cursor_key(CursorKey::Home, CursorKeyMode::Application, modifiers).as_bytes(), b"\x1bOH");
+        assert_eq!(encode_cursor_key(CursorKey::End, CursorKeyMode::Normal, modifiers).as_bytes(), b"\x1b[F");
+    }
+
+    #[test]
+    fn modified_cursor_keys_send_the_same_combination_in_either_mode() {
+        let alt_control = CursorModifiers { shift: false, alt: true, control: true };
+        let all = CursorModifiers { shift: true, ..alt_control };
+        for mode in [CursorKeyMode::Normal, CursorKeyMode::Application] {
+            assert_eq!(encode_cursor_key(CursorKey::Left, mode, alt_control).as_bytes(), b"\x1b[1;7D");
+            assert_eq!(encode_cursor_key(CursorKey::End, mode, all).as_bytes(), b"\x1b[1;8F");
+        }
+    }
+}
+
 #[test]
 fn bytes_that_are_not_utf_8_print_replacement_characters() {
     // A lone 0xFF and a three-byte character cut after two bytes print U+FFFD. A single 8-bit byte

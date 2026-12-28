@@ -140,6 +140,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat-openai` | L1 |
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
+| `craft-process` | L2 |
 | `craft-pty` | L2 |
 | `craft-term-grid` | L1 |
 | `craft-vault` | L1 |

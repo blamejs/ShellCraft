@@ -106,15 +106,6 @@ struct Launch {
 
 impl Launch {
     fn accept(mut self) -> Value {
-        if let Some(HostProcess { mut child, cleanup, registration }) = self.process.take() {
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-                if let Some(cleanup) = cleanup {
-                    cleanup.remove();
-                }
-                drop(registration);
-            });
-        }
         self.response.take()
     }
 }
@@ -163,12 +154,18 @@ fn allocate_socket(directory: &Path) -> Result<(UnixListener, SocketFile, Endpoi
 
 impl Drop for Launch {
     fn drop(&mut self) {
-        // A cancelled daemon request never hands the endpoint to its client.
-        if let Some(process) = &mut self.process {
-            let _ = process.child.start_kill();
-            if let Some(cleanup) = process.cleanup.take() {
-                cleanup.remove();
-            }
+        // An unclaimed host leaves through its initial-attachment deadline, so its own
+        // cleanup worker can finish even if the daemon request was cancelled during startup.
+        if let Some(HostProcess { mut child, cleanup, registration }) = self.process.take()
+            && let Ok(runtime) = Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = child.wait().await;
+                if let Some(cleanup) = cleanup {
+                    cleanup.remove();
+                }
+                drop(registration);
+            });
         }
     }
 }

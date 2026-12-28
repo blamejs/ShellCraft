@@ -13,7 +13,7 @@ use std::time::Duration;
 use craft_i18n::{Embedded, I18n, Word, WordTemplate, Words};
 use craft_ipc::{Discovery, InstanceRecord};
 use serde_json::{Value, json};
-use shellcraft_daemon_client::{COMMAND_UNAVAILABLE, DAEMON_ID, DaemonError, MAX_LINE, VERSION_METHOD, lock_discovery};
+use shellcraft_daemon_client::{COMMAND_UNAVAILABLE, DAEMON_ID, DaemonError, MAX_LINE, VERSION_METHOD, discovery_io, lock_discovery, runtime_dir};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -22,6 +22,7 @@ const MAX_CONNECTIONS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CATALOGS: &Embedded = &[];
+type StartupError = Box<dyn Error + Send + Sync>;
 
 fn main() -> ExitCode {
     let Err(error) = start() else { return ExitCode::SUCCESS };
@@ -35,7 +36,7 @@ fn words() -> Words {
     Words::from_i18n(Arc::new(catalog), language)
 }
 
-fn start() -> Result<(), Box<dyn Error>> {
+fn start() -> Result<(), StartupError> {
     if let Some(argument) = std::env::args_os().nth(1) {
         #[cfg(unix)]
         if argument == terminal::HOST_ARGUMENT {
@@ -60,18 +61,25 @@ fn error_detail(words: &Words, error: &(dyn Error + 'static)) -> String {
     }
 }
 
-async fn serve_daemon() -> Result<(), Box<dyn Error>> {
-    let runtime = shellcraft_daemon_client::runtime_dir()?;
-    #[cfg(unix)]
-    let hosts = terminal::Hosts::new(&runtime);
-    let (listener, token, discovery) = {
-        let _lock = lock_discovery(&runtime).await?;
+async fn serve_daemon() -> Result<(), StartupError> {
+    let runtime = discovery_io(runtime_dir).await??;
+    let lock = lock_discovery(&runtime).await?;
+    let reactor = tokio::runtime::Handle::current();
+    let (runtime, listener, token, discovery) = discovery_io(move || {
+        let _lock = lock;
+        // The native listener registers with Tokio, even though binding and publication run on
+        // the filesystem worker.
+        let _reactor = reactor.enter();
         Discovery::scan(&runtime)?;
         let listener = transport::Listener::bind(&runtime)?;
         let record = InstanceRecord::new(DAEMON_ID, env!("CARGO_PKG_VERSION"), std::process::id(), listener.endpoint())?;
         let token: Arc<str> = Arc::from(record.token.as_str());
-        (listener, token, Discovery::publish(&runtime, record)?)
-    };
+        let discovery = Discovery::publish(&runtime, record)?;
+        Ok::<_, StartupError>((runtime, listener, token, discovery))
+    })
+    .await??;
+    #[cfg(unix)]
+    let hosts = terminal::Hosts::new(&runtime);
     let result = run(
         &listener,
         token,
@@ -79,8 +87,15 @@ async fn serve_daemon() -> Result<(), Box<dyn Error>> {
         hosts,
     )
     .await;
-    let _lock = lock_discovery(&runtime).await?;
-    discovery.remove()?;
+    let lock = lock_discovery(&runtime).await;
+    discovery_io(move || {
+        let _lock = lock?;
+        let removed = discovery.remove();
+        drop(listener);
+        removed?;
+        Ok::<_, StartupError>(())
+    })
+    .await??;
     result?;
     Ok(())
 }

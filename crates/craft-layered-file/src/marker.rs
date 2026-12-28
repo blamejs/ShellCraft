@@ -27,11 +27,13 @@ pub enum CommentSyntax {
 /// The markers of one kind of file: the program's tag and the file's comment syntax.
 ///
 /// A begin marker is `<tag>:v1 machine <device id> begin` and an end marker is the same with
-/// `end`, inside the comment syntax. A line is *marker-shaped* when, after leading and trailing
-/// white space, it opens a comment (`<!--`, or one or more `#`) followed by optional white space,
-/// the tag in any letter case, optional white space and a `:`. Every marker-shaped line counts
-/// as a marker: one that does not read as a begin or end marker of version 1 is reported as
-/// [`MarkerLine::UnknownVersion`] or [`MarkerLine::Unreadable`], never as ordinary text.
+/// `end`, inside the comment syntax. A line is *marker-shaped* when it opens a comment (`<!--`
+/// after optional white space, or one or more `#` with no white space in front) followed by
+/// optional white space, the tag in any letter case, optional white space and a `:`. Every
+/// marker-shaped line counts as a marker: one that does not read as a begin or end marker of
+/// version 1 is reported as [`MarkerLine::UnknownVersion`] or [`MarkerLine::Unreadable`], never
+/// as ordinary text. An indented `#` line is a pattern in an ignore file, so it is ordinary text
+/// in [`CommentSyntax::Hash`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Markers {
     tag: String,
@@ -124,7 +126,11 @@ impl Markers {
     /// What `line` is when it is marker-shaped, or `None` for an ordinary line. A trailing line
     /// break and leading byte order marks (U+FEFF) are ignored.
     pub fn classify(&self, line: &str) -> Option<MarkerLine> {
-        let trimmed = line.trim_start_matches(BOM).trim();
+        let line = line.trim_start_matches(BOM);
+        let trimmed = match self.syntax {
+            CommentSyntax::Html => line.trim(),
+            CommentSyntax::Hash => line.trim_end(),
+        };
         let after_colon = self.after_tag(trimmed)?;
         let rest = after_colon.trim_start();
         let Some(version) = rest.strip_prefix('v').or_else(|| rest.strip_prefix('V')) else {
@@ -139,6 +145,13 @@ impl Markers {
             return Some(MarkerLine::UnknownVersion);
         }
         Some(self.read_exact(trimmed).unwrap_or(MarkerLine::Unreadable))
+    }
+
+    /// Whether `line` is ordinary text only because [`CommentSyntax::Hash`] takes no white space
+    /// in front of a marker: without the white space, it is marker-shaped.
+    pub(crate) fn is_indented_marker(&self, line: &str) -> bool {
+        let unindented = line.trim_start_matches(BOM).trim_start();
+        self.syntax == CommentSyntax::Hash && self.classify(line).is_none() && self.classify(unindented).is_some()
     }
 
     /// The text after `<opener> <tag> :` when `trimmed` is marker-shaped.
