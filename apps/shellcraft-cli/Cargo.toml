@@ -10,7 +10,10 @@ publish = false
 
 [dependencies]
 craft-atomic.workspace = true
+craft-control.workspace = true
 craft-i18n.workspace = true
+craft-mcp.workspace = true
+craft-mcp-server.workspace = true
 shellcraft-engine.workspace = true
 serde_json.workspace = true
 
