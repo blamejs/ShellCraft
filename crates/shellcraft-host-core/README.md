@@ -21,9 +21,10 @@ The queue holds up to 64 terminal replies separately from keystrokes and paste. 
 first at reply boundaries. A full reply queue drops the newest whole reply and increments
 `dropped_query_replies` while display output continues. The host sends replies only in
 noncanonical, no-echo mode, and discards queued replies if the program restores line input or echo.
-A surviving process sharing the PTY can
-still receive terminal replies after the original shell exits. The host discards pending keystrokes
-and paste when it observes the exit.
+A surviving foreground process sharing the PTY can still receive replies after the original shell
+exits. The host discards replies when the foreground group changes, and discards pending keystrokes
+and paste when it observes the original shell exit. Set `SessionOptions::query_replies` to false
+to use display-only parsing and skip allocating a reply queue.
 
 `cargo xtask bench --platform --quick` runs the native round trip on Linux. The benchmark builds
 the packaged PTY helper before measuring, or takes its absolute path after `cargo bench -p

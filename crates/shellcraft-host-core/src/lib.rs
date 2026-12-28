@@ -9,4 +9,4 @@ mod reply;
 mod unix;
 
 #[cfg(unix)]
-pub use unix::{InProcessSession, PendingSession};
+pub use unix::{InProcessSession, PendingSession, SessionOptions};

@@ -88,7 +88,6 @@ mod unix {
                 [ "$TERM/$COLORTERM" = custom/marked ] || exit 1
                 stty raw -echo
                 trap '' HUP
-                exec 3<&0
                 (
                     attempts=200
                     while [ ! -e "$1" ]; do
@@ -97,7 +96,7 @@ mod unix {
                         sleep 0.025
                     done
                     printf '\033[5n'
-                    [ "$(dd bs=1 count=4 <&3 2>/dev/null)" = "$(printf '\033[0n')" ] || exit 2
+
                     printf 'late\r\none\r\ntwo\r\nthree\r\nfour\r\n'
                 ) & exit 9
             "#,
@@ -115,7 +114,7 @@ mod unix {
         {
             return Err(io::Error::other("late output did not survive in scrollback"));
         }
-        println!("late output: answered a descendant query and painted after the shell exited");
+        println!("late output: painted output from a descendant after the shell exited");
         Ok(())
     }
 

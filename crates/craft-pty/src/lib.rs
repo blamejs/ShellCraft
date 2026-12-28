@@ -18,8 +18,8 @@ mod unix;
 
 pub use input::{Full, InputBuffer};
 #[cfg(unix)]
-pub use unix::io_loop::{LoopWaker, Output, PtyLoop, ReplyWrite, Turn};
+pub use unix::io_loop::{LoopWaker, Output, PtyLoop, ReplyWrite, TerminalReply, Turn};
 #[cfg(unix)]
-pub use unix::pty::{Pty, PtySize, ReadResult, TermMode, WriteResult};
+pub use unix::pty::{ForegroundGroup, Pty, PtySize, ReadResult, TermMode, WriteResult};
 #[cfg(unix)]
 pub use unix::spawn::{Child, FALLBACK_SHELL, ObservedExit, Spawn, login_shell, shell_from};

@@ -8,7 +8,7 @@ use std::time::Duration;
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token};
 
-use super::pty::{LineControls, LineEffect, Pty, ReadResult, TermMode, WriteResult};
+use super::pty::{ForegroundGroup, LineControls, LineEffect, Pty, ReadResult, TermMode, WriteResult};
 use crate::input::InputBuffer;
 use crate::paste::{CANON_CHUNK, CANON_LINE_MAX, chunk_len};
 
@@ -53,6 +53,19 @@ pub enum ReplyWrite {
     ByteConflict,
     /// The terminal mode does not accept replies.
     ModeChanged,
+    /// The terminal's foreground process group changed before the reply could be sent.
+    ForegroundChanged,
+}
+
+/// ASCII reply bytes for the foreground job observed while parsing its query.
+#[derive(Clone, Copy)]
+pub struct TerminalReply<'a> {
+    /// Bytes of the complete reply or the remainder after a partial write.
+    pub bytes: &'a [u8],
+    /// The requesting foreground process group.
+    pub foreground: ForegroundGroup,
+    /// A previous turn began writing this reply.
+    pub continuation: bool,
 }
 
 /// What happened during one [`PtyLoop::turn`].
@@ -189,20 +202,20 @@ impl PtyLoop {
     /// are never left waiting on an event that has already been delivered. After reporting
     /// `Output::Closed` once, subsequent turns return immediately with no work.
     pub fn turn(&mut self, out: &mut [u8], timeout: Option<Duration>) -> io::Result<Turn> {
-        self.turn_with_reply(out, timeout, &[], false).map(|(turn, _)| turn)
+        self.turn_with_reply(out, timeout, None).map(|(turn, _)| turn)
     }
 
     /// Runs a turn with a pending terminal reply. User input goes first unless a previous turn
     /// wrote part of this reply. The caller retains unsent reply bytes and sets `continuation`
     /// when passing the remainder back. If terminal mode no longer accepts replies, the caller
     /// discards pending replies instead of placing them in canonical or echoed input.
-    pub fn turn_with_reply(&mut self, out: &mut [u8], timeout: Option<Duration>, reply: &[u8], continuation: bool) -> io::Result<(Turn, ReplyWrite)> {
+    pub fn turn_with_reply(&mut self, out: &mut [u8], timeout: Option<Duration>, reply: Option<TerminalReply<'_>>) -> io::Result<(Turn, ReplyWrite)> {
         let mut turn = Turn { output: Output::None, written: 0, woken: false, output_waiting: false, line_overflow: false };
         if self.closed {
             return Ok((turn, ReplyWrite::Deferred));
         }
-        let replies_first = !reply.is_empty() && (continuation || self.input.is_empty());
-        let has_input = replies_first || !self.input.is_empty();
+        let reply = reply.filter(|reply| !reply.bytes.is_empty() && (reply.continuation || self.input.is_empty()));
+        let has_input = reply.is_some() || !self.input.is_empty();
         let can_write = self.writable && !self.input_closed && has_input;
         let ready = (self.readable && !self.paused && !out.is_empty()) || can_write;
         let wait = if ready { Some(Duration::ZERO) } else { timeout };
@@ -225,11 +238,8 @@ impl PtyLoop {
                 _ => {}
             }
         }
-        let reply_write = if self.writable && !self.input_closed && has_input {
-            self.write_for_turn(&mut turn, reply, replies_first)?
-        } else {
-            ReplyWrite::Deferred
-        };
+        let reply_write =
+            if self.writable && !self.input_closed && has_input { self.write_for_turn(&mut turn, reply)? } else { ReplyWrite::Deferred };
         // An empty `out` reads nothing this turn: a read of 0 bytes would look like a closed
         // terminal.
         if self.readable && !self.paused && !out.is_empty() {
@@ -249,20 +259,23 @@ impl PtyLoop {
         Ok((turn, reply_write))
     }
 
-    fn write_for_turn(&mut self, turn: &mut Turn, reply: &[u8], sending_reply: bool) -> io::Result<ReplyWrite> {
+    fn write_for_turn(&mut self, turn: &mut Turn, reply: Option<TerminalReply<'_>>) -> io::Result<ReplyWrite> {
         let mode_known = self.refresh_mode();
-        if sending_reply {
+        if let Some(reply) = reply {
             if !mode_known || !self.mode.accepts_replies() {
                 return Ok(ReplyWrite::ModeChanged);
             }
-            if !self.controls.literal_reply(reply) {
+            if self.pty.foreground_group().ok() != Some(reply.foreground) {
+                return Ok(ReplyWrite::ForegroundChanged);
+            }
+            if !self.controls.literal_reply(reply.bytes) {
                 return Ok(ReplyWrite::ByteConflict);
             }
         }
         let canonical = self.mode.canonical;
-        let first = if sending_reply { reply } else { self.input.front() };
+        let first = reply.map_or_else(|| self.input.front(), |reply| reply.bytes);
         let mut scratch;
-        let front = if !sending_reply && canonical && first.len() < self.input.len().min(CANON_CHUNK + 1) {
+        let front = if reply.is_none() && canonical && first.len() < self.input.len().min(CANON_CHUNK + 1) {
             // The extra byte tells chunk_len whether the last permitted byte splits UTF-8.
             scratch = [0; CANON_CHUNK + 1];
             self.input.prefix(&mut scratch)
@@ -272,7 +285,7 @@ impl PtyLoop {
         let n = if canonical { chunk_len(front, CANON_CHUNK) } else { front.len() };
         match self.pty.write(&front[..n])? {
             WriteResult::Wrote(k) => {
-                if sending_reply {
+                if reply.is_some() {
                     return Ok(ReplyWrite::Written(k));
                 }
                 if canonical {

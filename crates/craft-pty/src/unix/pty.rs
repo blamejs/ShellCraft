@@ -5,6 +5,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use rustix::fs::OFlags;
 use rustix::io::{Errno, FdFlags};
+use rustix::process::Pid;
 use rustix::termios::{InputModes, LocalModes, SpecialCodeIndex, Termios, Winsize};
 
 /// The size of a terminal in cells, and in pixels where the caller knows it (0 otherwise).
@@ -43,6 +44,10 @@ pub struct TermMode {
     /// editors, turn it off.
     pub canonical: bool,
 }
+
+/// Identifies the process group currently reading a terminal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForegroundGroup(Pid);
 
 impl TermMode {
     /// Echo off with canonical mode on: the state a password prompt sets.
@@ -158,6 +163,11 @@ impl Pty {
     /// The echo and canonical modes, from the terminal attributes (one `tcgetattr` call).
     pub fn mode(&self) -> io::Result<TermMode> {
         Ok(self.attrs()?.0)
+    }
+
+    /// Reads the current foreground process group from the PTY.
+    pub fn foreground_group(&self) -> io::Result<ForegroundGroup> {
+        rustix::termios::tcgetpgrp(&self.fd).map(ForegroundGroup).map_err(Into::into)
     }
 
     /// The modes and the line-editing characters, from one `tcgetattr` call.
@@ -284,6 +294,9 @@ impl LineControls {
 
     /// Whether these reply bytes pass the noncanonical line discipline unchanged.
     pub(crate) fn literal_reply(&self, reply: &[u8]) -> bool {
+        if !reply.is_ascii() {
+            return false;
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.lowercase && reply.iter().any(u8::is_ascii_uppercase) {
             return false;
@@ -293,8 +306,7 @@ impl LineControls {
                 || self.flow.contains(&Some(byte))
                 || self.extended.contains(&Some(byte))
                 || (byte == b'\r' && self.input_modes.intersects(InputModes::IGNCR | InputModes::ICRNL))
-                || (byte == b'\n' && self.input_modes.contains(InputModes::INLCR))
-                || (!byte.is_ascii() && self.input_modes.contains(InputModes::ISTRIP)))
+                || (byte == b'\n' && self.input_modes.contains(InputModes::INLCR)))
         })
     }
 
