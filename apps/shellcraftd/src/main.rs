@@ -49,7 +49,7 @@ fn startup_error(words: &Words, error: &(dyn Error + 'static)) -> String {
 async fn serve_daemon() -> Result<(), Box<dyn Error>> {
     let runtime = shellcraft_daemon_client::runtime_dir()?;
     let (listener, token, discovery) = {
-        let _lock = lock_discovery(&runtime)?;
+        let _lock = lock_discovery(&runtime).await?;
         Discovery::scan(&runtime)?;
         let listener = transport::Listener::bind(&runtime)?;
         let record = InstanceRecord::new(DAEMON_ID, env!("CARGO_PKG_VERSION"), std::process::id(), listener.endpoint())?;
@@ -57,7 +57,7 @@ async fn serve_daemon() -> Result<(), Box<dyn Error>> {
         (listener, token, Discovery::publish(&runtime, record)?)
     };
     let result = run(&listener, token).await;
-    let _lock = lock_discovery(&runtime)?;
+    let _lock = lock_discovery(&runtime).await?;
     discovery.remove()?;
     result?;
     Ok(())

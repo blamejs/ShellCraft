@@ -4,11 +4,12 @@ use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use craft_ipc::{Discovery, Endpoint, InstanceRecord, RuntimeDir};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::time::Instant;
 
 /// The app id in the daemon's per-user discovery record.
 pub const DAEMON_ID: &str = "shellcraftd";
@@ -20,6 +21,7 @@ const VERSION_ARGUMENTS: &str = "App Version takes an empty JSON object";
 /// Largest request or reply line for the daemon's bootstrap commands.
 pub const MAX_LINE: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(5);
 
 /// Distinguishes application messages from details supplied by the operating system or a library.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,13 +78,18 @@ fn runtime_dir_at(root: &Path) -> Result<RuntimeDir, DaemonError> {
 }
 
 /// Serialize publication, discovery scans and stale cleanup within the daemon directory.
-pub fn lock_discovery(runtime: &RuntimeDir) -> Result<File, DaemonError> {
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(runtime.path().join(".discovery"))?;
+pub async fn lock_discovery(runtime: &RuntimeDir) -> Result<File, DaemonError> {
+    let path = runtime.path().join(".discovery");
+    let lock = tokio::task::spawn_blocking(move || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path))
+        .await
+        .map_err(|error| DaemonError::Detail(error.to_string()))??;
     let deadline = Instant::now() + IO_TIMEOUT;
     loop {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                tokio::time::sleep_until((Instant::now() + LOCK_RETRY).min(deadline)).await;
+            }
             Err(TryLockError::WouldBlock) => return Err(DaemonError::Message("The daemon discovery directory is busy.")),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -96,20 +103,23 @@ pub fn app_version() -> Result<Value, DaemonError> {
 
 /// Query the daemon in a runtime directory selected by the caller.
 pub fn app_version_in(directory: &RuntimeDir) -> Result<Value, DaemonError> {
-    let records = {
-        let _lock = lock_discovery(directory)?;
-        Discovery::scan(directory).map_err(|error| DaemonError::Detail(error.to_string()))?
-    };
-    let record = records
-        .iter()
-        .filter(|record| record.app == DAEMON_ID)
-        .max_by_key(|record| (record.started, record.pid))
-        .ok_or(DaemonError::Message("No ShellCraft daemon is running."))?;
-    app_version_from(record, Instant::now() + IO_TIMEOUT)
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
+    runtime.block_on(async {
+        let records = {
+            let _lock = lock_discovery(directory).await?;
+            Discovery::scan(directory).map_err(|error| DaemonError::Detail(error.to_string()))?
+        };
+        let record = records
+            .iter()
+            .filter(|record| record.app == DAEMON_ID)
+            .max_by_key(|record| (record.started, record.pid))
+            .ok_or(DaemonError::Message("No ShellCraft daemon is running."))?;
+        app_version_from(record, Instant::now() + IO_TIMEOUT).await
+    })
 }
 
 /// Query an authorized discovery record within the caller's remaining time budget.
-fn app_version_from(record: &InstanceRecord, deadline: Instant) -> Result<Value, DaemonError> {
+async fn app_version_from(record: &InstanceRecord, deadline: Instant) -> Result<Value, DaemonError> {
     if Instant::now() >= deadline {
         return Err(DaemonError::Message("The ShellCraft daemon request timed out."));
     }
@@ -118,9 +128,8 @@ fn app_version_from(record: &InstanceRecord, deadline: Instant) -> Result<Value,
         return Err(DaemonError::Message("The discovery record describes a different app."));
     }
     let request = craft_control_protocol::request_line(1, Some(&record.token), VERSION_METHOD, &json!({}));
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
-    let response = runtime
-        .block_on(async { tokio::time::timeout_at(deadline.into(), exchange(&record.endpoint, request.as_bytes())).await })
+    let response = tokio::time::timeout_at(deadline, exchange(&record.endpoint, request.as_bytes()))
+        .await
         .map_err(|_| DaemonError::Message("The ShellCraft daemon did not respond in time."))??;
     let reply: Value = serde_json::from_slice(&response).map_err(|error| DaemonError::Detail(error.to_string()))?;
     if reply["id"].as_u64() != Some(1) {
@@ -175,6 +184,27 @@ async fn exchange(endpoint: &Endpoint, request: &[u8]) -> Result<Vec<u8>, Daemon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_contended_discovery_lock_leaves_the_executor_free_to_release_it() {
+        let directory = tempfile::tempdir().expect("temporary discovery directory");
+        let discovery = RuntimeDir::at(directory.path()).expect("valid discovery directory");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("single-thread executor");
+        runtime.block_on(async {
+            let held = lock_discovery(&discovery).await.expect("first discovery lock");
+            let release = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                held.set_len(7).expect("write to the discovery lock before releasing it");
+                drop(held);
+            });
+            let next = tokio::time::timeout(Duration::from_secs(2), lock_discovery(&discovery))
+                .await
+                .expect("executor kept running")
+                .expect("acquire the lock after the release task runs");
+            assert_eq!(next.metadata().unwrap().len(), 7);
+            release.await.expect("release task finished");
+        });
+    }
 
     #[test]
     fn daemon_reply_uses_known_translation_keys_and_preserves_other_reasons() {
