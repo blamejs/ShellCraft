@@ -1627,6 +1627,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-process"
+version = "0.1.0"
+dependencies = [
+ "craft-testkit",
+ "process-wrap",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "craft-pty"
 version = "0.1.0"
 dependencies = [
@@ -1634,6 +1643,7 @@ dependencies = [
  "craft-testkit",
  "mio",
  "rustix 1.1.6",
+ "stats_alloc",
 ]
 
 [[package]]
@@ -5479,6 +5489,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "process-wrap"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3655b18489c90df24f2c401ac65f908b17210e59cf676127f79890f67f3e30e"
+dependencies = [
+ "indexmap",
+ "nix",
+ "windows",
+]
+
+[[package]]
 name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6253,6 +6274,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellcraft-cli"
+version = "0.1.0"
+dependencies = [
+ "craft-atomic",
+ "craft-i18n",
+ "craft-testkit",
+ "serde_json",
+ "shellcraft-engine",
+]
+
+[[package]]
+name = "shellcraft-engine"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "shellcraft-formats"
 version = "0.1.0"
 
@@ -6283,7 +6322,6 @@ dependencies = [
 name = "shellcraft-proto"
 version = "0.1.0"
 dependencies = [
- "shellcraft-model",
  "stats_alloc",
 ]
 
@@ -8468,8 +8506,10 @@ dependencies = [
  "craft-xtask",
  "proc-macro2",
  "serde_json",
+ "shellcraft-engine",
  "shellcraft-formats",
  "toml_edit",
+ "unicode-ident",
 ]
 
 [[package]]
