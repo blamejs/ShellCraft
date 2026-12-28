@@ -1,4 +1,4 @@
-//! Allocator-free decoding of terminal text attributes. Palette entries stay as indices so the
+//! Allocation-free decoding of terminal text attributes. Palette entries stay as indices so the
 //! renderer can apply its current theme.
 
 use crate::SgrParams;

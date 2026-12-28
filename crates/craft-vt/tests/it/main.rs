@@ -4,6 +4,7 @@ mod paste;
 mod rendition;
 
 use craft_testkit::hostile::{HammerConfig, hammer};
+use craft_vt::rendition::Rendition;
 use craft_vt::{Parser, Query, SgrParams, Sink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,38 +17,50 @@ enum Action {
     Query(Query),
 }
 
-#[derive(Default)]
-struct Record(Vec<Action>);
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Record {
+    actions: Vec<Action>,
+    rendition: Rendition,
+    changes: Vec<Rendition>,
+}
 
 impl Sink for Record {
     fn print(&mut self, c: char) {
-        self.0.push(Action::Print(c));
+        self.actions.push(Action::Print(c));
     }
     fn carriage_return(&mut self) {
-        self.0.push(Action::CarriageReturn);
+        self.actions.push(Action::CarriageReturn);
     }
     fn line_feed(&mut self) {
-        self.0.push(Action::LineFeed);
+        self.actions.push(Action::LineFeed);
     }
     fn backspace(&mut self) {
-        self.0.push(Action::Backspace);
+        self.actions.push(Action::Backspace);
     }
     fn tab(&mut self) {
-        self.0.push(Action::Tab);
+        self.actions.push(Action::Tab);
+    }
+    fn graphic_rendition(&mut self, params: SgrParams<'_>) {
+        self.rendition.apply(params);
+        self.changes.push(self.rendition);
     }
     fn query(&mut self, query: Query) {
-        self.0.push(Action::Query(query));
+        self.actions.push(Action::Query(query));
     }
 }
 
 /// The actions for `chunks`, given to one parser one after another.
 fn actions(chunks: &[&[u8]]) -> Vec<Action> {
+    record(chunks).actions
+}
+
+fn record(chunks: &[&[u8]]) -> Record {
     let mut parser = Parser::new();
     let mut record = Record::default();
     for chunk in chunks {
         parser.advance(&mut record, chunk);
     }
-    record.0
+    record
 }
 
 /// The printed text of `actions`.
@@ -280,13 +293,13 @@ fn a_split_anywhere_gives_the_same_actions() {
 #[test]
 fn damaged_input_prints_no_control_and_splits_change_nothing() {
     hammer(&HammerConfig::new("craft-vt mixed output", 4_000), MIXED, |data| {
-        let whole = actions(&[data]);
-        if let Some(c) = text(&whole).chars().find(|c| is_control(*c)) {
+        let whole = record(&[data]);
+        if let Some(c) = text(&whole.actions).chars().find(|c| is_control(*c)) {
             panic!("printed the control {c:?}");
         }
         let (head, tail) = data.split_at(data.len() / 2);
-        assert_eq!(actions(&[head, tail]), whole, "split in half");
+        assert_eq!(record(&[head, tail]), whole, "split in half");
         let bytes: Vec<&[u8]> = data.chunks(1).collect();
-        assert_eq!(actions(&bytes), whole, "one byte at a time");
+        assert_eq!(record(&bytes), whole, "one byte at a time");
     });
 }
