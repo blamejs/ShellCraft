@@ -23,6 +23,8 @@ jobs:
     with:
       timeout-minutes: 90
       os: '["ubuntu-24.04","macos-latest","windows-latest"]'
+      # cargo-deny for the licenses step of `cargo xtask ci`, which fails without it.
+      tools: cargo-nextest@0.9.150,cargo-deny@0.20.2
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
