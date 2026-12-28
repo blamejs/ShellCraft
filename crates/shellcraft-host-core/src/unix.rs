@@ -77,6 +77,9 @@ impl InProcessSession {
         helper: &Path,
         resolve: impl FnOnce() -> Spawn + Send + 'static,
     ) -> io::Result<PendingSession> {
+        if size.rows == 0 || size.columns == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, GridError::Empty));
+        }
         let (send, receive) = mpsc::sync_channel(1);
         let helper = PathBuf::from(helper);
         thread::Builder::new().name("shellcraft-terminal-launch".into()).spawn(move || {
@@ -209,10 +212,12 @@ struct Reaper {
 
 impl Reaper {
     fn start() -> io::Result<Self> {
-        Self::start_worker(|| {})
+        let (reaper, worker) = Self::start_worker(|| {})?;
+        drop(worker);
+        Ok(reaper)
     }
 
-    fn start_worker(before_first_poll: impl FnOnce() + Send + 'static) -> io::Result<Self> {
+    fn start_worker(before_first_poll: impl FnOnce() + Send + 'static) -> io::Result<(Self, thread::JoinHandle<()>)> {
         let (children, receive) = mpsc::sync_channel::<Child>(1);
         let mut poll = Poll::new()?;
         let wake = Arc::new(Waker::new(poll.registry(), Token(0))?);
@@ -220,7 +225,7 @@ impl Reaper {
         let worker_finished = Arc::clone(&finished);
         let worker_wake = Arc::clone(&wake);
         let mut events = Events::with_capacity(1);
-        thread::Builder::new().name("shellcraft-terminal-reaper".into()).spawn(move || {
+        let worker = thread::Builder::new().name("shellcraft-terminal-reaper".into()).spawn(move || {
             if !worker_finished.load(Ordering::Acquire) {
                 before_first_poll();
                 loop {
@@ -242,7 +247,7 @@ impl Reaper {
                 let _ = child.wait();
             }
         })?;
-        Ok(Self { children, finished, wake: Some(wake) })
+        Ok((Self { children, finished, wake: Some(wake) }, worker))
     }
 
     fn finish(&mut self) {
@@ -277,16 +282,18 @@ mod tests {
         let id = "40fd6499-7058-4776-99fe-bc11ec342166".parse::<SessionId>()?;
         let (worker, started) = mpsc::sync_channel(1);
         let (release, allow_resolution) = mpsc::sync_channel(1);
-        let timeout = Duration::from_secs(5);
         let owner = thread::current().id();
-        let size = ScreenSize { columns: 0, rows: 24 };
-        let mut pending = InProcessSession::begin_launch(id, size, 0, Path::new("/unused/pty-helper"), move || {
-            let _ = worker.try_send(thread::current().id());
-            let _ = allow_resolution.recv_timeout(timeout);
+        let size = ScreenSize { columns: 80, rows: 24 };
+        let mut pending = InProcessSession::begin_launch(id, size, 0, Path::new("unused-pty-helper"), move || {
+            let resolver = thread::current().id();
+            let _ = worker.try_send(resolver);
+            if resolver != owner {
+                let _ = allow_resolution.recv();
+            }
             Spawn::new(craft_pty::FALLBACK_SHELL)
         })?;
 
-        assert_ne!(started.recv_timeout(timeout)?, owner);
+        assert_ne!(started.recv()?, owner);
         assert!(pending.try_take()?.is_none());
         release.try_send(())?;
         Ok(())
@@ -296,22 +303,17 @@ mod tests {
     fn dropping_the_owner_wakes_a_delayed_reaper() -> Result<(), Box<dyn std::error::Error>> {
         let (worker, entered_poll) = mpsc::sync_channel(1);
         let (release, allow_poll) = mpsc::sync_channel(1);
-        let timeout = Duration::from_secs(5);
-        let reaper = Reaper::start_worker(move || {
+        let (reaper, reaper_worker) = Reaper::start_worker(move || {
             let _ = worker.try_send(());
-            let _ = allow_poll.recv_timeout(timeout);
+            let _ = allow_poll.recv();
         })?;
         let wake = Arc::downgrade(reaper.wake.as_ref().ok_or_else(|| io::Error::other("missing reaper waker"))?);
 
-        entered_poll.recv_timeout(timeout)?;
+        entered_poll.recv()?;
         drop(reaper);
         assert!(wake.upgrade().is_some());
         release.try_send(())?;
-
-        let deadline = std::time::Instant::now() + timeout;
-        while wake.strong_count() != 0 && std::time::Instant::now() < deadline {
-            thread::yield_now();
-        }
+        reaper_worker.join().map_err(|_| io::Error::other("reaper worker panicked"))?;
         assert!(wake.upgrade().is_none());
         Ok(())
     }
