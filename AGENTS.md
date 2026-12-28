@@ -141,13 +141,21 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
 | `craft-process` | L2 |
+| `craft-pty` | L2 |
+| `craft-queue` | L0 |
 | `craft-term-grid` | L1 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-model` | L0 |
+| `shellcraft-engine` | L4 |
+| `shellcraft-cli` | L5 |
+| `shellcraft-proto` | L0 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
+
+`craft-queue`'s `mio` feature links an OS poller. Only crates at L2 or above turn it on.
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
 `craft-keywrap`, `craft-scrub`, `craft-term-grid`, `craft-oauth`, `craft-chat`'s `http` feature or
@@ -362,8 +370,14 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 
 | Module | Part of the hot path |
 |--------|----------------------|
+| `crates/craft-pty/src/input.rs` | the input queue between a keystroke and the PTY write |
+| `crates/craft-pty/src/paste.rs` | the canonical-mode pieces of a PTY write |
+| `crates/craft-pty/src/unix/io_loop.rs` | PTY reads and writes |
+| `crates/craft-pty/src/unix/pty.rs` | PTY reads and writes |
 | `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
+| `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
+| `crates/shellcraft-proto/src` | checking and applying screen frame sequence state |
 
 ### Translations
 
@@ -472,6 +486,7 @@ failure:
 | `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
 | `hotpath` | fails on explicit lock identifiers in the declared hot-path modules and reports possible allocations |
+| `docs` | the generated command and MCP pages match the command registry |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`

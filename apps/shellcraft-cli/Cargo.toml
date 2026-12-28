@@ -1,0 +1,24 @@
+[package]
+name = "shellcraft-cli"
+description = "ShellCraft's command-line application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+craft-atomic.workspace = true
+craft-control.workspace = true
+craft-i18n.workspace = true
+craft-mcp.workspace = true
+craft-mcp-server.workspace = true
+shellcraft-engine.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+craft-testkit.workspace = true
+
+[lints]
+workspace = true
