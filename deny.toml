@@ -1,22 +1,37 @@
 # cargo-deny configuration: the license allowlist of storytold/craft-contrib `standards/licences.md`
 # (https://github.com/storytold/craft-contrib/blob/main/standards/licences.md) and the allowed sources.
+# `cargo xtask licenses` checks this file against that list and the source rules, then runs
+# `cargo deny --locked check advisories bans licenses sources`.
 
 [graph]
 all-features = true
 
 [advisories]
 yanked = "deny"
+# Report unmaintained and unsound crates anywhere in the dependency graph, not only direct dependencies.
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable. craft-i18n and craft-update (directly and through the sigstore crates) bring it in; remove this entry when both stop using chrono." },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained, not vulnerable. zbus 5 brings it in, through accesskit_unix (eframe) and craft-platform; remove this entry when they move to zbus 6 and zvariant is no longer in Cargo.lock." },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained, not vulnerable. zbus 5 brings it in, through accesskit_unix (eframe) and craft-platform; remove this entry when they move to zbus 6 and zbus_names is no longer in Cargo.lock." },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained, not vulnerable. zbus 5 brings it in through zvariant, for accesskit_unix (eframe) and craft-platform; remove this entry when they move to zbus 6 and zvariant_derive is no longer in Cargo.lock." },
+]
 
 [licenses]
 confidence-threshold = 0.93
+# Dev-only dependencies are license-checked too (build-only ones are by default).
+include-dev = true
 allow = [
     "ISC",
     "MIT",
+    "MIT-0",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "Unicode-3.0",
+    "Unicode-DFS-2016",
     "Zlib",
     "BSL-1.0",
     "0BSD",
@@ -31,12 +46,21 @@ allow = [
     "Ubuntu-font-1.0",
     "Bitstream-Vera",
     "LicenseRef-Public-Domain",
-    # Third-party dependencies used unmodified only (standards/licences.md, MPL-2.0).
-    "MPL-2.0",
+]
+# The whole allowlist is kept, including identifiers no dependency uses yet.
+unused-allowed-license = "allow"
+# MPL-2.0 is allowed only for third-party crates used unmodified (standards/licences.md, MPL-2.0),
+# each named in its own entry: `{ allow = ["MPL-2.0"], crate = "<name>" }`.
+# `cargo xtask licenses` rejects an entry for `xtask`, a `shellcraft` crate, `craft` or a `craft-` crate.
+exceptions = [
+    # craft-settings uses it through dirs and dirs-sys.
+    { allow = ["MPL-2.0"], crate = "option-ext" },
 ]
 
 [licenses.private]
-ignore = true
+# The workspace's own unpublished crates, and Git dependencies with `publish = false`, are
+# license-checked like every other crate.
+ignore = false
 
 [bans]
 multiple-versions = "warn"
@@ -47,5 +71,7 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Every Git dependency names the commit it builds from.
+required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-org = { github = ["storytold"] }

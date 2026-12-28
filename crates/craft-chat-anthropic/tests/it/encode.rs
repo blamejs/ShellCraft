@@ -286,13 +286,13 @@ fn tool_calls_results_and_tools_carry_their_json() {
 
 #[test]
 fn arguments_or_schemas_that_are_not_objects_fail_before_sending() {
-    for arguments in ["[1]", "{\"a\":", "\"text\"", "{} {}"] {
+    for arguments in ["[1]", "{\"a\":", "\"text\"", "{} {}", "\u{a0}", "\u{b}"] {
         let request = request(vec![Message {
             role: Role::Assistant,
             parts: vec![Part::ToolCall { id: "c".into(), name: "n".into(), arguments: arguments.into() }],
             cache: CacheHint::None,
         }]);
-        assert!(matches!(encode_err(&request), CallError::Invalid { .. }), "{arguments}");
+        assert!(matches!(encode_err(&request), CallError::Invalid { .. }), "{arguments:?}");
     }
     let mut request = request(vec![]);
     request.tools = vec![ToolDef { name: "t".into(), description: String::new(), schema: "true".into() }];
