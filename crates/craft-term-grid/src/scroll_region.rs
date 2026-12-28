@@ -1,9 +1,9 @@
 use crate::{Cell, Cursor, Grid};
 
 pub(super) struct ScrollRegion {
-    top: usize,
-    bottom: usize,
-    origin_mode: bool,
+    pub(super) top: usize,
+    pub(super) bottom: usize,
+    pub(super) origin_mode: bool,
 }
 
 impl ScrollRegion {
@@ -73,11 +73,11 @@ impl Grid {
 
     fn shift_region(&mut self, up: bool) {
         let ScrollRegion { top, bottom, .. } = self.scroll_region;
-        let first = self.ring_slot(self.screen_top + top);
-        let last = self.ring_slot(self.screen_top + bottom);
-        self.reordered_rows = true;
+        let first = self.ring_slot(self.screen.top + top);
+        let last = self.ring_slot(self.screen.top + bottom);
+        self.screen.reordered_rows = true;
         if first <= last {
-            let rows = &mut self.row_order[first..=last];
+            let rows = &mut self.screen.row_order[first..=last];
             if up {
                 rows.rotate_left(1);
             } else {
@@ -99,14 +99,14 @@ impl Grid {
     }
 
     fn swap_screen_rows(&mut self, first: usize, second: usize) {
-        let first = self.ring_slot(self.screen_top + first);
-        let second = self.ring_slot(self.screen_top + second);
-        self.row_order.swap(first, second);
+        let first = self.ring_slot(self.screen.top + first);
+        let second = self.ring_slot(self.screen.top + second);
+        self.screen.row_order.swap(first, second);
     }
 
     fn blank_screen_row(&mut self, row: usize) {
         let slot = self.screen_row(row);
         self.row_cells_mut(slot).fill(Cell::Blank);
-        self.wrapped[slot] = false;
+        self.screen.wrapped[slot] = false;
     }
 }

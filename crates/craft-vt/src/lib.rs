@@ -67,7 +67,7 @@ use vte::Perform;
 
 mod screen;
 
-pub use screen::{CursorMove, EraseRange, ScreenControl};
+pub use screen::{CursorMove, EraseRange, ScreenControl, ScreenSwitch};
 
 /// The actions a [`Parser`] reports.
 pub trait Sink {
@@ -248,13 +248,18 @@ impl<S: Sink> Actions<'_, S> {
     #[cold]
     #[inline(never)]
     fn screen_action(&mut self, params: &vte::Params, intermediates: &[u8], action: char) {
-        let control = match intermediates {
-            [] => screen::decode(params, action),
-            [b'?'] => screen::decode_private(params, action),
-            _ => None,
-        };
-        if let Some(control) = control {
-            self.sink.screen_control(control);
+        match intermediates {
+            [] => {
+                if let Some(control) = screen::decode(params, action) {
+                    self.sink.screen_control(control);
+                }
+            }
+            [b'?'] if matches!(action, 'h' | 'l') => {
+                for control in params.iter().filter_map(|group| screen::decode_private(group, action == 'h')) {
+                    self.sink.screen_control(control);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -308,6 +313,8 @@ impl<S: Sink> Perform for Actions<'_, S> {
             match byte {
                 b'D' => self.sink.line_feed(),
                 b'M' => self.sink.screen_control(ScreenControl::ReverseIndex),
+                b'7' => self.sink.screen_control(ScreenControl::SaveCursor),
+                b'8' => self.sink.screen_control(ScreenControl::RestoreCursor),
                 _ => {}
             }
         }

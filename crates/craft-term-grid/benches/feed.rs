@@ -13,7 +13,9 @@ fn main() -> Result<(), GridError> {
     let sample = "\x1b[1;34mworkspace\x1b[0m\t café 進行\r\noutput updated\x08.\r\n";
     let input = sample.repeat((1_usize << 20).div_ceil(sample.len()));
     measure("parser to grid", passes, &input, b"")?;
-    measure("parser to grid within margins", passes, &input, b"\x1b[2;49r\x1b[49H")
+    measure("parser to grid within margins", passes, &input, b"\x1b[2;49r\x1b[49H")?;
+    measure("parser to alternate grid", passes, &input, b"\x1b[?1049h")?;
+    measure("parser and alternate-screen switches", passes, &"\x1b[?1049hpage\x1b[?1049l".repeat(512), b"")
 }
 
 fn measure(label: &str, passes: i32, input: &str, setup: &[u8]) -> Result<(), GridError> {

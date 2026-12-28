@@ -1,6 +1,51 @@
 use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel, TerminalQuery};
 
 #[test]
+fn fullscreen_program_returns_to_the_shell_cursor_and_output() -> Result<(), GridError> {
+    let bytes = b"old\r\nmain\r\ntail\x1b[2;3H\x1b[?1049hALT\r\nX\r\nY\x1b[?1049l";
+    for split in 0..=bytes.len() {
+        let mut grid = Grid::new(6, 2, 2)?;
+        let mut feed = TerminalFeed::new();
+        let (first, rest) = bytes.split_at(split);
+        feed.advance(&mut grid, first);
+        feed.advance(&mut grid, rest);
+        assert_eq!(grid.cursor(), Cursor { row: 1, column: 2 }, "split at {split}");
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single('m')), "split at {split}");
+        assert_eq!(grid.cell(1, 0), Some(Cell::Single('t')), "split at {split}");
+        assert_eq!(grid.history_len(), 1);
+        assert_eq!(grid.history_cell(0, 0), Some(Cell::Single('o')));
+        grid.clear_row_damage();
+        feed.advance(&mut grid, b"\x1b[?47h");
+        assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(grid.history_len(), 0);
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single('X')));
+        assert_eq!(grid.cursor(), Cursor { row: 1, column: 2 });
+        feed.advance(&mut grid, b"\x1b[?1047l\x1b[?47h");
+        assert_eq!(grid.cell(0, 0), Some(Cell::Blank));
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_saves_are_screen_local_and_restore_origin_and_pending_wrap() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 4, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[4;3H\x1b8");
+    assert_eq!(grid.cursor(), Cursor::default());
+    feed.advance(&mut grid, b"\x1b[2;4r\x1b[?6h\x1b[2;4HX\x1b7\x1b[?47h\x1b[?6l\x1b[1;2H\x1b[s\x1b[4;4H\x1b[u");
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 1 });
+    feed.advance(&mut grid, b"\x1b[?47l\x1b[?1048l");
+    assert_eq!(grid.cursor(), Cursor { row: 2, column: 3 });
+    assert_eq!(grid.reported_cursor(), Cursor { row: 1, column: 3 });
+    feed.advance(&mut grid, b"Y\x1b[?1048h\x1b[1;4H\x1b[1u");
+    assert_eq!(grid.cell(3, 0), Some(Cell::Single('Y')));
+    assert_eq!(grid.reported_cursor(), Cursor { row: 0, column: 3 });
+    feed.advance(&mut grid, b"\x1b[?1048l");
+    assert_eq!(grid.reported_cursor(), Cursor { row: 2, column: 1 });
+    Ok(())
+}
+
+#[test]
 fn output_decoding_preserves_grid_content_at_every_split() -> Result<(), GridError> {
     let bytes = "a\x1b[31mé文\rb\nc".as_bytes();
     for split in 0..=bytes.len() {

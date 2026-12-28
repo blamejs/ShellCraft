@@ -19,6 +19,14 @@ pub enum EraseRange {
     All,
 }
 
+/// How switching between the primary and alternate buffers affects their contents and cursor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScreenSwitch {
+    Preserve,
+    ClearOnLeave,
+    SaveCursorAndClear,
+}
+
 /// Display actions that do not print a character or request a response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScreenControl {
@@ -35,10 +43,16 @@ pub enum ScreenControl {
     SetOriginMode(bool),
     /// Move up one line, scrolling down at the top margin.
     ReverseIndex,
+    SaveCursor,
+    RestoreCursor,
+    SwitchScreen {
+        alternate: bool,
+        mode: ScreenSwitch,
+    },
 }
 
 pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl> {
-    if !matches!(action, 'A'..='H' | 'J' | 'K' | '`' | 'a' | 'd' | 'e' | 'f' | 'r') {
+    if !matches!(action, 'A'..='H' | 'J' | 'K' | '`' | 'a' | 'd' | 'e' | 'f' | 'r' | 's' | 'u') {
         return None;
     }
     let mut groups = params.iter();
@@ -72,17 +86,23 @@ pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl
         'J' if first == 3 => return Some(ScreenControl::EraseHistory),
         'J' => return erase_range(first).map(ScreenControl::EraseDisplay),
         'K' => return erase_range(first).map(ScreenControl::EraseLine),
+        's' if first == 0 => return Some(ScreenControl::SaveCursor),
+        'u' if first == 0 => return Some(ScreenControl::RestoreCursor),
         _ => return None,
     }))
 }
 
-pub(super) fn decode_private(params: &vte::Params, action: char) -> Option<ScreenControl> {
-    let origin_mode = match action {
-        'h' => true,
-        'l' => false,
+pub(super) fn decode_private(group: &[u16], enabled: bool) -> Option<ScreenControl> {
+    let mode = match group {
+        [6] => return Some(ScreenControl::SetOriginMode(enabled)),
+        [47] => ScreenSwitch::Preserve,
+        [1047] => ScreenSwitch::ClearOnLeave,
+        [1048] if enabled => return Some(ScreenControl::SaveCursor),
+        [1048] => return Some(ScreenControl::RestoreCursor),
+        [1049] => ScreenSwitch::SaveCursorAndClear,
         _ => return None,
     };
-    params.iter().any(|group| group == [6]).then_some(ScreenControl::SetOriginMode(origin_mode))
+    Some(ScreenControl::SwitchScreen { alternate: enabled, mode })
 }
 
 fn number(parameter: Option<&[u16]>) -> Option<u16> {

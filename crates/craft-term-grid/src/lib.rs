@@ -11,9 +11,11 @@ use damage::RowDamage;
 use unicode_width::UnicodeWidthChar;
 
 mod feed;
+mod screen_buffer;
 mod screen_control;
 mod scroll_region;
 
+use screen_buffer::ScreenBuffer;
 use scroll_region::ScrollRegion;
 
 pub use feed::{OscTerminator, TerminalFeed, TerminalQuery};
@@ -68,7 +70,7 @@ pub trait TerminalModel {
     fn line_feed(&mut self);
     fn backspace(&mut self);
     fn tab(&mut self);
-    /// Applies a cursor move or an erase within the current screen.
+    /// Applies cursor, erase or screen-buffer controls.
     fn screen_control(&mut self, _control: craft_vt::ScreenControl) {}
     fn columns(&self) -> usize;
     fn rows(&self) -> usize;
@@ -85,18 +87,16 @@ pub trait TerminalModel {
 
 /// A fixed screen with a bounded ring of historical rows.
 ///
-/// Printing copies at most two cells. A scroll rotates the row ring and clears one
-/// newly exposed row. Neither action allocates. When history fills, additional
-/// scrolls evict the oldest row.
+/// Both screen buffers are allocated at construction. The primary buffer holds
+/// scrollback, and the alternate buffer holds only the viewport.
+/// Printing copies at most two cells. A full-screen scroll rotates the row ring
+/// and clears one newly exposed row. Neither action allocates.
 pub struct Grid {
     columns: usize,
     rows: usize,
-    cells: Vec<Cell>,
-    wrapped: Vec<bool>,
-    row_order: Vec<u32>,
-    reordered_rows: bool,
-    screen_top: usize,
-    history_len: usize,
+    screen: ScreenBuffer,
+    inactive_screen: ScreenBuffer,
+    alternate_active: bool,
     cursor: Cursor,
     pending_wrap: bool,
     damage: RowDamage,
@@ -108,30 +108,16 @@ impl Grid {
         if columns == 0 || rows == 0 {
             return Err(GridError::Empty);
         }
-        let total_rows = rows.checked_add(history).ok_or(GridError::TooLarge)?;
-        let cell_count = columns.checked_mul(total_rows).filter(|&count| count <= MAX_CELLS).ok_or(GridError::TooLarge)?;
-        let mut cells = Vec::new();
-        cells.try_reserve_exact(cell_count).map_err(|_| GridError::OutOfMemory)?;
-        let mut wrapped = Vec::new();
-        wrapped.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
-        let mut row_order = Vec::new();
-        row_order.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
-        cells.resize(cell_count, Cell::Blank);
-        wrapped.resize(total_rows, false);
-        // The cell cap also bounds the number of rows, even at one column.
-        row_order.extend((0..total_rows).map(|slot| slot as u32));
-
+        let screen = ScreenBuffer::new(columns, rows, history)?;
+        let inactive_screen = ScreenBuffer::new(columns, rows, 0)?;
         let damage = RowDamage::new(rows)?;
         let scroll_region = ScrollRegion::full(rows);
         Ok(Self {
             columns,
             rows,
-            cells,
-            wrapped,
-            row_order,
-            reordered_rows: false,
-            screen_top: 0,
-            history_len: 0,
+            screen,
+            inactive_screen,
+            alternate_active: false,
             cursor: Cursor::default(),
             pending_wrap: false,
             damage,
@@ -156,40 +142,41 @@ impl Grid {
     }
 
     fn screen_row(&self, row: usize) -> usize {
-        self.physical_slot(self.ring_slot(self.screen_top + row))
+        self.physical_slot(self.ring_slot(self.screen.top + row))
     }
 
     fn history_row(&self, row: usize) -> Option<usize> {
-        (row < self.history_len).then(|| self.physical_slot(self.ring_slot(self.screen_top + self.wrapped.len() - self.history_len + row)))
+        (row < self.screen.history_len)
+            .then(|| self.physical_slot(self.ring_slot(self.screen.top + self.screen.wrapped.len() - self.screen.history_len + row)))
     }
 
     fn physical_slot(&self, logical_slot: usize) -> usize {
-        if self.reordered_rows { self.row_order[logical_slot] as usize } else { logical_slot }
+        if self.screen.reordered_rows { self.screen.row_order[logical_slot] as usize } else { logical_slot }
     }
 
     /// A slot computed from two in-range row indices crosses the ring boundary at most once.
     fn ring_slot(&self, index: usize) -> usize {
-        let slots = self.wrapped.len();
+        let slots = self.screen.wrapped.len();
         if index < slots { index } else { index - slots }
     }
 
     fn row_cells_mut(&mut self, slot: usize) -> &mut [Cell] {
         let start = slot * self.columns;
-        &mut self.cells[start..start + self.columns]
+        &mut self.screen.cells[start..start + self.columns]
     }
 
     fn scroll(&mut self) {
-        self.screen_top = self.ring_slot(self.screen_top + 1);
-        self.history_len = (self.history_len + 1).min(self.wrapped.len() - self.rows);
+        self.screen.top = self.ring_slot(self.screen.top + 1);
+        self.screen.history_len = (self.screen.history_len + 1).min(self.screen.wrapped.len() - self.rows);
         let bottom = self.screen_row(self.rows - 1);
         self.row_cells_mut(bottom).fill(Cell::Blank);
-        self.wrapped[bottom] = false;
+        self.screen.wrapped[bottom] = false;
         self.damage.mark_all();
     }
 
     fn wrap(&mut self) {
         let slot = self.screen_row(self.cursor.row);
-        self.wrapped[slot] = true;
+        self.screen.wrapped[slot] = true;
         self.damage.mark_current();
         self.line_feed();
         self.carriage_return();
@@ -268,26 +255,26 @@ impl TerminalModel for Grid {
     }
 
     fn cell(&self, row: usize, column: usize) -> Option<Cell> {
-        (row < self.rows && column < self.columns).then(|| self.cells[self.screen_row(row) * self.columns + column])
+        (row < self.rows && column < self.columns).then(|| self.screen.cells[self.screen_row(row) * self.columns + column])
     }
 
     fn row_wrapped(&self, row: usize) -> Option<bool> {
-        (row < self.rows).then(|| self.wrapped[self.screen_row(row)])
+        (row < self.rows).then(|| self.screen.wrapped[self.screen_row(row)])
     }
 
     fn history_len(&self) -> usize {
-        self.history_len
+        self.screen.history_len
     }
 
     fn history_cell(&self, row: usize, column: usize) -> Option<Cell> {
         if column >= self.columns {
             return None;
         }
-        self.history_row(row).map(|slot| self.cells[slot * self.columns + column])
+        self.history_row(row).map(|slot| self.screen.cells[slot * self.columns + column])
     }
 
     fn history_row_wrapped(&self, row: usize) -> Option<bool> {
-        self.history_row(row).map(|slot| self.wrapped[slot])
+        self.history_row(row).map(|slot| self.screen.wrapped[slot])
     }
 }
 

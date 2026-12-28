@@ -13,10 +13,13 @@ impl Grid {
                 self.erase_line(self.cursor.row, range);
             }
             ScreenControl::EraseDisplay(range) => self.erase_display(range),
-            ScreenControl::EraseHistory => self.history_len = 0,
+            ScreenControl::EraseHistory => self.screen.history_len = 0,
             ScreenControl::SetMargins { top, bottom } => self.set_margins(top, bottom),
             ScreenControl::SetOriginMode(origin_mode) => self.set_origin_mode(origin_mode),
             ScreenControl::ReverseIndex => self.reverse_index(),
+            ScreenControl::SaveCursor => self.save_cursor(),
+            ScreenControl::RestoreCursor => self.restore_cursor(),
+            ScreenControl::SwitchScreen { alternate, mode } => self.switch_screen(alternate, mode),
         }
     }
 
@@ -78,9 +81,9 @@ impl Grid {
         if changed {
             erased.fill(Cell::Blank);
         }
-        let unwrapped = erases_wrap && self.wrapped[slot];
+        let unwrapped = erases_wrap && self.screen.wrapped[slot];
         if unwrapped {
-            self.wrapped[slot] = false;
+            self.screen.wrapped[slot] = false;
         }
         if changed || unwrapped {
             self.damage.mark_row(row);
