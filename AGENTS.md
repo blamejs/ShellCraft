@@ -139,6 +139,8 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
 | `craft-keywrap` | L1 |
+| `craft-layered-file` | L2 |
+| `craft-process` | L2 |
 | `craft-pty` | L2 |
 | `craft-term-grid` | L1 |
 | `craft-vault` | L1 |
@@ -303,20 +305,20 @@ the commit. Results are compared between runs and are never asserted in a unit t
 
 ### Hot-path modules
 
-The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check
-does not exist yet. When it is added, it reads the modules listed here and fails on `Mutex` and
-`RwLock` in them.
+A pull request that adds a hot-path module adds its row here. `cargo xtask hotpath` fails when it
+finds a `Mutex` or `RwLock` identifier in the listed Rust sources. It also warns about operations
+that may allocate. The counting allocator in each hot-path benchmark checks actual allocations.
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `craft-pty::input` | the input queue between a keystroke and the PTY write |
-| `craft-pty::paste` | the canonical-mode pieces of a PTY write |
-| `craft-pty::unix::io_loop` | PTY reads and writes |
-| `craft-pty::unix::pty` | PTY reads and writes |
-| `crates/craft-vt` | parsing PTY output |
-| `crates/craft-term-grid` | updating terminal cells and scrollback |
-| `shellcraft-host-core::unix` | nonblocking PTY input, output, and screen updates |
-| `crates/shellcraft-proto` | checking and applying screen frame sequence state |
+| `crates/craft-pty/src/input.rs` | the input queue between a keystroke and the PTY write |
+| `crates/craft-pty/src/paste.rs` | the canonical-mode pieces of a PTY write |
+| `crates/craft-pty/src/unix/io_loop.rs` | PTY reads and writes |
+| `crates/craft-pty/src/unix/pty.rs` | PTY reads and writes |
+| `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
+| `crates/craft-term-grid/src` | updating terminal cells and scrollback |
+| `crates/shellcraft-host-core/src/unix.rs` | nonblocking PTY input, output, and screen updates |
+| `crates/shellcraft-proto/src` | checking and applying screen frame sequence state |
 
 ### Translations
 
@@ -345,7 +347,8 @@ GitHub, and every Git dependency names a `rev`.
   `true`, `[licenses.private] ignore` is set to anything but `false`, or `[licenses.private]`
   sets `ignore-sources` or `registries`;
 - `[graph] all-features` is not `true`, or `targets`, `exclude`, `exclude-dev` or
-  `exclude-unpublished` leaves crates out;
+  `exclude-unpublished` leaves crates out, or `targets`, `exclude`, `all-features` or `exclude-dev`
+  is set at the top level, where it replaces the `[graph]` setting;
 - `[sources]` does not deny unknown registries and Git repositories, allows another registry, an
   `allow-git` or `private` entry or another organization, or does not set
   `required-git-spec = "rev"`;
@@ -358,7 +361,9 @@ It also fails when a `deny.exceptions.toml`, `.deny.exceptions.toml` or
 `.cargo/deny.exceptions.toml` exists in the workspace root or one of its parent folders.
 cargo-deny adds the exceptions in such a file to those in `deny.toml`. It fails too when a
 dependency comes from a path and is not a workspace member, because cargo-deny does not check the
-source of such a package. It then runs
+source of such a package, and when a crate with an MPL-2.0 exception, at any version, comes from
+anywhere but crates.io, because cargo-deny applies an exception to a changed copy of the crate too.
+It then runs
 `cargo deny --locked check advisories bans licenses sources` over the whole workspace. The advisories
 check fetches the RustSec advisory database, so the step needs the network. It fails when cargo-deny
 is not installed (`cargo install cargo-deny --locked`).
@@ -419,6 +424,7 @@ failure:
 | `brands` | user-visible text names no other terminal app (see Assets and product names) |
 | `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
+| `hotpath` | fails on explicit lock identifiers in the declared hot-path modules and reports possible allocations |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`

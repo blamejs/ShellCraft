@@ -200,7 +200,7 @@ impl Spawn {
         if Instant::now() >= deadline {
             return Err(launch_timeout());
         }
-        let (master, slave) = open_pair()?;
+        let (master, slave) = open_pair(deadline)?;
         let pty = Pty::from_master(master)?;
         pty.resize(self.size)?;
         let mut cmd = Command::new(helper);
@@ -329,16 +329,17 @@ impl<F: Write> Write for LaunchIo<F> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
-fn open_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+fn open_pair(deadline: Instant) -> io::Result<(OwnedFd, OwnedFd)> {
     use rustix::fs::{Mode, OFlags, open};
     use rustix::pty::{grantpt, unlockpt};
 
     #[cfg(target_os = "macos")]
-    let master = open("/dev/ptmx", OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())?;
+    let master = open_macos_master(deadline)?;
     #[cfg(not(target_os = "macos"))]
     let master = {
         use rustix::pty::{OpenptFlags, openpt};
 
+        let _ = deadline;
         openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?
     };
     grantpt(&master)?;
@@ -348,8 +349,31 @@ fn open_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
+#[cfg(target_os = "macos")]
+fn open_macos_master(deadline: Instant) -> io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    // XNU can return its private retry code when concurrent master opens race for a slot.
+    // The terminal-side open and the remaining setup operations still report their first error.
+    const EREDRIVEOPEN: i32 = -6;
+    let mut retries = 3;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(launch_timeout());
+        }
+        match open("/dev/ptmx", OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()) {
+            Err(error) if error.raw_os_error() == EREDRIVEOPEN && retries != 0 => {
+                retries -= 1;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")))]
-fn open_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+fn open_pair(_deadline: Instant) -> io::Result<(OwnedFd, OwnedFd)> {
     Err(rustix::io::Errno::NOTSUP.into())
 }
 
@@ -445,7 +469,7 @@ mod tests {
 
     #[test]
     fn a_child_started_after_its_caller_leaves_is_reaped() {
-        let (master, _slave) = open_pair().unwrap();
+        let (master, _slave) = open_pair(Instant::now() + Duration::from_secs(5)).unwrap();
         let terminal = Pty::from_master(master).unwrap();
         let inner = Command::new(FALLBACK_SHELL).arg("-c").arg("exec sleep 5").process_group(0).spawn().unwrap();
         let pid = Pid::from_child(&inner);

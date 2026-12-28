@@ -38,6 +38,7 @@ cargo xtask ci
 | `brands` | user-visible text names no other terminal app |
 | `licenses` | every dependency's license is on the Craft license allowlist, or is MPL-2.0 for a crate that `deny.toml` names; every dependency comes from crates.io or a storytold Git repository at a pinned `rev`; no dependency is yanked or has a RustSec advisory, except the advisories that `deny.toml` ignores with a reason (`deny.toml`, through `cargo deny`) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources; `AGENTS.md` › Save formats lists the formats it does not find |
+| `hotpath` | explicit lock identifiers in the declared hot-path Rust sources, with advisory allocation warnings |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `licenses` step needs

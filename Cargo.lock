@@ -1132,6 +1132,7 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
+ "jiff",
  "serde",
  "serde_json",
  "tokio",
@@ -1159,7 +1160,6 @@ dependencies = [
  "base64 0.22.1",
  "craft-chat",
  "craft-testkit",
- "jiff",
  "serde",
  "serde_json",
  "tokio",
@@ -1445,6 +1445,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-layered-file"
+version = "0.1.0"
+dependencies = [
+ "craft-atomic",
+ "craft-testkit",
+ "libc",
+ "sha2 0.10.9",
+ "similar",
+]
+
+[[package]]
 name = "craft-pages"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
@@ -1526,12 +1537,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-process"
+version = "0.1.0"
+dependencies = [
+ "craft-testkit",
+ "process-wrap",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "craft-pty"
 version = "0.1.0"
 dependencies = [
  "craft-testkit",
  "mio",
  "rustix 1.1.6",
+ "stats_alloc",
 ]
 
 [[package]]
@@ -5315,6 +5336,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "process-wrap"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3655b18489c90df24f2c401ac65f908b17210e59cf676127f79890f67f3e30e"
+dependencies = [
+ "indexmap",
+ "nix",
+ "windows",
+]
+
+[[package]]
 name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6330,6 +6362,12 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "simplecss"
@@ -8226,6 +8264,7 @@ version = "0.1.0"
 dependencies = [
  "craft",
  "craft-xtask",
+ "proc-macro2",
  "serde_json",
  "shellcraft-formats",
  "toml_edit",
