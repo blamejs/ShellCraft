@@ -194,13 +194,7 @@ impl PtyLoop {
     /// wrote part of this reply. The caller retains unsent reply bytes and sets `continuation`
     /// when passing the remainder back. If terminal mode no longer accepts replies, the caller
     /// discards pending replies instead of placing them in canonical or echoed input.
-    pub fn turn_with_reply(
-        &mut self,
-        out: &mut [u8],
-        timeout: Option<Duration>,
-        reply: &[u8],
-        continuation: bool,
-    ) -> io::Result<(Turn, ReplyWrite)> {
+    pub fn turn_with_reply(&mut self, out: &mut [u8], timeout: Option<Duration>, reply: &[u8], continuation: bool) -> io::Result<(Turn, ReplyWrite)> {
         let mut turn = Turn { output: Output::None, written: 0, woken: false, output_waiting: false, line_overflow: false };
         if self.closed {
             return Ok((turn, ReplyWrite::Deferred));
@@ -229,8 +223,11 @@ impl PtyLoop {
                 _ => {}
             }
         }
-        let reply_write =
-            if self.writable && !self.input_closed && has_input { self.write_for_turn(&mut turn, reply, replies_first)? } else { ReplyWrite::Deferred };
+        let reply_write = if self.writable && !self.input_closed && has_input {
+            self.write_for_turn(&mut turn, reply, replies_first)?
+        } else {
+            ReplyWrite::Deferred
+        };
         // An empty `out` reads nothing this turn: a read of 0 bytes would look like a closed
         // terminal.
         if self.readable && !self.paused && !out.is_empty() {
@@ -252,7 +249,7 @@ impl PtyLoop {
 
     fn write_for_turn(&mut self, turn: &mut Turn, reply: &[u8], sending_reply: bool) -> io::Result<ReplyWrite> {
         let mode_known = self.refresh_mode();
-        if sending_reply && !(mode_known && self.mode.accepts_replies()) {
+        if sending_reply && !(mode_known && self.mode.accepts_replies() && self.controls.literal_reply(reply)) {
             return Ok(ReplyWrite::Discarded);
         }
         let canonical = self.mode.canonical;

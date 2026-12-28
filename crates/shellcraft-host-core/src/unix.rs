@@ -286,13 +286,7 @@ impl InProcessSession {
     }
 }
 
-fn advance_output(
-    feed: &mut TerminalFeed,
-    grid: &mut Grid,
-    bytes: &[u8],
-    replies: &mut VecDeque<Reply>,
-    background: Option<[u8; 3]>,
-) -> u64 {
+fn advance_output(feed: &mut TerminalFeed, grid: &mut Grid, bytes: &[u8], replies: &mut VecDeque<Reply>, background: Option<[u8; 3]>) -> u64 {
     let Some(background) = background else {
         feed.advance(grid, bytes);
         return 0;

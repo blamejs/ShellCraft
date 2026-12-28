@@ -83,7 +83,8 @@ mod unix {
         let release = signal_dir.path().join("release");
         let spawn = Spawn::new(FALLBACK_SHELL)
             .arg("-c")
-            .arg(r#"
+            .arg(
+                r#"
                 [ "$TERM/$COLORTERM" = custom/marked ] || exit 1
                 stty raw -echo
                 trap '' HUP
@@ -99,7 +100,8 @@ mod unix {
                     [ "$(dd bs=1 count=4 <&3 2>/dev/null)" = "$(printf '\033[0n')" ] || exit 2
                     printf 'late\r\none\r\ntwo\r\nthree\r\nfour\r\n'
                 ) & exit 9
-            "#)
+            "#,
+            )
             .arg("late-output")
             .arg(&release)
             .env("TERM", "custom")

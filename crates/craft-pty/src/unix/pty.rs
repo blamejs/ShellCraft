@@ -218,6 +218,7 @@ pub(crate) struct LineControls {
     kill: Option<u8>,
     signals: [Option<u8>; 3],
     flow: [Option<u8>; 2],
+    extended: [Option<u8>; 2],
     noflsh: bool,
     erase: Option<u8>,
 }
@@ -229,6 +230,11 @@ impl LineControls {
         let signal = |i: SpecialCodeIndex| if isig { cc(i) } else { None };
         let ixon = t.input_modes.contains(InputModes::IXON);
         let flow = |i: SpecialCodeIndex| if ixon { cc(i) } else { None };
+        #[cfg(not(any(target_os = "aix", target_os = "haiku")))]
+        let extended =
+            if t.local_modes.contains(LocalModes::IEXTEN) { [cc(SpecialCodeIndex::VLNEXT), cc(SpecialCodeIndex::VDISCARD)] } else { [None; 2] };
+        #[cfg(any(target_os = "aix", target_os = "haiku"))]
+        let extended = [None; 2];
         let mut c = Self {
             special: [0; 4],
             input_modes: t.input_modes,
@@ -240,6 +246,7 @@ impl LineControls {
             kill: cc(SpecialCodeIndex::VKILL),
             signals: [signal(SpecialCodeIndex::VINTR), signal(SpecialCodeIndex::VQUIT), signal(SpecialCodeIndex::VSUSP)],
             flow: [flow(SpecialCodeIndex::VSTART), flow(SpecialCodeIndex::VSTOP)],
+            extended,
             noflsh: t.local_modes.contains(LocalModes::NOFLSH),
             erase: cc(SpecialCodeIndex::VERASE),
         };
@@ -266,6 +273,18 @@ impl LineControls {
             return LineEffect::Byte;
         }
         self.mapped_effect(b)
+    }
+
+    /// Whether these reply bytes pass the noncanonical line discipline unchanged.
+    pub(crate) fn literal_reply(&self, reply: &[u8]) -> bool {
+        reply.iter().all(|&byte| {
+            !(self.signals.contains(&Some(byte))
+                || self.flow.contains(&Some(byte))
+                || self.extended.contains(&Some(byte))
+                || (byte == b'\r' && self.input_modes.intersects(InputModes::IGNCR | InputModes::ICRNL))
+                || (byte == b'\n' && self.input_modes.contains(InputModes::INLCR))
+                || (!byte.is_ascii() && self.input_modes.contains(InputModes::ISTRIP)))
+        })
     }
 
     fn mapped_effect(&self, b: u8) -> LineEffect {
