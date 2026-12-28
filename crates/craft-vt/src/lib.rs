@@ -1,7 +1,7 @@
 //! The escape-sequence front end of a terminal emulator, on [`vte`].
 //!
 //! [`Parser`] reads the bytes a program writes to a terminal and calls a [`Sink`] for each action
-//! it finds. This version passes on printable text and six C0 controls:
+//! it finds. This version passes on printable text, six C0 controls, and graphic rendition:
 //!
 //! | Input | [`Sink`] method |
 //! |-------|-----------------|
@@ -10,9 +10,9 @@
 //! | LF (0x0A), VT (0x0B) and FF (0x0C) | [`Sink::line_feed`] |
 //! | BS (0x08) | [`Sink::backspace`] |
 //! | HT (0x09) | [`Sink::tab`] |
+//! | unqualified Select Graphic Rendition (CSI ... m) | [`Sink::graphic_rendition`] |
 //!
-//! The parser reads Select Graphic Rendition (`CSI ... m`) and every other escape sequence and
-//! control string to its end and calls no [`Sink`] method for it. This version does not report OSC
+//! The parser reads other escape sequences and control strings to their ends. This version does not report OSC
 //! strings. It also drops the other C0 controls, DEL (0x7F) and the C1 controls, whether written as
 //! UTF-8 or as a single byte from 0x80 to 0x9F. Other bytes that are not valid UTF-8 print U+FFFD.
 //! The parser keeps its state between calls to [`Parser::advance`], so a character or a sequence
@@ -62,6 +62,8 @@ use std::fmt;
 
 use vte::Perform;
 
+pub mod keys;
+
 /// The actions a [`Parser`] reports.
 pub trait Sink {
     /// A printable character, in the order it was written.
@@ -78,6 +80,25 @@ pub trait Sink {
 
     /// HT (0x09).
     fn tab(&mut self);
+
+    /// A complete Select Graphic Rendition sequence without a private prefix or intermediate bytes.
+    ///
+    /// Implement this to update the rendition of subsequent text. The default leaves it unchanged.
+    fn graphic_rendition(&mut self, _params: SgrParams<'_>) {}
+}
+
+/// The numeric parameter groups of an SGR sequence, borrowed for the duration of the callback.
+#[derive(Clone, Copy, Debug)]
+pub struct SgrParams<'a>(&'a vte::Params);
+
+impl<'a> SgrParams<'a> {
+    /// Semicolons start new groups. Colons separate subparameters within a group.
+    ///
+    /// Omitted values are zero, including the default reset in `CSI m`. Values larger than
+    /// `u16::MAX` saturate. The parser assigns no color or attribute meanings to the values.
+    pub fn groups(self) -> impl Iterator<Item = &'a [u16]> {
+        self.0.iter()
+    }
 }
 
 /// The parser for one stream of terminal output.
@@ -149,7 +170,7 @@ impl fmt::Debug for Parser {
 }
 
 /// The `vte` callbacks that forward to a [`Sink`]. The callbacks it leaves at their defaults
-/// (escape sequences, control sequences including SGR, OSC strings and device control strings)
+/// (other escape sequences, OSC strings and device control strings)
 /// drop what they are given.
 struct Actions<'s, S> {
     sink: &'s mut S,
@@ -178,6 +199,13 @@ impl<S: Sink> Perform for Actions<'_, S> {
             0x08 => self.sink.backspace(),
             b'\t' => self.sink.tab(),
             _ => {}
+        }
+    }
+
+    #[inline]
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+        if action == 'm' && !ignore && intermediates.is_empty() {
+            self.sink.graphic_rendition(SgrParams(params));
         }
     }
 }
