@@ -17,10 +17,15 @@ const CRATES: &[&str] = &[
     "craft-chat-openai",
     "craft-keywrap",
     "craft-layered-file",
+    "craft-pty",
+    "craft-queue",
+    "craft-term-grid",
     "craft-vault",
     "craft-vault-relay",
     "craft-vt",
     "shellcraft-formats",
+    "shellcraft-model",
+    "shellcraft-proto",
     "shellcraft-vault-worker",
 ];
 
