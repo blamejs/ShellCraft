@@ -47,7 +47,10 @@ pub struct PlatformBench {
 /// The end-to-end set. It is for throughput into the grid, keystroke latency under a flood, idle
 /// CPU with many sessions, damage-frame encoding and journal sealing. The pull request that
 /// adds one adds its row here, in order by package and target.
-const END_TO_END: &[Bench] = &[Bench { package: "craft-term-grid", target: "grid" }];
+const END_TO_END: &[Bench] = &[
+    Bench { package: "craft-term-grid", target: "grid" },
+    Bench { package: "shellcraft-model", target: "lifecycle" },
+];
 
 /// The platform set, which `cargo xtask bench --platform` runs on the operating systems each row
 /// names. The pull request that adds one of these benchmarks adds its row here, in order by package

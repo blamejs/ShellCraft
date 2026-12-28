@@ -23,6 +23,7 @@ const CRATES: &[&str] = &[
     "craft-vault-relay",
     "craft-vt",
     "shellcraft-formats",
+    "shellcraft-model",
     "shellcraft-proto",
 ];
 

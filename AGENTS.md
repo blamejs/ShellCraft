@@ -147,6 +147,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-model` | L0 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
 | `shellcraft-proto` | L0 |
