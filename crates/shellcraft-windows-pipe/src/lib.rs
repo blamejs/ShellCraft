@@ -99,6 +99,8 @@ impl AttachmentListener {
         let mut options = PipeListenerOptions::new().path(endpoint.as_str());
         options.security_descriptor = Some(SecurityDescriptor::deserialize(acl.as_ucstr())?);
         options.accept_remote = false;
+        // The pinned Interprocess listener creates its server handle with FILE_FLAG_OVERLAPPED.
+        // Moving that handle into AsyncFd preserves its mode for the IOCP worker.
         let listener = options.create_duplex::<Bytes>()?;
         let owned: OwnedHandle = listener.into();
         let pipe = AsyncFd::new(File::from(owned))?;

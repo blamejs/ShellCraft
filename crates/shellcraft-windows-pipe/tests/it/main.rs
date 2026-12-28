@@ -101,6 +101,7 @@ fn daemon_bootstrap_opens_only_a_validated_local_discovery_name() {
         let mut options = PipeListenerOptions::new().path(path.as_str());
         options.security_descriptor = Some(SecurityDescriptor::deserialize(acl.as_ucstr()).unwrap());
         options.accept_remote = false;
+        // Use the same overlapped server-handle factory as the session listener.
         let listener = options.create_duplex::<Bytes>().unwrap();
         let owned: OwnedHandle = listener.into();
         let mut server = AsyncFd::new(File::from(owned)).unwrap();
