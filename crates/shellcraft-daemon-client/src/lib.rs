@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn a_contended_discovery_lock_leaves_the_executor_free_to_release_it() {
         let directory = tempfile::tempdir().expect("temporary discovery directory");
-        let discovery = RuntimeDir::at(directory.path()).expect("valid discovery directory");
+        let discovery = RuntimeDir::at(directory.path().join("discovery")).expect("valid discovery directory");
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("single-thread executor");
         runtime.block_on(async {
             let held = lock_discovery(&discovery).await.expect("first discovery lock");
