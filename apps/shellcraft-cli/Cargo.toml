@@ -12,9 +12,11 @@ publish = false
 craft-atomic.workspace = true
 craft-control.workspace = true
 craft-i18n.workspace = true
+craft-ipc.workspace = true
 craft-mcp.workspace = true
 craft-mcp-server.workspace = true
 shellcraft-engine.workspace = true
+shellcraft-daemon-client.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

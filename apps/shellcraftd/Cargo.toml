@@ -1,0 +1,27 @@
+[package]
+name = "shellcraftd"
+description = "The ShellCraft local daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+craft-control-protocol.workspace = true
+craft-ipc.workspace = true
+serde_json.workspace = true
+shellcraft-daemon-client.workspace = true
+shellcraft-engine.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+interprocess = { workspace = true, features = ["tokio"] }
+widestring = "1"
+
+[lints]
+workspace = true

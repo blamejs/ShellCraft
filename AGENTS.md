@@ -143,8 +143,10 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-daemon-client` | L3 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
+| `shellcraftd` | L5 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
 

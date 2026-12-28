@@ -1439,6 +1439,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-ipc"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
+dependencies = [
+ "chrono",
+ "getrandom 0.2.17",
+ "interprocess",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "widestring",
+]
+
+[[package]]
 name = "craft-jsonrpc"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
@@ -2279,6 +2294,12 @@ checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
  "libloading",
 ]
+
+[[package]]
+name = "doctest-file"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2db04e74f0a9a93103b50e90b96024c9b2bdca8bce6a632ec71b88736d3d359"
 
 [[package]]
 name = "document-features"
@@ -3773,6 +3794,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "interprocess"
+version = "2.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cb02ffbf25e8ef0f4a95bff054eef75f6d1bf16919474cf2caa63b21997478a"
+dependencies = [
+ "doctest-file",
+ "futures-core",
+ "libc",
+ "recvmsg",
+ "tokio",
+ "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5555,6 +5591,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "recvmsg"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6118,11 +6160,23 @@ dependencies = [
  "craft-atomic",
  "craft-control",
  "craft-i18n",
+ "craft-ipc",
  "craft-mcp",
  "craft-mcp-server",
  "craft-testkit",
  "serde_json",
+ "shellcraft-daemon-client",
  "shellcraft-engine",
+]
+
+[[package]]
+name = "shellcraft-daemon-client"
+version = "0.1.0"
+dependencies = [
+ "craft-control-protocol",
+ "craft-ipc",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -6135,6 +6189,21 @@ dependencies = [
 [[package]]
 name = "shellcraft-formats"
 version = "0.1.0"
+
+[[package]]
+name = "shellcraftd"
+version = "0.1.0"
+dependencies = [
+ "craft-control-protocol",
+ "craft-ipc",
+ "interprocess",
+ "rustix 1.1.6",
+ "serde_json",
+ "shellcraft-daemon-client",
+ "shellcraft-engine",
+ "tokio",
+ "widestring",
+]
 
 [[package]]
 name = "shlex"
@@ -6826,6 +6895,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
