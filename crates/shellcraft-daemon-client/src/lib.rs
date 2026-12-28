@@ -14,12 +14,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 pub const DAEMON_ID: &str = "shellcraftd";
 /// The first command exposed by the daemon.
 pub const VERSION_METHOD: &str = "app_version";
+/// Diagnostic for a command missing from the daemon's command set.
+pub const COMMAND_UNAVAILABLE: &str = "The daemon does not offer this command.";
+const VERSION_ARGUMENTS: &str = "App Version takes an empty JSON object";
 /// Largest request or reply line for the daemon's bootstrap commands.
 pub const MAX_LINE: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Distinguishes application messages from details supplied by the operating system or a library.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DaemonError {
     Message(&'static str),
     Detail(String),
@@ -123,7 +126,15 @@ fn app_version_from(record: &InstanceRecord, deadline: Instant) -> Result<Value,
     if reply["id"].as_u64() != Some(1) {
         return Err(DaemonError::Message("The daemon returned a different request id."));
     }
-    craft_control_protocol::reply_result(&reply).map_err(|_| DaemonError::Message("The daemon could not return its version."))
+    craft_control_protocol::reply_result(&reply).map_err(response_error)
+}
+
+fn response_error(reason: String) -> DaemonError {
+    match reason.as_str() {
+        COMMAND_UNAVAILABLE => DaemonError::Message(COMMAND_UNAVAILABLE),
+        VERSION_ARGUMENTS => DaemonError::Message(VERSION_ARGUMENTS),
+        _ => DaemonError::Detail(reason),
+    }
 }
 
 async fn exchange(endpoint: &Endpoint, request: &[u8]) -> Result<Vec<u8>, DaemonError> {
@@ -159,4 +170,16 @@ async fn exchange(endpoint: &Endpoint, request: &[u8]) -> Result<Vec<u8>, Daemon
         return Err(DaemonError::Message("The daemon reply exceeded the size limit."));
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_reply_uses_known_translation_keys_and_preserves_other_reasons() {
+        assert_eq!(response_error(COMMAND_UNAVAILABLE.into()), DaemonError::Message(COMMAND_UNAVAILABLE));
+        let detail = "Daemon protocol rejected the request";
+        assert_eq!(response_error(detail.into()), DaemonError::Detail(detail.into()));
+    }
 }

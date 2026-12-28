@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use craft_ipc::{Discovery, InstanceRecord};
 use serde_json::{Value, json};
-use shellcraft_daemon_client::{DAEMON_ID, MAX_LINE, VERSION_METHOD, lock_discovery};
+use shellcraft_daemon_client::{COMMAND_UNAVAILABLE, DAEMON_ID, MAX_LINE, VERSION_METHOD, lock_discovery};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -96,6 +96,6 @@ fn command(method: &str, params: &Value) -> Value {
             Ok(value) => json!({"ok": true, "result": value}),
             Err(error) => json!({"ok": false, "error": error.message()}),
         },
-        None => json!({"ok": false, "error": "The daemon does not offer this command."}),
+        None => json!({"ok": false, "error": COMMAND_UNAVAILABLE}),
     }
 }
