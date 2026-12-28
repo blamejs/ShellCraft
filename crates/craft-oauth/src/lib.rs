@@ -59,6 +59,10 @@ mod secret;
 mod text;
 mod token;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
+
 pub use endpoints::Endpoints;
 pub use error::{Error, ErrorCode, Field};
 pub use flow::AuthorizationFlow;

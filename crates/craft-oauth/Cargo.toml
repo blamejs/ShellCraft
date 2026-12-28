@@ -8,6 +8,7 @@ description = "OAuth 2.0 sign-in for desktop apps: the authorization code flow w
 autotests = false
 
 [features]
+fuzzing = []
 # The HTTPS client that sends the token request: HTTP/1.1 over TLS 1.2 or later, checked against the web PKI roots.
 https = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 # A client that trusts the roots a test gives it instead of the web PKI roots, for tests.

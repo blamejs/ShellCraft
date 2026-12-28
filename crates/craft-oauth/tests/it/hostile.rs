@@ -5,11 +5,12 @@
 use std::net::{IpAddr, Ipv6Addr};
 
 use craft_oauth::{
-    AuthorizationFlow, Endpoints, Error, Field, MAX_PROXY_HEAD, Proxy, TokenClient, parse_callback, parse_connect_reply, parse_token_response,
+    AuthorizationFlow, Endpoints, Error, Field, LoopbackListener, MAX_PROXY_HEAD, Proxy, TokenClient, parse_callback, parse_connect_reply,
+    parse_token_response,
 };
 use craft_testkit::hostile::{HammerConfig, hammer};
 
-use crate::support::{AUTHORIZE, CLIENT, TOKEN, endpoints, param, params};
+use crate::support::{AUTHORIZE, CLIENT, TOKEN, endpoints, param, params, target};
 
 /// Provider data, one field per line: the authorization endpoint, the token endpoint, the client
 /// id, the scopes separated by spaces, the extra parameters as `name=value` joined by `&`, and the
@@ -38,6 +39,25 @@ const PROXY_ANSWERS: [&str; 2] = [
     "HTTP/1.1 200 Connection established\r\n\r\n",
     "HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\n\r\n",
 ];
+
+#[test]
+fn mutated_listener_paths_are_refused_or_preserved_in_the_redirect() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+    hammer(&HammerConfig::new("craft-oauth listener path", 4_000), b"/login/~desktop/callback.v1", move |data| {
+        let Ok(path) = std::str::from_utf8(data) else { return };
+        match runtime.block_on(LoopbackListener::bind(path)) {
+            Err(Error::Invalid(Field::Path)) => {}
+            accepted => {
+                let listener = accepted.expect("a path either binds or is rejected before opening the socket");
+                assert_eq!(target(listener.redirect_uri()), path);
+                assert!(path.len() <= 256 && path.starts_with('/'));
+                assert!(path.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte)));
+                assert!(!path.contains("//") && !path.split('/').any(|part| matches!(part, "." | "..")));
+                assert!(path == "/" || !path.ends_with('/'));
+            }
+        }
+    });
+}
 
 fn printable(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| (0x20..0x7f).contains(&byte))
