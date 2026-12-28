@@ -15,3 +15,13 @@ transport, or grid renderer.
 
 `cargo bench -p shellcraft-proto --bench damage_sequence -- --quick` measures delta commits and
 checks allocation counts.
+## Native session framing
+
+Each frame starts with a 16-byte little-endian header containing a 32-bit payload length, a
+16-bit wire version, a 16-bit message kind, and a 64-bit sequence. Version 1 allows up to 64 KiB
+of payload per frame. The receiver rejects unsupported versions, unknown operations and
+oversized payloads as soon as the header arrives. An incomplete frame consumes no bytes.
+
+`wire::Frame` borrows from the caller's receive buffer and returns the unread suffix. Decoding
+takes constant time per frame and performs no allocation or I/O; the transport authenticates its
+peer, owns the buffers, and controls whether each operation is allowed in the current session.
