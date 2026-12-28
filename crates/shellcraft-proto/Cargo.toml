@@ -1,0 +1,19 @@
+[package]
+name = "shellcraft-proto"
+description = "Session protocol types for the terminal host and its clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dev-dependencies]
+stats_alloc.workspace = true
+
+[[bench]]
+name = "damage_sequence"
+harness = false
+
+[lints]
+workspace = true
