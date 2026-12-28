@@ -1,8 +1,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ impl PendingSession {
 
 /// A fixed-size local shell with one owner, running independently of the window.
 pub struct InProcessSession {
-    io: PtyLoop,
+    io: Option<PtyLoop>,
     child: Option<Child>,
     reaper: Option<Reaper>,
     lifecycle: SessionLifecycle,
@@ -109,13 +109,19 @@ impl InProcessSession {
         let io = match PtyLoop::new(pty, INPUT_BYTES) {
             Ok(io) => io,
             Err(error) => {
-                reaper.handoff(child);
+                reaper.handoff(Resources { io: None, child: Some(child) });
                 return Err(error);
             }
         };
         let mut lifecycle = SessionLifecycle::new(id);
         let _ = lifecycle.apply(SessionEvent::HostStarted);
-        Ok(Self { io, child: Some(child), reaper: Some(reaper), lifecycle, size, grid, feed: TerminalFeed::new(), output })
+        Ok(Self { io: Some(io), child: Some(child), reaper: Some(reaper), lifecycle, size, grid, feed: TerminalFeed::new(), output })
+    }
+
+    fn finish_resources(&mut self) {
+        if let Some(reaper) = self.reaper.take() {
+            reaper.handoff(Resources { io: self.io.take(), child: self.child.take() });
+        }
     }
 }
 
@@ -140,16 +146,23 @@ impl TerminalSession for InProcessSession {
     }
 
     fn cell(&self, row: usize, column: usize) -> Option<ScreenCell> {
-        self.grid.cell(row, column).map(|cell| match cell {
-            Cell::Blank => ScreenCell::Blank,
-            Cell::Single(c) => ScreenCell::Single(c),
-            Cell::Wide(c) => ScreenCell::Wide(c),
-            Cell::Continuation => ScreenCell::Continuation,
-        })
+        self.grid.cell(row, column).map(screen_cell)
     }
 
     fn row_wrapped(&self, row: usize) -> Option<bool> {
         self.grid.row_wrapped(row)
+    }
+
+    fn history_len(&self) -> usize {
+        self.grid.history_len()
+    }
+
+    fn history_cell(&self, row: usize, column: usize) -> Option<ScreenCell> {
+        self.grid.history_cell(row, column).map(screen_cell)
+    }
+
+    fn history_row_wrapped(&self, row: usize) -> Option<bool> {
+        self.grid.history_row_wrapped(row)
     }
 
     fn changed_rows(&self) -> impl Iterator<Item = usize> + '_ {
@@ -161,29 +174,28 @@ impl TerminalSession for InProcessSession {
     }
 
     fn queue_input(&mut self, bytes: &[u8]) -> Result<(), InputRejected> {
-        if self.io.is_closed() || self.child.is_none() {
+        let Some(io) = &mut self.io else { return Err(InputRejected::Closed) };
+        if io.is_closed() || self.child.is_none() {
             return Err(InputRejected::Closed);
         }
         if bytes.len() > INPUT_BYTES {
             return Err(InputRejected::TooLarge { limit: INPUT_BYTES });
         }
-        self.io.input().try_push(bytes).map_err(|_| InputRejected::Full)
+        io.input().try_push(bytes).map_err(|_| InputRejected::Full)
     }
 
     fn poll(&mut self) -> io::Result<SessionProgress> {
+        let Some(io) = &mut self.io else { return Ok(SessionProgress { output_closed: true, ..SessionProgress::default() }) };
         // A descendant can keep the terminal open after the shell exits. Reap the shell
         // independently. Then discard unsent input and keep reading terminal output.
         if let Some(child) = &mut self.child
             && let Some(status) = child.try_wait()?
         {
             self.child = None;
-            self.io.input().clear();
-            if let Some(reaper) = &mut self.reaper {
-                reaper.finish();
-            }
+            io.input().clear();
             let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: status.code() }));
         }
-        let turn = self.io.turn(&mut self.output, Some(Duration::ZERO))?;
+        let turn = io.turn(&mut self.output, Some(Duration::ZERO))?;
         let bytes_read = match turn.output {
             Output::Data(count) => {
                 self.feed.advance(&mut self.grid, &self.output[..count]);
@@ -191,34 +203,51 @@ impl TerminalSession for InProcessSession {
             }
             Output::None | Output::Closed => 0,
         };
-        Ok(SessionProgress { bytes_read, bytes_written: turn.written, input_line_overflow: turn.line_overflow, output_closed: self.io.is_closed() })
+        let output_closed = io.is_closed();
+        if output_closed && self.child.is_none() {
+            self.finish_resources();
+        }
+        Ok(SessionProgress { bytes_read, bytes_written: turn.written, input_line_overflow: turn.line_overflow, output_closed })
     }
 }
 
 impl Drop for InProcessSession {
     fn drop(&mut self) {
-        if let (Some(child), Some(reaper)) = (self.child.take(), self.reaper.take()) {
-            reaper.handoff(child);
-        }
+        self.finish_resources();
     }
 }
 
-/// Sleeps until the owner transfers its child or reports that it already reaped it.
+fn screen_cell(cell: Cell) -> ScreenCell {
+    match cell {
+        Cell::Blank => ScreenCell::Blank,
+        Cell::Single(c) => ScreenCell::Single(c),
+        Cell::Wide(c) => ScreenCell::Wide(c),
+        Cell::Continuation => ScreenCell::Continuation,
+    }
+}
+
+struct Resources {
+    io: Option<PtyLoop>,
+    child: Option<Child>,
+}
+
+/// A one-shot handoff for the PTY and any child that still needs to be reaped.
 struct Reaper {
-    children: SyncSender<Child>,
+    resources: Option<Arc<OnceLock<Resources>>>,
     finished: Arc<AtomicBool>,
     wake: Option<Arc<Waker>>,
 }
 
 impl Reaper {
     fn start() -> io::Result<Self> {
-        let (reaper, worker) = Self::start_worker(|| {})?;
+        let (reaper, worker) = Self::start_worker(|| {}, None)?;
         drop(worker);
         Ok(reaper)
     }
 
-    fn start_worker(before_first_poll: impl FnOnce() + Send + 'static) -> io::Result<(Self, thread::JoinHandle<()>)> {
-        let (children, receive) = mpsc::sync_channel::<Child>(1);
+    fn start_worker(before_first_poll: impl FnOnce() + Send + 'static, wait: Option<Duration>) -> io::Result<(Self, thread::JoinHandle<bool>)> {
+        let resources = Arc::new(OnceLock::<Resources>::new());
+        let worker_resources = Arc::clone(&resources);
         let mut poll = Poll::new()?;
         let wake = Arc::new(Waker::new(poll.registry(), Token(0))?);
         let finished = Arc::new(AtomicBool::new(false));
@@ -226,15 +255,17 @@ impl Reaper {
         let worker_wake = Arc::clone(&wake);
         let mut events = Events::with_capacity(1);
         let worker = thread::Builder::new().name("shellcraft-terminal-reaper".into()).spawn(move || {
+            let mut saw_wake = false;
             if !worker_finished.load(Ordering::Acquire) {
                 before_first_poll();
                 loop {
-                    match poll.poll(&mut events, None) {
+                    match poll.poll(&mut events, wait) {
                         Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(_) => return,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return false,
                     }
-                    if worker_finished.load(Ordering::Acquire) {
+                    saw_wake = events.iter().any(|event| event.token() == Token(0));
+                    if worker_finished.load(Ordering::Acquire) || wait.is_some() {
                         break;
                     }
                 }
@@ -242,34 +273,40 @@ impl Reaper {
             // The descriptor must stay registered until the worker consumes the wakeup.
             drop(poll);
             drop(worker_wake);
-            if let Ok(mut child) = receive.try_recv() {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Some(Resources { io, mut child }) = Arc::into_inner(worker_resources).and_then(OnceLock::into_inner) {
+                if let Some(child) = &mut child {
+                    let _ = child.kill();
+                }
+                drop(io);
+                if let Some(mut child) = child {
+                    let _ = child.wait();
+                }
             }
+            saw_wake
         })?;
-        Ok((Self { children, finished, wake: Some(wake) }, worker))
+        Ok((Self { resources: Some(resources), finished, wake: Some(wake) }, worker))
     }
 
-    fn finish(&mut self) {
-        if let Some(wake) = self.wake.take() {
+    fn finish(&mut self, resources: Option<Resources>) {
+        if let (Some(slot), Some(wake)) = (self.resources.take(), self.wake.take()) {
+            if let Some(resources) = resources {
+                // The owner is the only writer, and a ready slot is signalled only once.
+                let _ = slot.set(resources);
+            }
+            drop(slot);
             self.finished.store(true, Ordering::Release);
             let _ = wake.wake();
         }
     }
 
-    fn handoff(self, child: Child) {
-        // A single owner can transfer only once. If the worker exited unexpectedly, signal
-        // the child and attempt a nonblocking reap on the owner as a fallback.
-        if let Err(TrySendError::Full(mut child) | TrySendError::Disconnected(mut child)) = self.children.try_send(child) {
-            let _ = child.kill();
-            let _ = child.try_wait();
-        }
+    fn handoff(mut self, resources: Resources) {
+        self.finish(Some(resources));
     }
 }
 
 impl Drop for Reaper {
     fn drop(&mut self) {
-        self.finish();
+        self.finish(None);
     }
 }
 
@@ -303,17 +340,20 @@ mod tests {
     fn dropping_the_owner_wakes_a_delayed_reaper() -> Result<(), Box<dyn std::error::Error>> {
         let (worker, entered_poll) = mpsc::sync_channel(1);
         let (release, allow_poll) = mpsc::sync_channel(1);
-        let (reaper, reaper_worker) = Reaper::start_worker(move || {
-            let _ = worker.try_send(());
-            let _ = allow_poll.recv();
-        })?;
+        let (reaper, reaper_worker) = Reaper::start_worker(
+            move || {
+                let _ = worker.try_send(());
+                let _ = allow_poll.recv();
+            },
+            Some(Duration::ZERO),
+        )?;
         let wake = Arc::downgrade(reaper.wake.as_ref().ok_or_else(|| io::Error::other("missing reaper waker"))?);
 
         entered_poll.recv()?;
         drop(reaper);
         assert!(wake.upgrade().is_some());
         release.try_send(())?;
-        reaper_worker.join().map_err(|_| io::Error::other("reaper worker panicked"))?;
+        assert!(reaper_worker.join().map_err(|_| io::Error::other("reaper worker panicked"))?);
         assert!(wake.upgrade().is_none());
         Ok(())
     }

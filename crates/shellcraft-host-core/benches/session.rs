@@ -79,14 +79,18 @@ mod unix {
         let release = signal_dir.path().join("release");
         let spawn = Spawn::new(FALLBACK_SHELL)
             .arg("-c")
-            .arg("trap '' HUP; (attempts=200; while [ ! -e \"$1\" ]; do attempts=$((attempts-1)); [ \"$attempts\" -gt 0 ] || exit 1; sleep 0.025; done; printf 'late\n') & exit 9")
+            .arg("trap '' HUP; (attempts=200; while [ ! -e \"$1\" ]; do attempts=$((attempts-1)); [ \"$attempts\" -gt 0 ] || exit 1; sleep 0.025; done; printf 'late\none\ntwo\nthree\nfour\n') & exit 9")
             .arg("late-output")
             .arg(&release);
         let mut session = launch(id, spawn, helper)?;
         let expected = SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(9) });
         poll_until(&mut session, |session, progress| session.phase() == expected && !progress.output_closed)?;
         std::fs::write(release, b"")?;
-        poll_until(&mut session, |session, progress| progress.output_closed && shows(session, 0, "late"))?;
+        poll_until(&mut session, |session, progress| progress.output_closed && shows(session, 2, "four"))?;
+        if session.history_len() != 2 || !"late".chars().enumerate().all(|(column, c)| session.history_cell(0, column) == Some(ScreenCell::Single(c)))
+        {
+            return Err(io::Error::other("late output did not survive in scrollback"));
+        }
         println!("late output: painted after the child exited");
         Ok(())
     }

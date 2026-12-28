@@ -58,6 +58,19 @@ pub trait TerminalSession {
     fn cell(&self, row: usize, column: usize) -> Option<ScreenCell>;
     fn row_wrapped(&self, row: usize) -> Option<bool>;
 
+    /// The number of rows retained in scrollback, indexed oldest first.
+    fn history_len(&self) -> usize {
+        0
+    }
+
+    fn history_cell(&self, _row: usize, _column: usize) -> Option<ScreenCell> {
+        None
+    }
+
+    fn history_row_wrapped(&self, _row: usize) -> Option<bool> {
+        None
+    }
+
     /// The visible row indices changed since the previous acknowledgement.
     fn changed_rows(&self) -> impl Iterator<Item = usize> + '_;
 
