@@ -8219,6 +8219,7 @@ dependencies = [
  "serde_json",
  "shellcraft-formats",
  "toml_edit",
+ "unicode-ident",
 ]
 
 [[package]]
