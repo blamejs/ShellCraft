@@ -8,8 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+local-session = ["dep:shellcraft-model"]
+
 [dependencies]
-shellcraft-model = { path = "../shellcraft-model" }
+shellcraft-model = { path = "../shellcraft-model", optional = true }
 
 [dev-dependencies]
 stats_alloc.workspace = true

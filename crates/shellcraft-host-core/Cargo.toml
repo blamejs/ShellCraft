@@ -12,7 +12,7 @@ publish = false
 craft-pty = { path = "../craft-pty" }
 craft-term-grid = { path = "../craft-term-grid" }
 shellcraft-model = { path = "../shellcraft-model" }
-shellcraft-proto = { path = "../shellcraft-proto" }
+shellcraft-proto = { path = "../shellcraft-proto", features = ["local-session"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }

@@ -173,7 +173,7 @@ impl TerminalSession for InProcessSession {
 
     fn queue_input(&mut self, bytes: &[u8]) -> Result<(), InputRejected> {
         let Some(io) = &mut self.io else { return Err(InputRejected::Closed) };
-        if io.is_input_closed() || self.child.is_none() {
+        if io.is_input_closed() || self.lifecycle.phase() != SessionPhase::Live {
             return Err(InputRejected::Closed);
         }
         if bytes.len() > INPUT_BYTES {
@@ -184,14 +184,14 @@ impl TerminalSession for InProcessSession {
 
     fn poll(&mut self) -> io::Result<SessionProgress> {
         let Some(io) = &mut self.io else { return Ok(SessionProgress { output_closed: true, ..SessionProgress::default() }) };
-        // A descendant can keep the terminal open after the shell exits. Reap the shell
-        // independently. Then discard unsent input and keep reading terminal output.
-        if let Some(child) = &mut self.child
-            && let Some(status) = child.try_wait()?
+        // A descendant can keep the terminal open after the shell exits. Keep the shell
+        // waitable until teardown, so cleanup can still signal its group safely.
+        if self.lifecycle.phase() == SessionPhase::Live
+            && let Some(child) = &self.child
+            && let Some(status) = child.observe_exit()?
         {
-            self.child = None;
             io.input().clear();
-            let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: status.code() }));
+            let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: status.code }));
         }
         let turn = io.turn(&mut self.output, Some(Duration::ZERO))?;
         let bytes_read = match turn.output {
@@ -202,7 +202,7 @@ impl TerminalSession for InProcessSession {
             Output::None | Output::Closed => 0,
         };
         let output_closed = io.is_closed();
-        if output_closed && self.child.is_none() {
+        if output_closed && matches!(self.lifecycle.phase(), SessionPhase::Ended(_)) {
             self.finish_resources();
         }
         Ok(SessionProgress { bytes_read, bytes_written: turn.written, input_line_overflow: turn.line_overflow, output_closed })

@@ -342,10 +342,36 @@ pub struct Child {
     reaped: bool,
 }
 
+/// The exit of a process that remains waitable.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct ObservedExit {
+    /// The program's exit code, or `None` if it was terminated by a signal.
+    pub code: Option<i32>,
+}
+
 impl Child {
     /// The process id. It is also the id of the program's session and process group.
     pub fn pid(&self) -> u32 {
         self.inner.id()
+    }
+
+    /// Observes a completed program without reaping it or releasing its process-group identity.
+    ///
+    /// The call returns immediately. The caller still has to wait or transfer child cleanup
+    /// after it consumes the remaining output or stops the session.
+    pub fn observe_exit(&self) -> io::Result<Option<ObservedExit>> {
+        if self.reaped {
+            return Ok(None);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
+        {
+            use rustix::process::{WaitId, WaitIdOptions, waitid};
+            let id = WaitId::Pid(Pid::from_child(&self.inner));
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            Ok(waitid(id, options)?.map(|status| ObservedExit { code: status.exit_status() }))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")))]
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// The exit status, if the program has ended. It does not block.
