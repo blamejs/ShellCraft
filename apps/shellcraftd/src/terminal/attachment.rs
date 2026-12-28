@@ -26,7 +26,7 @@ const HISTORY_ROWS: usize = 1_000;
 const MAX_ROWS: usize = MAX_NATIVE_SCREEN.rows as usize;
 const MAX_UPDATE_BYTES: usize = MAX_ROWS * (HEADER_BYTES + PART_HEADER_BYTES + 1 + 4 * MAX_NATIVE_SCREEN.columns as usize);
 
-pub(super) fn run(listener: UnixListener, id: SessionId, size: ScreenSize) -> io::Result<()> {
+pub(super) fn run(listener: UnixListener, id: SessionId, size: ScreenSize, ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let mut poll = Poll::new()?;
     poll.registry().register(&mut SourceFd(&listener.as_raw_fd()), LISTENER, Interest::READABLE)?;
     let (mut child_events, notify) = UnixStream::pair()?;
@@ -35,7 +35,7 @@ pub(super) fn run(listener: UnixListener, id: SessionId, size: ScreenSize) -> io
     poll.registry().register(&mut SourceFd(&child_events.as_raw_fd()), CHILD, Interest::READABLE)?;
     let helper = std::env::current_exe()?.with_file_name("craft-pty-helper");
     let mut session = InProcessSession::login_shell(id, size, HISTORY_ROWS, None, &helper)?.wait()?;
-    let result = serve(&listener, &mut child_events, &mut poll, &mut session);
+    let result = ready().and_then(|()| serve(&listener, &mut child_events, &mut poll, &mut session));
     let teardown = session.close_and_wait();
     result.and(teardown)
 }
@@ -213,8 +213,13 @@ impl Peer {
 
     fn step(&mut self, session: &mut InProcessSession, status: Status, input_overflow: &mut bool, now: Instant) -> io::Result<PeerStep> {
         let mut made_input_progress = false;
+        // An explicit close takes precedence over a screen update the client may never read.
+        let ready = self.readable && self.read_frame()?;
+        if ready && self.attached && self.header.is_some_and(|header| header.kind() == FrameKind::Close && header.payload_bytes() == 0) {
+            return Ok(PeerStep::Close);
+        }
         self.flush()?;
-        if self.outgoing.is_empty() && self.readable && self.read_frame()? {
+        if self.outgoing.is_empty() && ready {
             made_input_progress = true;
             let header = self.header.take().ok_or_else(invalid_frame)?;
             let body = &self.input[HEADER_BYTES..self.length];
@@ -227,7 +232,6 @@ impl Peer {
                     }
                     self.attached = true;
                 }
-                FrameKind::Close if self.attached && body.is_empty() => return Ok(PeerStep::Close),
                 FrameKind::RequestKeyframe if self.attached && body.is_empty() => self.force_keyframe = true,
                 FrameKind::Input if self.attached => {
                     let ack = input_ack(session.queue_input(body))?;

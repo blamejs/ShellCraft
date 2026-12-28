@@ -5,29 +5,37 @@ mod attachment;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use craft_ipc::{Endpoint, RuntimeDir};
 use serde_json::{Value, json};
 use shellcraft_daemon_client::DaemonError;
 use shellcraft_proto::session::{ScreenSize, SessionId};
 use shellcraft_proto::wire::terminal::supports_native_size;
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::runtime::Handle;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::time::{Instant, timeout_at};
 
 pub(crate) const OPEN_METHOD: &str = "terminal_open";
 pub(crate) const HOST_ARGUMENT: &str = "--native-terminal-host";
 const MAX_SESSIONS: usize = 64;
 const MAX_STARTS: usize = 2;
 const SOCKET_ATTEMPTS: usize = 8;
+const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
+const HOST_START_TIMED_OUT: DaemonError = DaemonError::Message("The terminal host did not finish starting in time.");
+const MAX_START_ERROR_BYTES: usize = 512;
+const START_READY: u8 = 0;
+const START_ERROR: u8 = 1;
 
 #[derive(Clone)]
 pub(crate) struct Hosts {
@@ -46,22 +54,23 @@ impl Hosts {
     }
 
     pub(crate) async fn open(&self, params: Value) -> Result<Value, DaemonError> {
+        let deadline = Instant::now() + HOST_START_TIMEOUT;
         let start = Arc::clone(&self.starting).try_acquire_owned().map_err(|_| DaemonError::Message("Terminal startup is busy. Try again."))?;
         let (reply, opened) = oneshot::channel();
         let launcher = self.clone();
         let runtime = Handle::current();
         thread::Builder::new().name("shellcraft-terminal-start".into()).spawn(move || {
-            let _start = start;
             let _runtime = runtime.enter();
             if !reply.is_closed() {
-                let _ = reply.send(launcher.launch(&params));
+                let _ = reply.send(launcher.launch(&params, start));
             }
         })?;
-        let launched = opened.await.map_err(io::Error::other)??;
+        let mut launched = timeout_at(deadline, opened).await.map_err(|_| HOST_START_TIMED_OUT)?.map_err(io::Error::other)??;
+        launched.wait_ready(deadline).await?;
         Ok(launched.accept())
     }
 
-    fn launch(&self, params: &Value) -> Result<Launch, DaemonError> {
+    fn launch(&self, params: &Value, start: OwnedSemaphorePermit) -> Result<Launch, DaemonError> {
         let id = params.get("session_id").and_then(Value::as_str).and_then(|text| text.parse::<SessionId>().ok());
         let dimension = |key| params.get(key).and_then(Value::as_u64).and_then(|value| u16::try_from(value).ok());
         let (Some(id), Some(columns), Some(rows)) = (id, dimension("columns"), dimension("rows")) else {
@@ -78,18 +87,22 @@ impl Hosts {
         }
         let (socket, file, endpoint) = allocate_socket(&self.directory)?;
         let fd: OwnedFd = socket.into();
+        let (startup, report) = UnixStream::pair()?;
+        startup.set_nonblocking(true)?;
+        let startup = tokio::net::UnixStream::from_std(startup)?;
+        let report: OwnedFd = report.into();
         let child = Command::new(executable)
             .arg(HOST_ARGUMENT)
             .arg(id.to_string())
             .arg(columns.to_string())
             .arg(rows.to_string())
             .stdin(Stdio::from(fd))
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(report))
             .stderr(Stdio::null())
             .spawn()?;
         let process = HostProcess { child, cleanup: file.transfer(), registration };
         let response = json!({"session_id": id.to_string(), "endpoint": endpoint});
-        Ok(Launch { response, process: Some(process) })
+        Ok(Launch { response, process: Some(process), startup, start: Some(start) })
     }
 }
 
@@ -102,10 +115,26 @@ struct HostProcess {
 struct Launch {
     response: Value,
     process: Option<HostProcess>,
+    startup: tokio::net::UnixStream,
+    start: Option<OwnedSemaphorePermit>,
 }
 
 impl Launch {
+    async fn wait_ready(&mut self, deadline: Instant) -> Result<(), DaemonError> {
+        let mut report = Vec::with_capacity(MAX_START_ERROR_BYTES + 1);
+        let mut startup = (&mut self.startup).take((MAX_START_ERROR_BYTES + 1) as u64);
+        timeout_at(deadline, startup.read_to_end(&mut report)).await.map_err(|_| HOST_START_TIMED_OUT)??;
+        match report.as_slice() {
+            [START_READY] => Ok(()),
+            [START_ERROR, message @ ..] if !message.is_empty() => {
+                Err(DaemonError::Detail(format!("Could not start the terminal: {}", String::from_utf8_lossy(message))))
+            }
+            _ => Err(DaemonError::Message("The terminal host exited before reporting its startup result.")),
+        }
+    }
+
     fn accept(mut self) -> Value {
+        drop(self.start.take());
         self.response.take()
     }
 }
@@ -154,23 +183,44 @@ fn allocate_socket(directory: &Path) -> Result<(UnixListener, SocketFile, Endpoi
 
 impl Drop for Launch {
     fn drop(&mut self) {
-        // An unclaimed host leaves through its initial-attachment deadline, so its own
-        // cleanup worker can finish even if the daemon request was cancelled during startup.
+        // A pending host tears down if the startup peer closes. A ready host with no
+        // attachment uses its own deadline. Keep the startup slot until failure is reaped.
         if let Some(HostProcess { mut child, cleanup, registration }) = self.process.take()
             && let Ok(runtime) = Handle::try_current()
         {
+            let start = self.start.take();
             runtime.spawn(async move {
                 let _ = child.wait().await;
                 if let Some(cleanup) = cleanup {
                     cleanup.remove();
                 }
                 drop(registration);
+                drop(start);
             });
         }
     }
 }
 
 pub(crate) fn run_host(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let pipe = UnixStream::from(rustix::io::fcntl_dupfd_cloexec(io::stdout(), 3)?);
+    let mut startup = Some(pipe);
+    let result = start_host(&mut args, &mut startup);
+    if let Err(error) = &result
+        && let Some(mut startup) = startup
+    {
+        let message = error.to_string();
+        let mut end = message.len().min(MAX_START_ERROR_BYTES);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        let _ = startup.write_all(&[START_ERROR]);
+        let _ = startup.write_all(&message.as_bytes()[..end]);
+    }
+    result
+}
+
+fn start_host(args: &mut impl Iterator<Item = OsString>, startup: &mut Option<UnixStream>) -> io::Result<()> {
+    rustix::stdio::dup2_stdout(File::open("/dev/null")?)?;
     let mut next = || args.next().and_then(|value| value.into_string().ok());
     let id = next().and_then(|text| text.parse::<SessionId>().ok());
     let columns = next().and_then(|text| text.parse().ok());
@@ -188,7 +238,9 @@ pub(crate) fn run_host(mut args: impl Iterator<Item = OsString>) -> io::Result<(
     let _file = SocketFile::at(path.to_path_buf())?;
     rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
     rustix::process::setsid()?;
-    attachment::run(listener, id, size)
+    attachment::run(listener, id, size, || {
+        startup.take().ok_or_else(|| io::Error::other("missing terminal startup channel"))?.write_all(&[START_READY])
+    })
 }
 
 fn socket_path(root: &Path, nonce: &str) -> io::Result<PathBuf> {
