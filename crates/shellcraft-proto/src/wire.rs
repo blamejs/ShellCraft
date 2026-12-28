@@ -21,9 +21,9 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 pub enum FrameKind {
     /// Identifies the requested terminal session and attaches a client.
     Attach = 1,
-    /// Establishes a complete viewport.
+    /// Part of a complete viewport for the frame sequence.
     Keyframe = 2,
-    /// Changes the viewport established by a preceding frame.
+    /// Part of an update to the viewport established by a preceding sequence.
     Delta = 3,
     /// Queues terminal input in the session.
     Input = 4,
@@ -35,6 +35,8 @@ pub enum FrameKind {
     RequestKeyframe = 7,
     /// Acknowledges one input frame, using the input frame's sequence.
     InputAck = 8,
+    /// Commits the preceding viewport parts with this sequence. The payload is empty.
+    ScreenCommit = 9,
 }
 
 impl TryFrom<u16> for FrameKind {
@@ -50,6 +52,7 @@ impl TryFrom<u16> for FrameKind {
             6 => Ok(Self::Status),
             7 => Ok(Self::RequestKeyframe),
             8 => Ok(Self::InputAck),
+            9 => Ok(Self::ScreenCommit),
             _ => Err(WireError::UnknownKind(kind)),
         }
     }

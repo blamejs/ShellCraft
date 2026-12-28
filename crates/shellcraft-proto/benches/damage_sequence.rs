@@ -41,13 +41,14 @@ fn decode_frames(frames: u32) -> bool {
     wire[..HEADER_BYTES].copy_from_slice(&header.encode());
     wire[HEADER_BYTES..].copy_from_slice(&body);
     let expected = Some((Frame { header, payload: &body }, [].as_slice()));
+    if Frame::decode_prefix(&wire) != Ok(expected) {
+        return false;
+    }
 
     let region = Region::new(GLOBAL);
     let start = Instant::now();
     for _ in 0..frames {
-        if black_box(Frame::decode_prefix(black_box(&wire))) != Ok(expected) {
-            return false;
-        }
+        let _ = black_box(Frame::decode_prefix(black_box(&wire)));
     }
     let elapsed = start.elapsed();
     let change = region.change();

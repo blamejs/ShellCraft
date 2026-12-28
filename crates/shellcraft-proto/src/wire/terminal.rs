@@ -3,7 +3,15 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use crate::session::{SessionEnd, SessionPhase};
+use crate::session::{ScreenSize, SessionEnd, SessionPhase};
+
+/// The maximum visible size accepted for an initial native terminal attachment.
+pub const MAX_NATIVE_SCREEN: ScreenSize = ScreenSize { columns: 512, rows: 256 };
+
+/// Checks the native daemon's viewport bound. The daemon and its client use the same limit.
+pub const fn supports_native_size(size: ScreenSize) -> bool {
+    size.columns > 0 && size.rows > 0 && size.columns <= MAX_NATIVE_SCREEN.columns && size.rows <= MAX_NATIVE_SCREEN.rows
+}
 
 /// The session UUID sent when attaching to an authenticated local transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,6 +156,9 @@ mod tests {
         let ack = InputAck::TooLarge { limit: NonZeroU32::new(4096).unwrap() };
         assert_eq!(InputAck::decode(&ack.encode())?, ack);
         assert_eq!(InputAck::decode(&[2, 0, 0, 0, 0]), Err(PayloadError::Value));
+        assert!(supports_native_size(MAX_NATIVE_SCREEN));
+        assert!(!supports_native_size(ScreenSize { columns: 513, rows: 256 }));
+        assert!(!supports_native_size(ScreenSize { columns: 120, rows: 0 }));
         Ok(())
     }
 }

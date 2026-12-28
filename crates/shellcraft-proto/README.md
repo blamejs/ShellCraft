@@ -31,3 +31,10 @@ With `local-session` enabled, `wire::terminal` also provides fixed-size payloads
 lifecycle status and input acknowledgments. The client attaches using the 16-byte session UUID.
 The server sends a status before streaming the first viewport. An input acknowledgment echoes
 the client's sequence so it can distinguish a queued input event from a known rejection.
+Both sides use `supports_native_size` to accept nonempty viewports of up to 512 columns by 256 rows.
+
+A viewport update uses one or more consecutive keyframe or delta parts with the same screen
+sequence, followed by an empty `ScreenCommit` frame for that sequence. Each part stays within
+the frame limit, including when the entire viewport is larger. The client applies the collected
+parts as one update only after a complete, valid commit. It asks for a new keyframe when a
+part is missing or a delta does not match its current base.
