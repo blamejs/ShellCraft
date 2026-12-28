@@ -1,7 +1,7 @@
 //! Tests of `craft-vt`'s actions, through its public API.
 
 use craft_testkit::hostile::{HammerConfig, hammer};
-use craft_vt::{Parser, Sink};
+use craft_vt::{Parser, Query, SgrParams, Sink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -10,6 +10,7 @@ enum Action {
     LineFeed,
     Backspace,
     Tab,
+    Query(Query),
 }
 
 #[derive(Default)]
@@ -30,6 +31,9 @@ impl Sink for Record {
     }
     fn tab(&mut self) {
         self.0.push(Action::Tab);
+    }
+    fn query(&mut self, query: Query) {
+        self.0.push(Action::Query(query));
     }
 }
 
@@ -84,11 +88,91 @@ fn sgr_sequences_leave_only_the_text_around_them() {
 }
 
 #[test]
+fn rendition_retains_parameter_groups_between_text_even_when_split() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Text(char),
+        Rendition(Vec<Vec<u16>>),
+    }
+
+    #[derive(Default)]
+    struct Styled(Vec<Event>);
+
+    impl Sink for Styled {
+        fn print(&mut self, c: char) {
+            self.0.push(Event::Text(c));
+        }
+        fn carriage_return(&mut self) {}
+        fn line_feed(&mut self) {}
+        fn backspace(&mut self) {}
+        fn tab(&mut self) {}
+        fn graphic_rendition(&mut self, params: SgrParams<'_>) {
+            self.0.push(Event::Rendition(params.groups().map(<[u16]>::to_vec).collect()));
+        }
+    }
+
+    let bytes = b"A\x1b[1;38:2::16:32:48mB\x1b[48;5;17m\x1b[mC\x1b[>4;2m\x1b[?25h\x1b[2 mD";
+    let expected = [
+        Event::Text('A'),
+        Event::Rendition(vec![vec![1], vec![38, 2, 0, 16, 32, 48]]),
+        Event::Text('B'),
+        Event::Rendition(vec![vec![48], vec![5], vec![17]]),
+        Event::Rendition(vec![vec![0]]),
+        Event::Text('C'),
+        Event::Text('D'),
+    ];
+
+    for split in 0..=bytes.len() {
+        let mut parser = Parser::new();
+        let mut styled = Styled::default();
+        let (first, last) = bytes.split_at(split);
+        parser.advance(&mut styled, first);
+        parser.advance(&mut styled, last);
+        assert_eq!(styled.0, expected, "split at {split}");
+    }
+}
+
+#[test]
 fn other_sequences_and_controls_leave_only_the_text() {
     let got = actions(&[MIXED]);
     assert_eq!(text(&got), "$ lsbindocssorange caf\u{e9} \u{2192} \u{1f9a6}end");
     let controls = got.iter().filter(|a| !matches!(a, Action::Print(_))).count();
     assert_eq!(controls, 11, "three CR LF pairs, a tab, two backspaces, VT and FF: {got:?}");
+}
+
+#[test]
+fn terminal_queries_arrive_in_order_at_every_read_boundary() {
+    let bytes = b"a\x1b[c\x1b[0cb\x1b[5n\x1b[6n\x1b[?6n\x1b]11;?\x07c\x1b]11;?\x1b\\d";
+    let expected = [
+        Action::Print('a'),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Print('b'),
+        Action::Query(Query::DeviceStatus),
+        Action::Query(Query::CursorPosition),
+        Action::Query(Query::ExtendedCursorPosition),
+        Action::Query(Query::BackgroundColor),
+        Action::Print('c'),
+        Action::Query(Query::BackgroundColor),
+        Action::Print('d'),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split at {split}");
+    }
+}
+
+#[test]
+fn replies_other_queries_and_aborted_strings_do_not_report_queries() {
+    let bytes = b"a\x1b[1c\x1b[0;0c\x1b[0:0c\x1b[>c\x1b[?1;2c\
+        \x1b[0n\x1b[6;5n\x1b[6:0n\x1b[?5n\x1b[6 n\x1b[1;1R\
+        \x1b]10;?\x07\x1b]11;#ff0000\x07\x1b]11;?;?\x07\
+        \x1b]11;?\x18\x1b]11;?\x1a\x1b]11;?\x1b[0m\x1b]11;?\x1b\x1b\\b";
+    assert_eq!(actions(&[bytes]), [Action::Print('a'), Action::Print('b')]);
+    for (index, byte) in bytes.iter().enumerate() {
+        let (head, tail) = bytes.split_at(index);
+        assert_eq!(actions(&[head, tail]), [Action::Print('a'), Action::Print('b')], "split before {byte:#x} at {index}");
+    }
 }
 
 #[test]
