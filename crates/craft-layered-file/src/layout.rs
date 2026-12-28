@@ -122,6 +122,10 @@ pub enum DamageKind {
     EndWithoutBegin,
     /// A begin marker with no end marker after it.
     BeginWithoutEnd,
+    /// A `#` line in the marker shape, but with white space in front, in a shared-base file that
+    /// has no section. The white space makes the line ordinary text, so the section it marked
+    /// would read as part of the base.
+    Indented,
 }
 
 /// The damaged marker that stopped [`read_file`].
@@ -141,8 +145,10 @@ pub struct Damaged {
 /// [`Parts::before`], and any marker-shaped line is damage. A [`Scope::SharedBase`] file holds at
 /// most one section, `device`'s own; a marker of another device or version, an unreadable
 /// marker, a second begin or end marker, or an unpaired one is damage. A file with no markers at
-/// all reads with no section. A byte order mark (U+FEFF) in front of a marker does not stop the
-/// line from being read as one; at the start of the file it stays in [`Parts::before`].
+/// all reads with no section. An indented `#` line in the marker shape is ordinary text, except
+/// in a [`Scope::SharedBase`] file with no section, where it is [`DamageKind::Indented`]. A byte
+/// order mark (U+FEFF) in front of a marker does not stop the line from being read as one; at the
+/// start of the file it stays in [`Parts::before`].
 pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers) -> Result<Parts, Damaged> {
     enum At<'a> {
         Before,
@@ -186,6 +192,14 @@ pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers)
     }
     if let At::Inside(_, line, text) = at {
         return Err(Damaged { kind: DamageKind::BeginWithoutEnd, line, text: text.to_owned() });
+    }
+    // `compose` always writes the markers unindented, so in a file without a section an indented
+    // one was changed outside the program.
+    if scope == Scope::SharedBase && section.is_none() {
+        let found = file.split_inclusive('\n').map(strip_break).enumerate().find(|(_, line)| markers.is_indented_marker(line));
+        if let Some((i, line)) = found {
+            return Err(Damaged { kind: DamageKind::Indented, line: i + 1, text: line.to_owned() });
+        }
     }
     Ok(Parts {
         before: file.get(..before_end).unwrap_or_default().to_owned(),
@@ -281,6 +295,7 @@ impl fmt::Display for Damaged {
             DamageKind::Repeated => "a repeated section marker".to_owned(),
             DamageKind::EndWithoutBegin => "an end marker with no begin marker before it".to_owned(),
             DamageKind::BeginWithoutEnd => "a begin marker with no end marker after it".to_owned(),
+            DamageKind::Indented => "no section, and a line in the section marker syntax with white space in front of it".to_owned(),
         };
         write!(f, "line {}: {what}: {}", self.line, self.text)
     }
