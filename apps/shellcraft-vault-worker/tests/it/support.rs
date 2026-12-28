@@ -14,7 +14,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rusqlite::Connection;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use shellcraft_vault_worker::db::{Database, MAX_INTEGER, Param, Value};
-use shellcraft_vault_worker::entry::{BODY_HASH_CONTEXT, ENTRY_HASH_CONTEXT, FORMAT_VERSION, KIND_DEVICE_ADD, KIND_ITEM, SIGNATURE_CONTEXT};
+use shellcraft_vault_worker::entry::{BODY_HASH_CONTEXT, ENTRY_HASH_CONTEXT, FORMAT_VERSION, KIND_ITEM, SIGNATURE_CONTEXT};
 use shellcraft_vault_worker::schema;
 use shellcraft_vault_worker::store::SqlStore;
 
@@ -160,8 +160,22 @@ impl Device {
 
     /// A device-add entry of `added`, signed by this device after `head`.
     pub fn enroll(&self, vault: VaultId, head: LogHead, added: &Device) -> Vec<u8> {
-        let body = [&added.id.as_bytes()[..], added.key.verifying_key().as_bytes()].concat();
-        entry(vault, head, self.id, &self.key, KIND_DEVICE_ADD, &body)
+        let wrap = craft_vault::WrapSecretKey::from_seed(&added.key.to_bytes());
+        let draft =
+            craft_vault::EntryDraft::device_add(craft_vault::DeviceId(*added.id.as_bytes()), &added.key.verifying_key(), wrap.public_key(), 0);
+        self.client_entry(vault, head, &draft)
+    }
+
+    pub fn client_entry(&self, vault: VaultId, head: LogHead, draft: &craft_vault::EntryDraft) -> Vec<u8> {
+        craft_vault::Entry::sign(
+            craft_vault::VaultId(*vault.as_bytes()),
+            head.len,
+            craft_vault::EntryHash(head.hash),
+            craft_vault::DeviceId(*self.id.as_bytes()),
+            &self.key,
+            draft,
+        )
+        .to_bytes()
     }
 
     /// An item entry with `body`, signed by this device after `head`.

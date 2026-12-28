@@ -2,7 +2,7 @@
 //! refuses an entry the clients would not read the same way.
 
 use craft_vault_relay::{EntryFormat, VaultId};
-use shellcraft_vault_worker::entry::{KIND_DEVICE_ADD, KIND_ITEM, MAX_BODY, VaultEntries};
+use shellcraft_vault_worker::entry::{KIND_DEVICE_ADD, KIND_ITEM, KIND_RECOVERY_KEY, MAX_BODY, VaultEntries};
 
 use crate::support::{Device, EMPTY, after, entry, hash};
 
@@ -28,6 +28,18 @@ fn a_device_add_reads_the_device_and_key_it_enrolls() {
 }
 
 #[test]
+fn a_client_recovery_entry_follows_enrollment() {
+    let device = Device::new(1);
+    let first = device.enroll(VAULT, EMPTY, &device);
+    let key = craft_vault::WrapSecretKey::from_seed(&[2; 32]);
+    let recovery = craft_vault::EntryDraft::recovery_key(key.public_key(), 1);
+    let bytes = device.client_entry(VAULT, after(EMPTY, &first), &recovery);
+    let view = VaultEntries.read(&bytes).unwrap();
+    assert_eq!((view.vault, view.position, view.previous, view.device, view.added), (VAULT, 1, hash(&first), device.id, None));
+    assert!(VaultEntries.signed_by(&bytes, &device.key.verifying_key()));
+}
+
+#[test]
 fn an_entry_whose_body_does_not_match_its_header_is_unreadable() {
     let device = Device::new(1);
     let mut changed = device.item(VAULT, EMPTY, b"sealed item");
@@ -47,7 +59,7 @@ fn an_entry_of_another_version_or_kind_is_unreadable() {
     let mut version = device.item(VAULT, EMPTY, b"x");
     version[1] = 2;
     assert_eq!(VaultEntries.read(&version), None);
-    let kind = crate::support::entry(VAULT, EMPTY, device.id, &device.key, 3, b"x");
+    let kind = crate::support::entry(VAULT, EMPTY, device.id, &device.key, u16::MAX, b"x");
     assert_eq!(VaultEntries.read(&kind), None);
     assert!(VaultEntries.read(&crate::support::entry(VAULT, EMPTY, device.id, &device.key, KIND_ITEM, b"x")).is_some());
 }
@@ -55,9 +67,19 @@ fn an_entry_of_another_version_or_kind_is_unreadable() {
 #[test]
 fn a_device_add_whose_body_is_not_a_device_and_key_is_unreadable() {
     let device = Device::new(1);
-    for len in [0, 47, 49] {
+    for len in [0, 48, craft_vault::DEVICE_ADD_BODY_LEN - 1, craft_vault::DEVICE_ADD_BODY_LEN + 1] {
         let malformed = entry(VAULT, EMPTY, device.id, &device.key, KIND_DEVICE_ADD, &vec![7; len]);
         assert_eq!(VaultEntries.read(&malformed), None, "{len}-byte device-add body");
+    }
+}
+
+#[test]
+fn a_recovery_entry_with_the_wrong_length_is_unreadable() {
+    let device = Device::new(1);
+    let len = craft_vault::RECOVERY_KEY_BODY_LEN;
+    for len in [0, len - 1, len + 1] {
+        let malformed = entry(VAULT, EMPTY, device.id, &device.key, KIND_RECOVERY_KEY, &vec![7; len]);
+        assert_eq!(VaultEntries.read(&malformed), None, "{len}-byte recovery key body");
     }
 }
 

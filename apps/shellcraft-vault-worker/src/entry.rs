@@ -2,7 +2,7 @@
 //!
 //! An entry is a 176-byte header, a 64-byte Ed25519 signature, then the body. The header holds,
 //! big-endian and in this order: the format version (`u16`, 1), the kind (`u16`: 1 adds a device,
-//! 2 holds a version of an item), the vault id (16 bytes), the entry's position (`u64`), the
+//! 2 holds a version of an item, 3 sets the recovery key), the vault id (16 bytes), the entry's position (`u64`), the
 //! previous entry's hash (32 bytes), the signing device's id (16 bytes), the time in milliseconds
 //! (`u64`), the item id (16 bytes), the item's counter (`u64`), the hash of the item's key-wrap set
 //! (32 bytes), the body's hash (32 bytes) and the body's length (`u32`).
@@ -12,10 +12,11 @@
 //! - The signature covers `craft-vault entry signature v1`, a NUL byte, and the header.
 //! - The entry's hash is BLAKE3 in key-derivation mode with the context
 //!   `craft-vault entry hash v1`, over the header and the signature.
-//! - A device-add entry's body is the new device's id (16 bytes) and its public key (32 bytes).
+//! - A device-add entry's body is the new device's id, signing key and wrapping key. A recovery
+//!   entry's body holds just the wrapping key. The relay keeps wrapping keys as opaque bytes.
 //!
 //! The reader refuses an entry whose body does not match its header's hash and length, and a
-//! device-add entry whose body is not 48 bytes, so the relay stores only entries that the
+//! key entry whose body has the wrong length, so the relay stores only entries that the
 //! clients read the same way. It reads no clock and allocates one buffer per signature check.
 
 use craft_vault_relay::{DeviceId, EntryFormat, EntryView, VaultId};
@@ -39,8 +40,13 @@ pub const KIND_DEVICE_ADD: u16 = 1;
 /// The kind of an entry that holds a version of an item.
 pub const KIND_ITEM: u16 = 2;
 
+/// The kind of an entry that sets the recovery key.
+pub const KIND_RECOVERY_KEY: u16 = 3;
+
+const WRAP_KEY_LEN: usize = 1216;
+
 /// The length of a device-add entry's body.
-pub const DEVICE_ADD_BODY_LEN: usize = 16 + 32;
+pub const DEVICE_ADD_BODY_LEN: usize = 16 + 32 + WRAP_KEY_LEN;
 
 /// What the signature covers before the header.
 pub const SIGNATURE_CONTEXT: &[u8] = b"craft-vault entry signature v1\0";
@@ -77,10 +83,12 @@ impl EntryFormat for VaultEntries {
         }
         let added = match kind {
             KIND_DEVICE_ADD => {
-                let (id, key) = <&[u8; DEVICE_ADD_BODY_LEN]>::try_from(body).ok()?.split_first_chunk::<16>()?;
-                Some((DeviceId::from_bytes(*id), <[u8; 32]>::try_from(key).ok()?))
+                let (id, rest) = <&[u8; DEVICE_ADD_BODY_LEN]>::try_from(body).ok()?.split_first_chunk::<16>()?;
+                let (key, _) = rest.split_first_chunk::<32>()?;
+                Some((DeviceId::from_bytes(*id), *key))
             }
             KIND_ITEM => None,
+            KIND_RECOVERY_KEY if body.len() == WRAP_KEY_LEN => None,
             _ => return None,
         };
         let mut hasher = blake3::Hasher::new_derive_key(ENTRY_HASH_CONTEXT);

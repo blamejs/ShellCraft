@@ -20,7 +20,7 @@ use craft_vault_relay::auth::MAX_BODY_LEN;
 use craft_vault_relay::{DeviceId, Endpoint, Environment, ItemId, LogHead, ObjectHash, Request, Route, VaultId, body_hash, frame, sign};
 use ed25519_dalek::{Signer, SigningKey};
 use rusqlite::{Connection, OpenFlags};
-use shellcraft_vault_worker::entry::{BODY_HASH_CONTEXT, ENTRY_HASH_CONTEXT, FORMAT_VERSION, KIND_DEVICE_ADD, KIND_ITEM, SIGNATURE_CONTEXT};
+use shellcraft_vault_worker::entry::{BODY_HASH_CONTEXT, ENTRY_HASH_CONTEXT, FORMAT_VERSION, KIND_ITEM, SIGNATURE_CONTEXT};
 use shellcraft_vault_worker::gate::{MAX_WAITING, RETRY_AFTER_SECS};
 
 /// The host requests are signed for: `VAULT_HOST` in `wrangler.toml`.
@@ -263,8 +263,11 @@ impl Device {
 
     /// A device-add entry that enrolls this device, signed by it, after `head`.
     fn enroll(&self, vault: VaultId, head: LogHead) -> Vec<u8> {
-        let body = [&self.id.as_bytes()[..], self.key.verifying_key().as_bytes()].concat();
-        entry(vault, head, self.id, &self.key, KIND_DEVICE_ADD, &body)
+        let id = craft_vault::DeviceId(*self.id.as_bytes());
+        let wrap = craft_vault::WrapSecretKey::from_seed(&self.key.to_bytes());
+        let draft = craft_vault::EntryDraft::device_add(id, &self.key.verifying_key(), wrap.public_key(), 0);
+        craft_vault::Entry::sign(craft_vault::VaultId(*vault.as_bytes()), head.len, craft_vault::EntryHash(head.hash), id, &self.key, &draft)
+            .to_bytes()
     }
 
     /// An item entry with `body`, signed by this device, after `head`.

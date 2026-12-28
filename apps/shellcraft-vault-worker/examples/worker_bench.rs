@@ -17,7 +17,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rusqlite::Connection;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use shellcraft_vault_worker::db::{Database, Param, Value};
-use shellcraft_vault_worker::entry::{BODY_HASH_CONTEXT, ENTRY_HASH_CONTEXT, KIND_DEVICE_ADD, KIND_ITEM, SIGNATURE_CONTEXT, VaultEntries};
+use shellcraft_vault_worker::entry::{BODY_HASH_CONTEXT, ENTRY_HASH_CONTEXT, KIND_ITEM, SIGNATURE_CONTEXT, VaultEntries};
 use shellcraft_vault_worker::front::admit;
 use shellcraft_vault_worker::schema::migrate;
 use shellcraft_vault_worker::store::SqlStore;
@@ -121,8 +121,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = SigningKey::from_bytes(&[7; 32]);
     let device = DeviceId::from_bytes([1; 16]);
     let public = key.verifying_key();
-    let body = [&device.as_bytes()[..], public.as_bytes()].concat();
-    let genesis = entry(LogHead { len: 0, hash: [0; 32] }, device, &key, KIND_DEVICE_ADD, &body);
+    let id = craft_vault::DeviceId(*device.as_bytes());
+    let wrap = craft_vault::WrapSecretKey::from_seed(&key.to_bytes());
+    let draft = craft_vault::EntryDraft::device_add(id, &public, wrap.public_key(), 0);
+    let genesis = craft_vault::Entry::sign(craft_vault::VaultId(*VAULT.as_bytes()), 0, craft_vault::EntryHash::ZERO, id, &key, &draft).to_bytes();
     let sample = entry(after(LogHead { len: 0, hash: [0; 32] }, &genesis), device, &key, KIND_ITEM, &[5; BODY]);
     time("read and check one 4 KiB entry", 2_000, || {
         let _ = black_box(VaultEntries.read(black_box(&sample)));
