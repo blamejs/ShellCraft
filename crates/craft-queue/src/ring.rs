@@ -366,14 +366,13 @@ impl<T> Consumer<T> {
 }
 
 impl<T> Drop for Consumer<T> {
-    /// Closes the ring, drops the items left in it and calls the producers' wake for a producer that
-    /// waits for room.
+    /// Closes the ring and wakes producers before dropping the items left in it.
     fn drop(&mut self) {
         let s = &*self.shared;
         s.consumer_alive.store(false, Ordering::Release);
         fence(Ordering::SeqCst);
+        s.writable.notify_fenced();
         while s.queue.pop().is_some() {}
-        s.writable.notify();
     }
 }
 
@@ -554,6 +553,28 @@ mod tests {
         assert_eq!(wake.calls(), 1);
         assert!(tx.is_closed());
         assert_eq!(tx.try_send(3), Err(TrySendError::Closed(3)));
+    }
+
+    #[test]
+    fn dropping_the_consumer_wakes_a_producer_before_dropping_items() {
+        #[derive(Debug)]
+        struct Item(bool);
+
+        impl Drop for Item {
+            fn drop(&mut self) {
+                assert!(!self.0, "a user payload panics on drop");
+            }
+        }
+
+        let wake = Arc::new(CountWake::default());
+        let (tx, rx) = Ring::new(1).unwrap().wake_producer(wake.clone()).single_producer();
+        tx.try_send(Item(true)).unwrap();
+        assert!(matches!(tx.try_send(Item(false)), Err(TrySendError::Full(_))));
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rx)));
+        assert!(outcome.is_err());
+        assert!(tx.is_closed());
+        assert_eq!(wake.calls(), 1, "the producer sees closure even when an item panics on drop");
     }
 
     #[test]
