@@ -1,0 +1,38 @@
+use std::alloc::System;
+use std::hint::black_box;
+use std::time::Instant;
+
+use craft_term_grid::{Grid, GridError, TerminalFeed};
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
+
+#[global_allocator]
+static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+
+fn main() -> Result<(), GridError> {
+    let passes = if std::env::args_os().any(|arg| arg == "--quick") { 4 } else { 32 };
+    let sample = "\x1b[1;34mworkspace\x1b[0m\t café 進行\r\noutput updated\x08.\r\n";
+    let input = sample.repeat((1_usize << 20).div_ceil(sample.len()));
+    let mut grid = Grid::new(120, 50, 2_000)?;
+    let mut feed = TerminalFeed::new();
+    let region = Region::new(GLOBAL);
+    for burst in input.as_bytes().chunks(64 * 1024) {
+        feed.advance(&mut grid, burst);
+    }
+    let start = Instant::now();
+    for _ in 0..passes {
+        for burst in black_box(input.as_bytes()).chunks(64 * 1024) {
+            feed.advance(&mut grid, burst);
+        }
+        black_box(&grid);
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let change = region.change();
+    let allocations = change.allocations + change.reallocations;
+    let rate = input.len() as f64 * f64::from(passes) / (1_usize << 20) as f64 / elapsed;
+    println!("parser to grid: {rate:.1} MiB/s ({allocations} allocations)");
+    if allocations != 0 {
+        eprintln!("terminal feed allocated while applying output");
+        std::process::exit(1);
+    }
+    Ok(())
+}

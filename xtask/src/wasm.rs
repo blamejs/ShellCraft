@@ -16,10 +16,14 @@ const CRATES: &[&str] = &[
     "craft-chat-anthropic",
     "craft-chat-openai",
     "craft-keywrap",
+    "craft-pty",
+    "craft-term-grid",
     "craft-vault",
     "craft-vault-relay",
     "craft-vt",
     "shellcraft-formats",
+    "shellcraft-model",
+    "shellcraft-proto",
 ];
 
 /// The crates the step checks.

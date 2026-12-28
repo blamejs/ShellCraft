@@ -139,10 +139,15 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
 | `craft-keywrap` | L1 |
+| `craft-pty` | L2 |
+| `craft-term-grid` | L1 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-host-core` | L3 |
+| `shellcraft-model` | L0 |
+| `shellcraft-proto` | L0 |
 | `shellcraft-daemon-client` | L3 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
@@ -288,8 +293,8 @@ folder, and stops with an error when one of them cannot be removed. The report n
 value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
 to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
 request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
-row names a bench target the workspace does not have or a set lists a row twice. No benchmark exists
-in either set yet, so both write a report with no benchmarks and say so.
+row names a bench target the workspace does not have or a set lists a row twice. The platform set
+writes an empty report until its first benchmark is added.
 
 CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
 `cargo xtask bench --platform` on each operating system it measures and list the results in its
@@ -308,7 +313,14 @@ does not exist yet. When it is added, it reads the modules listed here and fails
 
 | Module | Part of the hot path |
 |--------|----------------------|
+| `craft-pty::input` | the input queue between a keystroke and the PTY write |
+| `craft-pty::paste` | the canonical-mode pieces of a PTY write |
+| `craft-pty::unix::io_loop` | PTY reads and writes |
+| `craft-pty::unix::pty` | PTY reads and writes |
 | `crates/craft-vt` | parsing PTY output |
+| `crates/craft-term-grid` | updating terminal cells and scrollback |
+| `shellcraft-host-core::unix` | nonblocking PTY input, output, and screen updates |
+| `crates/shellcraft-proto` | decoding native frames and viewport parts, checking and applying screen frame sequence state |
 
 ### Translations
 

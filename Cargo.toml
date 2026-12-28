@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/shellcraft", "apps/shellcraft-cli", "apps/shellcraftd", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-keywrap", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-daemon-client", "crates/shellcraft-engine", "crates/shellcraft-formats", "xtask"]
+members = ["apps/shellcraft-cli", "apps/shellcraft", "apps/shellcraftd", "crates/craft-accounts", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-chat", "crates/craft-keywrap", "crates/craft-pty", "crates/craft-term-grid", "crates/craft-vault-relay", "crates/craft-vault", "crates/craft-vt", "crates/shellcraft-daemon-client", "crates/shellcraft-engine", "crates/shellcraft-formats", "crates/shellcraft-host-core", "crates/shellcraft-model", "crates/shellcraft-proto", "xtask"]
 
 # Inherited by the `shellcraft-*` crates and `xtask`. The standalone `craft-<name>` crates set their own
 # package fields (AGENTS.md › `craft-<name>` crates).
@@ -40,6 +40,8 @@ tokio = { version = "1.54", default-features = false }
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 # The counting global allocator of `craft-vt`'s allocation test and bench.
 stats_alloc = "0.1"
+# Terminal cell width is part of the on-screen layout contract.
+unicode-width = { version = "=0.2.3", default-features = false }
 # `craft-vt`'s parser. Without the `std` feature `vte` keeps an OSC string in a fixed buffer.
 vte = { version = "0.15", default-features = false }
 
