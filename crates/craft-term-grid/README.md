@@ -1,0 +1,45 @@
+# craft-term-grid
+
+A fixed-size terminal screen and bounded scrollback behind the `TerminalModel` trait.
+The caller decodes terminal output and sends printable characters, carriage returns, line
+feeds, backspaces, and tabs to the model. Screen coordinates are zero-based. History is
+read oldest first, and each row says whether printing automatically wrapped to the next.
+
+```rust
+use craft_term_grid::{Cell, Grid, TerminalModel};
+
+let mut grid = Grid::new(80, 24, 2000)?;
+for c in "hello".chars() {
+    grid.print(c);
+}
+assert_eq!(grid.cell(0, 0), Some(Cell::Single('h')));
+# Ok::<(), craft_term_grid::GridError>(())
+```
+
+## Screen behavior
+
+Newly exposed rows are blank. Scrolling keeps the last requested number of rows and
+discards the oldest when that space is full. Printing in the final column leaves wrapping
+pending until the next printable character. Carriage return, line feed, and backspace
+cancel the pending wrap. Tabs stop every eight columns up to the right margin.
+
+Two-column characters have a leading cell and a trailing spacer. Writing over either half
+clears both halves before storing the new character. A two-column character wraps before
+printing when only one cell remains. A one-column screen stores it in one cell. The model
+drops zero-width characters. Resize, grapheme clusters, styles, and alternate screens are
+outside this first fixed-size model.
+
+## Threads and cost
+
+The caller owns the model on one thread. The constructor allocates a fixed row ring and
+rejects dimensions exceeding the cell limit. Printing changes at most a fixed number of
+cells, and scrolling clears one row. Updates do not allocate, acquire locks, or perform I/O.
+
+`cargo bench -p craft-term-grid --bench grid -- --quick` measures throughput for short
+lines, wrapping text, wide characters, and editing controls on a 120 by 50 grid with 2,000
+history rows. The benchmark checks allocation counts during updates. The WebAssembly build
+uses the same model.
+
+## License
+
+MIT OR Apache-2.0.
