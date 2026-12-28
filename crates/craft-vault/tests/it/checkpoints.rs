@@ -7,8 +7,8 @@ use craft_vault::{
     Accepted, Basis, BatchLimits, CHECKPOINT_FORMAT_VERSION, CHECKPOINT_SIGNATURE_LEN, Checkpoint, CheckpointError, CheckpointSignature, Class,
     Comparison, DecodeError, DeviceId, Enrollment, Entry, EntryDraft, EntryHash, EntryKind, FRESH_HEAD_MS, HeadBook, Holder, ItemContext, ItemId,
     ItemKey, ItemVersions, KeyEntryList, Log, LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, Position, Scope, SignedHead,
-    TOMBSTONE_LEN, Tombstone, VaultId, VaultKey, VerifiedCheckpoint, VerifyingKey, VersionId, ViewCheck, WrapSecretKey, WrapStore, check_wraps,
-    open_item, seal_under_vault_key, seal_wrapped,
+    SubmissionProgress, TOMBSTONE_LEN, Tombstone, VaultId, VaultKey, VerifiedCheckpoint, VerifyingKey, VersionId, ViewCheck, WrapSecretKey,
+    WrapStore, check_wraps, open_item, seal_under_vault_key, seal_wrapped,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -1143,6 +1143,33 @@ fn after_a_tombstone_the_entries_the_checkpoint_holds_must_have_its_hashes() {
     }
     // A later tombstone with the same checkpoint is taken as before.
     assert_eq!(log.accept_tombstone(&s.entries[10].tombstone(), &verified), Ok(Accepted::Appended));
+}
+
+#[test]
+fn a_checkpoint_that_omits_a_pending_write_requires_in_place_replay() {
+    let s = scene();
+    let cp = s.checkpoint();
+    let mut before = replay(&s, &s.entries[..7]);
+    let signatures = [cp.sign(s.a.id, &s.a.key), cp.sign(s.b.id, &s.b.key)];
+    let verified = cp.verify_with_log(&before, &signatures).unwrap();
+    let compacted = Log::from_checkpoint(&verified);
+    let entry = &s.entries[7];
+    let draft = EntryDraft::item(Y, 1, EntryHash::ZERO, entry.body().to_vec(), 0).unwrap();
+    let later = item(0x3E, b"still waiting");
+    let mut outbox = Outbox::default();
+    outbox.push(draft).unwrap();
+    outbox.push(later.clone()).unwrap();
+    let restored = Entry::from_bytes(&entry.to_bytes()).unwrap();
+    outbox.stage_submission(vec![restored]).unwrap();
+
+    assert_eq!(compacted.hash_at(7), None);
+    assert_eq!(outbox.settle_submission(&compacted), Ok(SubmissionProgress::ReplayRequired(at(entry))));
+    assert_eq!(outbox.submission(), std::slice::from_ref(entry));
+    assert_eq!(outbox.batch(&compacted, &WrapStore::new(VAULT), s.a.id, &s.a.key, BatchLimits::default()), Err(OutboxError::SubmissionPending));
+    assert_eq!(before.accept_tombstone(&entry.tombstone(), &verified), Ok(Accepted::Appended));
+    assert_eq!(outbox.settle_submission(&before), Ok(SubmissionProgress::Settled { accepted: 1 }));
+    assert_eq!(outbox.settle_submission(&compacted), Ok(SubmissionProgress::Idle));
+    assert_eq!(outbox.drafts().collect::<Vec<_>>(), [&later]);
 }
 
 #[test]

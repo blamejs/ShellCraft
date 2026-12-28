@@ -82,14 +82,17 @@ is an old copy or a fork, and reports `Unconfirmed`. An empty log reports `Uncon
 `Outbox` holds this device's writes as `EntryDraft`s, oldest first. It refuses a write past its
 bounds (4,096 drafts and 16 MiB by default) and never drops one it holds. `Outbox::batch` signs the
 oldest drafts, at most 32 entries and 1 MiB by default, as the entries that follow the log's head.
-When a back end refuses a batch because another device appended first, the caller accepts the new
-entries into the log and calls `batch` again, which signs the same drafts after the new head. When
-a back end accepts entries, the caller accepts them into the log and calls `Outbox::acknowledge`.
-When a send ends without an answer, the back end may have accepted some of the batch. The caller
-keeps the batch, accepts the back end's new entries into the log, and acknowledges the entries of the
-batch that the log now holds (`Log::hash_at` returns the entry's hash at its sequence) before it calls
-`batch` again. Otherwise the same drafts are signed and sent a second time. Each accepted entry is
-acknowledged once, since `acknowledge` removes the oldest drafts by count.
+Before sending, the caller records the signed entries with `Outbox::stage_submission` and saves the
+submission and drafts together as one durable update. On restart, it loads the drafts and stages the
+same entries. After catching up to the back end, `Outbox::settle_submission` removes only the proven
+prefix. If the log has yet to reach later entries, the caller can retry those same signed entries
+from the confirmed prefix length. If another device wrote at the next sequence first, the caller can
+batch the remaining drafts again after the new head.
+
+A checkpoint can omit older entries that an unanswered submission may have written. If reconciliation
+requires replay, the caller keeps the earlier log and fetches its missing entries, using tombstones
+for deleted versions. Once the log shows the outcome, the caller saves the reconciled queue before
+creating another submission or replacing the log with a checkpoint.
 
 A batch ends before a device add, a recovery key or a delete that the log would refuse, for example
 an add of a device that another device added first, a recovery key after the vault was created, or a

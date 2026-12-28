@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use craft_vault::{
     Accepted, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, EntryKind, Holder, ItemContext, ItemError, ItemId, ItemKey, ItemVersions,
-    Log, LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey,
-    WrapSecretKey, WrapStore, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
+    Log, LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, SubmissionProgress,
+    VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -65,6 +65,32 @@ fn a_batch_refused_because_another_device_wrote_first_is_signed_again_after_the_
     assert_eq!(fresh[0].header().previous, by_b.hash());
     assert_eq!(fresh[0].body(), stale[0].body());
     assert_eq!(log.accept(&fresh[0]), Ok(Accepted::Appended));
+}
+
+#[test]
+fn a_partial_submission_retires_only_its_proven_prefix() {
+    let (a, b, mut log) = two_devices();
+    let mut outbox = Outbox::default();
+    let drafts = [item(1, b"first"), item(2, b"second"), item(3, b"third")];
+    for draft in &drafts {
+        outbox.push(draft.clone()).unwrap();
+    }
+    let mut signed = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()).unwrap();
+    signed.swap(0, 1);
+    assert_eq!(outbox.stage_submission(signed.clone()), Err(OutboxError::InvalidSubmission));
+    signed.swap(0, 1);
+    outbox.stage_submission(signed.clone()).unwrap();
+    assert_eq!(outbox.acknowledge(1), Err(OutboxError::SubmissionPending));
+    assert_eq!(outbox.discard_oldest(), None);
+    assert_eq!(outbox.discard_item(ItemId([1; 16])), Vec::new());
+    log.accept(&signed[0]).unwrap();
+    assert_eq!(outbox.settle_submission(&log), Ok(SubmissionProgress::Waiting { accepted: 1 }));
+    assert_eq!(outbox.submission(), signed);
+    let by_b = sign_next(&log, &b, &item(4, b"another device wrote next"));
+    log.accept(&by_b).unwrap();
+    assert_eq!(outbox.settle_submission(&log), Ok(SubmissionProgress::Settled { accepted: 1 }));
+    assert_eq!(outbox.settle_submission(&log), Ok(SubmissionProgress::Idle));
+    assert_eq!(outbox.drafts().cloned().collect::<Vec<_>>(), drafts[1..]);
 }
 
 #[test]

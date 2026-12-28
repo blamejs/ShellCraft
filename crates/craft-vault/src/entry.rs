@@ -279,6 +279,17 @@ impl EntryDraft {
         &self.body
     }
 
+    /// Whether `entry` represents this draft, independently of where it was put in the log.
+    pub(crate) fn matches_entry(&self, entry: &Entry) -> bool {
+        let header = entry.header();
+        self.kind == header.kind
+            && self.time_ms == header.time_ms
+            && self.item == header.item
+            && self.counter == header.counter
+            && self.wrap_set == header.wrap_set
+            && self.body == entry.body()
+    }
+
     /// Replaces the hash of the item's key-wrap set, after its item key was wrapped again.
     pub(crate) fn set_wrap_set(&mut self, wrap_set: EntryHash) {
         self.wrap_set = wrap_set;

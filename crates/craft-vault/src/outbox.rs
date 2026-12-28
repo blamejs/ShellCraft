@@ -49,6 +49,12 @@ impl Default for BatchLimits {
 /// Why the outbox refused a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutboxError {
+    /// Reconcile the in-flight submission before signing or changing its drafts.
+    SubmissionPending,
+    /// The supplied entries are not a nonempty, contiguous signed batch of the oldest drafts.
+    InvalidSubmission,
+    /// The supplied log is from a different vault than the pending submission.
+    OtherVault,
     /// Adding the draft would pass a bound of [`OutboxLimits`].
     Full {
         /// The drafts held.
@@ -98,6 +104,9 @@ pub enum OutboxError {
 impl fmt::Display for OutboxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SubmissionPending => f.write_str("the outbox has an unresolved submission"),
+            Self::InvalidSubmission => f.write_str("the submission does not match the outbox"),
+            Self::OtherVault => f.write_str("the log is from a different vault than the outbox submission"),
             Self::Full { drafts, bytes } => write!(f, "the outbox is full ({drafts} writes, {bytes} bytes)"),
             Self::NotEnrolled(_) => f.write_str("the device is not in the vault with this key"),
             Self::AcknowledgedTooMany { acknowledged, held } => write!(f, "{acknowledged} writes were acknowledged, but the outbox holds {held}"),
@@ -113,6 +122,27 @@ impl fmt::Display for OutboxError {
 }
 
 impl std::error::Error for OutboxError {}
+
+/// What the verified log can establish about the pending outbox submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmissionProgress {
+    /// No submission is pending.
+    Idle,
+    /// The log has not reached the remaining entries. The original entries from this index can
+    /// be retried, and the outbox retains the entire submission until its outcome is known.
+    Waiting {
+        /// The confirmed prefix length, also the index of the first entry to retry.
+        accepted: usize,
+    },
+    /// The log skipped this position when it started at a checkpoint. Replay the older log,
+    /// including tombstones where necessary, to find out whether the entry was accepted.
+    ReplayRequired(Position),
+    /// Removed this many confirmed writes. Any unaccepted writes remain queued.
+    Settled {
+        /// The number of drafts removed from the queue.
+        accepted: usize,
+    },
+}
 
 /// A held draft whose item key is not wrapped to every device of the item's scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,14 +190,14 @@ pub struct StaleDraft {
 /// [`ItemVersions::basis`](crate::ItemVersions::basis) and
 /// [`ItemVersions::next_counter`](crate::ItemVersions::next_counter).
 ///
-/// When a send ends without an answer, the back end may have accepted some of the batch. The
-/// caller keeps the batch, accepts the back end's new entries into the log, and acknowledges the
-/// entries of the batch that the log now holds ([`Log::hash_at`] returns the entry's hash at its
-/// sequence) before it calls `batch` again. Otherwise the same drafts are signed and sent a
-/// second time.
+/// Before a send that may be interrupted, stage the signed batch with [`Self::stage_submission`].
+/// Save its entries with the drafts before sending and restore them together after a restart.
+/// Reconcile with [`Self::settle_submission`] against an updated log before batching again or
+/// replacing that log with one restored from a checkpoint.
 #[derive(Clone, Debug, Default)]
 pub struct Outbox {
     drafts: VecDeque<EntryDraft>,
+    submitted: Vec<Entry>,
     bytes: usize,
     limits: OutboxLimits,
 }
@@ -175,7 +205,7 @@ pub struct Outbox {
 impl Outbox {
     /// An empty outbox with `limits`.
     pub fn new(limits: OutboxLimits) -> Self {
-        Self { drafts: VecDeque::new(), bytes: 0, limits }
+        Self { drafts: VecDeque::new(), submitted: Vec::new(), bytes: 0, limits }
     }
 
     /// The number of drafts held.
@@ -196,6 +226,57 @@ impl Outbox {
     /// The drafts held, oldest first.
     pub fn drafts(&self) -> impl ExactSizeIterator<Item = &EntryDraft> + '_ {
         self.drafts.iter()
+    }
+
+    /// The exact entries to persist with the drafts and use for retries.
+    pub fn submission(&self) -> &[Entry] {
+        &self.submitted
+    }
+
+    /// Records a signed batch made from this queue, or restores it with the saved drafts.
+    pub fn stage_submission(&mut self, entries: Vec<Entry>) -> Result<(), OutboxError> {
+        if !self.submitted.is_empty() {
+            return Err(OutboxError::SubmissionPending);
+        }
+        if entries.first().is_none_or(|entry| entry.header().sequence == u64::MAX)
+            || entries.len() > self.drafts.len()
+            || entries.iter().zip(&self.drafts).any(|(entry, draft)| !draft.matches_entry(entry))
+            || entries.windows(2).any(|pair| {
+                let (prior, next) = (pair[0].header(), pair[1].header());
+                next_sequence(prior.sequence) != Some(next.sequence)
+                    || next.previous != pair[0].hash()
+                    || next.device != prior.device
+                    || next.vault != prior.vault
+            })
+        {
+            return Err(OutboxError::InvalidSubmission);
+        }
+        self.submitted = entries;
+        Ok(())
+    }
+
+    /// Acknowledges only entries proved by `log`. A different entry at the next sequence ends
+    /// the submission. A missing entry before the log's head preserves the queue and requires
+    /// replay of the older log before the caller can replace it with a checkpoint.
+    pub fn settle_submission(&mut self, log: &Log) -> Result<SubmissionProgress, OutboxError> {
+        let Some(first) = self.submitted.first() else { return Ok(SubmissionProgress::Idle) };
+        if first.header().vault != log.vault() {
+            return Err(OutboxError::OtherVault);
+        }
+        let mut accepted = 0;
+        for entry in &self.submitted {
+            let sequence = entry.header().sequence;
+            let hash = entry.hash();
+            match log.hash_at(sequence) {
+                Some(held) if held == hash => accepted += 1,
+                Some(_) => break,
+                None if sequence < log.len() => return Ok(SubmissionProgress::ReplayRequired(Position { sequence, hash })),
+                None => return Ok(SubmissionProgress::Waiting { accepted }),
+            }
+        }
+        self.submitted.clear();
+        self.acknowledge(accepted)?;
+        Ok(SubmissionProgress::Settled { accepted })
     }
 
     /// Adds `draft` after the drafts held, or refuses it when a bound would be passed.
@@ -247,6 +328,9 @@ impl Outbox {
         limits: BatchLimits,
         items: &BTreeMap<ItemId, ItemVersions>,
     ) -> Result<Vec<Entry>, OutboxError> {
+        if !self.submitted.is_empty() {
+            return Err(OutboxError::SubmissionPending);
+        }
         if let Some(position) = log.must_reach() {
             return Err(OutboxError::LogBehind(position));
         }
@@ -334,6 +418,9 @@ impl Outbox {
     /// Gives the item draft at `index` the wrap-set hash of its item key's new wraps, which
     /// [`WrapStore::insert`] returns. The draft keeps its place, its body and its length.
     pub fn replace_wrap_set(&mut self, index: usize, wrap_set: EntryHash) -> Result<(), OutboxError> {
+        if index < self.submitted.len() {
+            return Err(OutboxError::SubmissionPending);
+        }
         let held = self.drafts.len();
         let draft = self.drafts.get_mut(index).ok_or(OutboxError::NoDraft { index, held })?;
         if draft.kind() != EntryKind::Item {
@@ -346,6 +433,9 @@ impl Outbox {
     /// Removes the `count` oldest drafts, which a back end has accepted. Each accepted entry is
     /// acknowledged once: a second call for the same entries removes the drafts after them.
     pub fn acknowledge(&mut self, count: usize) -> Result<(), OutboxError> {
+        if !self.submitted.is_empty() {
+            return Err(OutboxError::SubmissionPending);
+        }
         if count > self.drafts.len() {
             return Err(OutboxError::AcknowledgedTooMany { acknowledged: count, held: self.drafts.len() });
         }
@@ -357,7 +447,11 @@ impl Outbox {
 
     /// Removes the oldest draft without sending it and returns it, for a device add, a recovery
     /// key or a delete that [`Outbox::batch`] refused. For an item version, use [`Outbox::discard_item`].
+    /// Returns `None` while a submission is pending.
     pub fn discard_oldest(&mut self) -> Option<EntryDraft> {
+        if !self.submitted.is_empty() {
+            return None;
+        }
         let draft = self.drafts.pop_front()?;
         self.bytes -= draft.entry_len();
         Some(draft)
@@ -366,7 +460,11 @@ impl Outbox {
     /// Removes every held version of `item` without sending it and returns them, oldest first.
     /// The other drafts, a delete of the item included, keep their order. The caller acknowledges
     /// what a back end accepted of the last batch before this call, as before [`Outbox::batch`].
+    /// Returns no drafts while a submission is pending.
     pub fn discard_item(&mut self, item: ItemId) -> Vec<EntryDraft> {
+        if !self.submitted.is_empty() {
+            return Vec::new();
+        }
         let (removed, kept): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.drafts).into_iter().partition(|draft| draft.kind() == EntryKind::Item && draft.item_id() == item);
         self.drafts = kept.into();

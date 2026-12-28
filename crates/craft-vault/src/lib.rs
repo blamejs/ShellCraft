@@ -106,7 +106,7 @@ pub use item::{
 };
 pub use log::{Accepted, Comparison, Log, LogError, MAX_DEVICES, Position};
 pub use merge::{Basis, Current, ItemVersions, MAX_BASIS, MergeError, MergeRule, Resolved, Stamped, VersionId, merge_fields};
-pub use outbox::{BatchLimits, Outbox, OutboxError, OutboxLimits, StaleDraft};
+pub use outbox::{BatchLimits, Outbox, OutboxError, OutboxLimits, StaleDraft, SubmissionProgress};
 
 /// The wrapping key types and the random number generator trait the crate's API takes,
 /// re-exported so that callers use the same versions.
