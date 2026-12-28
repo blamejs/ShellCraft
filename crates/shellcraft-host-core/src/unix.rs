@@ -246,9 +246,14 @@ impl InProcessSession {
                 }
                 count
             }
-            ReplyWrite::Discarded | ReplyWrite::Deferred => 0,
+            ReplyWrite::ByteConflict => {
+                self.replies.pop_front();
+                self.dropped_query_replies = self.dropped_query_replies.saturating_add(1);
+                0
+            }
+            ReplyWrite::ModeChanged | ReplyWrite::Deferred => 0,
         };
-        if !self.replies.is_empty() && (reply_write == ReplyWrite::Discarded || !io.mode().accepts_replies()) {
+        if !self.replies.is_empty() && (reply_write == ReplyWrite::ModeChanged || !io.mode().accepts_replies()) {
             self.dropped_query_replies = self.dropped_query_replies.saturating_add(self.replies.len() as u64);
             self.replies.clear();
         }

@@ -219,6 +219,8 @@ pub(crate) struct LineControls {
     signals: [Option<u8>; 3],
     flow: [Option<u8>; 2],
     extended: [Option<u8>; 2],
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    lowercase: bool,
     noflsh: bool,
     erase: Option<u8>,
 }
@@ -247,6 +249,8 @@ impl LineControls {
             signals: [signal(SpecialCodeIndex::VINTR), signal(SpecialCodeIndex::VQUIT), signal(SpecialCodeIndex::VSUSP)],
             flow: [flow(SpecialCodeIndex::VSTART), flow(SpecialCodeIndex::VSTOP)],
             extended,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            lowercase: t.local_modes.contains(LocalModes::IEXTEN) && t.input_modes.contains(InputModes::IUCLC),
             noflsh: t.local_modes.contains(LocalModes::NOFLSH),
             erase: cc(SpecialCodeIndex::VERASE),
         };
@@ -277,6 +281,10 @@ impl LineControls {
 
     /// Whether these reply bytes pass the noncanonical line discipline unchanged.
     pub(crate) fn literal_reply(&self, reply: &[u8]) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.lowercase && reply.iter().any(u8::is_ascii_uppercase) {
+            return false;
+        }
         reply.iter().all(|&byte| {
             !(self.signals.contains(&Some(byte))
                 || self.flow.contains(&Some(byte))

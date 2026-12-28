@@ -49,8 +49,10 @@ pub enum ReplyWrite {
     Deferred,
     /// The number of reply bytes written.
     Written(usize),
-    /// The terminal was in a mode in which the reply would enter the user's command line.
-    Discarded,
+    /// The active line discipline would consume or change bytes in this reply.
+    ByteConflict,
+    /// The terminal mode does not accept replies.
+    ModeChanged,
 }
 
 /// What happened during one [`PtyLoop::turn`].
@@ -249,8 +251,13 @@ impl PtyLoop {
 
     fn write_for_turn(&mut self, turn: &mut Turn, reply: &[u8], sending_reply: bool) -> io::Result<ReplyWrite> {
         let mode_known = self.refresh_mode();
-        if sending_reply && !(mode_known && self.mode.accepts_replies() && self.controls.literal_reply(reply)) {
-            return Ok(ReplyWrite::Discarded);
+        if sending_reply {
+            if !mode_known || !self.mode.accepts_replies() {
+                return Ok(ReplyWrite::ModeChanged);
+            }
+            if !self.controls.literal_reply(reply) {
+                return Ok(ReplyWrite::ByteConflict);
+            }
         }
         let canonical = self.mode.canonical;
         let first = if sending_reply { reply } else { self.input.front() };
