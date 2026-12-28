@@ -306,10 +306,10 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `craft-pty::input` | the input queue between a keystroke and the PTY write |
-| `craft-pty::paste` | the canonical-mode pieces of a PTY write |
-| `craft-pty::unix::io_loop` | PTY reads and writes |
-| `craft-pty::unix::pty` | PTY reads and writes |
+| `crates/craft-pty/src/input.rs` | the input queue between a keystroke and the PTY write |
+| `crates/craft-pty/src/paste.rs` | the canonical-mode pieces of a PTY write |
+| `crates/craft-pty/src/unix/io_loop.rs` | PTY reads and writes |
+| `crates/craft-pty/src/unix/pty.rs` | PTY reads and writes |
 | `crates/craft-vt/src` | parsing PTY output |
 
 ### Translations
