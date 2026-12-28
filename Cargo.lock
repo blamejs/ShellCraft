@@ -1543,6 +1543,7 @@ dependencies = [
  "craft-testkit",
  "mio",
  "rustix 1.1.6",
+ "stats_alloc",
 ]
 
 [[package]]
