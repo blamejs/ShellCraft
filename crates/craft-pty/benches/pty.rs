@@ -77,6 +77,94 @@ fn main() {
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
     unix::run(quick);
+    #[cfg(windows)]
+    windows::run(quick).unwrap();
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::io::{self, Read, Write};
+    use std::path::PathBuf;
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    use craft_pty::PtySize;
+    use craft_pty::windows::{CommandBuilder, ConPty, Pipes};
+
+    pub fn run(quick: bool) -> io::Result<()> {
+        let keys = if quick { 250 } else { 5_000 };
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let mut command = CommandBuilder::new(shell);
+        let script = format!(
+            "[Console]::WriteLine('READY>'); for ($i=0; $i -lt {keys}; $i++) {{ [void][Console]::ReadLine(); [Console]::WriteLine('ACK>') }}"
+        );
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        let (mut terminal, Pipes { mut output, mut input }) = ConPty::spawn(command, PtySize::default())?;
+        let (send, receive) = mpsc::channel();
+        let reader = std::thread::spawn(move || -> io::Result<()> {
+            let mut buffer = [0; 4096];
+            loop {
+                let count = output.read(&mut buffer)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                if send.send(buffer[..count].to_vec()).is_err() {
+                    io::copy(&mut output, &mut io::sink())?;
+                    return Ok(());
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let measured = (|| -> io::Result<Duration> {
+            let mut captured = Vec::with_capacity(4096);
+            wait_for(&receive, &mut captured, b"READY>", deadline)?;
+            let start = Instant::now();
+            for _ in 0..keys {
+                input.write_all(b"k\r")?;
+                wait_for(&receive, &mut captured, b"ACK>", deadline)?;
+            }
+            Ok(start.elapsed())
+        })();
+        let elapsed = match measured {
+            Ok(elapsed) => elapsed,
+            Err(error) => {
+                let _ = terminal.kill();
+                return Err(error);
+            }
+        };
+        let status = loop {
+            if let Some(status) = terminal.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = terminal.kill();
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the benchmark child did not exit"));
+            }
+            std::thread::park_timeout(Duration::from_millis(1));
+        };
+        drop(input);
+        drop(terminal);
+        reader.join().unwrap()?;
+        assert!(status.success());
+        println!("conpty: {keys} input round trips, {:?} per round trip", elapsed / keys);
+        Ok(())
+    }
+
+    fn wait_for(output: &Receiver<Vec<u8>>, captured: &mut Vec<u8>, marker: &[u8], deadline: Instant) -> io::Result<()> {
+        captured.clear();
+        while !captured.windows(marker.len()).any(|bytes| bytes == marker) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let bytes = output.recv_timeout(remaining).map_err(|error| match error {
+                RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "the pseudoconsole did not send its expected reply"),
+                RecvTimeoutError::Disconnected => io::Error::new(io::ErrorKind::UnexpectedEof, "the pseudoconsole closed before its expected reply"),
+            })?;
+            captured.extend_from_slice(&bytes);
+            if captured.len() > 64 * 1024 {
+                return Err(io::Error::other("the pseudoconsole produced too much output before its expected reply"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))]
