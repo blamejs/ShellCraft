@@ -149,6 +149,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `shellcraft-formats` | L0 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
+| `shellcraft-proto` | L0 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
 
@@ -371,6 +372,7 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 | `crates/craft-pty/src/unix/pty.rs` | PTY reads and writes |
 | `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
+| `crates/shellcraft-proto/src` | checking and applying screen frame sequence state |
 
 ### Translations
 
