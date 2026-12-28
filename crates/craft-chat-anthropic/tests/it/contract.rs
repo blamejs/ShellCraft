@@ -185,14 +185,21 @@ fn an_empty_delta_keeps_the_input_a_tool_call_starts_with() {
     let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read","input":{"path":"a.rs"}}}"#;
     let events = feed(&[start, EMPTY_DELTA, TOOL_STOP]).unwrap();
     assert_eq!(tool_arguments(&events)["path"], "a.rs", "an empty delta dropped the starting input");
-    // JSON does not count the no-break space U+00A0 as white space, so it must not be passed on.
-    for blank in [
-        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" "}}"#,
-        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\u00a0"}}"#,
-    ] {
-        let events = feed(&[start, blank, TOOL_STOP]).unwrap();
-        assert_eq!(tool_arguments(&events)["path"], "a.rs", "a blank delta changed the starting input: {blank}");
-        assert_eq!(events.last(), Some(&Event::ToolCallEnd { index: 0 }));
+    let blank = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" \t\r\n"}}"#;
+    let events = feed(&[start, blank, TOOL_STOP]).unwrap();
+    assert_eq!(tool_arguments(&events)["path"], "a.rs", "a blank delta changed the starting input");
+    assert_eq!(events.last(), Some(&Event::ToolCallEnd { index: 0 }));
+}
+
+// JSON white space is the space, tab, line feed and carriage return only (RFC 8259, section 2).
+#[test]
+fn a_delta_of_other_white_space_is_not_replaced_by_the_starting_input() {
+    let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"now","input":{}}}"#;
+    for (escape, sent) in [("\\u00a0", "\u{a0}"), ("\\u000b", "\u{b}"), ("\\u2003", "\u{2003}")] {
+        let delta = format!(r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"input_json_delta","partial_json":"{escape}"}}}}"#);
+        let events = feed(&[start, &delta, TOOL_STOP]).unwrap();
+        let arguments: Vec<&Event> = events.iter().filter(|e| matches!(e, Event::ToolArguments { .. })).collect();
+        assert_eq!(arguments, [&Event::ToolArguments { index: 0, delta: sent.into() }], "{escape}");
     }
 }
 
