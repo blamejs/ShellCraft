@@ -14,4 +14,6 @@ mod reading;
 #[cfg(test)]
 mod sse;
 #[cfg(test)]
+mod time;
+#[cfg(test)]
 mod transport;
