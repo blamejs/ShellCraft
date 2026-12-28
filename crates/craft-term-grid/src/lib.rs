@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthChar;
 
 mod feed;
 
-pub use feed::TerminalFeed;
+pub use feed::{OscTerminator, TerminalFeed, TerminalQuery};
 
 const TAB_WIDTH: usize = 8;
 const MAX_CELLS: usize = 1 << 26;

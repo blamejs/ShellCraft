@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{self, PipeReader, PipeWriter, Read};
 use std::path::{Path, PathBuf};
@@ -6,15 +7,18 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use craft_pty::{Child, Output, PtyLoop, PtySize, Spawn};
+use craft_pty::{Child, Output, PtyLoop, PtySize, ReplyWrite, Spawn};
 use craft_term_grid::{Cell, Grid, GridError, TerminalFeed, TerminalModel};
 use shellcraft_model::{SessionEvent, SessionLifecycle};
 use shellcraft_proto::session::{
     InputRejected, ScreenCell, ScreenPosition, ScreenSize, SessionEnd, SessionId, SessionPhase, SessionProgress, TerminalSession,
 };
 
+use crate::reply::Reply;
+
 const BURST_BYTES: usize = 64 * 1024;
 const INPUT_BYTES: usize = 64 * 1024;
+const MAX_PENDING_REPLIES: usize = 64;
 const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A launch waiting for the native startup worker to finish.
@@ -48,6 +52,9 @@ pub struct InProcessSession {
     grid: Grid,
     feed: TerminalFeed,
     output: Box<[u8]>,
+    replies: VecDeque<Reply>,
+    background: [u8; 3],
+    dropped_query_replies: u64,
 }
 
 impl InProcessSession {
@@ -103,6 +110,8 @@ impl InProcessSession {
         output.try_reserve_exact(BURST_BYTES).map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
         output.resize(BURST_BYTES, 0);
         let output = output.into_boxed_slice();
+        let mut replies = VecDeque::new();
+        replies.try_reserve_exact(MAX_PENDING_REPLIES).map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
         let reaper = Reaper::start()?;
         let initial_size = PtySize { rows: size.rows, cols: size.columns, pixel_width: 0, pixel_height: 0 };
         let (pty, child) =
@@ -116,7 +125,19 @@ impl InProcessSession {
         };
         let mut lifecycle = SessionLifecycle::new(id);
         let _ = lifecycle.apply(SessionEvent::HostStarted);
-        Ok(Self { io: Some(io), child: Some(child), reaper: Some(reaper), lifecycle, size, grid, feed: TerminalFeed::new(), output })
+        Ok(Self {
+            io: Some(io),
+            child: Some(child),
+            reaper: Some(reaper),
+            lifecycle,
+            size,
+            grid,
+            feed: TerminalFeed::new(),
+            output,
+            replies,
+            background: [0; 3],
+            dropped_query_replies: 0,
+        })
     }
 
     fn finish_resources(&mut self) {
@@ -191,6 +212,18 @@ impl TerminalSession for InProcessSession {
 }
 
 impl InProcessSession {
+    /// Sets the default background RGB used for terminal queries until the palette changes again.
+    ///
+    /// The initial value is black. The most recent value is kept while the session is detached.
+    pub fn set_background_color(&mut self, rgb: [u8; 3]) {
+        self.background = rgb;
+    }
+
+    /// How many replies were discarded after queue pressure or a terminal mode change.
+    pub fn dropped_query_replies(&self) -> u64 {
+        self.dropped_query_replies
+    }
+
     /// Services PTY readiness, waiting up to `max_wait` on the terminal's I/O.
     ///
     /// A host worker can use a positive deadline to sleep while the PTY has no work. A shell that
@@ -204,10 +237,26 @@ impl InProcessSession {
             // The closed descriptor no longer supplies readiness. Pace the non-reaping exit check.
             thread::sleep(wait.min(EXIT_CHECK_INTERVAL));
         }
-        let turn = io.turn(&mut self.output, Some(wait))?;
+        let (reply, continuation) = self.replies.front().map_or((&[][..], false), |reply| (reply.bytes(), reply.continuation()));
+        let (turn, reply_write) = io.turn_with_reply(&mut self.output, Some(wait), reply, continuation)?;
+        let reply_written = match reply_write {
+            ReplyWrite::Written(count) => {
+                if self.replies.front_mut().is_some_and(|reply| reply.consume(count)) {
+                    self.replies.pop_front();
+                }
+                count
+            }
+            ReplyWrite::Discarded | ReplyWrite::Deferred => 0,
+        };
+        if !self.replies.is_empty() && (reply_write == ReplyWrite::Discarded || !io.mode().accepts_replies()) {
+            self.dropped_query_replies = self.dropped_query_replies.saturating_add(self.replies.len() as u64);
+            self.replies.clear();
+        }
         let bytes_read = match turn.output {
             Output::Data(count) => {
-                self.feed.advance(&mut self.grid, &self.output[..count]);
+                let background = (!io.is_input_closed() && io.mode().accepts_replies()).then_some(self.background);
+                let dropped = advance_output(&mut self.feed, &mut self.grid, &self.output[..count], &mut self.replies, background);
+                self.dropped_query_replies = self.dropped_query_replies.saturating_add(dropped);
                 count
             }
             Output::None | Output::Closed => 0,
@@ -219,7 +268,7 @@ impl InProcessSession {
         if output_closed && matches!(self.lifecycle.phase(), SessionPhase::Ended(_)) {
             self.finish_resources();
         }
-        Ok(SessionProgress { bytes_read, bytes_written: turn.written, input_line_overflow: turn.line_overflow, output_closed })
+        Ok(SessionProgress { bytes_read, bytes_written: turn.written + reply_written, input_line_overflow: turn.line_overflow, output_closed })
     }
 
     fn observe_child(lifecycle: &mut SessionLifecycle, child: Option<&Child>, io: &mut PtyLoop) -> io::Result<bool> {
@@ -235,6 +284,32 @@ impl InProcessSession {
         }
         Ok(false)
     }
+}
+
+fn advance_output(
+    feed: &mut TerminalFeed,
+    grid: &mut Grid,
+    bytes: &[u8],
+    replies: &mut VecDeque<Reply>,
+    background: Option<[u8; 3]>,
+) -> u64 {
+    let Some(background) = background else {
+        feed.advance(grid, bytes);
+        return 0;
+    };
+    let mut dropped = 0;
+    feed.advance_with_queries(grid, bytes, |grid, query| {
+        let cursor = grid.cursor();
+        if let Some(reply) = Reply::encode(query, ScreenPosition { row: cursor.row, column: cursor.column }, background) {
+            if replies.len() < MAX_PENDING_REPLIES {
+                replies.push_back(reply);
+            } else {
+                // A program that writes before reading stdin can still finish writing.
+                dropped += 1;
+            }
+        }
+    });
+    dropped
 }
 
 impl Drop for InProcessSession {
@@ -332,6 +407,29 @@ mod tests {
     use mio::unix::SourceFd;
     use mio::{Events, Interest, Poll, Token};
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn a_full_reply_queue_drops_the_whole_reply_and_keeps_painting() -> io::Result<()> {
+        let mut grid = Grid::new(20, 3, 0).map_err(io::Error::other)?;
+        let mut feed = TerminalFeed::new();
+        let mut replies = VecDeque::with_capacity(MAX_PENDING_REPLIES);
+        let background = Some([0x00, 0x88, 0xff]);
+        let combined = b"abc\x1b[6n\r\nx\x1b]11;?\x1b\\";
+
+        for _ in 0..MAX_PENDING_REPLIES - 1 {
+            assert_eq!(advance_output(&mut feed, &mut grid, b"\x1b[5n", &mut replies, background), 0);
+        }
+        let dropped = advance_output(&mut feed, &mut grid, combined, &mut replies, background);
+        assert_eq!(dropped, 1);
+        assert_eq!(replies.back().map(Reply::bytes), Some(b"\x1b[1;4R".as_slice()));
+        assert_eq!(grid.cell(1, 0), Some(Cell::Single('x')));
+        replies.clear();
+
+        let dropped = advance_output(&mut feed, &mut grid, b"\x1b]11;?\x1b\\", &mut replies, background);
+        assert_eq!(dropped, 0);
+        assert_eq!(replies.front().map(Reply::bytes), Some(b"\x1b]11;rgb:0000/8888/ffff\x1b\\".as_slice()));
+        Ok(())
+    }
 
     #[test]
     fn slow_program_resolution_stays_off_the_owner_thread() -> Result<(), Box<dyn std::error::Error>> {

@@ -4,6 +4,8 @@
 //! run on workers so the owner can keep polling active sessions.
 
 #[cfg(unix)]
+mod reply;
+#[cfg(unix)]
 mod unix;
 
 #[cfg(unix)]

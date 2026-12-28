@@ -18,7 +18,7 @@ mod unix;
 
 pub use input::{Full, InputBuffer};
 #[cfg(unix)]
-pub use unix::io_loop::{LoopWaker, Output, PtyLoop, Turn};
+pub use unix::io_loop::{LoopWaker, Output, PtyLoop, ReplyWrite, Turn};
 #[cfg(unix)]
 pub use unix::pty::{Pty, PtySize, ReadResult, TermMode, WriteResult};
 #[cfg(unix)]

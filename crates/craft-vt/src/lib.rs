@@ -103,7 +103,16 @@ pub enum Query {
     /// DEC extended cursor position (CSI ? 6 n).
     ExtendedCursorPosition,
     /// Default background color (OSC 11 ; ? with BEL or ST).
-    BackgroundColor,
+    BackgroundColor(OscTerminator),
+}
+
+/// The delimiter that ended an Operating System Command (OSC).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OscTerminator {
+    /// BEL (0x07).
+    Bell,
+    /// String Terminator (ESC followed by backslash).
+    StringTerminator,
 }
 
 /// The numeric parameter groups of an SGR sequence, borrowed for the duration of the callback.
@@ -221,7 +230,7 @@ struct Actions<'s, S> {
 impl<S: Sink> Actions<'_, S> {
     fn complete_osc_end(&mut self, next: u8) {
         if std::mem::take(self.pending_osc_end) && next == b'\\' {
-            self.sink.query(Query::BackgroundColor);
+            self.sink.query(Query::BackgroundColor(OscTerminator::StringTerminator));
         }
     }
 }
@@ -275,7 +284,7 @@ impl<S: Sink> Perform for Actions<'_, S> {
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         if params == [b"11".as_slice(), b"?".as_slice()] {
             if bell_terminated {
-                self.sink.query(Query::BackgroundColor);
+                self.sink.query(Query::BackgroundColor(OscTerminator::Bell));
             } else {
                 *self.pending_osc_end = true;
             }

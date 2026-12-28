@@ -42,6 +42,17 @@ pub enum Output {
     Closed,
 }
 
+/// What a turn did with a pending terminal reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyWrite {
+    /// No reply was attempted or the driver could not write it yet.
+    Deferred,
+    /// The number of reply bytes written.
+    Written(usize),
+    /// The terminal was in a mode in which the reply would enter the user's command line.
+    Discarded,
+}
+
 /// What happened during one [`PtyLoop::turn`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Turn {
@@ -176,16 +187,32 @@ impl PtyLoop {
     /// are never left waiting on an event that has already been delivered. After reporting
     /// `Output::Closed` once, subsequent turns return immediately with no work.
     pub fn turn(&mut self, out: &mut [u8], timeout: Option<Duration>) -> io::Result<Turn> {
+        self.turn_with_reply(out, timeout, &[], false).map(|(turn, _)| turn)
+    }
+
+    /// Runs a turn with a pending terminal reply. User input goes first unless a previous turn
+    /// wrote part of this reply. The caller retains unsent reply bytes and sets `continuation`
+    /// when passing the remainder back. If terminal mode no longer accepts replies, the caller
+    /// discards pending replies instead of placing them in canonical or echoed input.
+    pub fn turn_with_reply(
+        &mut self,
+        out: &mut [u8],
+        timeout: Option<Duration>,
+        reply: &[u8],
+        continuation: bool,
+    ) -> io::Result<(Turn, ReplyWrite)> {
         let mut turn = Turn { output: Output::None, written: 0, woken: false, output_waiting: false, line_overflow: false };
         if self.closed {
-            return Ok(turn);
+            return Ok((turn, ReplyWrite::Deferred));
         }
-        let can_write = self.writable && !self.input_closed && !self.input.is_empty();
+        let replies_first = !reply.is_empty() && (continuation || self.input.is_empty());
+        let has_input = replies_first || !self.input.is_empty();
+        let can_write = self.writable && !self.input_closed && has_input;
         let ready = (self.readable && !self.paused && !out.is_empty()) || can_write;
         let wait = if ready { Some(Duration::ZERO) } else { timeout };
         match self.poll.poll(&mut self.events, wait) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(turn),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok((turn, ReplyWrite::Deferred)),
             Err(e) => return Err(e),
         }
         for event in &self.events {
@@ -202,37 +229,8 @@ impl PtyLoop {
                 _ => {}
             }
         }
-        if self.writable && !self.input_closed && !self.input.is_empty() {
-            self.refresh_mode();
-            let canonical = self.mode.canonical;
-            let first = self.input.front();
-            let mut scratch;
-            let front = if canonical && first.len() < self.input.len().min(CANON_CHUNK + 1) {
-                // The extra byte tells chunk_len whether the last permitted byte splits UTF-8.
-                scratch = [0; CANON_CHUNK + 1];
-                self.input.prefix(&mut scratch)
-            } else {
-                first
-            };
-            let n = if canonical { chunk_len(front, CANON_CHUNK) } else { front.len() };
-            match self.pty.write(&front[..n])? {
-                WriteResult::Wrote(k) => {
-                    if canonical {
-                        turn.line_overflow = track_line(&mut self.line_len, &self.controls, &front[..k]);
-                    }
-                    self.input.consume(k);
-                    turn.written = k;
-                }
-                WriteResult::WouldBlock => self.writable = false,
-                WriteResult::Closed => {
-                    // Output the program wrote before it closed may still be waiting: read
-                    // until the read side reports the end.
-                    self.input_closed = true;
-                    self.writable = false;
-                    self.readable = true;
-                }
-            }
-        }
+        let reply_write =
+            if self.writable && !self.input_closed && has_input { self.write_for_turn(&mut turn, reply, replies_first)? } else { ReplyWrite::Deferred };
         // An empty `out` reads nothing this turn: a read of 0 bytes would look like a closed
         // terminal.
         if self.readable && !self.paused && !out.is_empty() {
@@ -249,7 +247,45 @@ impl PtyLoop {
             }
         }
         turn.output_waiting = (self.paused || out.is_empty()) && self.readable;
-        Ok(turn)
+        Ok((turn, reply_write))
+    }
+
+    fn write_for_turn(&mut self, turn: &mut Turn, reply: &[u8], sending_reply: bool) -> io::Result<ReplyWrite> {
+        let mode_known = self.refresh_mode();
+        if sending_reply && !(mode_known && self.mode.accepts_replies()) {
+            return Ok(ReplyWrite::Discarded);
+        }
+        let canonical = self.mode.canonical;
+        let first = if sending_reply { reply } else { self.input.front() };
+        let mut scratch;
+        let front = if !sending_reply && canonical && first.len() < self.input.len().min(CANON_CHUNK + 1) {
+            // The extra byte tells chunk_len whether the last permitted byte splits UTF-8.
+            scratch = [0; CANON_CHUNK + 1];
+            self.input.prefix(&mut scratch)
+        } else {
+            first
+        };
+        let n = if canonical { chunk_len(front, CANON_CHUNK) } else { front.len() };
+        match self.pty.write(&front[..n])? {
+            WriteResult::Wrote(k) => {
+                if sending_reply {
+                    return Ok(ReplyWrite::Written(k));
+                }
+                if canonical {
+                    turn.line_overflow = track_line(&mut self.line_len, &self.controls, &front[..k]);
+                }
+                self.input.consume(k);
+                turn.written = k;
+            }
+            WriteResult::WouldBlock => self.writable = false,
+            WriteResult::Closed => {
+                // Output can still be waiting after writes close. Read until the end.
+                self.input_closed = true;
+                self.writable = false;
+                self.readable = true;
+            }
+        }
+        Ok(ReplyWrite::Deferred)
     }
 
     /// Gives back the PTY. The loop's poll registration ends with it.
@@ -260,7 +296,7 @@ impl PtyLoop {
         self.pty
     }
 
-    fn refresh_mode(&mut self) {
+    fn refresh_mode(&mut self) -> bool {
         // A failed read keeps the last known attributes; the next write or read tries again.
         if let Ok((mode, controls)) = self.pty.attrs() {
             self.mode = mode;
@@ -268,6 +304,9 @@ impl PtyLoop {
             if !mode.canonical {
                 self.line_len = 0;
             }
+            true
+        } else {
+            false
         }
     }
 }

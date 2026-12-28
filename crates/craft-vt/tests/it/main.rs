@@ -151,9 +151,9 @@ fn terminal_queries_arrive_in_order_at_every_read_boundary() {
         Action::Query(Query::DeviceStatus),
         Action::Query(Query::CursorPosition),
         Action::Query(Query::ExtendedCursorPosition),
-        Action::Query(Query::BackgroundColor),
+        Action::Query(Query::BackgroundColor(craft_vt::OscTerminator::Bell)),
         Action::Print('c'),
-        Action::Query(Query::BackgroundColor),
+        Action::Query(Query::BackgroundColor(craft_vt::OscTerminator::StringTerminator)),
         Action::Print('d'),
     ];
     for split in 0..=bytes.len() {

@@ -49,6 +49,11 @@ impl TermMode {
     pub fn hides_input(&self) -> bool {
         !self.echo && self.canonical
     }
+
+    /// Whether a terminal reply can be read directly without being echoed as user input.
+    pub fn accepts_replies(&self) -> bool {
+        !self.echo && !self.canonical
+    }
 }
 
 /// The result of one read from the master.
