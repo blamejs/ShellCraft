@@ -125,15 +125,28 @@ async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, token: &str, #[cfg(u
         }
         reply.clear();
         let mut dispatched = false;
+        #[cfg(unix)]
+        let mut terminal_open = None;
         craft_control_protocol::serve_lines(line.as_slice(), &mut reply, token, MAX_LINE, |method, params| {
             dispatched = true;
-            Some(command(
-                &method,
-                &params,
-                #[cfg(unix)]
-                hosts,
-            ))
+            #[cfg(unix)]
+            if method == terminal::OPEN_METHOD {
+                terminal_open = Some(params);
+                return None;
+            }
+            Some(command(&method, &params))
         });
+        #[cfg(unix)]
+        if let Some(params) = terminal_open {
+            let result = hosts.open(params).await;
+            let mut response = Some(match result {
+                Ok(value) => json!({"ok": true, "result": value}),
+                Err(error) => json!({"ok": false, "error": error_detail(&words(), &error)}),
+            });
+            reply.clear();
+            // Reuse the control envelope after completing the authenticated request off-thread.
+            craft_control_protocol::serve_lines(line.as_slice(), &mut reply, token, MAX_LINE, |_, _| response.take());
+        }
         if reply.is_empty() {
             continue;
         }
@@ -145,14 +158,7 @@ async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, token: &str, #[cfg(u
     }
 }
 
-fn command(method: &str, params: &Value, #[cfg(unix)] hosts: &terminal::Hosts) -> Value {
-    #[cfg(unix)]
-    if method == terminal::OPEN_METHOD {
-        return match hosts.open(params) {
-            Ok(value) => json!({"ok": true, "result": value}),
-            Err(error) => json!({"ok": false, "error": error_detail(&words(), &error)}),
-        };
-    }
+fn command(method: &str, params: &Value) -> Value {
     match shellcraft_engine::command(method).filter(|spec| spec.id == VERSION_METHOD) {
         Some(spec) => match spec.execute(params) {
             Ok(value) => json!({"ok": true, "result": value}),

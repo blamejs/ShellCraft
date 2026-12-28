@@ -35,22 +35,30 @@ pub(super) fn run(listener: UnixListener, id: SessionId, size: ScreenSize) -> io
     poll.registry().register(&mut SourceFd(&child_events.as_raw_fd()), CHILD, Interest::READABLE)?;
     let helper = std::env::current_exe()?.with_file_name("craft-pty-helper");
     let mut session = InProcessSession::login_shell(id, size, HISTORY_ROWS, None, &helper)?.wait()?;
+    let result = serve(&listener, &mut child_events, &mut poll, &mut session);
+    let teardown = session.close_and_wait();
+    result.and(teardown)
+}
+
+fn serve(listener: &UnixListener, child_events: &mut UnixStream, poll: &mut Poll, session: &mut InProcessSession) -> io::Result<()> {
     let mut events = Events::with_capacity(8);
     let mut peer: Option<Peer> = None;
     let mut accepting = false;
     let mut terminal_interest = None;
     let mut output_closed = false;
+    let mut input_overflow = false;
     let until_first_attach = Instant::now() + ATTACH_TIMEOUT;
     let mut had_attachment = false;
     loop {
         let progress = session.poll()?;
         output_closed |= progress.output_closed;
+        input_overflow |= progress.input_line_overflow;
         let mut immediate = progress.bytes_read != 0 || progress.bytes_written != 0;
         let mut deadline = (!had_attachment).then_some(until_first_attach);
         let now = Instant::now();
         if let Some(client) = &mut peer {
             let status = Status { phase: session.phase(), output_closed };
-            let result = client.step(&mut session, status, now);
+            let result = client.step(session, status, &mut input_overflow, now);
             match result {
                 Ok(PeerStep::Close) => return Ok(()),
                 Ok(PeerStep::Continue { made_input_progress, next_refresh }) => {
@@ -59,13 +67,14 @@ pub(super) fn run(listener: UnixListener, id: SessionId, size: ScreenSize) -> io
                     immediate |= made_input_progress;
                 }
                 Err(_) => {
-                    deregister_client(&poll, client);
+                    input_overflow |= client.overflow_in_flight;
+                    deregister_client(poll, client);
                     peer = None;
                 }
             }
         }
         if accepting {
-            accepting = accept(&poll, &listener, &mut peer)?;
+            accepting = accept(poll, listener, &mut peer)?;
             immediate |= accepting;
             deadline = earliest(deadline, peer.as_ref().filter(|client| !client.attached).map(|client| client.attach_deadline));
         }
@@ -92,7 +101,7 @@ pub(super) fn run(listener: UnixListener, id: SessionId, size: ScreenSize) -> io
         for event in &events {
             match event.token() {
                 LISTENER => accepting = true,
-                CHILD => drain_child_wake(&mut child_events)?,
+                CHILD => drain_child_wake(child_events)?,
                 CLIENT if let Some(client) = &mut peer => {
                     client.readable |= event.is_readable() || event.is_read_closed() || event.is_error();
                     client.writable |= event.is_writable() || event.is_write_closed() || event.is_error();
@@ -176,6 +185,7 @@ struct Peer {
     sequence: u64,
     force_keyframe: bool,
     next_frame: Instant,
+    overflow_in_flight: bool,
 }
 
 impl Peer {
@@ -197,10 +207,11 @@ impl Peer {
             sequence: 0,
             force_keyframe: true,
             next_frame: now,
+            overflow_in_flight: false,
         }
     }
 
-    fn step(&mut self, session: &mut InProcessSession, status: Status, now: Instant) -> io::Result<PeerStep> {
+    fn step(&mut self, session: &mut InProcessSession, status: Status, input_overflow: &mut bool, now: Instant) -> io::Result<PeerStep> {
         let mut made_input_progress = false;
         self.flush()?;
         if self.outgoing.is_empty() && self.readable && self.read_frame()? {
@@ -247,6 +258,11 @@ impl Peer {
                     next_refresh = Some(self.next_frame);
                 }
             }
+            if *input_overflow {
+                append_frame(&mut self.outgoing, FrameKind::InputOverflow, 0, &[])?;
+                *input_overflow = false;
+                self.overflow_in_flight = true;
+            }
         }
         self.flush()?;
         made_input_progress |= self.outgoing.is_empty() && (self.readable || (dirty && now >= self.next_frame));
@@ -289,6 +305,7 @@ impl Peer {
         if self.sent == self.outgoing.len() {
             self.outgoing.clear();
             self.sent = 0;
+            self.overflow_in_flight = false;
         }
         Ok(())
     }

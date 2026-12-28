@@ -50,6 +50,7 @@ pub struct InProcessSession {
     io: Option<PtyLoop>,
     child: Option<Child>,
     reaper: Option<Reaper>,
+    reaper_done: Option<thread::JoinHandle<bool>>,
     lifecycle: SessionLifecycle,
     size: ScreenSize,
     grid: Grid,
@@ -120,7 +121,7 @@ impl InProcessSession {
         output.try_reserve_exact(BURST_BYTES).map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
         output.resize(BURST_BYTES, 0);
         let output = output.into_boxed_slice();
-        let reaper = Reaper::start()?;
+        let (reaper, reaper_done) = Reaper::start_worker(wait_for_handoff)?;
         let initial_size = PtySize { rows: size.rows, cols: size.columns, pixel_width: 0, pixel_height: 0 };
         let (pty, child) =
             spawn.env_default("TERM", Some(OsStr::new("dumb"))).env_default("COLORTERM", None).size(initial_size).spawn_on_worker(helper)?;
@@ -128,12 +129,36 @@ impl InProcessSession {
             Ok(io) => io,
             Err(error) => {
                 reaper.handoff(Resources { io: None, child: Some(child) });
+                let _ = reaper_done.join();
                 return Err(error);
             }
         };
         let mut lifecycle = SessionLifecycle::new(id);
         let _ = lifecycle.apply(SessionEvent::HostStarted);
-        Ok(Self { io: Some(io), child: Some(child), reaper: Some(reaper), lifecycle, size, grid, feed: TerminalFeed::new(), output })
+        Ok(Self {
+            io: Some(io),
+            child: Some(child),
+            reaper: Some(reaper),
+            reaper_done: Some(reaper_done),
+            lifecycle,
+            size,
+            grid,
+            feed: TerminalFeed::new(),
+            output,
+        })
+    }
+
+    /// Closes the session and waits for teardown before a dedicated host process exits.
+    pub fn close_and_wait(mut self) -> io::Result<()> {
+        self.finish_resources();
+        if let Some(worker) = self.reaper_done.take() {
+            match worker.join() {
+                Ok(true) => {}
+                Ok(false) => return Err(io::Error::other("terminal cleanup handoff failed")),
+                Err(_) => return Err(io::Error::other("terminal cleanup worker stopped")),
+            }
+        }
+        Ok(())
     }
 
     fn finish_resources(&mut self) {
@@ -281,12 +306,6 @@ struct Reaper {
 }
 
 impl Reaper {
-    fn start() -> io::Result<Self> {
-        let (reaper, worker) = Self::start_worker(wait_for_handoff)?;
-        drop(worker);
-        Ok(reaper)
-    }
-
     fn start_worker(wait: impl FnOnce(PipeReader) -> io::Result<bool> + Send + 'static) -> io::Result<(Self, thread::JoinHandle<bool>)> {
         let (receiver, signal) = io::pipe()?;
         let resources = Arc::new(OnceLock::<Resources>::new());

@@ -11,31 +11,55 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::thread;
 
 use craft_ipc::{Endpoint, RuntimeDir};
 use serde_json::{Value, json};
 use shellcraft_daemon_client::DaemonError;
 use shellcraft_proto::session::{ScreenSize, SessionId};
 use shellcraft_proto::wire::terminal::supports_native_size;
-use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::process::{Child, Command};
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 pub(crate) const OPEN_METHOD: &str = "terminal_open";
 pub(crate) const HOST_ARGUMENT: &str = "--native-terminal-host";
 const MAX_SESSIONS: usize = 64;
+const MAX_STARTS: usize = 2;
 
 #[derive(Clone)]
 pub(crate) struct Hosts {
     directory: Arc<Path>,
     capacity: Arc<Semaphore>,
+    starting: Arc<Semaphore>,
 }
 
 impl Hosts {
     pub(crate) fn new(runtime: &RuntimeDir) -> Self {
-        Self { directory: Arc::from(runtime.path()), capacity: Arc::new(Semaphore::new(MAX_SESSIONS)) }
+        Self {
+            directory: Arc::from(runtime.path()),
+            capacity: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            starting: Arc::new(Semaphore::new(MAX_STARTS)),
+        }
     }
 
-    pub(crate) fn open(&self, params: &Value) -> Result<Value, DaemonError> {
+    pub(crate) async fn open(&self, params: Value) -> Result<Value, DaemonError> {
+        let start = Arc::clone(&self.starting).try_acquire_owned().map_err(|_| DaemonError::Message("Terminal startup is busy. Try again."))?;
+        let (reply, opened) = oneshot::channel();
+        let launcher = self.clone();
+        let runtime = Handle::current();
+        thread::Builder::new().name("shellcraft-terminal-start".into()).spawn(move || {
+            let _start = start;
+            let _runtime = runtime.enter();
+            if !reply.is_closed() {
+                let _ = reply.send(launcher.launch(&params));
+            }
+        })?;
+        let launched = opened.await.map_err(io::Error::other)??;
+        Ok(launched.accept())
+    }
+
+    fn launch(&self, params: &Value) -> Result<Launch, DaemonError> {
         let id = params.get("session_id").and_then(Value::as_str).and_then(|text| text.parse::<SessionId>().ok());
         let dimension = |key| params.get(key).and_then(Value::as_u64).and_then(|value| u16::try_from(value).ok());
         let (Some(id), Some(columns), Some(rows)) = (id, dimension("columns"), dimension("rows")) else {
@@ -56,7 +80,7 @@ impl Hosts {
         }
         let (socket, file) = SocketFile::bind(path)?;
         let fd: OwnedFd = socket.into();
-        let mut child = Command::new(executable)
+        let child = Command::new(executable)
             .arg(HOST_ARGUMENT)
             .arg(id.to_string())
             .arg(columns.to_string())
@@ -65,15 +89,47 @@ impl Hosts {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        let cleanup = file.transfer();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _ = child.wait().await;
-            if let Some(cleanup) = cleanup {
+        let process = HostProcess { child, cleanup: file.transfer(), permit };
+        let response = json!({"session_id": id.to_string(), "endpoint": endpoint});
+        Ok(Launch { response, process: Some(process) })
+    }
+}
+
+struct HostProcess {
+    child: Child,
+    cleanup: Option<SocketIdentity>,
+    permit: OwnedSemaphorePermit,
+}
+
+struct Launch {
+    response: Value,
+    process: Option<HostProcess>,
+}
+
+impl Launch {
+    fn accept(mut self) -> Value {
+        if let Some(HostProcess { mut child, cleanup, permit }) = self.process.take() {
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = child.wait().await;
+                if let Some(cleanup) = cleanup {
+                    cleanup.remove();
+                }
+            });
+        }
+        self.response.take()
+    }
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        // A cancelled daemon request never hands the endpoint to its client.
+        if let Some(process) = &mut self.process {
+            let _ = process.child.start_kill();
+            if let Some(cleanup) = process.cleanup.take() {
                 cleanup.remove();
             }
-        });
-        Ok(json!({"session_id": id.to_string(), "endpoint": endpoint}))
+        }
     }
 }
 
