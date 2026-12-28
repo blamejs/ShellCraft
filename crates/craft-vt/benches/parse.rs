@@ -11,6 +11,7 @@ use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use craft_vt::keys::{CursorKey, CursorKeyMode, CursorModifiers, encode_cursor_key};
 use craft_vt::{Parser, Sink};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -97,9 +98,36 @@ fn main() -> ExitCode {
             sink.chars, sink.controls, performer.chars, performer.controls
         );
     }
+    allocated |= bench_cursor_keys();
     if allocated {
-        eprintln!("craft-vt allocated while parsing");
+        eprintln!("craft-vt allocated while parsing or encoding");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn bench_cursor_keys() -> bool {
+    const EVENTS: u32 = 1 << 20;
+    let cases = [
+        ("normal cursor", CursorKey::Up, CursorKeyMode::Normal, CursorModifiers::default()),
+        ("application cursor", CursorKey::Home, CursorKeyMode::Application, CursorModifiers::default()),
+        ("modified cursor", CursorKey::End, CursorKeyMode::Application, CursorModifiers { shift: true, alt: false, control: true }),
+    ];
+    let mut allocated = false;
+    for (name, key, mode, modifiers) in cases {
+        let region = Region::new(GLOBAL);
+        let start = Instant::now();
+        for _ in 0..EVENTS {
+            let (key, mode, modifiers) = black_box((key, mode, modifiers));
+            let encoded = encode_cursor_key(key, mode, modifiers);
+            black_box(encoded.as_bytes());
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let change = region.change();
+        let allocations = change.allocations + change.reallocations;
+        allocated |= allocations > 0;
+        let ns_per_event = elapsed * 1e9 / f64::from(EVENTS);
+        println!("{name:>18}: {ns_per_event:6.2} ns/event ({allocations} allocations)");
+    }
+    allocated
 }
