@@ -157,11 +157,9 @@ pub struct StaleDraft {
 
 /// The drafts this device wrote that no back end has accepted, oldest first.
 ///
-/// A draft is signed only when it is sent: [`Outbox::batch`] chains the oldest drafts after the
-/// log's current head. When a back end refuses a batch because another device appended first,
-/// the caller fetches and accepts the new entries into the log and calls `batch` again, which
-/// signs the same drafts after the new head. When a back end accepts the first entries of a
-/// batch, the caller accepts them into the log and removes them with [`Outbox::acknowledge`].
+/// [`Outbox::batch`] signs the oldest drafts after the log's current head. When another device
+/// writes first, the caller fetches and accepts the new entries, settles its submission, and
+/// batches the remaining drafts after the new head.
 ///
 /// An item whose scope is all enrolled devices and whose key is wrapped per device needs a wrap
 /// for every device added before its entry. When the new entries include a device add, a draft
@@ -271,7 +269,12 @@ impl Outbox {
                 Some(held) if held == hash => accepted += 1,
                 Some(_) => break,
                 None if sequence < log.len() => return Ok(SubmissionProgress::ReplayRequired(Position { sequence, hash })),
-                None => return Ok(SubmissionProgress::Waiting { accepted }),
+                None => {
+                    if let Some(position) = log.must_reach() {
+                        return Err(OutboxError::LogBehind(position));
+                    }
+                    return Ok(SubmissionProgress::Waiting { accepted });
+                }
             }
         }
         self.submitted.clear();
