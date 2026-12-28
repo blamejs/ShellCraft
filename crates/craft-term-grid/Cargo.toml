@@ -8,6 +8,7 @@ description = "Bounded terminal screen and scrollback model"
 publish = false
 
 [dependencies]
+craft-vt = { path = "../craft-vt" }
 unicode-width.workspace = true
 
 [dev-dependencies]
@@ -15,6 +16,10 @@ stats_alloc.workspace = true
 
 [[bench]]
 name = "grid"
+harness = false
+
+[[bench]]
+name = "feed"
 harness = false
 
 [lints]

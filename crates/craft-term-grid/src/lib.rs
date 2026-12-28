@@ -10,6 +10,10 @@ use std::fmt;
 use damage::RowDamage;
 use unicode_width::UnicodeWidthChar;
 
+mod feed;
+
+pub use feed::TerminalFeed;
+
 const TAB_WIDTH: usize = 8;
 const MAX_CELLS: usize = 1 << 26;
 
