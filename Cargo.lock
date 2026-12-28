@@ -1131,6 +1131,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-ai-agents"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=d94a3593adcff504eaaad9e5aee4c84fd2f07a72#d94a3593adcff504eaaad9e5aee4c84fd2f07a72"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-appkit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
@@ -1302,8 +1312,13 @@ name = "craft-control"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
 dependencies = [
+ "craft-ai-agents",
+ "craft-atomic",
  "craft-control-protocol",
+ "craft-flags",
  "craft-platform",
+ "dirs",
+ "log",
  "serde",
  "serde_json",
 ]
@@ -1369,6 +1384,16 @@ dependencies = [
  "kurbo",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "craft-flags"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
+dependencies = [
+ "craft-atomic",
+ "dirs",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1504,6 +1529,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-jsonrpc"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "craft-keymap"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
@@ -1543,6 +1576,23 @@ dependencies = [
  "libc",
  "sha2 0.10.9",
  "similar",
+]
+
+[[package]]
+name = "craft-mcp"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
+dependencies = [
+ "craft-jsonrpc",
+ "serde_json",
+]
+
+[[package]]
+name = "craft-mcp-server"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -6278,7 +6328,10 @@ name = "shellcraft-cli"
 version = "0.1.0"
 dependencies = [
  "craft-atomic",
+ "craft-control",
  "craft-i18n",
+ "craft-mcp",
+ "craft-mcp-server",
  "craft-testkit",
  "serde_json",
  "shellcraft-engine",
