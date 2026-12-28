@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::io::{self, PipeReader, PipeWriter, Read};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
@@ -21,6 +22,12 @@ const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 pub struct PendingSession(Option<Receiver<io::Result<InProcessSession>>>);
 
 impl PendingSession {
+    /// Waits for the launch worker in the dedicated native host process.
+    pub fn wait(mut self) -> io::Result<InProcessSession> {
+        let launch = self.0.take().ok_or_else(|| io::Error::other("terminal launch already taken"))?;
+        launch.recv().map_err(io::Error::other)?
+    }
+
     /// Takes the launch result once available. The owner can keep processing other work meanwhile.
     pub fn try_take(&mut self) -> io::Result<Option<InProcessSession>> {
         let Some(receiver) = &self.0 else { return Ok(None) };
@@ -51,6 +58,16 @@ pub struct InProcessSession {
 }
 
 impl InProcessSession {
+    /// The live PTY descriptor for host transports that multiplex terminal and client readiness.
+    pub fn pty_source(&self) -> Option<BorrowedFd<'_>> {
+        self.io.as_ref().filter(|io| !io.is_closed()).map(|io| io.pty().as_fd())
+    }
+
+    /// Whether the poller should watch the PTY for writable input capacity.
+    pub fn has_pending_input(&mut self) -> bool {
+        self.io.as_mut().is_some_and(|io| !io.is_input_closed() && !io.input().is_empty())
+    }
+
     /// Starts the user's login shell through the packaged PTY helper at an absolute path.
     ///
     /// The startup worker owns the launch while the caller can continue polling existing sessions.

@@ -1,5 +1,7 @@
 //! The event-driven local command channel for the ShellCraft daemon.
 
+#[cfg(unix)]
+mod terminal;
 mod transport;
 
 use std::error::Error;
@@ -23,15 +25,23 @@ const CATALOGS: &Embedded = &[];
 
 fn main() -> ExitCode {
     let Err(error) = start() else { return ExitCode::SUCCESS };
-    let (catalog, _) = I18n::new(CATALOGS, &[]);
-    let language = catalog.system_lang();
-    let words = Words::from_i18n(Arc::new(catalog), language);
-    let _ = writeln!(io::stderr().lock(), "{}", startup_error(&words, error.as_ref()));
+    let _ = writeln!(io::stderr().lock(), "{}", startup_error(&words(), error.as_ref()));
     ExitCode::FAILURE
 }
 
+fn words() -> Words {
+    let (catalog, _) = I18n::new(CATALOGS, &[]);
+    let language = catalog.system_lang();
+    Words::from_i18n(Arc::new(catalog), language)
+}
+
 fn start() -> Result<(), Box<dyn Error>> {
-    if std::env::args_os().len() != 1 {
+    if let Some(argument) = std::env::args_os().nth(1) {
+        #[cfg(unix)]
+        if argument == terminal::HOST_ARGUMENT {
+            return terminal::run_host(std::env::args_os().skip(2)).map_err(Into::into);
+        }
+        let _ = argument;
         return Err(DaemonError::Message("Usage: shellcraftd").into());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -39,15 +49,21 @@ fn start() -> Result<(), Box<dyn Error>> {
 }
 
 fn startup_error(words: &Words, error: &(dyn Error + 'static)) -> String {
-    let detail = match error.downcast_ref::<DaemonError>() {
+    let detail = error_detail(words, error);
+    WordTemplate::new(words.get(Word::plain("Could not run the ShellCraft daemon: {error}"))).fill(&[("error", &detail)])
+}
+
+fn error_detail(words: &Words, error: &(dyn Error + 'static)) -> String {
+    match error.downcast_ref::<DaemonError>() {
         Some(DaemonError::Message(key)) => words.get(Word::plain(key)).into_owned(),
         _ => error.to_string(),
-    };
-    WordTemplate::new(words.get(Word::plain("Could not run the ShellCraft daemon: {error}"))).fill(&[("error", &detail)])
+    }
 }
 
 async fn serve_daemon() -> Result<(), Box<dyn Error>> {
     let runtime = shellcraft_daemon_client::runtime_dir()?;
+    #[cfg(unix)]
+    let hosts = terminal::Hosts::new(&runtime);
     let (listener, token, discovery) = {
         let _lock = lock_discovery(&runtime)?;
         Discovery::scan(&runtime)?;
@@ -56,14 +72,20 @@ async fn serve_daemon() -> Result<(), Box<dyn Error>> {
         let token: Arc<str> = Arc::from(record.token.as_str());
         (listener, token, Discovery::publish(&runtime, record)?)
     };
-    let result = run(&listener, token).await;
+    let result = run(
+        &listener,
+        token,
+        #[cfg(unix)]
+        hosts,
+    )
+    .await;
     let _lock = lock_discovery(&runtime)?;
     discovery.remove()?;
     result?;
     Ok(())
 }
 
-async fn run(listener: &transport::Listener, token: Arc<str>) -> io::Result<()> {
+async fn run(listener: &transport::Listener, token: Arc<str>, #[cfg(unix)] hosts: terminal::Hosts) -> io::Result<()> {
     let mut clients = JoinSet::new();
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -76,8 +98,10 @@ async fn run(listener: &transport::Listener, token: Arc<str>) -> io::Result<()> 
             accepted = listener.accept(), if clients.len() < MAX_CONNECTIONS => {
                 let mut peer = accepted?;
                 let token = Arc::clone(&token);
+                #[cfg(unix)]
+                let hosts = hosts.clone();
                 clients.spawn(async move {
-                    let _ = serve(&mut peer.0, &token).await;
+                    let _ = serve(&mut peer.0, &token, #[cfg(unix)] &hosts).await;
                 });
             }
             _ = clients.join_next(), if !clients.is_empty() => {}
@@ -87,7 +111,7 @@ async fn run(listener: &transport::Listener, token: Arc<str>) -> io::Result<()> 
     Ok(())
 }
 
-async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, token: &str) -> io::Result<()> {
+async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, token: &str, #[cfg(unix)] hosts: &terminal::Hosts) -> io::Result<()> {
     let (input, mut output) = tokio::io::split(stream);
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
@@ -103,7 +127,12 @@ async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, token: &str) -> io::
         let mut dispatched = false;
         craft_control_protocol::serve_lines(line.as_slice(), &mut reply, token, MAX_LINE, |method, params| {
             dispatched = true;
-            Some(command(&method, &params))
+            Some(command(
+                &method,
+                &params,
+                #[cfg(unix)]
+                hosts,
+            ))
         });
         if reply.is_empty() {
             continue;
@@ -116,7 +145,14 @@ async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, token: &str) -> io::
     }
 }
 
-fn command(method: &str, params: &Value) -> Value {
+fn command(method: &str, params: &Value, #[cfg(unix)] hosts: &terminal::Hosts) -> Value {
+    #[cfg(unix)]
+    if method == terminal::OPEN_METHOD {
+        return match hosts.open(params) {
+            Ok(value) => json!({"ok": true, "result": value}),
+            Err(error) => json!({"ok": false, "error": error_detail(&words(), &error)}),
+        };
+    }
     match shellcraft_engine::command(method).filter(|spec| spec.id == VERSION_METHOD) {
         Some(spec) => match spec.execute(params) {
             Ok(value) => json!({"ok": true, "result": value}),
