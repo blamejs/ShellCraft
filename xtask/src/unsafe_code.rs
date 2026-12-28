@@ -1812,7 +1812,7 @@ unsafe {}
             (MACOS, "#[allow(unsafe_code)]\n", "", "no `#[allow(unsafe_code)] mod secure_input;` declares it in"),
             (MACOS, "#[allow(unsafe_code)]", "#[cfg_attr(unix, allow(unsafe_code))]", "no `#[allow(unsafe_code)] mod secure_input;` declares it in"),
             (MACOS, "#[allow(unsafe_code)]", "#[warn(unsafe_code)]", "`warn(unsafe_code)` on the declaration"),
-            (MACOS, "#[allow(unsafe_code)]", "#[cfg_attr(unix, allow(unsafe_code), warn(unsafe_code))]", "`warn(unsafe_code)` on the declaration"),
+            (MACOS, "#[allow(unsafe_code)]", "#[allow(unsafe_code)]\n#[cfg_attr(unix, warn(unsafe_code))]", "`warn(unsafe_code)` on the declaration"),
             (MACOS, "pub fn enable", "pub fn raw(p: *const u8) {}\npub fn enable", "macos.rs:6: a raw pointer outside"),
             (MACOS, "pub fn enable", "pub fn raw(x: &u8) { let _p = &raw const *x; }\npub fn enable", "macos.rs:6: a raw pointer outside"),
             (MACOS, "pub fn enable", "include!(\"gen.in\");\npub fn enable", "macos.rs:6: `include!` outside the modules"),
