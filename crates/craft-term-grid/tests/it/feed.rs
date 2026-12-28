@@ -1,6 +1,58 @@
 use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel, TerminalQuery};
 
 #[test]
+fn disabling_autowrap_cancels_pending_wrap_and_overwrites_the_margin() -> Result<(), GridError> {
+    let bytes = b"1234\x1b[?7lXY\x1b[?7hZ!";
+    for split in 0..=bytes.len() {
+        let mut grid = Grid::new(4, 2, 1)?;
+        let mut feed = TerminalFeed::new();
+        let (first, rest) = bytes.split_at(split);
+        feed.advance(&mut grid, first);
+        feed.advance(&mut grid, rest);
+        assert_eq!(row_cells(&grid, 0), [Cell::Single('1'), Cell::Single('2'), Cell::Single('3'), Cell::Single('Z')], "split at {split}");
+        assert_eq!(grid.cell(1, 0), Some(Cell::Single('!')));
+        assert_eq!(grid.row_wrapped(0), Some(true));
+        assert_eq!(grid.cursor(), Cursor { row: 1, column: 1 });
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wide_character_at_the_right_edge_does_not_split_or_wrap_when_disabled() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "\x1b[?7labc文".as_bytes());
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 3 });
+    assert_eq!(grid.cell(0, 2), Some(Cell::Single('c')));
+    assert_eq!(grid.cell(0, 3), Some(Cell::Blank));
+    assert_eq!(grid.row_wrapped(0), Some(false));
+    feed.advance(&mut grid, "\x1b[3G文".as_bytes());
+    assert_eq!(grid.cell(0, 2), Some(Cell::Wide('文')));
+    assert_eq!(grid.cell(0, 3), Some(Cell::Continuation));
+    feed.advance(&mut grid, b"X");
+    assert_eq!(grid.cell(0, 2), Some(Cell::Blank));
+    assert_eq!(grid.cell(0, 3), Some(Cell::Single('X')));
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 3 });
+    Ok(())
+}
+
+#[test]
+fn restoring_the_cursor_restores_autowrap_and_the_deferred_wrap() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"1234\x1b7\x1b[?7lD\x1b8Y");
+    assert_eq!(grid.cell(0, 3), Some(Cell::Single('D')));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('Y')));
+    assert_eq!(grid.row_wrapped(0), Some(true));
+    feed.advance(&mut grid, b"\x1b[2;4H\x1b[?7l\x1b[?1048h\x1b[?7h\x1b[?1048lABC");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('Y')));
+    assert_eq!(grid.cell(1, 3), Some(Cell::Single('C')));
+    assert_eq!(grid.row_wrapped(1), Some(false));
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 3 });
+    Ok(())
+}
+
+#[test]
 fn programmable_tab_stops_move_across_words_in_both_directions() -> Result<(), GridError> {
     let mut grid = Grid::new(140, 2, 0)?;
     let mut feed = TerminalFeed::new();

@@ -99,6 +99,7 @@ pub struct Grid {
     inactive_screen: ScreenBuffer,
     alternate_active: bool,
     cursor: Cursor,
+    auto_wrap: bool,
     pending_wrap: bool,
     damage: RowDamage,
     scroll_region: ScrollRegion,
@@ -122,6 +123,7 @@ impl Grid {
             inactive_screen,
             alternate_active: false,
             cursor: Cursor::default(),
+            auto_wrap: true,
             pending_wrap: false,
             damage,
             scroll_region,
@@ -202,6 +204,9 @@ impl TerminalModel for Grid {
             }
         };
         if self.pending_wrap || self.cursor.column + width > self.columns {
+            if !self.auto_wrap {
+                return;
+            }
             self.wrap();
         }
 
@@ -219,7 +224,7 @@ impl TerminalModel for Grid {
         self.damage.mark_current();
 
         let after = column + width;
-        self.pending_wrap = after == self.columns;
+        self.pending_wrap = after == self.columns && self.auto_wrap;
         self.cursor.column = after.min(self.columns - 1);
     }
 

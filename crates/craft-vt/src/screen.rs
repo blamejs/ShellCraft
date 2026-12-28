@@ -52,6 +52,8 @@ pub enum ScreenControl {
     },
     /// Select margin-relative or absolute row coordinates.
     SetOriginMode(bool),
+    /// Select whether output wraps at the right margin.
+    SetAutoWrap(bool),
     /// Move up one line, scrolling down at the top margin.
     ReverseIndex,
     SaveCursor,
@@ -126,6 +128,7 @@ pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl
 pub(super) fn decode_private(group: &[u16], enabled: bool) -> Option<ScreenControl> {
     let mode = match group {
         [6] => return Some(ScreenControl::SetOriginMode(enabled)),
+        [7] => return Some(ScreenControl::SetAutoWrap(enabled)),
         [47] => ScreenSwitch::Preserve,
         [1047] => ScreenSwitch::ClearOnLeave,
         [1048] if enabled => return Some(ScreenControl::SaveCursor),

@@ -2,11 +2,18 @@ use craft_vt::ScreenSwitch;
 
 use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS};
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct SavedCursor {
+#[derive(Clone, Copy)]
+struct SavedCursor {
     cursor: Cursor,
+    auto_wrap: bool,
     pending_wrap: bool,
     origin_mode: bool,
+}
+
+impl Default for SavedCursor {
+    fn default() -> Self {
+        Self { cursor: Cursor::default(), auto_wrap: true, pending_wrap: false, origin_mode: false }
+    }
 }
 
 pub(super) struct ScreenBuffer {
@@ -44,14 +51,20 @@ impl ScreenBuffer {
 
 impl Grid {
     pub(super) fn save_cursor(&mut self) {
-        self.screen.saved_cursor = SavedCursor { cursor: self.cursor, pending_wrap: self.pending_wrap, origin_mode: self.scroll_region.origin_mode };
+        self.screen.saved_cursor = SavedCursor {
+            cursor: self.cursor,
+            auto_wrap: self.auto_wrap,
+            pending_wrap: self.pending_wrap,
+            origin_mode: self.scroll_region.origin_mode,
+        };
     }
 
     pub(super) fn restore_cursor(&mut self) {
-        let SavedCursor { cursor, pending_wrap, origin_mode } = self.screen.saved_cursor;
+        let SavedCursor { cursor, auto_wrap, pending_wrap, origin_mode } = self.screen.saved_cursor;
         self.scroll_region.origin_mode = origin_mode;
         let row = if origin_mode { cursor.row.clamp(self.scroll_region.top, self.scroll_region.bottom) } else { cursor.row };
         self.set_cursor(row, cursor.column);
+        self.auto_wrap = auto_wrap;
         self.pending_wrap = pending_wrap;
     }
 

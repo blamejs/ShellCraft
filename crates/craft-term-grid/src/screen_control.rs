@@ -16,6 +16,10 @@ impl Grid {
             ScreenControl::EraseHistory => self.screen.history_len = 0,
             ScreenControl::SetMargins { top, bottom } => self.set_margins(top, bottom),
             ScreenControl::SetOriginMode(origin_mode) => self.set_origin_mode(origin_mode),
+            ScreenControl::SetAutoWrap(enabled) => {
+                self.auto_wrap = enabled;
+                self.pending_wrap &= enabled;
+            }
             ScreenControl::ReverseIndex => self.reverse_index(),
             ScreenControl::SaveCursor => self.save_cursor(),
             ScreenControl::RestoreCursor => self.restore_cursor(),
