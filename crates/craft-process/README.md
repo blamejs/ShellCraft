@@ -38,19 +38,15 @@ fn main() -> Result<(), craft_process::Error> {
   output. If the grace expires before the reader gets back to the pipe, the unread output is lost.
 - On Unix the program leads a new process group, and on Windows it runs in a Job Object that
   kills its processes when it closes. When the run ends, for any reason, the whole group or job
-  is killed, along with every background process the program started in it. A process outside
-  it can outlive the run and hold its pipes open: on Unix, one that leaves the group with
-  `setsid` or `setpgid`; on Windows, one the program starts in the moment before it is added to
-  the job, and any process started by a program that exits before it can be added (the run then
-  has no job). The result then comes after a 2 s grace with `Output::streams_closed` false, and
-  output that arrives after the result is discarded without calling the line callbacks. The reader
-  thread of such a pipe stays blocked until data arrives or the last process holding the pipe
-  closes it.
+  is killed, along with every background process the program started in it. Windows assigns the
+  program to the job before it runs. If another process still holds an output writer, the
+  supervisor allows two seconds for the pipe to finish. On Unix and Windows, it then stops
+  pending output reads, returns with `Output::streams_closed` false and captures nothing further.
+  A callback that was already running may continue until it returns.
 - On Unix nothing else in the app may reap the programs this crate starts: no `SIGCHLD` set to
   `SIG_IGN` or with `SA_NOCLDWAIT`, and no `waitpid(-1)` loop. The process id of the program, which
   is also the id of its group, stays reserved only until the program is reaped. If something else
-  reaps it first, the run can end in `ErrorKind::Wait`, and when the group is empty and the system has
-  given its id to a new group, the kill at the end of the run signals that group.
+  reaps it first, the run can end in `ErrorKind::Wait`.
 - `read_capped` reads a whole regular file with a size limit that applies to the bytes read as
   well as to the size the file reports. It refuses folders, FIFOs, devices and sockets, and on
   Unix it opens the file without blocking.
@@ -91,7 +87,8 @@ cargo-fuzz target, `lines`, in `fuzz/`: run `cargo +nightly fuzz run lines` from
 
 ## Platforms
 
-Linux, macOS, FreeBSD, NetBSD and illumos use `rustix`, and Windows uses `win32job`. The crate
+Linux, macOS, FreeBSD, NetBSD and illumos use ustix. Windows uses process-wrap for job
+ownership and Compio for interruptible output reads. The crate
 does not build on OpenBSD, Redox or Cygwin, where `rustix` has no `waitid`. On other targets only
 the program itself is stopped, and on `wasm32-unknown-unknown` the standard library cannot start
 a program at all.

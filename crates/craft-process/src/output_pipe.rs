@@ -1,0 +1,237 @@
+//! Interruptible output reads used by the process supervisor.
+
+#[cfg(windows)]
+pub(crate) use imp::pair;
+pub(crate) use imp::{Pipe, Stop, prepare};
+
+/// Reads into the capture loop's reusable buffer. Overlapped I/O takes ownership of the
+/// buffer until completion. It returns that same buffer instead of copying into a second one.
+pub(crate) trait ReadOutput {
+    fn read_output(&mut self, buffer: &mut Vec<u8>) -> std::io::Result<usize>;
+}
+
+impl<R: std::io::Read> ReadOutput for R {
+    fn read_output(&mut self, buffer: &mut Vec<u8>) -> std::io::Result<usize> {
+        self.read(buffer)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn stopped() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "process output capture stopped")
+}
+
+#[cfg(unix)]
+mod imp {
+    use std::fs::File;
+    use std::io::{self, PipeReader, PipeWriter, Read};
+
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::io::Errno;
+
+    pub(crate) type Pipe = File;
+    /// Dropping the writer wakes the pending read without polling on a timer.
+    pub(crate) type Stop = PipeWriter;
+
+    pub(crate) fn prepare(pipe: Pipe) -> io::Result<(Prepared, Stop)> {
+        fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
+        let (wake, stop) = io::pipe()?;
+        Ok((Prepared { pipe, wake }, stop))
+    }
+
+    pub(crate) struct Prepared {
+        pipe: Pipe,
+        wake: PipeReader,
+    }
+
+    impl Prepared {
+        pub(crate) fn open(self) -> io::Result<impl super::ReadOutput> {
+            Ok(self)
+        }
+    }
+
+    impl Read for Prepared {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                let mut fds = [PollFd::new(&self.pipe, PollFlags::IN), PollFd::new(&self.wake, PollFlags::IN)];
+                match poll(&mut fds, None) {
+                    Err(Errno::INTR) => continue,
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => {}
+                }
+                if !fds[1].revents().is_empty() {
+                    return Err(super::stopped());
+                }
+                match self.pipe.read(buffer) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => return result,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::fs::{File, OpenOptions};
+    use std::future::{Future, poll_fn};
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::OwnedHandle;
+    use std::pin::{Pin, pin};
+    use std::task::Poll;
+
+    use compio::BufResult;
+    use compio::driver::{ToSharedFd, op::ConnectNamedPipe};
+    use compio::io::AsyncRead;
+    use compio::runtime::{Runtime, fd::AsyncFd, submit};
+    use futures_channel::oneshot;
+    use interprocess::os::windows::named_pipe::{PipeListenerOptions, pipe_mode::Bytes};
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    use widestring::U16CString;
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+    pub(crate) struct Pipe {
+        reader: File,
+        // The child can exit before its reader thread starts. Keep the instance connected
+        // until the reader attaches, so its queued output and EOF can still be read.
+        startup_writer: File,
+    }
+
+    /// The parent is overlapped. The handle passed to the child is a normal blocking pipe.
+    pub(crate) fn pair() -> io::Result<(Pipe, File)> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
+        let path = format!(r"\\.\pipe\craft-process-output-{:032x}", u128::from_le_bytes(nonce)); // format-tag-ok: temporary Windows pipe address
+        let acl = U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)").map_err(io::Error::other)?;
+        let mut options = PipeListenerOptions::new().path(path.as_str());
+        options.security_descriptor = Some(SecurityDescriptor::deserialize(acl.as_ucstr())?);
+        options.accept_remote = false;
+        // Interprocess opens its listener in overlapped mode. Preserve the owned handle.
+        let reader = File::from(OwnedHandle::from(options.create_recv_only::<Bytes>()?));
+        let writer = OpenOptions::new().write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(path)?;
+        let startup_writer = writer.try_clone()?;
+        Ok((Pipe { reader, startup_writer }, writer))
+    }
+
+    /// Dropping the sender ends the pending read on the worker's own completion port.
+    pub(crate) type Stop = oneshot::Sender<()>;
+
+    pub(crate) fn prepare(pipe: Pipe) -> io::Result<(Prepared, Stop)> {
+        let (stop, stopped) = oneshot::channel();
+        Ok((Prepared { pipe, stopped }, stop))
+    }
+
+    pub(crate) struct Prepared {
+        pipe: Pipe,
+        stopped: oneshot::Receiver<()>,
+    }
+
+    impl Prepared {
+        pub(crate) fn open(self) -> io::Result<impl super::ReadOutput> {
+            let Pipe { reader, startup_writer } = self.pipe;
+            let runtime = Runtime::new()?;
+            let pipe = runtime.block_on(async {
+                let pipe = AsyncFd::new(reader)?;
+                submit(ConnectNamedPipe::new(pipe.to_shared_fd())).await.0?;
+                Ok::<_, io::Error>(pipe)
+            })?;
+            drop(startup_writer);
+            Ok(Reader { pipe, runtime, stopped: self.stopped })
+        }
+    }
+
+    struct Reader {
+        pipe: AsyncFd<File>,
+        runtime: Runtime,
+        stopped: oneshot::Receiver<()>,
+    }
+
+    impl super::ReadOutput for Reader {
+        fn read_output(&mut self, buffer: &mut Vec<u8>) -> io::Result<usize> {
+            if buffer.capacity() == 0 {
+                return Ok(0);
+            }
+            let mut owned = std::mem::take(buffer);
+            owned.clear();
+            let mut reading = pin!(self.pipe.read(owned));
+            let done = self.runtime.block_on(poll_fn(|cx| {
+                if Pin::new(&mut self.stopped).poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                reading.as_mut().poll(cx).map(Some)
+            }));
+            let Some(BufResult(result, owned)) = done else { return Err(super::stopped()) };
+            *buffer = owned;
+            result
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod imp {
+    use std::io::{self, Read};
+
+    pub(crate) type Pipe = Box<dyn Read + Send>;
+    pub(crate) type Stop = ();
+
+    pub(crate) struct Prepared(Pipe);
+
+    pub(crate) fn prepare(pipe: Pipe) -> io::Result<(Prepared, Stop)> {
+        Ok((Prepared(pipe), ()))
+    }
+
+    impl Prepared {
+        pub(crate) fn open(self) -> io::Result<impl super::ReadOutput> {
+            Ok(self.0)
+        }
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use std::io::{self, Write};
+
+    use super::{Pipe, ReadOutput, prepare};
+
+    #[cfg(unix)]
+    fn local_pipe() -> io::Result<(Pipe, impl Write)> {
+        use std::fs::File;
+        use std::os::fd::OwnedFd;
+
+        let (reader, writer) = io::pipe()?;
+        Ok((File::from(OwnedFd::from(reader)), writer))
+    }
+
+    #[cfg(windows)]
+    fn local_pipe() -> io::Result<(Pipe, impl Write)> {
+        super::pair()
+    }
+
+    #[test]
+    fn stopping_an_output_reader_closes_it_while_the_writer_is_live() {
+        let (pipe, mut writer) = local_pipe().unwrap();
+        let (prepared, stop) = prepare(pipe).unwrap();
+        let mut reader = prepared.open().unwrap();
+        writer.write_all(b"first").unwrap();
+
+        let mut buffer = vec![0; 16];
+        let mut first = Vec::new();
+        while first.len() < 5 {
+            let n = reader.read_output(&mut buffer).unwrap();
+            assert!(n > 0);
+            first.extend_from_slice(&buffer[..n]);
+        }
+        assert_eq!(first, b"first");
+
+        writer.write_all(b"second").unwrap();
+        drop(stop);
+        assert_eq!(reader.read_output(&mut buffer).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        drop(reader);
+        assert_eq!(writer.write_all(b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+}
