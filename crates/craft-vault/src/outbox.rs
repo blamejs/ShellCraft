@@ -1,7 +1,7 @@
 //! The outbox: writes this device made that a back end has not accepted yet, in the order they
 //! were made.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use ed25519_dalek::SigningKey;
@@ -9,6 +9,7 @@ use ed25519_dalek::SigningKey;
 use crate::entry::{DeviceId, Entry, EntryDraft, EntryHash, EntryKind, ItemId};
 use crate::item::{Protection, Recipient, Scope, WrapStore, read_item_header};
 use crate::log::{Log, LogError, Position};
+use crate::merge::ItemVersions;
 
 /// The bounds of an outbox. A write past either bound is refused, so the caller can tell the user;
 /// the outbox never drops a write it holds.
@@ -74,6 +75,8 @@ pub enum OutboxError {
     /// leave out a device of its scope, so `check_wraps` would refuse it. [`Outbox::stale`] lists
     /// the devices.
     StaleWraps(ItemId),
+    /// The signer cannot delete the item, or the caller has not supplied its current state.
+    DeleteOutsideScope(ItemId),
     /// The outbox holds no draft at this index.
     NoDraft {
         /// The index asked for.
@@ -101,6 +104,7 @@ impl fmt::Display for OutboxError {
             Self::LogBehind(position) => write!(f, "the log has not reached entry {}, which the vault already holds", position.sequence),
             Self::LogFull => f.write_str("the log holds the most entries it can"),
             Self::StaleWraps(_) => f.write_str("the oldest write's item key is not wrapped to every device of the item's scope"),
+            Self::DeleteOutsideScope(_) => f.write_str("the signing device has no confirmed access to delete the item"),
             Self::NoDraft { index, held } => write!(f, "the outbox holds {held} writes, so it has none at index {index}"),
             Self::NotAnItem(index) => write!(f, "the write at index {index} is not an item"),
             Self::Refused(reason) => write!(f, "the log would refuse the oldest write: {reason}"),
@@ -226,7 +230,23 @@ impl Outbox {
     /// A log that started from a checkpoint, or took a tombstone with one, can know of a later
     /// entry it has yet to reach. Until it does, `batch` returns [`OutboxError::LogBehind`],
     /// because entries signed after its head would fork the vault's chain.
+    /// Supply current item state through [`Self::batch_with_item_states`] when sending deletes.
     pub fn batch(&self, log: &Log, wraps: &WrapStore, device: DeviceId, key: &SigningKey, limits: BatchLimits) -> Result<Vec<Entry>, OutboxError> {
+        self.batch_with_item_states(log, wraps, device, key, limits, &BTreeMap::new())
+    }
+
+    /// Signs drafts after rechecking deletes against `items`, which the caller synchronizes to
+    /// `log` before batching. When an earlier draft changes the same item, send those earlier
+    /// drafts and apply their accepted entries before trying the delete again.
+    pub fn batch_with_item_states(
+        &self,
+        log: &Log,
+        wraps: &WrapStore,
+        device: DeviceId,
+        key: &SigningKey,
+        limits: BatchLimits,
+        items: &BTreeMap<ItemId, ItemVersions>,
+    ) -> Result<Vec<Entry>, OutboxError> {
         if let Some(position) = log.must_reach() {
             return Err(OutboxError::LogBehind(position));
         }
@@ -238,7 +258,7 @@ impl Outbox {
             None => (0, EntryHash::ZERO),
         };
         let mut keys = log.keys().clone();
-        let mut entries = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
         let mut bytes = 0usize;
         for draft in self.drafts.iter().take(limits.max_entries.max(1)) {
             let len = draft.entry_len();
@@ -254,12 +274,24 @@ impl Outbox {
                 }
                 break;
             }
-            let entry = Entry::sign(log.vault(), sequence, previous, device, key, draft);
             match keys.apply(sequence, draft) {
                 Ok(()) => {}
                 Err(reason) if entries.is_empty() => return Err(OutboxError::Refused(reason)),
                 Err(_) => break,
             }
+            if draft.kind() == EntryKind::Delete {
+                let item = draft.item_id();
+                if entries.iter().any(|entry| matches!(entry.header().kind, EntryKind::Item | EntryKind::Delete) && entry.header().item == item) {
+                    break;
+                }
+                if items.get(&item).is_none_or(|tracker| tracker.item() != item || !tracker.can_delete(log, device)) {
+                    if entries.is_empty() {
+                        return Err(OutboxError::DeleteOutsideScope(item));
+                    }
+                    break;
+                }
+            }
+            let entry = Entry::sign(log.vault(), sequence, previous, device, key, draft);
             previous = entry.hash();
             bytes += len;
             entries.push(entry);

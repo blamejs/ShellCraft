@@ -116,9 +116,17 @@ fn a_recovery_key_the_log_would_refuse_is_refused_and_can_be_discarded() {
 #[test]
 fn a_delete_goes_out_after_the_writes_before_it() {
     let (a, _, mut log) = two_devices();
-    let version = item(1, b"x");
+    let id = ItemId([1; 16]);
+    let mut rng = TestRng::new(3);
+    let context = ItemContext { vault: VAULT, item: id, counter: 1, basis: Basis::default() };
+    let key = ItemKey::generate(&mut rng);
+    let body = seal_under_vault_key(&mut rng, &VaultKey::from_bytes(&[4; 32]), &context, Class::Settings, 0, &key, b"x").unwrap();
+    let version = EntryDraft::item(id, 1, EntryHash::ZERO, body, 0).unwrap();
     let entry = sign_next(&log, &a, &version);
     log.accept(&entry).unwrap();
+    let mut tracker = ItemVersions::new(id);
+    tracker.apply(&log, &entry).unwrap();
+    let states = [(id, tracker)].into_iter().collect();
     let mut outbox = Outbox::default();
     let delete = EntryDraft::delete(version.item_id(), log.len(), 0);
     for draft in [item(2, b"y"), delete.clone(), item(1, b"z")] {
@@ -126,7 +134,7 @@ fn a_delete_goes_out_after_the_writes_before_it() {
     }
     // Only the item's versions leave the outbox with it; the delete still goes out.
     assert_eq!(outbox.discard_item(version.item_id()), [item(1, b"z")]);
-    let batch = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()).unwrap();
+    let batch = outbox.batch_with_item_states(&log, &no_wraps(), a.id, &a.key, BatchLimits::default(), &states).unwrap();
     assert_eq!(batch.iter().map(|e| e.header().kind).collect::<Vec<_>>(), [EntryKind::Item, EntryKind::Delete]);
     assert_eq!(batch[1].body(), delete.body());
     for entry in &batch {

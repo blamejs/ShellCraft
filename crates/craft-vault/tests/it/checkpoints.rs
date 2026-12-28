@@ -1190,6 +1190,13 @@ fn a_delete_removes_the_versions_below_its_bound_and_keeps_the_counters() {
 fn a_checkpoint_keeps_the_item_scope_for_deletes() {
     let mut s = scene();
     let mut tracker = s.track(&s.log, X);
+    let wraps = WrapStore::new(VAULT);
+    let mut queued = Outbox::default();
+    queued.push(EntryDraft::delete(X, s.log.len(), 0)).unwrap();
+    let current = [(X, tracker.clone())].into_iter().collect();
+    let allowed_before = queued.batch_with_item_states(&s.log, &wraps, s.c.id, &s.c.key, BatchLimits::default(), &current).unwrap();
+    assert_eq!(allowed_before.iter().map(|entry| entry.header().kind).collect::<Vec<_>>(), [EntryKind::Delete]);
+
     let context = ItemContext { vault: VAULT, item: X, counter: 3, basis: tracker.basis() };
     let scope = Scope::ThisDevice(s.a.id);
     let item_key = ItemKey::generate(&mut s.rng);
@@ -1204,6 +1211,13 @@ fn a_checkpoint_keeps_the_item_scope_for_deletes() {
     let mut restored = ItemVersions::from_checkpoint(&verified, &restored_log, X).unwrap();
     for (log, tracked) in [(&mut s.log, &mut tracker), (&mut restored_log, &mut restored)] {
         let before = tracked.clone();
+        let current = [(X, before.clone())].into_iter().collect();
+        assert_eq!(
+            queued.batch_with_item_states(log, &wraps, s.c.id, &s.c.key, BatchLimits::default(), &current),
+            Err(OutboxError::DeleteOutsideScope(X))
+        );
+        assert_eq!(queued.len(), 1);
+
         let context = ItemContext { vault: VAULT, item: X, counter: 4, basis: tracked.basis() };
         let body = seal_under_vault_key(&mut s.rng, &s.vault_key, &context, Class::Settings, 1, &item_key, b"example").unwrap();
         let replacement = sign_next(log, &s.c, &EntryDraft::item(X, 4, EntryHash::ZERO, body, 0).unwrap());
