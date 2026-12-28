@@ -1,19 +1,45 @@
 //! The process group (Unix) or Job Object (Windows) that holds a program and everything it starts.
 
-pub(crate) use imp::{Group, prepare};
+use std::process::{ChildStderr, ChildStdin, ChildStdout};
+
+pub(crate) use imp::{Child, Group, launch};
+
+pub(crate) struct Pipes {
+    pub(crate) stdin: Option<ChildStdin>,
+    pub(crate) stdout: Option<ChildStdout>,
+    pub(crate) stderr: Option<ChildStderr>,
+}
+
+#[cfg(not(windows))]
+impl Pipes {
+    fn take(child: &mut std::process::Child) -> Self {
+        Self { stdin: child.stdin.take(), stdout: child.stdout.take(), stderr: child.stderr.take() }
+    }
+}
 
 #[cfg(unix)]
 mod imp {
     use std::io;
     use std::os::unix::process::CommandExt;
-    use std::process::{Child, Command};
+    pub(crate) use std::process::Child;
+    use std::process::Command;
 
     use rustix::io::Errno;
     use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 
+    use super::Pipes;
+
     /// The program leads a new process group, whose id is its process id.
     pub(crate) fn prepare(cmd: &mut Command) {
         cmd.process_group(0);
+    }
+
+    pub(crate) fn launch(mut cmd: Command) -> io::Result<(Child, Group, Pipes)> {
+        prepare(&mut cmd);
+        let mut child = cmd.spawn()?;
+        let group = Group::new(&child);
+        let pipes = Pipes::take(&mut child);
+        Ok((child, group, pipes))
     }
 
     /// The program's process group.
@@ -23,8 +49,8 @@ mod imp {
     }
 
     impl Group {
-        pub(crate) fn new(child: &mut Child) -> io::Result<Self> {
-            Ok(Group { id: i32::try_from(child.id()).ok().and_then(Pid::from_raw) })
+        pub(crate) fn new(child: &Child) -> Self {
+            Group { id: i32::try_from(child.id()).ok().and_then(Pid::from_raw) }
         }
 
         /// Reports whether the program has exited without reaping it.
@@ -61,55 +87,40 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use std::io;
-    use std::os::windows::io::{AsHandle, AsRawHandle};
-    use std::os::windows::process::CommandExt;
-    use std::process::{Child, Command};
+    use std::process::Command;
 
-    use process_wrap::std::resume_process;
-    use win32job::{ExtendedLimitInfo, Job};
+    use process_wrap::std::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
+
+    use super::Pipes;
+
+    pub(crate) type Child = Box<dyn ChildWrapper>;
 
     /// `CREATE_NO_WINDOW`: a console program started from a windowed app gets no console window;
     /// its output is piped, so it never needs one.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
-    pub(crate) fn prepare(cmd: &mut Command) {
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    pub(crate) fn launch(cmd: Command) -> io::Result<(Child, Group, Pipes)> {
+        let mut command = CommandWrap::from(cmd);
+        command.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(KillOnDrop).wrap(JobObject);
+        let mut child = command.spawn()?;
+        let pipes = Pipes { stdin: child.stdin().take(), stdout: child.stdout().take(), stderr: child.stderr().take() };
+        Ok((child, Group, pipes))
     }
 
-    /// A Job Object that owns the process before its first instruction and kills every process
-    /// in the job when its handle closes.
+    /// On Windows the child wrapper owns the job, which it attaches before resuming the process.
     #[derive(Debug)]
-    pub(crate) struct Group {
-        job: Option<Job>,
-    }
+    pub(crate) struct Group;
 
     impl Group {
-        pub(crate) fn new(child: &mut Child) -> io::Result<Self> {
-            let mut info = ExtendedLimitInfo::new();
-            info.limit_kill_on_job_close();
-            let job = Job::create_with_limit_info(&info).map_err(io::Error::other)?;
-            match job.assign_process(child.as_raw_handle() as isize) {
-                Ok(()) => {
-                    resume_process(child.as_handle())?;
-                    Ok(Group { job: Some(job) })
-                }
-                // A program that has already exited cannot join a job; the run goes on without one,
-                // and its exit status and output are still collected.
-                Err(_) if matches!(child.try_wait(), Ok(Some(_))) => Ok(Group { job: None }),
-                Err(e) => Err(io::Error::other(e)),
-            }
-        }
-
-        /// Reports whether the program has exited.
+        /// Observe the leader so a process that exits with a live descendant can be finished.
         pub(crate) fn has_exited(&self, child: &mut Child) -> io::Result<bool> {
-            child.try_wait().map(|status| status.is_some())
+            // JobObject is the outermost wrapper. Its own wait observes every job member.
+            child.inner_mut().try_wait().map(|status| status.is_some())
         }
 
-        /// Ends the program, then closes the job, which ends every other process in it.
+        /// Requests termination of every process in the job without waiting for them to exit.
         pub(crate) fn kill(&mut self, child: &mut Child) {
-            let _ = child.kill();
-            drop(self.job.take());
+            let _ = child.start_kill();
         }
     }
 }
@@ -117,19 +128,22 @@ mod imp {
 #[cfg(not(any(unix, windows)))]
 mod imp {
     use std::io;
-    use std::process::{Child, Command};
+    pub(crate) use std::process::Child;
+    use std::process::Command;
 
-    pub(crate) fn prepare(_cmd: &mut Command) {}
+    use super::Pipes;
+
+    pub(crate) fn launch(mut cmd: Command) -> io::Result<(Child, Group, Pipes)> {
+        let mut child = cmd.spawn()?;
+        let pipes = Pipes::take(&mut child);
+        Ok((child, Group, pipes))
+    }
 
     /// No group: only the program itself is stopped.
     #[derive(Debug)]
     pub(crate) struct Group;
 
     impl Group {
-        pub(crate) fn new(_child: &mut Child) -> io::Result<Self> {
-            Ok(Group)
-        }
-
         /// Reports whether the program has exited.
         pub(crate) fn has_exited(&self, child: &mut Child) -> io::Result<bool> {
             child.try_wait().map(|status| status.is_some())
@@ -143,11 +157,12 @@ mod imp {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::io;
     use std::process::Command;
 
     use rustix::process::{Pid, WaitId, WaitIdOptions, test_kill_process, waitid};
 
-    use super::{Group, prepare};
+    use super::imp::{Group, prepare};
 
     #[test]
     fn a_reaped_leader_no_longer_authorizes_group_signals() {
@@ -155,11 +170,11 @@ mod tests {
         command.args(["-c", "exit 0"]);
         prepare(&mut command);
         let mut child = command.spawn().unwrap();
-        let mut group = Group::new(&mut child).unwrap();
+        let mut group = Group::new(&child);
         assert!(child.wait().unwrap().success());
         let error = group.has_exited(&mut child).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(rustix::io::Errno::CHILD.raw_os_error()));
-        assert!(group.id.is_none());
+        assert_eq!(group.has_exited(&mut child).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -167,7 +182,7 @@ mod tests {
         let mut cmd = Command::new("true");
         prepare(&mut cmd);
         let mut child = cmd.spawn().unwrap();
-        let mut group = Group::new(&mut child).unwrap();
+        let mut group = Group::new(&child);
         let id = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
         // Blocks until the program has exited, without reaping it.
         waitid(WaitId::Pid(id), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT).unwrap();

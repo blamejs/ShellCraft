@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ExitStatus, Stdio};
+use std::process::{ChildStdin, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::cancel::CancelToken;
 use crate::capture::{Capped, Lines, Stream};
-use crate::platform::{self, Group};
+use crate::platform::{self, Child, Group};
 
 /// Receives each line of a stream, without its line ending, with invalid UTF-8 replaced. It is
 /// called on the stream's reader thread; a panic in it is caught, and the capture goes on.
@@ -248,18 +248,9 @@ impl Command {
             Stdin::Bytes(_) | Stdin::Piped => Stdio::piped(),
         });
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        platform::prepare(&mut cmd);
         // The time it takes to start the program and group it counts against the wall-clock deadline.
         let start = Instant::now();
-        let mut child = cmd.spawn().map_err(|e| Error::start(&self.program, e))?;
-        let mut group = match Group::new(&mut child) {
-            Ok(group) => group,
-            Err(e) => {
-                let _ = child.kill();
-                release(child);
-                return Err(Error::new(ErrorKind::Start, &self.program, Some(e)));
-            }
-        };
+        let (mut child, mut group, mut pipes) = platform::launch(cmd).map_err(|e| Error::start(&self.program, e))?;
 
         let pid = child.id();
         // The idle deadline counts from here, so a slow start does not use it up.
@@ -272,7 +263,7 @@ impl Command {
         let stdin = std::mem::take(&mut self.stdin);
         let threads = (|| -> io::Result<(Vec<JoinHandle<()>>, Option<ChildStdin>)> {
             let mut readers = Vec::new();
-            if let Some(pipe) = child.stdout.take() {
+            if let Some(pipe) = pipes.stdout.take() {
                 let sink = self.on_stdout.take().map(|s| (s, self.max_line));
                 let reader = Reader {
                     buf: out.clone(),
@@ -285,7 +276,7 @@ impl Command {
                 };
                 readers.push(spawn_reader("craft-process-stdout", pipe, reader)?);
             }
-            if let Some(pipe) = child.stderr.take() {
+            if let Some(pipe) = pipes.stderr.take() {
                 let sink = self.on_stderr.take().map(|s| (s, self.max_line));
                 let reader = Reader {
                     buf: err.clone(),
@@ -301,11 +292,11 @@ impl Command {
             let mut user_stdin = None;
             match stdin {
                 Stdin::Bytes(bytes) => {
-                    if let Some(pipe) = child.stdin.take() {
+                    if let Some(pipe) = pipes.stdin.take() {
                         spawn_writer(pipe, bytes)?;
                     }
                 }
-                Stdin::Piped => user_stdin = child.stdin.take(),
+                Stdin::Piped => user_stdin = pipes.stdin.take(),
                 Stdin::Null => {}
             }
             Ok((readers, user_stdin))
