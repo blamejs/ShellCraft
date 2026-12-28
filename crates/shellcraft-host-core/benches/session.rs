@@ -185,7 +185,8 @@ mod unix {
             stty raw -echo
             awk 'BEGIN { for (i = 0; i < 30000; i++) printf "\033[5n" }'
             printf 'flood survived\r\n'
-            awk 'BEGIN { RS = "g"; if (getline != 1) exit 1 }' || exit 1
+            IFS= read -r line || exit 1
+            case "$line" in *g) ;; *) exit 1 ;; esac
             printf 'keyboard works\r\n'
         "#;
         let spawn = Spawn::new(FALLBACK_SHELL).arg("-c").arg(script);
@@ -194,7 +195,7 @@ mod unix {
         if session.dropped_query_replies() == 0 {
             return Err(io::Error::other("terminal query flood did not reach the reply queue limit"));
         }
-        session.queue_input(b"g").map_err(|_| io::Error::other("a full reply queue refused keyboard input"))?;
+        session.queue_input(b"g\n").map_err(|_| io::Error::other("a full reply queue refused keyboard input"))?;
         poll_until(&mut session, Duration::from_millis(10), |session, _| shows(session, 1, "keyboard works"))?;
         println!("terminal query flood: ordinary output and keyboard input kept working with a full reply queue");
         Ok(())

@@ -218,7 +218,7 @@ pub(crate) struct LineControls {
     kill: Option<u8>,
     signals: [Option<u8>; 3],
     flow: [Option<u8>; 2],
-    extended: [Option<u8>; 2],
+    extended: [Option<u8>; 4],
     #[cfg(any(target_os = "linux", target_os = "android"))]
     lowercase: bool,
     noflsh: bool,
@@ -232,11 +232,14 @@ impl LineControls {
         let signal = |i: SpecialCodeIndex| if isig { cc(i) } else { None };
         let ixon = t.input_modes.contains(InputModes::IXON);
         let flow = |i: SpecialCodeIndex| if ixon { cc(i) } else { None };
-        #[cfg(not(any(target_os = "aix", target_os = "haiku")))]
-        let extended =
-            if t.local_modes.contains(LocalModes::IEXTEN) { [cc(SpecialCodeIndex::VLNEXT), cc(SpecialCodeIndex::VDISCARD)] } else { [None; 2] };
-        #[cfg(any(target_os = "aix", target_os = "haiku"))]
-        let extended = [None; 2];
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd"))]
+        let extended = if t.local_modes.contains(LocalModes::IEXTEN) {
+            [cc(SpecialCodeIndex::VLNEXT), cc(SpecialCodeIndex::VDISCARD), signal(SpecialCodeIndex::VDSUSP), cc(SpecialCodeIndex::VSTATUS)]
+        } else {
+            [None; 4]
+        };
+        #[cfg(not(any(target_vendor = "apple", target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd")))]
+        let extended = [None; 4];
         let mut c = Self {
             special: [0; 4],
             input_modes: t.input_modes,
