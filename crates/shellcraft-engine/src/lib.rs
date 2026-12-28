@@ -59,6 +59,11 @@ pub fn command(id: &str) -> Option<&'static ToolSpec> {
     commands().iter().find(|spec| spec.id == id)
 }
 
+/// Commands that the local stdio server exposes.
+pub fn mcp_commands() -> impl Iterator<Item = &'static ToolSpec> {
+    commands().iter().filter(|spec| spec.id == "app_version")
+}
+
 static COMMANDS: [ToolSpec; 1] = [ToolSpec {
     id: "app_version",
     cli: ["app", "version"],
