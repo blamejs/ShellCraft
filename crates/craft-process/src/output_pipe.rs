@@ -132,7 +132,7 @@ mod imp {
     }
 
     impl Prepared {
-        pub(crate) fn open(self) -> io::Result<impl super::ReadOutput> {
+        pub(crate) fn open(self) -> io::Result<Reader> {
             let Pipe { reader, startup_writer } = self.pipe;
             let runtime = Runtime::new()?;
             let pipe = runtime.block_on(async {
@@ -145,7 +145,7 @@ mod imp {
         }
     }
 
-    struct Reader {
+    pub(crate) struct Reader {
         pipe: AsyncFd<File>,
         runtime: Runtime,
         stopped: oneshot::Receiver<()>,
@@ -158,16 +158,61 @@ mod imp {
             }
             let mut owned = std::mem::take(buffer);
             owned.clear();
-            let mut reading = pin!(self.pipe.read(owned));
-            let done = self.runtime.block_on(poll_fn(|cx| {
-                if Pin::new(&mut self.stopped).poll(cx).is_ready() {
-                    return Poll::Ready(None);
-                }
-                reading.as_mut().poll(cx).map(Some)
-            }));
-            let Some(BufResult(result, owned)) = done else { return Err(super::stopped()) };
+            let result = self.runtime.block_on(read_until_stopped(&mut self.pipe, &mut self.stopped, owned));
+            let Some(BufResult(result, owned)) = result else { return Err(super::stopped()) };
             *buffer = owned;
             result
+        }
+    }
+
+    async fn read_until_stopped(pipe: &mut AsyncFd<File>, stopped: &mut oneshot::Receiver<()>, buffer: Vec<u8>) -> Option<BufResult<usize, Vec<u8>>> {
+        let mut reading = pin!(pipe.read(buffer));
+        poll_fn(|cx| {
+            if Pin::new(&mut *stopped).poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            reading.as_mut().poll(cx).map(Some)
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::{Arc, mpsc};
+        use std::task::{Context, Wake, Waker};
+
+        use super::*;
+
+        struct Notify(mpsc::Sender<()>);
+
+        impl Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        #[test]
+        fn a_pending_windows_read_wakes_when_capture_stops() {
+            let (pipe, writer) = pair().unwrap();
+            let (prepared, stop) = prepare(pipe).unwrap();
+            let mut reader = prepared.open().unwrap();
+            let (notification, signal) = mpsc::channel();
+            let waker = Waker::from(Arc::new(Notify(notification)));
+
+            reader.runtime.block_on(async {
+                let mut read = pin!(read_until_stopped(&mut reader.pipe, &mut reader.stopped, Vec::with_capacity(8)));
+                let mut context = Context::from_waker(&waker);
+                assert!(read.as_mut().poll(&mut context).is_pending());
+                assert_eq!(signal.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+                drop(stop);
+                assert_eq!(signal.try_recv(), Ok(()));
+                assert!(matches!(read.as_mut().poll(&mut context), Poll::Ready(None)));
+            });
+
+            // The writer remains open until the cancelled reader has been destroyed.
+            drop(reader);
+            drop(writer);
         }
     }
 }
@@ -210,6 +255,17 @@ mod tests {
     #[cfg(windows)]
     fn local_pipe() -> io::Result<(Pipe, impl Write)> {
         super::pair()
+    }
+
+    #[test]
+    fn closing_the_writer_produces_eof_without_stopping_capture() {
+        let (pipe, writer) = local_pipe().unwrap();
+        let (prepared, stop) = prepare(pipe).unwrap();
+        let mut reader = prepared.open().unwrap();
+
+        drop(writer);
+        assert_eq!(reader.read_output(&mut vec![0; 16]).unwrap(), 0);
+        drop(stop);
     }
 
     #[test]
