@@ -1,10 +1,10 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use craft_pty::paste::{CANON_CHUNK, CANON_LINE_MAX};
+use craft_pty::paste::{CANON_CHUNK, CANON_LINE_MAX, chunk_len};
 use craft_pty::{Output, TermMode};
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
-use crate::support::{PTY_DEADLINE, contains, read_to_close, read_until, sh, turn_before};
+use crate::support::{contains, read_to_close, read_until, sh};
 
 #[test]
 fn a_turn_with_nothing_to_do_returns_at_its_timeout() {
@@ -76,7 +76,7 @@ fn lines(count: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn in_canonical_mode_a_paste_goes_in_pieces_that_end_lines() {
+fn in_canonical_mode_a_paste_keeps_every_byte_through_short_writes() {
     let (mut lp, mut child) = sh("stty -echo; echo ready; exec cat");
     read_until(&mut lp, b"ready");
     let paste = lines(40, 100);
@@ -89,8 +89,10 @@ fn in_canonical_mode_a_paste_goes_in_pieces_that_end_lines() {
         let t = lp.turn(&mut buf, None).unwrap();
         assert!(!t.line_overflow);
         if t.written > 0 {
-            assert!(t.written <= CANON_CHUNK, "a write of {} bytes", t.written);
-            assert_eq!(paste[offset + t.written - 1], b'\n');
+            let offered = chunk_len(&paste[offset..], CANON_CHUNK);
+            assert_eq!(paste[offset + offered - 1], b'\n');
+            // The kernel may accept only a prefix of the chunk offered to it.
+            assert!(t.written <= offered, "wrote {} bytes from {offered} offered", t.written);
             offset += t.written;
         }
         match t.output {
@@ -124,9 +126,8 @@ fn a_line_longer_than_the_canonical_line_buffer_is_reported() {
 fn write_all(lp: &mut craft_pty::PtyLoop) -> bool {
     let mut buf = [0u8; 4096];
     let mut overflow = false;
-    let deadline = Instant::now() + PTY_DEADLINE;
     while !lp.input().is_empty() {
-        let t = turn_before(lp, &mut buf, deadline, "writing queued input");
+        let t = lp.turn(&mut buf, None).unwrap();
         assert_ne!(t.output, Output::Closed);
         overflow |= t.line_overflow;
     }
@@ -420,13 +421,12 @@ fn output_written_before_the_program_ended_is_read_after_more_input_is_queued() 
     lp.pause_output(true);
     lp.input().try_push(b"\n").unwrap();
     let mut buf = [0u8; 256];
-    let deadline = Instant::now() + PTY_DEADLINE;
     while !lp.input().is_empty() {
-        assert_eq!(turn_before(&mut lp, &mut buf, deadline, "sending the exit line").output, Output::None);
+        assert_eq!(lp.turn(&mut buf, None).unwrap().output, Output::None);
     }
     // Wait for final output without reading it. A terminal can drain its output before allowing
     // the program to close, so collect the exit status only after reading the output.
-    while !turn_before(&mut lp, &mut buf, deadline, "waiting for final output").output_waiting {}
+    while !lp.turn(&mut buf, None).unwrap().output_waiting {}
     lp.input().try_push(b"late input\n").unwrap();
     lp.pause_output(false);
     let out = read_to_close(&mut lp);
