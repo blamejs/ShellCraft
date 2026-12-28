@@ -26,6 +26,11 @@ pub fn which_in(name: impl AsRef<OsStr>, path: Option<impl AsRef<OsStr>>) -> Vec
         return found;
     }
     if name.is_absolute() || name.components().count() > 1 {
+        #[cfg(windows)]
+        if name.extension().is_some() && is_executable(name) {
+            found.push(name.to_path_buf());
+            return found;
+        }
         found.extend(candidates(name).into_iter().find(|c| is_executable(c)));
         return found;
     }

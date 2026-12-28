@@ -56,7 +56,7 @@ pub fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, ReadError> {
     if metadata.len() > max {
         return Err(ReadError::TooLarge { limit: max });
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    let mut bytes = Vec::new();
     (&mut file).take(max).read_to_end(&mut bytes).map_err(ReadError::Io)?;
     // The read stopped before the limit at the end of the file: the file fit.
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) < max {

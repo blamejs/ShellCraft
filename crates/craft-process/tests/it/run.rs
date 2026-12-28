@@ -61,6 +61,18 @@ mod windows {
         assert!(out.streams_closed);
     }
 
+    #[test]
+    fn a_batch_script_with_spaces_in_its_path_still_runs_in_the_job() {
+        let dir = crate::scratch("windows batch").unwrap();
+        let script = dir.join("owned program.cmd");
+        std::fs::write(&script, "@echo off\r\necho batch-ready\r\nexit /b 7\r\n").unwrap();
+        let output = Command::new(&script).run().unwrap();
+        assert_eq!(output.stdout.text(), "batch-ready\r\n");
+        assert_eq!(output.code(), Some(7));
+        assert!(output.streams_closed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Runs `script` once a line arrives on its stdin. The test writes that line after `spawn` has
     /// returned and the program is in its job, so that what the script starts is in the job too.
     fn after_go(script: &str) -> (Command, mpsc::Receiver<String>) {

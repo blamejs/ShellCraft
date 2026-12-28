@@ -35,6 +35,16 @@ fn every_folder_with_the_program_is_listed_in_path_order() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(windows)]
+#[test]
+fn an_explicit_windows_path_can_name_a_file_with_an_unlisted_extension() {
+    let dir = crate::scratch("which-explicit-windows").unwrap();
+    let path = dir.join("tool.craft-explicit-fixture");
+    std::fs::write(&path, "").unwrap();
+    assert_eq!(which_in(&path, None::<&str>), [path]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_file_without_an_execute_bit_is_not_a_program() {
