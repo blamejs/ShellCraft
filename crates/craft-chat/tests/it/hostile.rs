@@ -1,7 +1,9 @@
 //! Damaged stored readings fail cleanly, and any reading that is accepted keeps its rules.
-//! Damaged event streams decode the same however their bytes are split.
+//! Damaged HTTP dates fail cleanly. Damaged event streams decode the same however their bytes are
+//! split.
 
-use craft_chat::{Reading, Refill, ResetBasis, SseDecoder, SseError, SseEvent};
+use craft_chat::time::MAX_HTTP_DATE;
+use craft_chat::{Reading, Refill, ResetBasis, ServerTime, SseDecoder, SseError, SseEvent};
 use craft_testkit::hostile::{HammerConfig, hammer};
 
 const SEEDS: [&str; 3] = [
@@ -28,6 +30,26 @@ fn damaged_stored_readings_fail_cleanly() {
     for (i, seed) in SEEDS.iter().enumerate() {
         assert!(serde_json::from_str::<Reading>(seed).is_ok(), "seed {i} does not read");
         hammer(&HammerConfig::new(&format!("craft-chat reading seed {i}"), 4_000), seed.as_bytes(), check);
+    }
+}
+
+const DATE_SEEDS: [&str; 3] = ["Wed, 02 Dec 2026 10:00:00 GMT(UTC) (a (b\\) c))", "Wednesday, 02-Dec-26 10:00:00 GMT", "Wed Dec  2 10:00:00 2026"];
+
+/// A date that is accepted reads the same with a comment after it.
+fn check_date(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let Some(at) = ServerTime::from_http_date(&text) else { return };
+    let commented = format!("{}(x)", text.trim_ascii());
+    if commented.len() <= MAX_HTTP_DATE {
+        assert_eq!(ServerTime::from_http_date(&commented), Some(at), "a comment changes the date {text:?}");
+    }
+}
+
+#[test]
+fn damaged_http_dates_fail_cleanly() {
+    for (i, seed) in DATE_SEEDS.iter().enumerate() {
+        assert!(ServerTime::from_http_date(seed).is_some(), "seed {i} does not read");
+        hammer(&HammerConfig::new(&format!("craft-chat http date seed {i}"), 4_000), seed.as_bytes(), check_date);
     }
 }
 
