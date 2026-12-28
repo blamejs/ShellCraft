@@ -18,6 +18,10 @@ assert_eq!(grid.cell(0, 0), Some(Cell::Single('h')));
 
 ## Screen behavior
 
+`TerminalFeed` connects one output stream to a `TerminalModel`. It retains parser state between
+reads, so a partial UTF-8 character or escape sequence can finish on the next read. The caller
+owns the feed and model and supplies the bytes directly.
+
 Newly exposed rows are blank. Scrolling keeps the last requested number of rows and
 discards the oldest when that space is full. Printing in the final column leaves wrapping
 pending until the next printable character. Carriage return, line feed, and backspace

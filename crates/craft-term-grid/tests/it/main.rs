@@ -170,3 +170,5 @@ fn zero_width_and_unsupported_control_characters_do_not_move_the_cursor() -> Res
     assert_eq!(grid.row_wrapped(0), Some(false));
     Ok(())
 }
+
+mod feed;
