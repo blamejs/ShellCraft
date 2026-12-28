@@ -16,6 +16,7 @@ shellcraft-formats.workspace = true
 shellcraft-engine.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
+unicode-ident.workspace = true
 
 [lints]
 workspace = true
