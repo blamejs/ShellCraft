@@ -11,6 +11,8 @@ and a user interface share:
   percent shown for it. Every conversion rounds toward less left.
 - `Reading`: one report of a meter's state: the value as reported, what is left, the reset time
   and its basis, the provider's status, the server time of the reading, and its source.
+- `ServerTime`: a time on the provider's clock. `ServerTime::from_http_date` reads it from a header
+  such as `Date` or `Retry-After`, in the three forms of RFC 9110 and as an RFC 5322 mail date.
 - `CallError` and `Limit`: why a call failed. `Limited` (brief, lasting or unattributed, with the
   meters, the reset time and the retry delay), `Unauthorized`, `FileGone` and `Transport` arrive
   before any output; `BrokeAfterOutput` and `Invalid` are not sent again.
@@ -62,8 +64,8 @@ event of a reply streamed through `HttpTransport` from the scripted server.
 
 ## Fuzzing
 
-`fuzz/` holds the fuzz targets `reading` and `sse`. Run one with `cargo fuzz run <target>` from
-this folder, with a nightly toolchain.
+`fuzz/` holds the fuzz targets `http_date`, `reading` and `sse`. Run one with
+`cargo fuzz run <target>` from this folder, with a nightly toolchain.
 
 ## License
 
