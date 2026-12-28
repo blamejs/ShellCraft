@@ -40,7 +40,8 @@ remains in viewport coordinates.
 Fullscreen applications can switch to an alternate screen without discarding the primary
 screen's contents or scrollback. The alternate buffer is the size of the viewport and has
 no scrollback. Cursor saves are independent for each buffer and restore the position,
-origin mode, and pending wrap. A screen switch damages the entire viewport.
+origin mode, and pending wrap. Entering mode 1049 clears the alternate screen while keeping
+the cursor in place. A screen switch damages the entire viewport.
 
 Two-column characters have a leading cell and a trailing spacer. Writing over either half
 clears both halves before storing the new character. A two-column character wraps before

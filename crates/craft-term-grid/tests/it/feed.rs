@@ -2,7 +2,7 @@ use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel
 
 #[test]
 fn fullscreen_program_returns_to_the_shell_cursor_and_output() -> Result<(), GridError> {
-    let bytes = b"old\r\nmain\r\ntail\x1b[2;3H\x1b[?1049hALT\r\nX\r\nY\x1b[?1049l";
+    let bytes = b"old\r\nmain\r\ntail\x1b[2;3H\x1b[?1049h\x1b[HALT\r\nX\r\nY\x1b[?1049l";
     for split in 0..=bytes.len() {
         let mut grid = Grid::new(6, 2, 2)?;
         let mut feed = TerminalFeed::new();
@@ -23,6 +23,19 @@ fn fullscreen_program_returns_to_the_shell_cursor_and_output() -> Result<(), Gri
         feed.advance(&mut grid, b"\x1b[?1047l\x1b[?47h");
         assert_eq!(grid.cell(0, 0), Some(Cell::Blank));
     }
+    Ok(())
+}
+
+#[test]
+fn entering_1049_clears_the_alternate_cells_and_keeps_the_cursor_position() -> Result<(), GridError> {
+    let mut grid = Grid::new(5, 3, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[?47hstale\x1b[?47l\x1b[2;3H\x1b[?1049hX");
+    assert_eq!(grid.cell(0, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell(1, 2), Some(Cell::Single('X')));
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 3 });
+    feed.advance(&mut grid, b"\x1b[?1049l");
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 2 });
     Ok(())
 }
 

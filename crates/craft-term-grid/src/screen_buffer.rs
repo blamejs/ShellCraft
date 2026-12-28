@@ -70,7 +70,7 @@ impl Grid {
         if mode == ScreenSwitch::SaveCursorAndClear {
             if alternate {
                 self.screen.clear();
-                self.set_cursor(self.scroll_region.absolute_row(0), 0);
+                self.pending_wrap = false;
                 self.damage.mark_all();
             } else {
                 self.restore_cursor();
