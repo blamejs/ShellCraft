@@ -157,16 +157,9 @@ struct Actions<'s, S> {
 
 impl<S: Sink> Perform for Actions<'_, S> {
     fn print(&mut self, c: char) {
-        match c {
-            // vte reports DEL as a printed character.
-            '\x7f' => {}
-            // vte executes a C1 control written as UTF-8, but prints one that a read ended inside of.
-            '\u{80}'..='\u{9f}' => {
-                if let Ok(byte) = u8::try_from(c) {
-                    self.execute(byte);
-                }
-            }
-            _ => self.sink.print(c),
+        // vte can send DEL and a C1 control split across reads here. This sink drops both.
+        if !matches!(c, '\x7f'..='\u{9f}') {
+            self.sink.print(c);
         }
     }
 
