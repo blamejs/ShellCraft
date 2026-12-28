@@ -1,6 +1,7 @@
 //! Tests of `craft-vt`'s actions, through its public API.
 
 mod paste;
+mod rendition;
 
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vt::{Parser, Query, SgrParams, Sink};
