@@ -31,12 +31,17 @@ in `CommentSyntax::Html` (Markdown), and `# app:v1 machine dev-1 begin` in `Comm
 (ignore files). A marker names its device by a `DeviceId` only: 1 to 64 ASCII letters, digits,
 `-` and `_`. Pass the device's random id; every device that receives the file can read it.
 
-A line is marker-shaped when, after its leading byte order marks (U+FEFF) and its leading and
-trailing white space, it opens a comment
-(`<!--`, or one or more `#`), then has optional white space, the tag in any letter case, optional
-white space and a `:`. Every marker-shaped line counts as a marker. `Markers::classify` reads one
-as `Begin`, `End`, `UnknownVersion` or `Unreadable`, and `Markers::check_text` refuses a text that
-holds one, naming the line.
+A line is marker-shaped when, after its leading byte order marks (U+FEFF), it opens a comment
+(`<!--` after optional white space, or one or more `#` with no white space in front), then has
+optional white space, the tag in any letter case, optional white space and a `:`. Every
+marker-shaped line counts as a marker. `Markers::classify` reads one as `Begin`, `End`,
+`UnknownVersion` or `Unreadable`, and `Markers::check_text` refuses a text that holds one, naming
+the line. White space at the end of a marker line is ignored.
+
+In `CommentSyntax::Hash`, a `#` line with spaces or tabs in front is ordinary text, also when the
+rest of it reads as a marker: [an ignore file](https://git-scm.com/docs/gitignore) has a comment
+only where a line starts with `#`, so the indented line is a pattern. A base or section can hold
+such a line.
 
 ## Composing and reading back
 
@@ -50,10 +55,12 @@ without sections, and a file larger than `MAX_FILE_BYTES` (1 MiB).
 `read_file` reads a file back into the text before the section, the section and the text after it.
 A shared-base file holds at most one section, the device's own. These stop the read with a
 `Damaged` value that names the line: a marker in a file of another scope, a marker of another
-device or of another version, an unreadable marker, a second section, and a begin or end marker
-without its pair. A program writes nothing to a damaged file, and `Conflict::resolve` refuses every
-choice for one with `ResolveError::FileDamaged` until the user repairs or deletes it. A byte
-order mark at the start of the file stays in the text before the section.
+device or of another version, an unreadable marker, a second section, a begin or end marker
+without its pair, and an indented `#` line in the marker shape in a shared-base file without a
+section, as when someone indents both markers by hand. A program writes nothing to a damaged file,
+and `Conflict::resolve` refuses every choice for one with `ResolveError::FileDamaged` until the
+user repairs or deletes it. A byte order mark at the start of the file stays in the text before the
+section.
 
 `local_edit` compares the file with the base and section of the last write. An edit inside the
 section is `LocalEdit::Section` with the new section text. An edit elsewhere is
