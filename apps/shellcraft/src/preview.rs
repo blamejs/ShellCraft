@@ -523,7 +523,7 @@ impl Preview {
         });
         ui.separator();
         let size = ui.available_size();
-        let width = size.x - ui.spacing().item_spacing.x;
+        let width = (size.x - ui.spacing().item_spacing.x).max(0.0);
         ui.horizontal_top(|ui| {
             for (index, pane_width) in [width * 0.6, width * 0.4].into_iter().enumerate() {
                 ui.allocate_ui_with_layout(vec2(pane_width, size.y), Layout::top_down(Align::Min), |ui| {
@@ -553,35 +553,35 @@ impl Preview {
         let pad = space.pad.regular;
         let stroke = if building { Stroke::new(line.thin, ui.visuals().selection.bg_fill) } else { ui.visuals().window_stroke };
         Frame::group(ui.style()).fill(ui.visuals().code_bg_color).stroke(stroke).inner_margin(pad).show(ui, |ui| {
-            ui.set_min_size(vec2(ui.available_width(), height - 2.0 * (pad + stroke.width)));
+            ui.set_min_size(vec2(ui.available_width(), (height - 2.0 * (pad + stroke.width)).max(0.0)));
             ui.horizontal_wrapped(|ui| {
+                let pane_width = ui.available_width();
                 ui.strong(host);
                 if building {
                     ui.weak(text(words, "Shared host"));
                 }
                 ui.monospace(path);
                 ui.monospace(branch);
-                actions(ui, words, &["Stop", "Split", "Pane options"]);
-            });
-            ui.separator();
-            let transcript = (ui.available_height() - size.control.md - pad).max(size.control.md);
-            ScrollArea::vertical().id_salt((self.tab, index)).max_height(transcript).show(ui, |ui| {
-                ui.colored_label(ui.visuals().hyperlink_color, RichText::new(format!("{host} {path} ({branch})")).monospace());
-                let success = self.quota_color(ui, Some(1.0));
-                for line in sample.split('\n') {
-                    let color = if line.contains(" ... ok") || line.trim_start().starts_with("Compiling") {
-                        success
-                    } else if line.trim_start().starts_with("modified:") {
-                        ui.visuals().error_fg_color
-                    } else if line.trim_start().starts_with("Building") {
-                        ui.visuals().hyperlink_color
+                for label in ["Stop", "Split", "Pane options"] {
+                    let label = text(words, label);
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let text_width = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::PLACEHOLDER).size().x;
+                    let wrap = if text_width + 2.0 * ui.spacing().button_padding.x > pane_width {
+                        ui.end_row();
+                        egui::TextWrapMode::Wrap
                     } else {
-                        ui.visuals().text_color()
+                        egui::TextWrapMode::Extend
                     };
-                    ui.colored_label(color, RichText::new(line).monospace());
+                    let button = egui::Button::new(RichText::new(label).font(font)).wrap_mode(wrap);
+                    let _ = ui.add_enabled(false, button).on_disabled_hover_text(text(words, "Unavailable in this preview"));
                 }
             });
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.separator();
+            let available = ui.available_rect_before_wrap();
+            if available.height() <= 0.0 {
+                return;
+            }
+            let status = |ui: &mut Ui| {
                 ui.horizontal_wrapped(|ui| {
                     if building {
                         ui.label(text(words, "Exit: running"));
@@ -592,11 +592,52 @@ impl Preview {
                         ui.weak(text(words, "0.04 s · 2 changed, 1 untracked"));
                     }
                 });
-                if building {
-                    let bar = ui.add(egui::ProgressBar::new(0.77).desired_height(size.groove));
-                    ui.ctx().accesskit_node_builder(bar.id, |node| node.set_label(text(words, "Build progress")));
-                }
-            });
+            };
+            let mut measure = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("measure-terminal-pane-status", index))
+                    .max_rect(available)
+                    .layout(Layout::top_down(Align::Min))
+                    .invisible()
+                    .sizing_pass(),
+            );
+            measure.ctx().accesskit_node_builder(measure.unique_id(), |node| node.set_hidden());
+            if building {
+                measure.allocate_space(vec2(available.width(), size.groove));
+            }
+            status(&mut measure);
+            let footer_height = measure.min_rect().height().clamp(0.0, available.height());
+            let footer_top = available.bottom() - footer_height;
+            let transcript = footer_top - space.gap.row - available.top();
+            if transcript > 0.0 {
+                ScrollArea::vertical().id_salt((self.tab, index)).min_scrolled_height(0.0).max_height(transcript).show(ui, |ui| {
+                    ui.colored_label(ui.visuals().hyperlink_color, RichText::new(format!("{host} {path} ({branch})")).monospace());
+                    let success = self.quota_color(ui, Some(1.0));
+                    for line in sample.split('\n') {
+                        let color = if line.contains(" ... ok") || line.trim_start().starts_with("Compiling") {
+                            success
+                        } else if line.trim_start().starts_with("modified:") {
+                            ui.visuals().error_fg_color
+                        } else if line.trim_start().starts_with("Building") {
+                            ui.visuals().hyperlink_color
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        ui.colored_label(color, RichText::new(line).monospace());
+                    }
+                });
+            }
+            let footer_rect = egui::Rect::from_min_max(egui::pos2(available.left(), footer_top), available.max);
+            let mut footer = ui.new_child(
+                egui::UiBuilder::new().id_salt(("terminal-pane-status", index)).max_rect(footer_rect).layout(Layout::top_down(Align::Min)),
+            );
+            footer.shrink_clip_rect(footer_rect);
+            if building {
+                let bar = footer.add(egui::ProgressBar::new(0.77).desired_width(footer_rect.width()).desired_height(size.groove));
+                footer.ctx().accesskit_node_builder(bar.id, |node| node.set_label(text(words, "Build progress")));
+            }
+            status(&mut footer);
+            ui.advance_cursor_after_rect(available);
         });
     }
 
@@ -1071,7 +1112,15 @@ impl eframe::App for Preview {
                 ui.weak(text(words, "Online"));
                 ui.label(text(words, "Claude 2 · 62% left"));
                 ui.colored_label(ui.visuals().warn_fg_color, text(words, "Coordination: 2 urgent"));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, "Backends unavailable")));
+                let status = text(words, "Backends unavailable");
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let status_width = ui.painter().layout_no_wrap(status.to_string(), font, Color32::PLACEHOLDER).size().x;
+                if status_width <= ui.available_size_before_wrap().x {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(status));
+                } else {
+                    ui.end_row();
+                    ui.add(egui::Label::new(RichText::new(status).weak()).wrap_mode(egui::TextWrapMode::Extend));
+                }
             });
         });
         if matches!(self.screen, Screen::Terminal | Screen::Agent) {
@@ -1310,6 +1359,7 @@ mod tests {
     /// The nodes of the accessibility tree and the painted shapes of `screen` in the window's default size, once its
     /// layout has settled, with the visuals it was drawn in.
     struct Drawn {
+        root: NodeId,
         nodes: Vec<(NodeId, Node)>,
         shapes: Vec<egui::Shape>,
         visuals: egui::Visuals,
@@ -1317,6 +1367,10 @@ mod tests {
 
     impl Drawn {
         fn of(screen: Screen, mode: ModeChoice) -> Self {
+            Self::at(screen, mode, vec2(1440.0, 900.0))
+        }
+
+        fn at(screen: Screen, mode: ModeChoice, window: egui::Vec2) -> Self {
             let ctx = egui::Context::default();
             let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
             craft::ui::install(&ctx, spec).unwrap();
@@ -1330,14 +1384,15 @@ mod tests {
             preview.root.mode = mode;
             let mut output = egui::FullOutput::default();
             for _ in 0..4 {
-                let mut input =
-                    egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1440.0, 900.0))), ..Default::default() };
+                let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)), ..Default::default() };
                 eframe::App::raw_input_hook(&mut preview, &ctx, &mut input);
                 output = ctx.run_ui(input, |ui| eframe::App::ui(&mut preview, ui, &mut eframe::Frame::_new_kittest()));
                 output.textures_delta.clear();
             }
+            let tree = output.platform_output.accesskit_update.unwrap();
             Self {
-                nodes: output.platform_output.accesskit_update.unwrap().nodes,
+                root: tree.tree.unwrap().root,
+                nodes: tree.nodes,
                 shapes: output.shapes.into_iter().map(|clipped| clipped.shape).collect(),
                 visuals: ctx.global_style().visuals.clone(),
             }
@@ -1347,11 +1402,40 @@ mod tests {
             self.nodes.iter().map(|(_, node)| node).filter(move |node| node.role() == role)
         }
 
+        fn visible_order<'a>(&'a self, id: NodeId, ordered: &mut Vec<&'a Node>) {
+            let (_, node) = self.nodes.iter().find(|(key, _)| *key == id).unwrap();
+            if !node.is_hidden() {
+                ordered.push(node);
+                for &child in node.children() {
+                    self.visible_order(child, ordered);
+                }
+            }
+        }
+
         /// What a screen reader calls `node`: its own name, else the text of the labels it points to.
         fn name(&self, node: &Node) -> String {
             let text = |id: &NodeId| self.nodes.iter().find(|(other, _)| other == id).and_then(|(_, label)| label.value()).unwrap_or_default();
             node.label().map_or_else(|| node.labelled_by().iter().map(text).collect(), str::to_owned)
         }
+    }
+
+    #[test]
+    fn terminal_minimum_window_places_transcript_before_build_status() {
+        let drawn = Drawn::at(Screen::Terminal, ModeChoice::Dark, vec2(900.0, 600.0));
+        let mut ordered = Vec::new();
+        drawn.visible_order(drawn.root, &mut ordered);
+        let transcript = ordered.iter().position(|node| node.value() == Some("cargo-build ~/lanes/vc-4412 (fix/issue-4412)")).unwrap();
+        let bars: Vec<_> = ordered.iter().enumerate().filter(|(_, node)| node.label() == Some("Build progress")).collect();
+        assert_eq!(bars.len(), 1);
+        let (progress, bar) = bars[0];
+        assert!(transcript < progress);
+        let transcript_bottom = ordered[transcript].bounds().unwrap().y1;
+        let progress_top = bar.bounds().unwrap().y0;
+        assert!(progress_top > transcript_bottom);
+        let status_bounds = |name| ordered.iter().find(|node| node.value() == Some(name)).unwrap().bounds().unwrap();
+        let coordination = status_bounds("Coordination: 2 urgent");
+        let backends = status_bounds("Backends unavailable");
+        assert!(coordination.y1 <= backends.y0 || coordination.x1 <= backends.x0);
     }
 
     #[test]
