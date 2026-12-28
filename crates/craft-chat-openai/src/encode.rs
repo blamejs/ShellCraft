@@ -299,8 +299,11 @@ fn close(body: &mut Vec<u8>, cache: bool) {
 }
 
 fn call(wire: &OpenAiWire, id: &str, name: &str, arguments: &str, body: &mut Vec<u8>) -> Result<(), CallError> {
-    let arguments =
-        if arguments.trim().is_empty() { "{}" } else { object(arguments).ok_or_else(|| invalid("a tool call's arguments are not a JSON object"))? };
+    let arguments = if trim_json(arguments).is_empty() {
+        "{}"
+    } else {
+        object(arguments).ok_or_else(|| invalid("a tool call's arguments are not a JSON object"))?
+    };
     body.extend_from_slice(br#"{"type":"function_call","call_id":"#);
     string(body, id)?;
     body.extend_from_slice(br#","name":"#);
@@ -557,6 +560,12 @@ fn object(text: &str) -> Option<&str> {
     let raw: &RawValue = serde_json::from_str(text).ok()?;
     let raw = raw.get().trim();
     raw.starts_with('{').then_some(raw)
+}
+
+/// `text` without the white space JSON allows around it: space, tab, line feed and carriage
+/// return. `str::trim` also removes characters JSON does not allow there, such as U+00A0.
+pub(crate) fn trim_json(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\n', '\r'])
 }
 
 /// Writes `text` as a JSON string.
