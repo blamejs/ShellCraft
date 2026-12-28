@@ -272,8 +272,7 @@ impl<T> CoalesceConsumer<T> {
 impl<T> Drop for CoalesceConsumer<T> {
     /// Closes the queue and drops the waiting values.
     fn drop(&mut self) {
-        self.shared.waiting.close(|| {});
-        discard_slots(&self.shared.values);
+        self.shared.waiting.close(|| {}, || discard_slots(&self.shared.values));
     }
 }
 

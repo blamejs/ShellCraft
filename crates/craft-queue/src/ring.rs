@@ -385,8 +385,7 @@ impl<T> Drop for Consumer<T> {
     /// Closes the ring and wakes producers before dropping the items left in it.
     fn drop(&mut self) {
         let s = &*self.shared;
-        s.queue.close(|| s.writable.notify());
-        s.queue.discard();
+        s.queue.close(|| s.writable.notify(), || s.queue.discard());
     }
 }
 
@@ -599,6 +598,25 @@ mod tests {
         assert!(tx.is_closed());
         assert_eq!(wake.calls(), 1, "the producer sees closure even when an item panics on drop");
         assert_eq!(dropped.load(Ordering::SeqCst), 3, "the remaining queued payload also dropped before the producer");
+    }
+
+    #[test]
+    fn closure_releases_pooled_values_if_the_producer_wake_panics() {
+        struct PanickingWake;
+        impl Wake for PanickingWake {
+            fn wake(&self) {
+                panic!("producer wake panicked");
+            }
+        }
+        let (tx, rx) = Ring::new(1).unwrap().wake_producer(Arc::new(PanickingWake)).single_producer();
+        let mut pool = crate::Pool::new(1).unwrap().build(|| ());
+        let value = pool.try_fill(|_| Ok::<(), ()>(())).unwrap().unwrap();
+        tx.try_send(Some(value)).unwrap();
+        assert!(matches!(tx.try_send(None), Err(TrySendError::Full(None))));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rx)));
+        assert!(outcome.is_err());
+        assert_eq!(pool.free(), 1);
+        assert!(tx.is_closed());
     }
 
     #[test]

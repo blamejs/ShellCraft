@@ -311,6 +311,7 @@ does not exist yet. When it is added, it reads the modules listed here and fails
 | `craft-queue::ring` | rings carrying terminal reads, input and screen updates between threads |
 | `craft-queue::pool` | slots that hold each terminal read until every reader releases it |
 | `craft-queue::coalesce` | queues that keep only the latest value per key |
+| `craft-queue::storage` | slot reservations and bounded queue state updates |
 | `craft-queue::signal` | the wake handshake on each send and receive |
 | `craft-queue::wake` | the wakes that the queues call |
 

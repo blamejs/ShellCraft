@@ -9,6 +9,7 @@
 use std::alloc::System;
 use std::hint::black_box;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -28,6 +29,7 @@ const BURST: usize = 64 * 1024;
 
 /// The items one iteration of the two-thread benchmark streams.
 const STREAM: u64 = 1024;
+const BATCH_MARKER: u64 = u64::MAX;
 
 fn main() -> ExitCode {
     if let Err(e) = allocation_check() {
@@ -157,8 +159,10 @@ fn allocation_check() -> Result<(), String> {
 
     let mut stream = Stream::start()?;
     stream.send(ROUNDS as u64)?;
+    stream.wait_for_batch()?;
     let region = Region::new(GLOBAL);
     stream.send(10 * ROUNDS as u64)?;
+    stream.wait_for_batch()?;
     let change = region.change();
     let received = stream.finish()?;
     let count = change.allocations + change.reallocations;
@@ -174,6 +178,7 @@ fn allocation_check() -> Result<(), String> {
 struct Stream {
     tx: craft_queue::Producer<u64>,
     consumer: thread::JoinHandle<(u64, Instant)>,
+    acknowledged: Arc<AtomicBool>,
 }
 
 impl Stream {
@@ -181,11 +186,18 @@ impl Stream {
         let consumer_wake = Arc::new(ThreadWake::default());
         let producer_wake = Arc::new(ThreadWake::default());
         producer_wake.set(thread::current());
-        let (tx, rx) = Ring::new(1024).map_err(text)?.wake_consumer(consumer_wake.clone()).wake_producer(producer_wake).single_producer::<u64>();
+        let (tx, rx) =
+            Ring::new(1024).map_err(text)?.wake_consumer(consumer_wake.clone()).wake_producer(producer_wake.clone()).single_producer::<u64>();
+        let acknowledged = Arc::new(AtomicBool::new(false));
+        let consumer_ack = Arc::clone(&acknowledged);
         let consumer = thread::spawn(move || {
             let mut received = 0u64;
             loop {
                 match rx.try_recv() {
+                    Ok(BATCH_MARKER) => {
+                        consumer_ack.store(true, Ordering::Release);
+                        producer_wake.wake();
+                    }
                     Ok(item) => {
                         black_box(item);
                         received += 1;
@@ -196,23 +208,34 @@ impl Stream {
             }
         });
         consumer_wake.set(consumer.thread().clone());
-        Ok(Stream { tx, consumer })
+        Ok(Stream { tx, consumer, acknowledged })
     }
 
     /// Sends `items` items, parking while the ring is full.
     fn send(&mut self, items: u64) -> Result<(), String> {
         for n in 0..items {
-            let mut item = n;
-            loop {
-                match self.tx.try_send(item) {
-                    Ok(()) => break,
-                    Err(TrySendError::Full(back) | TrySendError::Contended(back)) => {
-                        item = back;
-                        thread::park();
-                    }
-                    Err(TrySendError::Closed(_)) => return Err("the consumer thread stopped".to_owned()),
+            self.send_item(n)?;
+        }
+        Ok(())
+    }
+
+    fn send_item(&self, mut item: u64) -> Result<(), String> {
+        loop {
+            match self.tx.try_send(item) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(back) | TrySendError::Contended(back)) => {
+                    item = back;
+                    thread::park();
                 }
+                Err(TrySendError::Closed(_)) => return Err("the consumer thread stopped".to_owned()),
             }
+        }
+    }
+
+    fn wait_for_batch(&self) -> Result<(), String> {
+        self.send_item(BATCH_MARKER)?;
+        while !self.acknowledged.swap(false, Ordering::Acquire) {
+            thread::park();
         }
         Ok(())
     }

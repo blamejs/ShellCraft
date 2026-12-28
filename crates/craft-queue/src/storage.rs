@@ -73,6 +73,21 @@ impl<T> Drop for RemainingSlots<'_, T> {
     }
 }
 
+struct CompleteClose<'a, F: FnOnce()> {
+    state: &'a AtomicU64,
+    discard: Option<F>,
+}
+
+impl<F: FnOnce()> Drop for CompleteClose<'_, F> {
+    fn drop(&mut self) {
+        self.state.fetch_or(DRAIN_ALLOWED, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        if let Some(discard) = self.discard.take() {
+            discard();
+        }
+    }
+}
+
 pub(crate) struct Reservation<'a, T> {
     slot: &'a Slot<T>,
     value: Option<Box<Option<T>>>,
@@ -147,11 +162,10 @@ impl<T> Queue<T> {
     ///
     /// The consumer scans available slots once. An in-flight publisher reclaims its own slot on
     /// release if the close crossed its publication or if the scan could not acquire that slot.
-    pub(crate) fn close(&self, wake: impl FnOnce()) {
+    pub(crate) fn close(&self, wake: impl FnOnce(), discard: impl FnOnce()) {
         self.state.fetch_or(CLOSING, Ordering::AcqRel);
+        let _complete = CompleteClose { state: &self.state, discard: Some(discard) };
         wake();
-        self.state.fetch_or(DRAIN_ALLOWED, Ordering::AcqRel);
-        fence(Ordering::SeqCst);
     }
 
     pub(crate) fn status(&self) -> QueueStatus {
