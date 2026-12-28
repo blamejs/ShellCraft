@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io::{self, PipeReader, PipeWriter, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -55,7 +56,7 @@ impl InProcessSession {
     pub fn login_shell(id: SessionId, size: ScreenSize, history: usize, cwd: Option<&Path>, helper: &Path) -> io::Result<PendingSession> {
         let cwd = cwd.map(Path::to_path_buf);
         Self::begin_launch(id, size, history, helper, move || {
-            let spawn = Spawn::login_shell().env("TERM", "dumb").env_remove("COLORTERM");
+            let spawn = Spawn::login_shell();
             match cwd {
                 Some(directory) => spawn.current_dir(directory),
                 None => spawn,
@@ -103,7 +104,7 @@ impl InProcessSession {
         let output = output.into_boxed_slice();
         let reaper = Reaper::start()?;
         let initial_size = PtySize { rows: size.rows, cols: size.columns, pixel_width: 0, pixel_height: 0 };
-        let (pty, child) = spawn.size(initial_size).spawn(helper)?;
+        let (pty, child) = spawn.env_default("TERM", Some(OsStr::new("dumb"))).env_default("COLORTERM", None).size(initial_size).spawn(helper)?;
         let io = match PtyLoop::new(pty, INPUT_BYTES) {
             Ok(io) => io,
             Err(error) => {
@@ -183,17 +184,20 @@ impl TerminalSession for InProcessSession {
     }
 
     fn poll(&mut self) -> io::Result<SessionProgress> {
+        self.poll_for(Duration::ZERO)
+    }
+}
+
+impl InProcessSession {
+    /// Services PTY readiness, waiting up to `max_wait` on the terminal's I/O.
+    ///
+    /// A host worker can use a positive deadline to sleep while the PTY has no work. A shell that
+    /// exits while a descendant holds the PTY is detected no later than the end of the turn.
+    pub fn poll_for(&mut self, max_wait: Duration) -> io::Result<SessionProgress> {
         let Some(io) = &mut self.io else { return Ok(SessionProgress { output_closed: true, ..SessionProgress::default() }) };
-        // A descendant can keep the terminal open after the shell exits. Keep the shell
-        // waitable until teardown, so cleanup can still signal its group safely.
-        if self.lifecycle.phase() == SessionPhase::Live
-            && let Some(child) = &self.child
-            && let Some(status) = child.observe_exit()?
-        {
-            io.input().clear();
-            let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: status.code }));
-        }
-        let turn = io.turn(&mut self.output, Some(Duration::ZERO))?;
+        let ended = Self::observe_child(&mut self.lifecycle, self.child.as_ref(), io)?;
+        let wait = if ended { Duration::ZERO } else { max_wait };
+        let turn = io.turn(&mut self.output, Some(wait))?;
         let bytes_read = match turn.output {
             Output::Data(count) => {
                 self.feed.advance(&mut self.grid, &self.output[..count]);
@@ -201,11 +205,28 @@ impl TerminalSession for InProcessSession {
             }
             Output::None | Output::Closed => 0,
         };
+        if !wait.is_zero() {
+            Self::observe_child(&mut self.lifecycle, self.child.as_ref(), io)?;
+        }
         let output_closed = io.is_closed();
         if output_closed && matches!(self.lifecycle.phase(), SessionPhase::Ended(_)) {
             self.finish_resources();
         }
         Ok(SessionProgress { bytes_read, bytes_written: turn.written, input_line_overflow: turn.line_overflow, output_closed })
+    }
+
+    fn observe_child(lifecycle: &mut SessionLifecycle, child: Option<&Child>, io: &mut PtyLoop) -> io::Result<bool> {
+        // A descendant can keep the terminal open after the shell exits. Keep the shell
+        // waitable until teardown, so cleanup can still signal its group safely.
+        if lifecycle.phase() == SessionPhase::Live
+            && let Some(child) = child
+            && let Some(status) = child.observe_exit()?
+        {
+            io.input().clear();
+            let _ = lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: status.code }));
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 

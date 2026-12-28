@@ -38,20 +38,20 @@ mod unix {
     fn round_trips(id: SessionId, helper: &Path, samples: u32) -> io::Result<()> {
         let spawn = Spawn::new(FALLBACK_SHELL)
             .arg("-c")
-            .arg("stty -echo; printf 'ready\n'; while IFS= read -r line; do [ \"$line\" = done ] && exit 7; printf '\rinput:%s' \"$line\"; done");
+            .arg("[ \"$TERM\" = dumb ] && [ -z \"$COLORTERM\" ] || exit 1; stty -echo; printf 'ready\n'; while IFS= read -r line; do [ \"$line\" = done ] && exit 7; printf '\rinput:%s' \"$line\"; done");
         let mut session = launch(id, spawn, helper)?;
         let oversized = [b'x'; (64 * 1024) + 1];
         if session.queue_input(&oversized) != Err(InputRejected::TooLarge { limit: 64 * 1024 }) {
             return Err(io::Error::other("an oversized input event was not rejected separately"));
         }
         let region = Region::new(super::GLOBAL);
-        poll_until(&mut session, |session, _| shows(session, 0, "ready"))?;
+        poll_until(&mut session, Duration::ZERO, |session, _| shows(session, 0, "ready"))?;
         session.clear_row_damage();
         let start = Instant::now();
         for sample in 0..samples {
             let (input, reply): (&[u8], &str) = if sample % 2 == 0 { (b"hello\n", "input:hello") } else { (b"world\n", "input:world") };
             session.queue_input(input).map_err(|_| io::Error::other("terminal did not accept a short input line"))?;
-            poll_until(&mut session, |session, _| shows(session, 1, reply))?;
+            poll_until(&mut session, Duration::ZERO, |session, _| shows(session, 1, reply))?;
             if !session.changed_rows().eq([1]) {
                 return Err(io::Error::other("terminal row damage did not match the reply"));
             }
@@ -59,7 +59,7 @@ mod unix {
         }
         let mean = start.elapsed() / samples;
         session.queue_input(b"done\n").map_err(|_| io::Error::other("terminal did not accept the exit line"))?;
-        poll_until(&mut session, |session, progress| progress.output_closed && session.phase() != SessionPhase::Live)?;
+        poll_until(&mut session, Duration::ZERO, |session, progress| progress.output_closed && session.phase() != SessionPhase::Live)?;
         if session.phase() != SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(7) })
             || session.queue_input(b"ignored") != Err(InputRejected::Closed)
         {
@@ -79,14 +79,16 @@ mod unix {
         let release = signal_dir.path().join("release");
         let spawn = Spawn::new(FALLBACK_SHELL)
             .arg("-c")
-            .arg("trap '' HUP; (attempts=200; while [ ! -e \"$1\" ]; do attempts=$((attempts-1)); [ \"$attempts\" -gt 0 ] || exit 1; sleep 0.025; done; printf 'late\none\ntwo\nthree\nfour\n') & exit 9")
+            .arg("[ \"$TERM/$COLORTERM\" = custom/marked ] || exit 1; trap '' HUP; (attempts=200; while [ ! -e \"$1\" ]; do attempts=$((attempts-1)); [ \"$attempts\" -gt 0 ] || exit 1; sleep 0.025; done; printf 'late\none\ntwo\nthree\nfour\n') & exit 9")
             .arg("late-output")
-            .arg(&release);
+            .arg(&release)
+            .env("TERM", "custom")
+            .env("COLORTERM", "marked");
         let mut session = launch(id, spawn, helper)?;
         let expected = SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(9) });
-        poll_until(&mut session, |session, progress| session.phase() == expected && !progress.output_closed)?;
+        poll_until(&mut session, Duration::ZERO, |session, progress| session.phase() == expected && !progress.output_closed)?;
         std::fs::write(release, b"")?;
-        poll_until(&mut session, |session, progress| progress.output_closed && shows(session, 2, "four"))?;
+        poll_until(&mut session, Duration::from_millis(100), |session, progress| progress.output_closed && shows(session, 2, "four"))?;
         if session.history_len() != 2 || !"late".chars().enumerate().all(|(column, c)| session.history_cell(0, column) == Some(ScreenCell::Single(c)))
         {
             return Err(io::Error::other("late output did not survive in scrollback"));
@@ -107,10 +109,14 @@ mod unix {
         Err(io::Error::new(io::ErrorKind::TimedOut, "terminal did not launch"))
     }
 
-    fn poll_until(session: &mut InProcessSession, complete: impl Fn(&InProcessSession, SessionProgress) -> bool) -> io::Result<()> {
+    fn poll_until(
+        session: &mut InProcessSession,
+        max_wait: Duration,
+        complete: impl Fn(&InProcessSession, SessionProgress) -> bool,
+    ) -> io::Result<()> {
         let until = Instant::now() + DEADLINE;
         while Instant::now() < until {
-            let progress = session.poll()?;
+            let progress = session.poll_for(max_wait)?;
             if complete(session, progress) {
                 return Ok(());
             }

@@ -125,6 +125,15 @@ impl Spawn {
         self
     }
 
+    /// Sets or removes an inherited variable unless this launch already configures it explicitly.
+    pub fn env_default(mut self, key: impl Into<OsString>, value: Option<&OsStr>) -> Self {
+        let key = key.into();
+        if !self.env.iter().any(|(configured, _)| configured == &key) {
+            self.env.push((key, value.map(OsStr::to_os_string)));
+        }
+        self
+    }
+
     /// The terminal size the program starts with (24 by 80 unless set).
     pub fn size(mut self, size: PtySize) -> Self {
         self.size = size;
