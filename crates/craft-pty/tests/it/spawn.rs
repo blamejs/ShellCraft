@@ -2,12 +2,12 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use craft_pty::{FALLBACK_SHELL, Pty, PtyLoop, PtySize, Spawn};
 use rustix::fs::OFlags;
 use rustix::io::FdFlags;
-use rustix::process::Pid;
+use rustix::process::{Pid, test_kill_process};
 
 use crate::support::{contains, helper, read_to_close, read_until, sh, start};
 
@@ -95,21 +95,29 @@ fn environment_overrides_reach_only_the_target_program() {
 }
 
 #[test]
-fn a_helper_that_does_not_read_or_answer_times_out() {
+fn a_helper_that_does_not_read_or_answer_times_out_and_is_reaped() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = std::env::temp_dir().join(format!("craft-pty-helper-timeout-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let helper = dir.join("helper");
-    std::fs::write(&helper, format!("#!{FALLBACK_SHELL}\nwhile :; do :; done\n")).unwrap();
+    std::fs::write(&helper, format!("#!{FALLBACK_SHELL}\necho \"$$\" >\"$0.pid\"\nexec sleep 10\n")).unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let error = Spawn::new(FALLBACK_SHELL)
         .env("CRAFT_PTY_TEST_INPUT", "x".repeat(128 * 1024))
-        .launch_timeout(Duration::from_millis(100))
+        .launch_timeout(Duration::from_millis(500))
         .spawn(&helper)
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let recorded = std::fs::read_to_string(dir.join("helper.pid")).unwrap();
+    let pid = Pid::from_raw(recorded.trim().parse().unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while test_kill_process(pid).is_ok() && Instant::now() < deadline {
+        // test-lint: allow sleep process exit is polled with a deadline because the launch worker owns the child
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
