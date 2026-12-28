@@ -32,6 +32,11 @@ inclusive range of cells and preserve the cursor position. Erasing either half o
 character clears the whole character. Erasing saved lines clears scrollback and preserves
 the visible screen. These controls follow the [xterm control-sequence reference](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html).
 
+Scrolling margins limit line feed and reverse index to a region of the viewport. Partial
+scrolls keep rows outside the region and report changes only inside it. Origin mode makes
+cursor addresses and cursor reports relative to the top margin. The visible cursor position
+remains in viewport coordinates.
+
 Two-column characters have a leading cell and a trailing spacer. Writing over either half
 clears both halves before storing the new character. A two-column character wraps before
 printing when only one cell remains. A one-column screen stores it in one cell. The model

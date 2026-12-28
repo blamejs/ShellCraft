@@ -14,6 +14,9 @@ impl Grid {
             }
             ScreenControl::EraseDisplay(range) => self.erase_display(range),
             ScreenControl::EraseHistory => self.history_len = 0,
+            ScreenControl::SetMargins { top, bottom } => self.set_margins(top, bottom),
+            ScreenControl::SetOriginMode(origin_mode) => self.set_origin_mode(origin_mode),
+            ScreenControl::ReverseIndex => self.reverse_index(),
         }
     }
 
@@ -21,19 +24,22 @@ impl Grid {
         let Cursor { mut row, mut column } = self.cursor;
         match movement {
             CursorMove::Position { row: absolute_row, column: absolute_column } => {
-                row = absolute_row.map_or(row, usize::from);
+                row = absolute_row.map_or(row, |row| self.scroll_region.absolute_row(usize::from(row)));
                 column = absolute_column.map_or(column, usize::from);
             }
             CursorMove::Columns(count) => column = column.saturating_add_signed(count as isize),
             CursorMove::Rows { count, home_column } => {
-                row = row.saturating_add_signed(count as isize);
+                let (top, bottom) = self.scroll_region.relative_bounds(row, self.rows);
+                row = row.saturating_add_signed(count as isize).clamp(top, bottom);
                 if home_column {
                     column = 0;
                 }
             }
         }
-        row = row.min(self.rows - 1);
-        column = column.min(self.columns - 1);
+        self.set_cursor(row.min(self.rows - 1), column.min(self.columns - 1));
+    }
+
+    pub(super) fn set_cursor(&mut self, row: usize, column: usize) {
         if row != self.cursor.row {
             self.damage.leave_row(self.cursor.row);
         }

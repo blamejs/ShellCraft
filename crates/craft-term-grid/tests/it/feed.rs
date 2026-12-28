@@ -90,3 +90,72 @@ fn erase_preserves_the_cursor_and_damages_only_changed_rows() -> Result<(), Grid
     assert_eq!(grid.cell(2, 0), Some(Cell::Single('n')));
     Ok(())
 }
+
+#[test]
+fn partial_scrolling_preserves_rows_outside_the_margins() -> Result<(), GridError> {
+    // The second screen crosses the physical history ring boundary inside its margins.
+    for initial_scrolls in [0, 5] {
+        check_partial_scrolling(initial_scrolls)?;
+    }
+    Ok(())
+}
+
+fn check_partial_scrolling(initial_scrolls: usize) -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 5, 3)?;
+    let mut feed = TerminalFeed::new();
+    for _ in 0..initial_scrolls {
+        feed.advance(&mut grid, b"\x1b[5H\n");
+    }
+    let previous_history = grid.history_len();
+    feed.advance(&mut grid, b"\x1b[HHEAD\x1b[2HBbbb\x1b[3HCccc\x1b[4HDddd\x1b[5HTAIL");
+    feed.advance(&mut grid, b"\x1b[2;4r");
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 0 });
+
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[4H\x1bD");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(grid.cell(0, 0), Some(Cell::Single('H')));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('C')));
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('D')));
+    assert_eq!(grid.cell(3, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell(4, 0), Some(Cell::Single('T')));
+    assert_eq!(grid.history_len(), previous_history);
+
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[2H\x1bM");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(grid.cell(0, 0), Some(Cell::Single('H')));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('C')));
+    assert_eq!(grid.cell(3, 0), Some(Cell::Single('D')));
+    assert_eq!(grid.cell(4, 0), Some(Cell::Single('T')));
+    assert_eq!(grid.history_len(), previous_history);
+
+    feed.advance(&mut grid, b"\x1b[r\x1b[5H\n");
+    assert_eq!(grid.history_len(), (previous_history + 1).min(3));
+    assert_eq!(grid.history_cell(grid.history_len() - 1, 0), Some(Cell::Single('H')));
+    Ok(())
+}
+
+#[test]
+fn origin_mode_reports_margin_relative_rows_and_resets_home() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 5, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[2;4r\x1b[99B");
+    assert_eq!(grid.cursor(), Cursor { row: 3, column: 0 });
+
+    let mut reports = Vec::new();
+    feed.advance_with_queries(&mut grid, b"\x1b[?6;25h\x1b[6n\x1b[99;99H\x1b[6n\x1b[?6l\x1b[6n", |model, query| {
+        assert_eq!(query, TerminalQuery::CursorPosition);
+        reports.push((model.cursor(), model.reported_cursor()));
+    });
+    assert_eq!(
+        reports,
+        [
+            (Cursor { row: 1, column: 0 }, Cursor { row: 0, column: 0 }),
+            (Cursor { row: 3, column: 3 }, Cursor { row: 2, column: 3 }),
+            (Cursor { row: 0, column: 0 }, Cursor { row: 0, column: 0 }),
+        ]
+    );
+    Ok(())
+}

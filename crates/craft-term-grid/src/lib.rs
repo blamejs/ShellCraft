@@ -12,6 +12,9 @@ use unicode_width::UnicodeWidthChar;
 
 mod feed;
 mod screen_control;
+mod scroll_region;
+
+use scroll_region::ScrollRegion;
 
 pub use feed::{OscTerminator, TerminalFeed, TerminalQuery};
 
@@ -90,11 +93,14 @@ pub struct Grid {
     rows: usize,
     cells: Vec<Cell>,
     wrapped: Vec<bool>,
+    row_order: Vec<u32>,
+    reordered_rows: bool,
     screen_top: usize,
     history_len: usize,
     cursor: Cursor,
     pending_wrap: bool,
     damage: RowDamage,
+    scroll_region: ScrollRegion,
 }
 
 impl Grid {
@@ -108,11 +114,29 @@ impl Grid {
         cells.try_reserve_exact(cell_count).map_err(|_| GridError::OutOfMemory)?;
         let mut wrapped = Vec::new();
         wrapped.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
+        let mut row_order = Vec::new();
+        row_order.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
         cells.resize(cell_count, Cell::Blank);
         wrapped.resize(total_rows, false);
+        // The cell cap also bounds the number of rows, even at one column.
+        row_order.extend((0..total_rows).map(|slot| slot as u32));
 
         let damage = RowDamage::new(rows)?;
-        Ok(Self { columns, rows, cells, wrapped, screen_top: 0, history_len: 0, cursor: Cursor::default(), pending_wrap: false, damage })
+        let scroll_region = ScrollRegion::full(rows);
+        Ok(Self {
+            columns,
+            rows,
+            cells,
+            wrapped,
+            row_order,
+            reordered_rows: false,
+            screen_top: 0,
+            history_len: 0,
+            cursor: Cursor::default(),
+            pending_wrap: false,
+            damage,
+            scroll_region,
+        })
     }
 
     /// Yields changed visible row indices in screen order, once each.
@@ -132,11 +156,15 @@ impl Grid {
     }
 
     fn screen_row(&self, row: usize) -> usize {
-        self.ring_slot(self.screen_top + row)
+        self.physical_slot(self.ring_slot(self.screen_top + row))
     }
 
     fn history_row(&self, row: usize) -> Option<usize> {
-        (row < self.history_len).then(|| self.ring_slot(self.screen_top + self.wrapped.len() - self.history_len + row))
+        (row < self.history_len).then(|| self.physical_slot(self.ring_slot(self.screen_top + self.wrapped.len() - self.history_len + row)))
+    }
+
+    fn physical_slot(&self, logical_slot: usize) -> usize {
+        if self.reordered_rows { self.row_order[logical_slot] as usize } else { logical_slot }
     }
 
     /// A slot computed from two in-range row indices crosses the ring boundary at most once.
@@ -210,13 +238,7 @@ impl TerminalModel for Grid {
     }
 
     fn line_feed(&mut self) {
-        self.pending_wrap = false;
-        if self.cursor.row + 1 == self.rows {
-            self.scroll();
-        } else {
-            self.damage.leave_row(self.cursor.row);
-            self.cursor.row += 1;
-        }
+        self.index();
     }
 
     fn backspace(&mut self) {

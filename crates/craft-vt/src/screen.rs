@@ -26,19 +26,34 @@ pub enum ScreenControl {
     EraseDisplay(EraseRange),
     EraseLine(EraseRange),
     EraseHistory,
+    /// Set zero-based scrolling margins. With no bottom, use the last row.
+    SetMargins {
+        top: u16,
+        bottom: Option<u16>,
+    },
+    /// Select margin-relative or absolute row coordinates.
+    SetOriginMode(bool),
+    /// Move up one line, scrolling down at the top margin.
+    ReverseIndex,
 }
 
 pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl> {
-    if !matches!(action, 'A'..='H' | 'J' | 'K' | '`' | 'a' | 'd' | 'e' | 'f') {
+    if !matches!(action, 'A'..='H' | 'J' | 'K' | '`' | 'a' | 'd' | 'e' | 'f' | 'r') {
         return None;
     }
     let mut groups = params.iter();
     let first = number(groups.next())?;
     let second = groups.next();
-    if matches!(action, 'H' | 'f') && groups.next().is_none() {
-        let row = Some(first.saturating_sub(1));
-        let column = Some(number(second)?.saturating_sub(1));
-        return Some(ScreenControl::Move(CursorMove::Position { row, column }));
+    if matches!(action, 'H' | 'f' | 'r') {
+        if groups.next().is_some() {
+            return None;
+        }
+        let second = number(second)?;
+        return Some(if action == 'r' {
+            ScreenControl::SetMargins { top: first.saturating_sub(1), bottom: second.checked_sub(1) }
+        } else {
+            ScreenControl::Move(CursorMove::Position { row: Some(first.saturating_sub(1)), column: Some(second.saturating_sub(1)) })
+        });
     }
     if second.is_some() {
         return None;
@@ -59,6 +74,15 @@ pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl
         'K' => return erase_range(first).map(ScreenControl::EraseLine),
         _ => return None,
     }))
+}
+
+pub(super) fn decode_private(params: &vte::Params, action: char) -> Option<ScreenControl> {
+    let origin_mode = match action {
+        'h' => true,
+        'l' => false,
+        _ => return None,
+    };
+    params.iter().any(|group| group == [6]).then_some(ScreenControl::SetOriginMode(origin_mode))
 }
 
 fn number(parameter: Option<&[u16]>) -> Option<u16> {

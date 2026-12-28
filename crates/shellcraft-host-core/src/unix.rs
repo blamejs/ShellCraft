@@ -389,7 +389,7 @@ fn push_reply(replies: &mut VecDeque<Reply>, reply: Reply) -> bool {
 fn advance_output(feed: &mut TerminalFeed, grid: &mut Grid, bytes: &[u8], background: [u8; 3], mut queue_reply: impl FnMut(Reply) -> bool) -> u64 {
     let mut dropped = 0;
     feed.advance_with_queries(grid, bytes, |grid, query| {
-        let cursor = grid.cursor();
+        let cursor = grid.reported_cursor();
         if let Some(reply) = Reply::encode(query, ScreenPosition { row: cursor.row, column: cursor.column }, background)
             && !queue_reply(reply)
         {

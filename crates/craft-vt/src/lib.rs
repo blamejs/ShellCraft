@@ -247,8 +247,13 @@ impl<S: Sink> Actions<'_, S> {
     // Keep the larger cursor/erase decoder outside vte's streamed parser loop.
     #[cold]
     #[inline(never)]
-    fn screen_action(&mut self, params: &vte::Params, action: char) {
-        if let Some(control) = screen::decode(params, action) {
+    fn screen_action(&mut self, params: &vte::Params, intermediates: &[u8], action: char) {
+        let control = match intermediates {
+            [] => screen::decode(params, action),
+            [b'?'] => screen::decode_private(params, action),
+            _ => None,
+        };
+        if let Some(control) = control {
             self.sink.screen_control(control);
         }
     }
@@ -282,8 +287,8 @@ impl<S: Sink> Perform for Actions<'_, S> {
             return;
         }
         if !matches!(action, 'c' | 'n') || ignore {
-            if !ignore && intermediates.is_empty() {
-                self.screen_action(params, action);
+            if !ignore {
+                self.screen_action(params, intermediates, action);
             }
             return;
         }
@@ -296,6 +301,16 @@ impl<S: Sink> Perform for Actions<'_, S> {
             _ => return,
         };
         self.sink.query(query);
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if !ignore && intermediates.is_empty() {
+            match byte {
+                b'D' => self.sink.line_feed(),
+                b'M' => self.sink.screen_control(ScreenControl::ReverseIndex),
+                _ => {}
+            }
+        }
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
