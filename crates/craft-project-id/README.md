@@ -84,6 +84,11 @@ what to walk when the tip moves: nothing when it has not moved, only the new com
 tip is still an ancestor (`WalkPlan::Since`), and the whole history after a rewrite
 (`WalkPlan::Full`). `advance` adds the roots a `Since` walk found.
 
+Reuse a `RootRecord` only for the same view of commit history. If the reader honors replacement
+refs or grafts, invalidate the record and walk the whole history when those inputs change, even
+when the branch tip stays fixed. A caller that always reads the original commit graph can use that
+fixed view for both its walks and its ancestry checks. See [`git replace`](https://git-scm.com/docs/git-replace).
+
 ## Identity
 
 An `Identity` is a root set, or none when the roots are unknown, together with a set of
@@ -133,9 +138,13 @@ such as `../..` and `../app/.git/worktrees/fix`, have each `..` before the first
 | `Separate` | the Git directory is elsewhere and has no `commondir` file: a submodule, a clone made with `--separate-git-dir`, or a `.git` that is a link |
 
 A linked worktree has its own Git directory and shares the common directory with its main clone, so
-for `Main` and `LinkedWorktree` the common directory is the key for anything kept once per clone. A
-folder can name any directory in its `.git` file, and nothing in a `Separate` Git directory shows
-that it belongs to the folder, so add the folder to the key there. Use the text of the paths
+for `Main` and `LinkedWorktree` the common directory identifies data shared by the clone. Cache the
+effective remotes and any identity derived from them per Git directory when Git configuration can
+differ between worktrees, and refresh them when that configuration changes. See the
+[`git worktree` configuration rules](https://git-scm.com/docs/git-worktree#_configuration_file).
+
+A folder can name any directory in its `.git` file, and nothing in a `Separate` Git directory
+shows that it belongs to the folder, so add the folder to the key there. Use the text of the paths
 (`to_string`) as the key: `AbsPath` compares Windows paths without letter case, and two folders in a
 case-sensitive Windows folder can differ in case alone. `locate` compares the names of the canonical
 paths with their letter case. A folder with a `commondir` file

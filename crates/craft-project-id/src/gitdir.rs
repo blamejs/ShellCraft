@@ -59,8 +59,9 @@ pub enum GitDirKind {
 /// A folder's Git directory and its common Git directory.
 ///
 /// A linked worktree has a Git directory of its own (`<common>/worktrees/<name>`) and shares the
-/// common directory with its main clone. The common directory is the key under which a clone's
-/// identity is cached for its main folder and all its linked worktrees. For
+/// common directory with its main clone. Use the common directory for clone-shared cache data.
+/// When effective remote configuration can differ, use the individual Git directory for the
+/// remote set and any identity derived from it. For
 /// [`GitDirKind::Separate`], add the folder to the key, since the crate cannot check that the Git
 /// directory belongs to the folder. Use the paths' text (`to_string`) as the key: [`AbsPath`]
 /// compares Windows paths without letter case, and two folders in a case-sensitive Windows folder

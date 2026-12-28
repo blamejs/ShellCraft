@@ -179,7 +179,7 @@ impl Extend<CommitId> for RootSet {
 /// What a root walk has to cover, from [`RootRecord::plan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkPlan {
-    /// The default branch still points at the recorded tip, so the recorded set is current.
+    /// The default branch still points at the recorded tip under the same history view.
     Current,
     /// Walk the commits the new tip reaches and this recorded tip does not, then pass the roots
     /// found to [`RootRecord::advance`].
@@ -193,6 +193,8 @@ pub enum WalkPlan {
 ///
 /// The caller keeps no record of a shallow clone. Its walk ends at commits that are not roots, and
 /// after `git fetch --unshallow` the tip is the same, so [`RootRecord::plan`] would keep them.
+/// Rebuild the record if the reader's effective commit graph changes, for example when it honors
+/// replacement refs or grafts and those inputs change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootRecord {
     tip: CommitId,
@@ -217,7 +219,7 @@ impl RootRecord {
 
     /// What to walk now that the default branch points at `tip`. `recorded_tip_is_ancestor` is
     /// whether the recorded tip is reachable from `tip`, as the caller's repository reader finds
-    /// it.
+    /// it. Use the same history view as the walk that produced this record.
     pub fn plan(&self, tip: &CommitId, recorded_tip_is_ancestor: bool) -> WalkPlan {
         if *tip == self.tip {
             WalkPlan::Current
