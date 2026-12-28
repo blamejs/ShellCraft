@@ -1,6 +1,6 @@
-# Windows terminal session pipes
+# Session pipes on Windows
 
-ShellCraft uses a local duplex pipe for each Windows terminal attachment. The host creates a
+ShellCraft uses a local duplex pipe for each session attachment on Windows. The host creates a
 fresh endpoint and gives its name to the client through authenticated session discovery. The
 server grants access to its owner and SYSTEM and rejects remote connections. The client uses
 identification-level security QoS.

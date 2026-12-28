@@ -112,31 +112,41 @@ impl AttachmentListener {
 
     /// Accepts the attachment once, on the same Compio worker that bound it.
     ///
+    /// Pass `None` to await the client without a time limit.
     /// The listener closes if the operation fails, times out, or its future is dropped. Bind a
     /// fresh endpoint for another attachment.
-    pub async fn accept(self, deadline: Duration) -> io::Result<ServerPipe> {
+    pub async fn accept(self, deadline: impl Into<Option<Duration>>) -> io::Result<ServerPipe> {
         require_runtime()?;
         let operation = ConnectNamedPipe::new(self.pipe.to_shared_fd());
-        timeout(deadline, submit(operation)).await.map_err(|_| io::ErrorKind::TimedOut)?.0?;
+        with_deadline(deadline, async { submit(operation).await.0 }).await?;
         Ok(self.pipe)
     }
 }
 
 /// Opens the authenticated local endpoint once on the current Compio worker.
-pub async fn connect(endpoint: &Endpoint, deadline: Duration) -> io::Result<ClientPipe> {
+/// Pass `None` to await completion without a time limit.
+pub async fn connect(endpoint: &Endpoint, deadline: impl Into<Option<Duration>>) -> io::Result<ClientPipe> {
     open(endpoint.as_str(), deadline).await
 }
 
 /// Opens the authenticated daemon bootstrap pipe once on the current Compio worker.
-pub async fn connect_daemon(endpoint: &DaemonEndpoint, deadline: Duration) -> io::Result<ClientPipe> {
+/// Pass `None` to await completion without a time limit.
+pub async fn connect_daemon(endpoint: &DaemonEndpoint, deadline: impl Into<Option<Duration>>) -> io::Result<ClientPipe> {
     open(&endpoint.0, deadline).await
 }
 
-async fn open(address: &str, deadline: Duration) -> io::Result<ClientPipe> {
+async fn open(address: &str, deadline: impl Into<Option<Duration>>) -> io::Result<ClientPipe> {
     require_runtime()?;
     let mut options = ClientOptions::new();
     options.security_qos_flags(SECURITY_IDENTIFICATION);
-    timeout(deadline, options.open(address)).await.map_err(|_| io::ErrorKind::TimedOut)?
+    with_deadline(deadline, options.open(address)).await
+}
+
+async fn with_deadline<T>(deadline: impl Into<Option<Duration>>, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    match deadline.into() {
+        Some(limit) => timeout(limit, operation).await.map_err(|_| io::ErrorKind::TimedOut)?,
+        None => operation.await,
+    }
 }
 
 fn require_runtime() -> io::Result<()> {

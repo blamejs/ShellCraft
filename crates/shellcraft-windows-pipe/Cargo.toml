@@ -16,5 +16,9 @@ interprocess = { version = "=2.4.4", default-features = false }
 widestring = "1"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
 [lints]
 workspace = true
