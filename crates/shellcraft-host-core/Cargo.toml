@@ -15,6 +15,7 @@ shellcraft-model = { path = "../shellcraft-model" }
 shellcraft-proto = { path = "../shellcraft-proto" }
 
 [dev-dependencies]
+serde_json.workspace = true
 stats_alloc.workspace = true
 
 [[bench]]

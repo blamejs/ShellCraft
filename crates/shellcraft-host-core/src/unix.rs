@@ -1,5 +1,7 @@
 use std::io;
 use std::path::Path;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::thread;
 use std::time::Duration;
 
 use craft_pty::{Child, Output, PtyLoop, PtySize, Spawn};
@@ -15,7 +17,8 @@ const INPUT_BYTES: usize = 64 * 1024;
 /// A fixed-size local shell with one owner, running independently of the window.
 pub struct InProcessSession {
     io: PtyLoop,
-    child: Child,
+    child: Option<Child>,
+    reaper: Option<Reaper>,
     lifecycle: SessionLifecycle,
     size: ScreenSize,
     grid: Grid,
@@ -48,18 +51,19 @@ impl InProcessSession {
         output.try_reserve_exact(BURST_BYTES).map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
         output.resize(BURST_BYTES, 0);
         let output = output.into_boxed_slice();
+        let reaper = Reaper::start()?;
         let initial_size = PtySize { rows: size.rows, cols: size.columns, pixel_width: 0, pixel_height: 0 };
-        let (pty, mut child) = spawn.size(initial_size).spawn(helper)?;
+        let (pty, child) = spawn.size(initial_size).spawn(helper)?;
         let io = match PtyLoop::new(pty, INPUT_BYTES) {
             Ok(io) => io,
             Err(error) => {
-                stop_and_reap(&mut child);
+                reaper.handoff(child);
                 return Err(error);
             }
         };
         let mut lifecycle = SessionLifecycle::new(id);
         let _ = lifecycle.apply(SessionEvent::HostStarted);
-        Ok(Self { io, child, lifecycle, size, grid, feed: TerminalFeed::new(), output })
+        Ok(Self { io, child: Some(child), reaper: Some(reaper), lifecycle, size, grid, feed: TerminalFeed::new(), output })
     }
 }
 
@@ -105,8 +109,11 @@ impl TerminalSession for InProcessSession {
     }
 
     fn queue_input(&mut self, bytes: &[u8]) -> Result<(), InputRejected> {
-        if self.io.is_closed() {
+        if self.io.is_closed() || self.child.is_none() {
             return Err(InputRejected::Closed);
+        }
+        if bytes.len() > INPUT_BYTES {
+            return Err(InputRejected::TooLarge { limit: INPUT_BYTES });
         }
         self.io.input().try_push(bytes).map_err(|_| InputRejected::Full)
     }
@@ -120,29 +127,48 @@ impl TerminalSession for InProcessSession {
             }
             Output::None | Output::Closed => 0,
         };
-        // Closing the terminal and the child becoming waitable can happen in different turns.
-        if self.io.is_closed()
-            && self.lifecycle.phase() == SessionPhase::Live
-            && let Some(status) = self.child.try_wait()?
+        // A descendant can keep the terminal open after the shell exits. Reap the shell
+        // independently and continue to expose output through subsequent turns.
+        if let Some(child) = &mut self.child
+            && let Some(status) = child.try_wait()?
         {
+            self.child = None;
+            self.reaper = None;
             let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: status.code() }));
         }
-        Ok(SessionProgress { bytes_read, bytes_written: turn.written, input_line_overflow: turn.line_overflow })
+        Ok(SessionProgress { bytes_read, bytes_written: turn.written, input_line_overflow: turn.line_overflow, output_closed: self.io.is_closed() })
     }
 }
 
 impl Drop for InProcessSession {
     fn drop(&mut self) {
-        if self.lifecycle.phase() == SessionPhase::Live {
-            stop_and_reap(&mut self.child);
+        if let (Some(child), Some(reaper)) = (self.child.take(), self.reaper.take()) {
+            reaper.handoff(child);
         }
     }
 }
 
-fn stop_and_reap(child: &mut Child) {
-    if child.kill().is_ok() {
-        let _ = child.wait();
-    } else {
-        let _ = child.try_wait();
+/// Sleeps until the owner transfers its one child or closes the sender after reaping it.
+struct Reaper(SyncSender<Child>);
+
+impl Reaper {
+    fn start() -> io::Result<Self> {
+        let (send, receive) = mpsc::sync_channel::<Child>(1);
+        thread::Builder::new().name("shellcraft-terminal-reaper".into()).spawn(move || {
+            if let Ok(mut child) = receive.recv() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        })?;
+        Ok(Self(send))
+    }
+
+    fn handoff(self, child: Child) {
+        // A single owner can transfer only once. If the worker exited unexpectedly, signal
+        // the child and attempt a nonblocking reap on the owner as a fallback.
+        if let Err(TrySendError::Full(mut child) | TrySendError::Disconnected(mut child)) = self.0.try_send(child) {
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
     }
 }

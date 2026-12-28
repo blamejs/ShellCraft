@@ -6089,6 +6089,7 @@ version = "0.1.0"
 dependencies = [
  "craft-pty",
  "craft-term-grid",
+ "serde_json",
  "shellcraft-model",
  "shellcraft-proto",
  "stats_alloc",

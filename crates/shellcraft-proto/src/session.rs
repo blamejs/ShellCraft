@@ -30,6 +30,8 @@ pub enum ScreenCell {
 pub enum InputRejected {
     /// The event exceeds the space currently available. The caller can retry.
     Full,
+    /// The event must be split before it can fit in the input queue.
+    TooLarge { limit: usize },
     /// The terminal no longer accepts input.
     Closed,
 }
@@ -41,6 +43,8 @@ pub struct SessionProgress {
     pub bytes_written: usize,
     /// The canonical-mode line reached the PTY's line limit.
     pub input_line_overflow: bool,
+    /// The terminal output stream closed and has no bytes left to read.
+    pub output_closed: bool,
 }
 
 /// A terminal client can supply input and read the visible screen through this interface.
@@ -64,5 +68,7 @@ pub trait TerminalSession {
     fn queue_input(&mut self, bytes: &[u8]) -> Result<(), InputRejected>;
 
     /// Runs one nonblocking I/O turn. A process exit is visible through [`Self::phase`].
+    ///
+    /// A client can keep polling after the child exits to read any remaining terminal output.
     fn poll(&mut self) -> Result<SessionProgress, Self::Error>;
 }
