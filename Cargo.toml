@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/shellcraft", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-formats", "xtask"]
+members = ["apps/shellcraft", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-keywrap", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-formats", "xtask"]
 
 # Inherited by the `shellcraft-*` crates and `xtask`. The standalone `craft-<name>` crates set their own
 # package fields (AGENTS.md › `craft-<name>` crates).
@@ -20,6 +20,7 @@ craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "e5790818
 craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
 
 # The workspace's own crates.
+craft-keywrap = { path = "crates/craft-keywrap" }
 shellcraft-formats = { path = "crates/shellcraft-formats" }
 
 # The `cargo metadata` output that xtask reads.
