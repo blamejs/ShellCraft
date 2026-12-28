@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use craft_i18n::{Embedded, I18n, Word, WordTemplate, Words};
 use serde_json::{Value, json};
+use shellcraft_daemon_client::DaemonError;
 
 const USAGE: &str = "\
 Usage: shellcraft-cli app version [--json OBJECT]
@@ -76,8 +77,15 @@ fn run(args: &[OsString], output: &mut impl Write, words: &Words) -> Result<(), 
 }
 
 fn daemon_version(words: &Words) -> Result<Value, String> {
-    shellcraft_daemon_client::app_version()
-        .map_err(|error| WordTemplate::new(words.get(Word::plain("Could not get the daemon version: {error}"))).fill(&[("error", &error)]))
+    shellcraft_daemon_client::app_version().map_err(|error| daemon_version_error(words, error))
+}
+
+fn daemon_version_error(words: &Words, error: DaemonError) -> String {
+    let detail = match error {
+        DaemonError::Message(key) => words.get(Word::plain(key)).into_owned(),
+        DaemonError::Detail(detail) => detail,
+    };
+    WordTemplate::new(words.get(Word::plain("Could not get the daemon version: {error}"))).fill(&[("error", &detail)])
 }
 
 fn generate_docs(args: &[OsString], words: &Words) -> Result<(), String> {
@@ -97,4 +105,26 @@ fn generate_docs(args: &[OsString], words: &Words) -> Result<(), String> {
 
 fn path_error(words: &Words, key: &'static str, path: &Path, error: &io::Error) -> String {
     WordTemplate::new(words.get(Word::plain(key))).fill(&[("path", &path.to_string_lossy()), ("error", &error.to_string())])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_daemon_messages_and_keeps_system_details() {
+        let missing = "No ShellCraft daemon is running.";
+        let text = format!(
+            "\t{missing}\tShellCraft-Daemon läuft nicht.\n\tCould not get the daemon version: {{error}}\tDaemon-Version nicht verfügbar: {{error}}"
+        );
+        let (catalog, problems) = I18n::from_owned([("de".into(), String::new(), text)], &["de"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let language = catalog.languages()[1];
+        let words = Words::from_i18n(Arc::new(catalog), language);
+        assert_eq!(daemon_version_error(&words, DaemonError::Message(missing)), "Daemon-Version nicht verfügbar: ShellCraft-Daemon läuft nicht.");
+        assert_eq!(
+            daemon_version_error(&words, DaemonError::Detail(missing.into())),
+            "Daemon-Version nicht verfügbar: No ShellCraft daemon is running."
+        );
+    }
 }
