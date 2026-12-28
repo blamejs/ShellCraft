@@ -140,6 +140,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat-openai` | L1 |
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
+| `craft-process` | L2 |
 | `craft-queue` | L0 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
@@ -308,7 +309,7 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `crates/craft-vt/src` | parsing PTY output |
+| `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
 | `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 
 ### Translations
