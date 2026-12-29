@@ -309,6 +309,10 @@ impl Grid {
     }
 
     fn wrap(&mut self) {
+        if self.cursor.row == self.rows - 1 && self.cursor.row != self.scroll_region.bottom {
+            self.carriage_return();
+            return;
+        }
         let slot = self.screen_row(self.cursor.row);
         let column = if self.pending_wrap {
             // A saved wrap can have been restored beside padding left by a wide glyph.

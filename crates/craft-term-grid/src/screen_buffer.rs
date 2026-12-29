@@ -238,8 +238,8 @@ impl Grid {
         let row = if origin_mode { cursor.row.clamp(self.scroll_region.top, self.scroll_region.bottom) } else { cursor.row };
         self.set_cursor(row, cursor.column);
         self.auto_wrap = auto_wrap;
-        self.pending_wrap = pending_wrap && retained.is_none();
         if retained.is_none() && row == cursor.row {
+            self.pending_wrap = pending_wrap;
             self.cursor_wide_trail_hidden = wide_trail_hidden;
             self.cursor_affinity = (affinity != CursorAffinity::Natural).then_some((self.cursor, affinity));
         }

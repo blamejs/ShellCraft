@@ -835,6 +835,26 @@ fn resize_keeps_compatible_margins_with_and_without_origin_mode() -> Result<(), 
 }
 
 #[test]
+fn restoring_a_saved_cursor_clamped_to_the_origin_margin_cancels_pending_wrap() -> Result<(), GridError> {
+    let mut grid = Grid::new(6, 5, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[2;3r\x1b[?6h\x1b[2Habcdef\x1b7\x1b[H");
+
+    // The active cursor stays inside the margins while the saved caret reflows below them.
+    let mut narrow = grid.resized(3, 5)?;
+    assert_eq!(narrow.cursor(), Cursor { row: 1, column: 0 });
+    assert_eq!(narrow.cell(3, 0), Some(Cell::Single('d')));
+    feed.advance(&mut narrow, b"\x1b8");
+    assert_eq!(narrow.cursor(), Cursor { row: 2, column: 2 });
+
+    feed.advance(&mut narrow, b"X");
+    assert_eq!(row_cells(&narrow, 2), ['a', 'b', 'X'].map(Cell::Single));
+    assert_eq!(row_cells(&narrow, 1), [Cell::Blank; 3]);
+    assert_eq!(row_cells(&narrow, 3), ['d', 'e', 'f'].map(Cell::Single));
+    Ok(())
+}
+
+#[test]
 fn scrolling_after_resize_uses_the_configured_history_limit() -> Result<(), GridError> {
     let mut feed = TerminalFeed::new();
     let mut hidden_history = Grid::new(4, 2, 0)?;
@@ -916,6 +936,60 @@ fn deleting_a_wrapped_middle_row_keeps_the_original_head_above_the_deleted_range
     assert_eq!(grid.cell(2, 0), Some(Cell::Single('i')));
     assert_ne!(grid.row_id(2), Some(line));
     assert_ne!(grid.row_id(2), grid.row_id(1));
+    Ok(())
+}
+
+#[test]
+fn scrolling_down_keeps_the_identity_below_a_removed_bottom_margin_head() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 4, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"x\r\ny\r\nabcde");
+    let line = grid.row_id(2).ok_or(GridError::Empty)?;
+    assert_eq!(grid.row_id(3), Some(line));
+
+    feed.advance(&mut grid, b"\x1b[1;3r\x1b[2T");
+    assert_eq!(grid.cell(3, 0), Some(Cell::Single('e')));
+    assert_eq!(grid.row_id(3), Some(line));
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('x')));
+    for row in 0..2 {
+        assert_eq!(row_cells(&grid, row), [Cell::Blank; 4]);
+        assert_eq!(grid.row_wrapped(row), Some(false));
+        assert_ne!(grid.row_id(row), Some(line));
+    }
+    Ok(())
+}
+
+#[test]
+fn scrolling_down_keeps_the_original_identity_on_a_surviving_head() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 3, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"abcdefghi");
+    let line = grid.row_id(0).ok_or(GridError::Empty)?;
+    assert_eq!(grid.row_id(2), Some(line));
+
+    feed.advance(&mut grid, b"\x1b[1;2r\x1b[T");
+    assert_eq!(grid.row_id(1), Some(line));
+    assert_eq!(grid.row_wrapped(1), Some(false));
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('i')));
+    assert_ne!(grid.row_id(2), Some(line));
+    Ok(())
+}
+
+#[test]
+fn scrolling_down_keeps_a_retained_continuation_and_its_saved_caret() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 4, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"x\r\nabcdefghijkl\x1b7\x1b[2H");
+    let line = grid.row_id(1).ok_or(GridError::Empty)?;
+    assert_eq!(grid.row_id(3), Some(line));
+    let mut short = grid.resized(4, 3)?;
+    feed.advance(&mut short, b"\x1b[2T");
+
+    let mut restored = short.resized(4, 4)?;
+    assert_eq!(restored.row_id(3), Some(line));
+    assert_eq!(restored.cell(3, 0), Some(Cell::Single('i')));
+    feed.advance(&mut restored, b"\x1b8");
+    assert_eq!(restored.cursor(), Cursor { row: 3, column: 3 });
     Ok(())
 }
 
@@ -1019,5 +1093,25 @@ fn reflow_keeps_a_real_wrap_that_scrolls_at_the_partial_bottom_margin() -> Resul
     let mut continuation = [Cell::Blank; 3];
     assert!(line.copy_row(1, &mut continuation));
     assert_eq!(continuation, [Cell::Single('d'), Cell::Single('e'), Cell::Blank]);
+    Ok(())
+}
+
+#[test]
+fn typing_below_the_bottom_margin_keeps_retained_output_separate_through_resize() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 4, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[4;1Htail\x1b[1;2r\x1b[3;1H");
+    let tail = grid.row_id(3).ok_or(GridError::Empty)?;
+    let mut short = grid.resized(4, 3)?;
+
+    feed.advance(&mut short, b"abcdX");
+    assert_eq!(short.cursor(), Cursor { row: 2, column: 1 });
+    assert_eq!(row_cells(&short, 2), ['X', 'b', 'c', 'd'].map(Cell::Single));
+    assert_eq!(short.row_wrapped(2), Some(false));
+
+    let wide = short.resized(8, 4)?;
+    assert_eq!(wide.cell(2, 4), Some(Cell::Blank));
+    assert_eq!(wide.row_id(3), Some(tail));
+    assert_eq!(&row_cells(&wide, 3)[..4], &['t', 'a', 'i', 'l'].map(Cell::Single));
     Ok(())
 }

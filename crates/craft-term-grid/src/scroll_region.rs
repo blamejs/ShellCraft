@@ -98,26 +98,25 @@ impl Grid {
         let count = count.min(len);
         let mut surviving_line = None;
         let mut keeps_predecessor = false;
-        let last_removed = top + count - 1;
-        let continuation = if count < len {
+        let (first_removed, last_removed) = if up { (top, top + count - 1) } else { (bottom + 1 - count, bottom) };
+        let continuation = if up && count < len {
             Some(top)
         } else if !continued_at_bottom && (bottom + 1 < self.rows || !self.screen.below.row_ids.is_empty()) {
             Some(bottom + 1)
         } else {
             None
         };
-        if up
-            && let Some(first) = continuation
+        if let Some(first) = continuation
             && self.screen.wrap_at[self.screen_row(last_removed)].is_some()
         {
             // A deleted head must start inside the removed range. A line connected through
             // its predecessor keeps that head without scanning any earlier rows.
-            let head = (top..last_removed).rev().find(|&row| self.screen.wrap_at[self.screen_row(row)].is_none()).map(|row| row + 1);
-            let head_above = head.is_none() && self.wrap_before(top).is_some();
+            let head = (first_removed..last_removed).rev().find(|&row| self.screen.wrap_at[self.screen_row(row)].is_none()).map(|row| row + 1);
+            let head_above = head.is_none() && self.wrap_before(first_removed).is_some();
             // Only a continuation moved up to the start can still connect to the predecessor.
             keeps_predecessor = first == top && head_above;
             if !head_above {
-                surviving_line = Some((first, self.screen.row_ids[self.screen_row(head.unwrap_or(top))]));
+                surviving_line = Some((first, self.screen.row_ids[self.screen_row(head.unwrap_or(first_removed))]));
             }
         }
         if !keeps_predecessor {
