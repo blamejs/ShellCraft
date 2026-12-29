@@ -199,6 +199,18 @@ fn resizing_retains_saved_cursors_on_both_sides_of_the_viewport() -> Result<(), 
 }
 
 #[test]
+fn resizing_preserves_a_saved_cursor_past_the_last_glyph_of_its_line() -> Result<(), GridError> {
+    let mut grid = Grid::new(5, 3, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"abc\x1b7\r\nXX\r\nZZ");
+    let narrow = grid.resized(3, 1)?;
+    let mut restored = narrow.resized(5, 3)?;
+    feed.advance(&mut restored, b"\x1b8");
+    assert_eq!(restored.cursor(), Cursor { row: 0, column: 3 });
+    Ok(())
+}
+
+#[test]
 fn alternate_screen_row_identity_includes_its_retained_line_head() -> Result<(), GridError> {
     let mut grid = Grid::new(3, 2, 0)?;
     let mut feed = TerminalFeed::new();

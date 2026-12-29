@@ -20,6 +20,7 @@ pub struct ReflowedLine {
     id: RowId,
     cells: Vec<Cell>,
     caret: Option<Caret>,
+    saved_caret: Option<Caret>,
     pub(super) columns: usize,
     pub(super) rows: Vec<LineRow>,
 }
@@ -87,7 +88,7 @@ impl ReflowedLine {
         }
         let end = self.cells.len();
         push_row(&mut rows, start..end, used, columns)?;
-        if used == columns && self.caret.is_some_and(|caret| caret.cell == end && !caret.after_edge) {
+        if used == columns && [self.caret, self.saved_caret].into_iter().flatten().any(|caret| caret.cell == end && !caret.after_edge) {
             push_row(&mut rows, end..end, 0, columns)?;
         }
         Ok(rows)
@@ -123,8 +124,16 @@ impl ReflowedLine {
         self.caret.is_some_and(|caret| caret.within_wide)
     }
 
+    pub(super) fn saved_cursor(&self) -> Option<(ReflowCursor, bool)> {
+        let caret = self.saved_caret?;
+        self.project_caret(caret, self.columns, &self.rows).map(|position| (position, caret.within_wide))
+    }
+
     pub(super) fn cursor_at_width(&self, columns: usize, rows: &[LineRow]) -> Option<ReflowCursor> {
-        let caret = self.caret?;
+        self.project_caret(self.caret?, columns, rows)
+    }
+
+    fn project_caret(&self, caret: Caret, columns: usize, rows: &[LineRow]) -> Option<ReflowCursor> {
         let (row, cells) = rows
             .iter()
             .enumerate()
@@ -183,29 +192,27 @@ impl<'a> BufferView<'a> {
         let saved = self.saved_cursor;
         let mut cells = Vec::new();
         let mut caret = None;
+        let mut saved_caret = None;
         let mut next = start;
         for row in start..end {
             let stored = self.screen.stored_row(row, self.columns, self.rows).ok_or(GridError::Empty)?;
             let physical = stored.cells;
             let cursor = (row == self.cursor_row).then_some(self.cursor.position.column + usize::from(self.cursor.pending_wrap));
-            let saved_column = if row == self.saved_row { saved.cursor.column + usize::from(saved.pending_wrap) } else { 0 };
+            let saved_column = (row == self.saved_row).then_some(saved.cursor.column + usize::from(saved.pending_wrap));
             let used = stored.wrap_at.unwrap_or_else(|| {
-                physical.iter().rposition(|&cell| cell != Cell::Blank).map_or(0, |column| column + 1).max(cursor.unwrap_or(0)).max(saved_column)
+                physical
+                    .iter()
+                    .rposition(|&cell| cell != Cell::Blank)
+                    .map_or(0, |column| column + 1)
+                    .max(cursor.unwrap_or(0))
+                    .max(saved_column.unwrap_or(0))
             });
             cells.try_reserve(used).map_err(|_| GridError::OutOfMemory)?;
             if let Some(column) = cursor {
-                let column = column.min(used);
-                let continuation = column < used && physical[column] == Cell::Continuation;
-                let hidden_trail = self.cursor_wide_trail_hidden
-                    && !self.cursor.pending_wrap
-                    && column < used
-                    && matches!(logical_cell(physical[column]), Some(Cell::Wide(_)));
-                let previous_cells = physical[..column].iter().filter(|&&cell| cell != Cell::Continuation).count();
-                caret = Some(Caret {
-                    cell: cells.len() + previous_cells.saturating_sub(usize::from(continuation)),
-                    within_wide: continuation || hidden_trail,
-                    after_edge: self.cursor.pending_wrap,
-                });
+                caret = Some(capture_caret(&physical[..used], cells.len(), column, self.cursor.pending_wrap, self.cursor_wide_trail_hidden));
+            }
+            if let Some(column) = saved_column {
+                saved_caret = Some(capture_caret(&physical[..used], cells.len(), column, saved.pending_wrap, saved.wide_trail_hidden));
             }
             cells.extend(physical[..used].iter().copied().filter_map(logical_cell));
             next = row + 1;
@@ -213,8 +220,21 @@ impl<'a> BufferView<'a> {
                 break;
             }
         }
-        let layout = ReflowedLine { id, cells, caret, columns: 0, rows: Vec::new() };
+        let layout = ReflowedLine { id, cells, caret, saved_caret, columns: 0, rows: Vec::new() };
         Ok(Some((layout, next)))
+    }
+}
+
+fn capture_caret(row: &[Cell], earlier_cells: usize, column: usize, pending_wrap: bool, hidden_wide_trail: bool) -> Caret {
+    let column = column.min(row.len());
+    let continuation = row.get(column) == Some(&Cell::Continuation);
+    let hidden_trail =
+        hidden_wide_trail && !pending_wrap && row.get(column).copied().and_then(logical_cell).is_some_and(|cell| matches!(cell, Cell::Wide(_)));
+    let previous_cells = row[..column].iter().filter(|&&cell| cell != Cell::Continuation).count();
+    Caret {
+        cell: earlier_cells + previous_cells.saturating_sub(usize::from(continuation)),
+        within_wide: continuation || hidden_trail,
+        after_edge: pending_wrap,
     }
 }
 

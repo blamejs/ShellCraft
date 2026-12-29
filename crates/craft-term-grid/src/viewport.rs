@@ -146,13 +146,14 @@ impl ReflowedViewport {
 
     fn project_saved_cursor(&self, view: BufferView<'_>, replacement: &ScreenBuffer) -> Result<SavedCursor, GridError> {
         let saved = view.saved_cursor;
-        let saved_view = view.with_saved_cursor();
         let fallback = SavedCursor { auto_wrap: saved.auto_wrap, ..SavedCursor::default() };
-        let Some((mut line, _)) = saved_view.capture_line(saved_view.cursor_row)? else { return Ok(fallback) };
-        line.set_columns(self.columns)?;
-        let Some(cursor) = line.cursor() else { return Ok(fallback) };
-        let first = self.lines.iter().find(|entry| entry.line.id() == line.id()).ok_or(GridError::Empty)?.first_row;
-        let absolute = first + cursor.position.row;
+        let Some((absolute, cursor, wide_trail)) = self
+            .lines
+            .iter()
+            .find_map(|entry| entry.line.saved_cursor().map(|(cursor, wide_trail)| (entry.first_row + cursor.position.row, cursor, wide_trail)))
+        else {
+            return Ok(fallback);
+        };
         let visible = self.visible_rows();
         let retained = if visible.contains(&absolute) {
             None
@@ -165,7 +166,7 @@ impl ReflowedViewport {
             retained,
             auto_wrap: saved.auto_wrap,
             pending_wrap: cursor.pending_wrap,
-            wide_trail_hidden: self.columns == 1 && line.cursor_wide_trail(),
+            wide_trail_hidden: self.columns == 1 && wide_trail,
             origin_mode: saved.origin_mode,
         })
     }
