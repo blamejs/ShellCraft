@@ -6,6 +6,8 @@ mod flow;
 #[cfg(test)]
 mod hostile;
 #[cfg(test)]
+mod https;
+#[cfg(test)]
 mod loopback;
 #[cfg(test)]
 mod support;

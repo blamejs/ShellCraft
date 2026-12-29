@@ -46,10 +46,7 @@ impl Endpoints {
         if present.iter().any(|name| RESERVED.contains(&name.as_str())) {
             return Err(Error::Invalid(Field::AuthorizeUrl));
         }
-        check_url(token_url, Field::TokenUrl)?;
-        if query_names(token_url).iter().any(|name| TOKEN_FIELDS.contains(&name.as_str())) {
-            return Err(Error::Invalid(Field::TokenUrl));
-        }
+        check_token_url(token_url)?;
         if !all_in(client_id, MAX_VALUE, is_vschar) {
             return Err(Error::Invalid(Field::ClientId));
         }
@@ -106,6 +103,16 @@ fn query_names(url: &str) -> Vec<String> {
     form_urlencoded::parse(query.as_bytes()).map(|(name, _)| name.into_owned()).collect()
 }
 
+/// A token endpoint: a URL [`check_url`] accepts whose query holds no field the token request sends
+/// in its body.
+pub(crate) fn check_token_url(url: &str) -> Result<(), Error> {
+    check_url(url, Field::TokenUrl)?;
+    if query_names(url).iter().any(|name| TOKEN_FIELDS.contains(&name.as_str())) {
+        return Err(Error::Invalid(Field::TokenUrl));
+    }
+    Ok(())
+}
+
 /// An `https` URL with a usable host and optional port, no fragment, no user information, and
 /// only the characters and percent escapes RFC 3986 allows.
 pub(crate) fn check_url(url: &str, field: Field) -> Result<(), Error> {
@@ -113,7 +120,7 @@ pub(crate) fn check_url(url: &str, field: Field) -> Result<(), Error> {
         return Err(Error::Invalid(field));
     };
     let authority = rest.split(['/', '?']).next().unwrap_or_default();
-    let usable = url.len() <= MAX_VALUE && check_authority(authority) && is_path_and_query(&rest[authority.len()..]);
+    let usable = url.len() <= MAX_VALUE && split_authority(authority).is_some() && is_path_and_query(&rest[authority.len()..]);
     if usable { Ok(()) } else { Err(Error::Invalid(field)) }
 }
 
@@ -125,21 +132,15 @@ fn ends_in_a_number(host: &str) -> bool {
     last.bytes().all(|byte| byte.is_ascii_digit()) || hex.is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-/// A DNS name, IPv4 address in dotted decimal or bracketed IPv6 address, with an optional nonzero
-/// decimal port.
-fn check_authority(authority: &str) -> bool {
-    let port = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = rest.split_once(']') else { return false };
-        if Ipv6Addr::from_str(host).is_err() {
-            return false;
-        }
-        if suffix.is_empty() {
-            None
-        } else if let Some(port) = suffix.strip_prefix(':') {
-            Some(port)
-        } else {
-            return false;
-        }
+/// The host and port of an authority that is a DNS name, an IPv4 address in dotted decimal or a
+/// bracketed IPv6 address, with an optional nonzero decimal port. An IPv6 host is returned without
+/// its brackets.
+pub(crate) fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, suffix) = rest.split_once(']')?;
+        Ipv6Addr::from_str(host).ok()?;
+        let port = if suffix.is_empty() { None } else { Some(suffix.strip_prefix(':')?) };
+        (host, port)
     } else {
         let (host, port) = authority.split_once(':').map_or((authority, None), |(host, port)| (host, Some(port)));
         if !host.split('.').all(|label| {
@@ -148,12 +149,17 @@ fn check_authority(authority: &str) -> bool {
                 && !label.ends_with('-')
                 && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         }) {
-            return false;
+            return None;
         }
         if ends_in_a_number(host) && Ipv4Addr::from_str(host).is_err() {
-            return false;
+            return None;
         }
-        port
+        (host, port)
     };
-    port.is_none_or(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port != 0))
+    let port = match port {
+        None => None,
+        Some(port) if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) => Some(port.parse::<u16>().ok().filter(|port| *port != 0)?),
+        Some(_) => return None,
+    };
+    Some((host, port))
 }
