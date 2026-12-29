@@ -321,7 +321,11 @@ impl InProcessSession {
                 }
                 count
             }
-            Output::None | Output::Closed => 0,
+            Output::None => 0,
+            Output::Closed => {
+                self.feed.finish(&mut self.grid);
+                0
+            }
         };
         if !wait.is_zero() {
             Self::observe_child(&mut self.lifecycle, self.child.as_ref(), io)?;

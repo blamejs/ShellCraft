@@ -189,6 +189,26 @@ impl Parser {
             n => n,
         };
     }
+
+    /// Ends the output stream. A partial printable UTF-8 character prints U+FFFD.
+    ///
+    /// Incomplete control sequences are discarded. The parser returns to the ground state.
+    pub fn finish<S: Sink>(&mut self, sink: &mut S) {
+        // NUL forces vte to resolve any ground-state UTF-8 prefix without ending a string.
+        // Only a printable replacement may leave this EOF probe.
+        self.vt.advance(&mut EndOfStream(sink), b"\0");
+        *self = Self::new();
+    }
+}
+
+struct EndOfStream<'s, S>(&'s mut S);
+
+impl<S: Sink> Perform for EndOfStream<'_, S> {
+    fn print(&mut self, c: char) {
+        if c == '\u{fffd}' {
+            self.0.print(c);
+        }
+    }
 }
 
 #[cold]
