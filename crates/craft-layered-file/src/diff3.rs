@@ -131,8 +131,14 @@ fn side_text<'a>(ancestor: &Lines<'a>, side: &Lines<'a>, group: &Range<usize>, i
 /// same line, form one hunk. Each side's lines in order, read from the hunks (the ancestor's text
 /// for [`Hunk::Same`] and for the other side's changes), give back that side's text.
 pub fn diff3<'a>(ancestor: &'a str, mine: &'a str, theirs: &'a str) -> Result<Vec<Hunk<'a>>, DiffError> {
-    let (a, m, t) = (Lines::new(ancestor)?, Lines::new(mine)?, Lines::new(theirs)?);
-    let (cm, ct) = (changes(&a, &m), changes(&a, &t));
+    let a = Lines::new(ancestor)?;
+    // A byte-identical side shares the ancestor index and contributes no changes.
+    let m = (mine != ancestor).then(|| Lines::new(mine)).transpose()?;
+    let t = (theirs != ancestor).then(|| Lines::new(theirs)).transpose()?;
+    let cm = m.as_ref().map_or_else(Vec::new, |side| changes(&a, side));
+    let ct = t.as_ref().map_or_else(Vec::new, |side| changes(&a, side));
+    let m = m.as_ref().unwrap_or(&a);
+    let t = t.as_ref().unwrap_or(&a);
     let (mut i, mut j, mut pos) = (0, 0, 0);
     let mut out = Vec::new();
     loop {
@@ -165,8 +171,8 @@ pub fn diff3<'a>(ancestor: &'a str, mine: &'a str, theirs: &'a str) -> Result<Ve
         }
         let group = start..end;
         let anc = a.slice(group.clone());
-        let (mine_changed, mine_text) = side_text(&a, &m, &group, cm.get(i0..i).unwrap_or_default());
-        let (theirs_changed, theirs_text) = side_text(&a, &t, &group, ct.get(j0..j).unwrap_or_default());
+        let (mine_changed, mine_text) = side_text(&a, m, &group, cm.get(i0..i).unwrap_or_default());
+        let (theirs_changed, theirs_text) = side_text(&a, t, &group, ct.get(j0..j).unwrap_or_default());
         out.push(match (mine_changed, theirs_changed) {
             (true, false) => Hunk::Mine { ancestor: anc, mine: mine_text },
             (false, _) => Hunk::Theirs { ancestor: anc, theirs: theirs_text },
@@ -186,7 +192,7 @@ pub fn diff3<'a>(ancestor: &'a str, mine: &'a str, theirs: &'a str) -> Result<Ve
 /// `mine`'s lines, a [`SPLIT_MARK`] line, `theirs`' lines and a [`THEIRS_MARK`] line.
 pub fn merge(ancestor: &str, mine: &str, theirs: &str) -> Result<Merged, DiffError> {
     let hunks = diff3(ancestor, mine, theirs)?;
-    let nl = if [ancestor, mine, theirs].iter().any(|t| t.contains("\r\n")) { "\r\n" } else { "\n" };
+    let mut newline = None;
     let mut text = String::with_capacity(mine.len().max(theirs.len()));
     let mut conflicts = 0;
     for hunk in hunks {
@@ -195,14 +201,16 @@ pub fn merge(ancestor: &str, mine: &str, theirs: &str) -> Result<Merged, DiffErr
             Hunk::Mine { mine, .. } => text.push_str(mine),
             Hunk::Theirs { theirs, .. } => text.push_str(theirs),
             Hunk::Both { text: s, .. } => text.push_str(s),
-            Hunk::Conflict { mine, theirs, .. } => {
+            Hunk::Conflict { mine: mine_hunk, theirs: theirs_hunk, .. } => {
+                let nl =
+                    *newline.get_or_insert_with(|| if [ancestor, mine, theirs].iter().any(|text| text.contains("\r\n")) { "\r\n" } else { "\n" });
                 conflicts += 1;
                 end_line(&mut text, nl);
-                for part in [MINE_MARK, nl, mine] {
+                for part in [MINE_MARK, nl, mine_hunk] {
                     text.push_str(part);
                 }
                 end_line(&mut text, nl);
-                for part in [SPLIT_MARK, nl, theirs] {
+                for part in [SPLIT_MARK, nl, theirs_hunk] {
                     text.push_str(part);
                 }
                 end_line(&mut text, nl);
