@@ -370,7 +370,6 @@ impl Call {
     async fn stream(&self, body: &mut Incoming, deadline: Instant, out: &mut Out) -> Result<(), Halt> {
         let mut decoder = self.wire.decoder();
         let mut sse = SseDecoder::new(self.limits.max_event);
-        let mut sse_events = Vec::new();
         let mut events = Vec::new();
         let mut started = false;
         loop {
@@ -382,12 +381,13 @@ impl Call {
                 Ok(Some(Ok(frame))) => frame,
             };
             let Ok(data) = frame.into_data() else { continue };
-            // The events completed before a failure are delivered first, so what arrives does not
-            // depend on how the bytes were split into frames.
-            let fed = sse.feed(&data, &mut sse_events);
-            for sse_event in sse_events.drain(..) {
+            // Deliver each complete event before inspecting the remaining bytes, so the
+            // events received before a failure do not depend on HTTP frame boundaries.
+            let mut chunk = data.as_ref();
+            while let Some(sse_event) = sse.next_event(&mut chunk).map_err(|_| CallError::Transport(Fault::Malformed))? {
                 started = true;
                 let decoded = decoder.decode(&sse_event, &mut events);
+                sse.recycle_event(sse_event);
                 for event in events.drain(..) {
                     let stop = matches!(event, Event::Stop(_));
                     // A stop decoded with an error is not sent: the call ends with the error.
@@ -401,7 +401,6 @@ impl Call {
                 }
                 decoded?;
             }
-            fed.map_err(|_| CallError::Transport(Fault::Malformed))?;
         }
         sse.finish();
         Err(CallError::Transport(Fault::Closed).into())
