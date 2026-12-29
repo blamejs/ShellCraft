@@ -59,6 +59,7 @@ mod capture;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+mod input_pipe;
 mod output_pipe;
 mod platform;
 pub mod process;
