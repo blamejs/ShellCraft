@@ -1,0 +1,26 @@
+[package]
+name = "shellcraft-model"
+description = "Runtime identity and lifecycle records for ShellCraft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+palette-import = ["dep:craft-plist"]
+
+[dependencies]
+craft-plist = { workspace = true, optional = true }
+uuid = { version = "1", default-features = false }
+
+[dev-dependencies]
+stats_alloc.workspace = true
+
+[[bench]]
+name = "lifecycle"
+harness = false
+
+[lints]
+workspace = true

@@ -18,6 +18,7 @@
 //! | Effort levels and each model's default | https://platform.claude.com/docs/en/build-with-claude/effort |
 //! | Cache breakpoints and usage counts | https://platform.claude.com/docs/en/build-with-claude/prompt-caching |
 //! | Uploaded files | https://platform.claude.com/docs/en/build-with-claude/files |
+//! | Uploading and deleting files | https://platform.claude.com/docs/en/api/files/upload, https://platform.claude.com/docs/en/api/files/delete |
 //! | Error statuses, types and codes | https://platform.claude.com/docs/en/api/errors |
 //! | Rate-limit headers and `retry-after` | https://platform.claude.com/docs/en/api/rate-limits |
 //!
@@ -26,6 +27,7 @@
 //! | [`encode`] | The request body and headers |
 //! | [`decode`] | [`StreamDecoder`](craft_chat::StreamDecoder) for the streamed events |
 //! | [`refusal`] | Refused calls and rate-limit readings |
+//! | [`files`] | Uploading and deleting files, and reading the replies |
 //!
 //! # Cost
 //!
@@ -33,10 +35,12 @@
 //! appends to the caller's buffer, copies text once while escaping it, writes inline files as
 //! base64 straight into the buffer, and checks tool arguments, schemas and reasoning blocks as
 //! JSON without building a tree. Decoding parses each event's JSON once and keeps only the text
-//! of a reasoning block until the block ends.
+//! of a reasoning block until the block ends. An upload's form holds only its fields and the
+//! file's description; the transport reads the file's bytes as it sends them.
 
 pub mod decode;
 pub mod encode;
+pub mod files;
 pub mod refusal;
 
 use craft_chat::{CallError, Head, Reading, Request, Response, StreamDecoder, Token, WireFormat};

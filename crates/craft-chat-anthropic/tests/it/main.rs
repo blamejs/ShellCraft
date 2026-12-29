@@ -6,6 +6,8 @@ mod contract;
 #[cfg(test)]
 mod encode;
 #[cfg(test)]
+mod files;
+#[cfg(test)]
 mod hostile;
 #[cfg(test)]
 mod refusal;

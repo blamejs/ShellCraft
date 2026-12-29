@@ -17,7 +17,12 @@ it finds. It has no I/O, no `unsafe`, and builds for `wasm32-unknown-unknown`.
 
 The SGR callback borrows ordered numeric groups. Semicolons separate groups, colons separate
 subparameters in a group, and omitted values are zero. Sinks can leave the callback at its
-default to ignore rendition changes. Other escape sequences and control strings are consumed
+default to ignore rendition changes. A sink that tracks text attributes can call
+`rendition::Rendition::apply` with the same groups. It retains palette indices for the active theme
+and exact RGB values for foreground, background, and underline color. Attribute resets and color
+changes apply in order without allocating.
+
+Other escape sequences and control strings are consumed
 without an escape-sequence callback. This version does not report OSC strings.
 It also drops the other C0 controls, DEL (0x7F) and the C1 controls, whether written as UTF-8 or
 as a single byte from 0x80 to 0x9F. Other bytes that are not valid UTF-8 print U+FFFD. A character

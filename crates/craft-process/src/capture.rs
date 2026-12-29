@@ -70,6 +70,12 @@ impl Capped {
         self.total = self.total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         let room = self.cap.saturating_sub(self.head.len());
         let (into_head, rest) = bytes.split_at(room.min(bytes.len()));
+        let needed = self.head.len() + into_head.len();
+        if needed > self.head.capacity() {
+            // Keep geometric growth while preventing a final read from reserving beyond the head cap.
+            let capacity = self.head.capacity().saturating_mul(2).max(needed).max(8).min(self.cap);
+            self.head.reserve_exact(capacity - self.head.len());
+        }
         self.head.extend_from_slice(into_head);
         if rest.is_empty() || self.tail_cap == 0 {
             return;
@@ -86,7 +92,9 @@ impl Capped {
     }
 
     pub(crate) fn take(&mut self) -> Stream {
-        Stream { head: std::mem::take(&mut self.head), tail: self.tail.drain(..).collect(), total: self.total }
+        // Reuse a full ring without giving the returned stream spare capacity.
+        let tail = if self.tail.len() == self.tail.capacity() { std::mem::take(&mut self.tail).into() } else { self.tail.drain(..).collect() };
+        Stream { head: std::mem::take(&mut self.head), tail, total: self.total }
     }
 }
 
@@ -108,10 +116,15 @@ impl Lines {
     }
 
     pub(crate) fn feed(&mut self, mut data: &[u8], emit: &mut dyn FnMut(&[u8])) {
-        while let Some(i) = data.iter().position(|&b| b == b'\n') {
+        while let Some(i) = memchr::memchr(b'\n', data) {
             let (line, rest) = data.split_at(i);
-            self.append(line, emit);
-            let end = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf);
+            let end = if self.buf.is_empty() && line.len() < self.max {
+                line
+            } else {
+                self.append(line, emit);
+                self.buf.as_slice()
+            };
+            let end = end.strip_suffix(b"\r").unwrap_or(end);
             // A line that ended exactly at a cut was delivered whole by the cut.
             if !(self.cut && end.is_empty()) {
                 emit(end);

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/shellcraft", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-keywrap", "crates/craft-layered-file", "crates/craft-process", "crates/craft-project-id", "crates/craft-term-grid", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-formats", "xtask"]
+members = ["apps/shellcraft", "apps/shellcraft-cli", "apps/shellcraft-vault-worker", "apps/shellcraftd", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-journal", "crates/craft-keywrap", "crates/craft-layered-file", "crates/craft-oauth", "crates/craft-process", "crates/craft-project-id", "crates/craft-pty", "crates/craft-queue", "crates/craft-term-grid", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-daemon-client", "crates/shellcraft-engine", "crates/shellcraft-formats", "crates/shellcraft-host-core", "crates/shellcraft-model", "crates/shellcraft-proto", "xtask"]
 
 # Inherited by the `shellcraft-*` crates and `xtask`. The standalone `craft-<name>` crates set their own
 # package fields (AGENTS.md › `craft-<name>` crates).
@@ -17,17 +17,28 @@ repository = "https://github.com/blamejs/ShellCraft"
 # has its own entry at the same rev. `cargo xtask egui-fork` reads the `craft` entry's `rev`.
 # The `craft-<name>` crates of this workspace do not depend on the facade, so `craft-atomic` has its own
 # entry too, for `craft-layered-file`.
-craft = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6", default-features = false }
-craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6", features = ["report"] }
-craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
+craft = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b", default-features = false }
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+craft-control = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b", default-features = false, features = ["agents"] }
+craft-control-protocol = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+craft-plist = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b", features = ["report"] }
+craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
 
 # The workspace's own crates.
 craft-keywrap = { path = "crates/craft-keywrap" }
+shellcraft-daemon-client = { path = "crates/shellcraft-daemon-client" }
+shellcraft-engine = { path = "crates/shellcraft-engine" }
 shellcraft-formats = { path = "crates/shellcraft-formats" }
 
 # The `cargo metadata` output that xtask reads.
 serde_json = "1"
+interprocess = "=2.4.4"
+tokio = { version = "1.54", default-features = false }
 # `cargo xtask version set`: changes the workspace version and keeps the rest of Cargo.toml as it is.
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 # `cargo xtask unsafe`: the XID_Start and XID_Continue properties of Rust identifiers.
@@ -60,32 +71,32 @@ type_complexity = "allow"
 # `cargo xtask egui-fork` checks the egui packages in Cargo.lock, and `winit` against the `winit` entry.
 # Cargo warns about the entries that no crate in the workspace uses yet.
 [patch.crates-io]
-krilla = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-hayro = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-vello_common = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-kurbo = { git = "https://github.com/storytold/craft-libs", rev = "e57908187028b89948a889f0e5946cb567c2ecd6" }
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "0dfcec0eb62fda5904137a63a6dd0c3d83295f45" }
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+hayro = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+vello_common = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
 
 [profile.dev.package."*"]
 opt-level = 2

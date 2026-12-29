@@ -70,6 +70,23 @@ fn a_function_call_streams_its_arguments_and_stops_for_tool_use() {
 }
 
 #[test]
+fn a_malformed_echo_still_fails_after_arguments_have_streamed() {
+    for arguments in [r#"{"path":"src"}"#, r#""\uDC00""#] {
+        let done = format!(r#"{{"type":"response.output_item.done","output_index":0,"item":{{"type":"function_call","arguments":{arguments}}}}}"#);
+        let stream = [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"list"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}"#,
+            done.as_str(),
+        ]
+        .map(frame)
+        .concat();
+        let (events, error) = support::decode(&stream);
+        assert_eq!(error, Some(MALFORMED), "{arguments}");
+        assert_eq!(events.last(), Some(&Event::ToolArguments { index: 0, delta: "{}".into() }), "{events:?}");
+    }
+}
+
+#[test]
 fn a_function_call_without_deltas_takes_its_arguments_from_the_done_item() {
     let stream = [
         r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"list","arguments":""}}"#,
@@ -209,9 +226,10 @@ fn an_unknown_item_is_skipped_whatever_its_other_fields_hold() {
     // A `tool_search_call` item carries its `arguments` as an object, and `name`, `role` and
     // `phase` hold values that are not strings, unlike the fields of a function call or message.
     let item = r#"{"id":"ts_1","type":"tool_search_call","status":"completed","arguments":{"query":"files"},"name":7,"role":["x"],"phase":{}}"#;
+    let escaped = item.replace("tool_search_call", r"tool\u005fsearch_call");
     let stream = [
         frame(&format!(r#"{{"type":"response.output_item.added","output_index":0,"item":{item}}}"#)),
-        frame(&format!(r#"{{"type":"response.output_item.done","output_index":0,"item":{item}}}"#)),
+        frame(&format!(r#"{{"type":"response.output_item.done","output_index":0,"item":{escaped}}}"#)),
         frame(r#"{"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":1}}}"#),
     ]
     .concat();
@@ -237,6 +255,7 @@ fn events_that_break_the_item_rules_fail() {
         ("text for a function call", [added(0, "function_call"), text_delta(0)].concat()),
         ("arguments for a message", [added(0, "message"), args_delta(0)].concat()),
         ("a done of another type", [added(0, "message"), done(0, "reasoning")].concat()),
+        ("a done of a different unknown type", [added(0, "tool_search_call"), done(0, "web_search_call"), completed.clone()].concat()),
         ("a function call without its id", frame(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call"}}"#)),
         ("a completed reply with an item open", [added(0, "message"), completed].concat()),
         ("an event that is not JSON", frame("not json")),

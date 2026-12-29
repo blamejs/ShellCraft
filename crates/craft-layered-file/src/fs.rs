@@ -1,6 +1,8 @@
 //! Checked writes: the file is read again and compared with the hash of the last write before
 //! every write.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 
@@ -86,10 +88,14 @@ pub fn write_checked(fs: &dyn ManagedFileFs, path: &Path, expect: Expect, bytes:
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(WriteOutcome::Changed(fs.read(path, MAX_FILE_BYTES as u64)?)),
             Err(e) => Err(e),
         },
-        (Found::Bytes(b), Expect::Hash(h)) if ContentHash::of(b) == h => match fs.replace(path, bytes, h)? {
-            None => Ok(WriteOutcome::Written(ContentHash::of(bytes))),
-            Some(now) => Ok(WriteOutcome::Changed(now)),
-        },
+        (Found::Bytes(b), Expect::Hash(h)) if ContentHash::of(b) == h => {
+            // The replacement checks the file again and may need another full copy of its bytes.
+            drop(found);
+            match fs.replace(path, bytes, h)? {
+                None => Ok(WriteOutcome::Written(ContentHash::of(bytes))),
+                Some(now) => Ok(WriteOutcome::Changed(now)),
+            }
+        }
         _ => Ok(WriteOutcome::Changed(found)),
     }
 }
@@ -197,7 +203,7 @@ impl craft_atomic::AtomicFs for Guarded<'_> {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         if let Some(expected) = self.expected {
-            let same_file = link_target(self.path)? == to;
+            let same_file = link_target(self.path)?.as_ref() == to;
             let found = RealFs.read(self.path, MAX_FILE_BYTES as u64)?;
             if !same_file || !matches!(&found, Found::Bytes(b) if ContentHash::of(b) == expected) {
                 *self.changed.borrow_mut() = Some(found);
@@ -209,7 +215,7 @@ impl craft_atomic::AtomicFs for Guarded<'_> {
 
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
         let linked = match link_target(self.path) {
-            Ok(target) if target == to => self.inner.hard_link(from, to),
+            Ok(target) if target.as_ref() == to => self.inner.hard_link(from, to),
             Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
             Err(e) => Err(e),
         };
@@ -253,9 +259,9 @@ fn no_hard_links(e: &io::Error) -> bool {
 /// The file `path` names after its symbolic links are followed, spelled as `craft-atomic` spells
 /// the file it replaces: `path` itself when it is not a link.
 #[cfg(not(target_arch = "wasm32"))]
-fn link_target(path: &Path) -> io::Result<std::path::PathBuf> {
+fn link_target(path: &Path) -> io::Result<Cow<'_, Path>> {
     let is_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
-    let mut target = path.to_path_buf();
+    let mut target = Cow::Borrowed(path);
     // `craft-atomic` follows at most this many links.
     for _ in 0..40 {
         if !is_link(&target) {
@@ -267,7 +273,7 @@ fn link_target(path: &Path) -> io::Result<std::path::PathBuf> {
             Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) || !is_link(&target) => continue,
             Err(e) => return Err(e),
         };
-        target = target.parent().map(|dir| dir.join(&next)).unwrap_or(next);
+        target = Cow::Owned(target.parent().map(|dir| dir.join(&next)).unwrap_or(next));
     }
     Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: too many levels of symbolic links", path.display())))
 }

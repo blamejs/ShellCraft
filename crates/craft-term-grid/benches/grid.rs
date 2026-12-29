@@ -50,6 +50,22 @@ fn main() -> Result<(), GridError> {
         println!("{label:>20}: {rate:7.1} MiB/s ({allocations} allocations)");
         allocated |= allocations != 0;
     }
+    let mut grid = Grid::new(120, 50, 2000)?;
+    let bursts = if quick { 20_000 } else { 200_000 };
+    grid.clear_row_damage();
+    let region = Region::new(GLOBAL);
+    let start = Instant::now();
+    for _ in 0..bursts {
+        feed(&mut grid, black_box("\rnotes updated"));
+        black_box(grid.changed_rows().sum::<usize>());
+        grid.clear_row_damage();
+    }
+    let nanos = start.elapsed().as_secs_f64() * 1e9 / f64::from(bursts);
+    let change = region.change();
+    let allocations = change.allocations + change.reallocations;
+    println!("{:>20}: {nanos:7.1} ns each ({allocations} allocations)", "sparse row bursts");
+    allocated |= allocations != 0;
+
     if allocated {
         eprintln!("craft-term-grid allocated while updating cells");
         std::process::exit(1);

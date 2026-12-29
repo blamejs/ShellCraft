@@ -122,8 +122,8 @@ pub enum ReadingSource {
 /// A reading keeps the provider's value as reported, and beside it what is left in basis points,
 /// computed once when the reading is made. Deserializing a reading computes that value again from
 /// the reported one and ignores any stored copy.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "RawReading", into = "RawReading")]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "RawReading")]
 pub struct Reading {
     meter: MeterId,
     reported: Reported,
@@ -226,10 +226,10 @@ impl fmt::Display for ReadingError {
 
 impl std::error::Error for ReadingError {}
 
-/// The stored form of a [`Reading`].
+/// The stored form of a [`Reading`], owning its meter when read and borrowing it when written.
 #[derive(Serialize, Deserialize)]
-struct RawReading {
-    meter: MeterId,
+struct RawReading<Meter = MeterId> {
+    meter: Meter,
     reported: Reported,
     /// Written for readers of the stored form; never read back.
     #[serde(default, skip_deserializing)]
@@ -269,20 +269,21 @@ impl TryFrom<RawReading> for Reading {
     }
 }
 
-impl From<Reading> for RawReading {
-    fn from(reading: Reading) -> Self {
-        let refill = match reading.refill {
+impl Serialize for Reading {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let refill = match self.refill {
             Refill::Reset { at, basis } => RawRefill::Fixed { resets_at: at, basis },
             Refill::Continuous { full_in } => RawRefill::Bucket { full_in_ms: full_in.map(|d| u64::try_from(ceil_millis(d)).unwrap_or(u64::MAX)) },
         };
-        Self {
-            meter: reading.meter,
-            reported: reading.reported,
-            left: Some(reading.left),
+        RawReading {
+            meter: &self.meter,
+            reported: self.reported,
+            left: Some(self.left),
             refill,
-            status: reading.status,
-            read_at: reading.read_at,
-            source: reading.source,
+            status: self.status,
+            read_at: self.read_at,
+            source: self.source,
         }
+        .serialize(serializer)
     }
 }

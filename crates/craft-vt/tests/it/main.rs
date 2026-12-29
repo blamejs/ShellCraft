@@ -1,8 +1,10 @@
 //! Tests of `craft-vt`'s actions, through its public API.
 
 mod paste;
+mod rendition;
 
 use craft_testkit::hostile::{HammerConfig, hammer};
+use craft_vt::rendition::Rendition;
 use craft_vt::{Parser, Query, SgrParams, Sink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,38 +17,50 @@ enum Action {
     Query(Query),
 }
 
-#[derive(Default)]
-struct Record(Vec<Action>);
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Record {
+    actions: Vec<Action>,
+    rendition: Rendition,
+    changes: Vec<Rendition>,
+}
 
 impl Sink for Record {
     fn print(&mut self, c: char) {
-        self.0.push(Action::Print(c));
+        self.actions.push(Action::Print(c));
     }
     fn carriage_return(&mut self) {
-        self.0.push(Action::CarriageReturn);
+        self.actions.push(Action::CarriageReturn);
     }
     fn line_feed(&mut self) {
-        self.0.push(Action::LineFeed);
+        self.actions.push(Action::LineFeed);
     }
     fn backspace(&mut self) {
-        self.0.push(Action::Backspace);
+        self.actions.push(Action::Backspace);
     }
     fn tab(&mut self) {
-        self.0.push(Action::Tab);
+        self.actions.push(Action::Tab);
+    }
+    fn graphic_rendition(&mut self, params: SgrParams<'_>) {
+        self.rendition.apply(params);
+        self.changes.push(self.rendition);
     }
     fn query(&mut self, query: Query) {
-        self.0.push(Action::Query(query));
+        self.actions.push(Action::Query(query));
     }
 }
 
 /// The actions for `chunks`, given to one parser one after another.
 fn actions(chunks: &[&[u8]]) -> Vec<Action> {
+    record(chunks).actions
+}
+
+fn record(chunks: &[&[u8]]) -> Record {
     let mut parser = Parser::new();
     let mut record = Record::default();
     for chunk in chunks {
         parser.advance(&mut record, chunk);
     }
-    record.0
+    record
 }
 
 /// The printed text of `actions`.
@@ -143,6 +157,27 @@ fn other_sequences_and_controls_leave_only_the_text() {
 }
 
 #[test]
+fn next_line_and_terminal_id_arrive_in_order_across_reads() {
+    let bytes = b"a\x1bEb\x1bZc\x1bDd\x1b Ee\x1b Zf";
+    let expected = [
+        Action::Print('a'),
+        Action::CarriageReturn,
+        Action::LineFeed,
+        Action::Print('b'),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Print('c'),
+        Action::LineFeed,
+        Action::Print('d'),
+        Action::Print('e'),
+        Action::Print('f'),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split at {split}");
+    }
+}
+
+#[test]
 fn terminal_queries_arrive_in_order_at_every_read_boundary() {
     let bytes = b"a\x1b[c\x1b[0cb\x1b[5n\x1b[6n\x1b[?6n\x1b]11;?\x07c\x1b]11;?\x1b\\d";
     let expected = [
@@ -153,9 +188,9 @@ fn terminal_queries_arrive_in_order_at_every_read_boundary() {
         Action::Query(Query::DeviceStatus),
         Action::Query(Query::CursorPosition),
         Action::Query(Query::ExtendedCursorPosition),
-        Action::Query(Query::BackgroundColor),
+        Action::Query(Query::BackgroundColor(craft_vt::OscTerminator::Bell)),
         Action::Print('c'),
-        Action::Query(Query::BackgroundColor),
+        Action::Query(Query::BackgroundColor(craft_vt::OscTerminator::StringTerminator)),
         Action::Print('d'),
     ];
     for split in 0..=bytes.len() {
@@ -184,8 +219,8 @@ fn vt_and_ff_are_line_feeds() {
     assert_eq!(got, want);
 }
 
-mod cursor_keys {
-    use craft_vt::keys::{CursorKey, CursorKeyMode, CursorModifiers, encode_cursor_key};
+mod key_encoding {
+    use craft_vt::keys::{CursorKey, CursorKeyMode, CursorModifiers, LegacyKey, encode_cursor_key, encode_legacy_key};
 
     #[test]
     fn unmodified_cursor_keys_follow_the_application_mode() {
@@ -205,6 +240,49 @@ mod cursor_keys {
             assert_eq!(encode_cursor_key(CursorKey::End, mode, all).as_bytes(), b"\x1b[1;8F");
         }
     }
+
+    #[test]
+    fn plain_editing_and_function_keys_have_the_expected_sequences() {
+        let cases: [(LegacyKey, &[u8]); 16] = [
+            (LegacyKey::Insert, b"\x1b[2~"),
+            (LegacyKey::Delete, b"\x1b[3~"),
+            (LegacyKey::PageUp, b"\x1b[5~"),
+            (LegacyKey::PageDown, b"\x1b[6~"),
+            (LegacyKey::F1, b"\x1bOP"),
+            (LegacyKey::F2, b"\x1bOQ"),
+            (LegacyKey::F3, b"\x1bOR"),
+            (LegacyKey::F4, b"\x1bOS"),
+            (LegacyKey::F5, b"\x1b[15~"),
+            (LegacyKey::F6, b"\x1b[17~"),
+            (LegacyKey::F7, b"\x1b[18~"),
+            (LegacyKey::F8, b"\x1b[19~"),
+            (LegacyKey::F9, b"\x1b[20~"),
+            (LegacyKey::F10, b"\x1b[21~"),
+            (LegacyKey::F11, b"\x1b[23~"),
+            (LegacyKey::F12, b"\x1b[24~"),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(encode_legacy_key(key, CursorModifiers::default()).as_bytes(), expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_sequences_encode_all_modifier_combinations() {
+        let cases = [
+            (CursorModifiers { shift: true, alt: false, control: false }, b'2'),
+            (CursorModifiers { shift: false, alt: true, control: false }, b'3'),
+            (CursorModifiers { shift: true, alt: true, control: false }, b'4'),
+            (CursorModifiers { shift: false, alt: false, control: true }, b'5'),
+            (CursorModifiers { shift: true, alt: false, control: true }, b'6'),
+            (CursorModifiers { shift: false, alt: true, control: true }, b'7'),
+            (CursorModifiers { shift: true, alt: true, control: true }, b'8'),
+        ];
+        for (modifiers, parameter) in cases {
+            assert_eq!(encode_legacy_key(LegacyKey::F3, modifiers).as_bytes(), &[0x1B, b'[', b'1', b';', parameter, b'R']);
+            assert_eq!(encode_legacy_key(LegacyKey::Insert, modifiers).as_bytes(), &[0x1B, b'[', b'2', b';', parameter, b'~']);
+            assert_eq!(encode_legacy_key(LegacyKey::F12, modifiers).as_bytes(), &[0x1B, b'[', b'2', b'4', b';', parameter, b'~']);
+        }
+    }
 }
 
 #[test]
@@ -214,6 +292,44 @@ fn bytes_that_are_not_utf_8_print_replacement_characters() {
     let got = actions(&[b"\xffa\xe2\x82b\x85c"]);
     assert_eq!(text(&got), "\u{fffd}a\u{fffd}bc");
     assert_eq!(got.len(), 5, "{got:?}");
+}
+
+#[test]
+fn output_eof_prints_one_replacement_for_the_truncated_printable_character() {
+    for pending in [b"\xc2".as_slice(), b"\xe2\x98", b"\xf0\x9f\x90"] {
+        let mut parser = Parser::new();
+        let mut record = Record::default();
+        parser.advance(&mut record, b"A");
+        for byte in pending {
+            parser.advance(&mut record, std::slice::from_ref(byte));
+        }
+
+        assert_eq!(record.actions, [Action::Print('A')]);
+        parser.finish(&mut record);
+        parser.finish(&mut record);
+        assert_eq!(record.actions, [Action::Print('A'), Action::Print('\u{fffd}')]);
+    }
+
+    let mut parser = Parser::new();
+    let mut record = Record::default();
+    parser.advance(&mut record, b"\xe2\x98");
+    parser.advance(&mut record, b"\x83");
+    parser.finish(&mut record);
+    assert_eq!(record.actions, [Action::Print('\u{2603}')]);
+}
+
+#[test]
+fn output_eof_discards_incomplete_escape_and_control_strings() {
+    for bytes in [b"\x1b[31".as_slice(), b"\x1b]11;?", b"\x1b]11;?\x1b", b"\x1b]0;\xe2\x98", b"\x1bP1q\xe2\x98", b"\x1bP1q\xe2\x98\x1b"] {
+        let mut parser = Parser::new();
+        let mut record = Record::default();
+        parser.advance(&mut record, bytes);
+        parser.finish(&mut record);
+        assert_eq!(record, Record::default(), "{bytes:?}");
+
+        parser.advance(&mut record, b"\\A");
+        assert_eq!(record.actions, [Action::Print('\\'), Action::Print('A')], "{bytes:?}");
+    }
 }
 
 #[test]
@@ -236,13 +352,13 @@ fn a_split_anywhere_gives_the_same_actions() {
 #[test]
 fn damaged_input_prints_no_control_and_splits_change_nothing() {
     hammer(&HammerConfig::new("craft-vt mixed output", 4_000), MIXED, |data| {
-        let whole = actions(&[data]);
-        if let Some(c) = text(&whole).chars().find(|c| is_control(*c)) {
+        let whole = record(&[data]);
+        if let Some(c) = text(&whole.actions).chars().find(|c| is_control(*c)) {
             panic!("printed the control {c:?}");
         }
         let (head, tail) = data.split_at(data.len() / 2);
-        assert_eq!(actions(&[head, tail]), whole, "split in half");
+        assert_eq!(record(&[head, tail]), whole, "split in half");
         let bytes: Vec<&[u8]> = data.chunks(1).collect();
-        assert_eq!(actions(&bytes), whole, "one byte at a time");
+        assert_eq!(record(&bytes), whole, "one byte at a time");
     });
 }
