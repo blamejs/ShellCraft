@@ -24,7 +24,7 @@ pub struct VerifiedPrefix {
 pub fn scan_tail(file: &mut File, stream: [u8; 16], key: &[u8; 32], first: NonZeroU64) -> io::Result<VerifiedPrefix> {
     file.rewind()?;
     let (unverified_tail, bytes, next_sequence) = {
-        let mut reader = Reader::new(BufReader::new(&mut *file), stream, key, first)?;
+        let mut reader = Reader::new(BufReader::with_capacity(32 * 1024, &mut *file), stream, key, first)?;
         let unverified_tail = loop {
             match reader.read_next() {
                 Ok(Some(_)) => {}
