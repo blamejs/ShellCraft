@@ -386,7 +386,7 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 | `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
 | `crates/shellcraft-host-core/src/unix.rs` | nonblocking PTY input, output, and screen updates |
-| `crates/shellcraft-proto/src` | checking and applying screen frame sequence state |
+| `crates/shellcraft-proto/src` | decoding native frames and viewport parts, checking and applying screen frame sequence state |
 
 ### Translations
 

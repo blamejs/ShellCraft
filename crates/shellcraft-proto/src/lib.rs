@@ -5,6 +5,7 @@
 
 #[cfg(feature = "local-session")]
 pub mod session;
+pub mod wire;
 
 /// The identity and prerequisite of a screen frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
