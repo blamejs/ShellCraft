@@ -333,10 +333,7 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
                 for (range, style) in source.styles.row(from, self.columns).runs() {
                     styles.paint_style(to, self.columns, range, style);
                 }
-                for anchor in source.styles.wrap_anchors(from) {
-                    // Dormant padding is fallible resize metadata. The visible row is already copied.
-                    let _ = styles.remember_wrap_style(to, anchor.column, anchor.style);
-                }
+                styles.copy_reserved_wrap_styles(to, source.styles.wrap_anchors(from));
             }
             self.scroll(false);
         }

@@ -228,6 +228,23 @@ impl StylePlane {
         &self.wrap_anchors[start..end]
     }
 
+    pub(super) fn reserve_wrap_styles_from(&mut self, other: &Self) -> Result<(), crate::GridError> {
+        self.wrap_anchors.try_reserve_exact(other.wrap_anchors.len()).map_err(|_| crate::GridError::OutOfMemory)
+    }
+
+    /// Copies sorted anchors into a cleared row using space reserved during resize.
+    pub(super) fn copy_reserved_wrap_styles(&mut self, slot: usize, anchors: &[WrapAnchor]) {
+        if anchors.is_empty() {
+            return;
+        }
+        let index = self.wrap_anchors.partition_point(|anchor| anchor.slot < slot);
+        debug_assert!(self.wrap_anchors.get(index).is_none_or(|anchor| anchor.slot != slot));
+        debug_assert!(self.wrap_anchors.capacity() - self.wrap_anchors.len() >= anchors.len());
+        self.wrap_anchors.extend(anchors.iter().map(|anchor| WrapAnchor { slot, column: anchor.column, style: anchor.style }));
+        self.wrap_anchors[index..].rotate_right(anchors.len());
+        self.styled = true;
+    }
+
     pub(super) fn remember_wrap_style(&mut self, slot: usize, column: usize, style: CellStyle) -> Result<(), crate::GridError> {
         let anchor = WrapAnchor { slot, column, style };
         match self.wrap_anchors.binary_search_by_key(&(slot, column), |anchor| (anchor.slot, anchor.column)) {
