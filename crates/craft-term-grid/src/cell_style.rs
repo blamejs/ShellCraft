@@ -216,6 +216,22 @@ impl StylePlane {
         }
     }
 
+    pub(super) fn erase_style(&mut self, slot: usize, columns: usize, range: Range<usize>, style: CellStyle) -> bool {
+        let previous = self.rows[slot];
+        if let Some(row) = previous.overwrite(range.start as u32..range.end as u32, style) {
+            self.styled |= row != StyleRow::Default;
+            self.rows[slot] = row;
+            return row != previous;
+        }
+
+        let erased = &mut self.row_styles_mut(slot, columns)[range];
+        let changed = erased.iter().any(|&cell| cell != style);
+        if changed {
+            erased.fill(style);
+        }
+        changed
+    }
+
     pub(super) fn style_for_change(&mut self, slot: usize, columns: usize, needed: bool) -> Option<&mut [CellStyle]> {
         (needed || self.has_styled_row(slot)).then(|| self.row_styles_mut(slot, columns))
     }

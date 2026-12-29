@@ -121,13 +121,8 @@ impl Grid {
         }
         let style_changed = if columns.start == 0 && erases_wrap {
             self.screen.styles.clear_row_style(slot, self.columns, self.erased_style)
-        } else if let Some(styles) = self.screen.styles.style_for_change(slot, self.columns, self.erased_style != CellStyle::DEFAULT) {
-            let styles = &mut styles[columns];
-            let changed = styles.iter().any(|&style| style != self.erased_style);
-            styles.fill(self.erased_style);
-            changed
         } else {
-            false
+            self.screen.styles.erase_style(slot, self.columns, columns, self.erased_style)
         };
         let unwrapped = erases_wrap && self.screen.wrap_at[slot].is_some();
         if unwrapped {
@@ -193,4 +188,45 @@ fn complete_wide_cells(cells: &[Cell], mut columns: Range<usize>) -> Range<usize
         columns.end = (columns.end + 1).min(cells.len());
     }
     columns
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_vt::rendition::{Color, Rendition};
+
+    use super::Grid;
+    use crate::{TerminalModel, cell_style::RowStyle};
+
+    #[test]
+    fn partial_erase_preserves_a_compact_rendition_span() -> Result<(), crate::GridError> {
+        let mut grid = Grid::new(120, 3, 8)?;
+        let color = Color::Rgb([12, 34, 56]);
+        grid.set_rendition(Rendition { foreground: color, ..Rendition::default() });
+        grid.set_cursor(0, 12);
+        grid.print('文');
+        grid.print('X');
+        let slot = grid.screen_row(0);
+
+        grid.clear_row_damage();
+        grid.erase_columns(0, 15..120);
+        assert_eq!(grid.changed_rows().collect::<Vec<_>>(), []);
+        assert!(matches!(grid.screen.styles.row(slot, 120), RowStyle::Span { start: 12, end: 15, .. }));
+
+        grid.erase_columns(0, 13..14);
+        assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0]);
+        assert!(matches!(grid.screen.styles.row(slot, 120), RowStyle::Span { start: 14, end: 15, .. }));
+        assert_eq!(grid.rendition_runs(0).next().map(|(range, style)| (range, style.foreground)), Some((14..15, color)));
+
+        let background = Rendition { background: Color::Indexed(4), ..Rendition::default() };
+        grid.set_rendition(background);
+        grid.erase_columns(0, 0..2);
+        assert_eq!(grid.cell_rendition(0, 0), Some(background));
+        assert_eq!(grid.cell_rendition(0, 2), Some(Rendition::default()));
+        assert_eq!(grid.cell_rendition(0, 14).map(|style| style.foreground), Some(color));
+
+        grid.clear_row_damage();
+        grid.erase_columns(0, 0..2);
+        assert_eq!(grid.changed_rows().collect::<Vec<_>>(), []);
+        Ok(())
+    }
 }
