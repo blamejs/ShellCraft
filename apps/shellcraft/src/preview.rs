@@ -1174,13 +1174,17 @@ impl Preview {
                     ("Open hosts and lanes", Some(PaletteAction::Screen(Screen::Hosts))),
                 ];
                 let command_labels = commands.into_iter().map(|(label, action)| (text(words, label), action));
-                let tabs = TABS.iter().enumerate().skip(1).map(|(index, label)| (text(words, label), Some(PaletteAction::Tab(index))));
+                // These two tabs already have explicit commands. Keep the Agent tab label searchable there.
+                let tabs =
+                    TABS.iter().enumerate().filter(|(index, _)| !matches!(index, 0 | 2)).map(|(index, label)| (text(words, label), Some(PaletteAction::Tab(index))));
+                let agent_session_alias = text(words, TABS[2]).to_lowercase();
                 let hosts = HOSTS.into_iter().map(|(host, _)| (Cow::Borrowed(host), Some(PaletteAction::Host(host))));
                 let mut has_match = false;
                 let mut submitted_match = None;
                 let mut multiple_enabled_matches = false;
                 for (label, command) in command_labels.chain(tabs).chain(hosts) {
-                    if label.to_lowercase().contains(&query) {
+                    let agent_alias_matches = matches!(command, Some(PaletteAction::Tab(2))) && agent_session_alias.contains(&query);
+                    if label.to_lowercase().contains(&query) || agent_alias_matches {
                         has_match = true;
                         if action_button(ui, words, label, command.is_some()) {
                             selection = command;
@@ -1421,6 +1425,8 @@ impl eframe::App for Preview {
             }
         });
 
+        // This group is the workspace behind the command palette, including its navigation and status.
+        ctx.accesskit_node_builder(ui.unique_id(), |node| node.set_role(egui::accesskit::Role::Group));
         if self.palette {
             self.command_palette(&ctx);
             if self.palette {
@@ -1864,6 +1870,11 @@ mod tests {
         assert!(closed.reads("Settings") && closed.reads("No live notifications in this preview."));
 
         let opener = stage.preview.tools_id.unwrap();
+        let workspace = closed
+            .read()
+            .into_iter()
+            .find(|id| closed.node(*id).role() == egui::accesskit::Role::Group && closed.read_from(*id).contains(&opener.accesskit_id()))
+            .expect("the Tools button belongs to the workspace group");
         stage.ctx.memory_mut(|memory| memory.request_focus(opener));
         assert_eq!(stage.settled(1440.0).tree.focus, opener.accesskit_id());
         stage.preview.open_palette_from_shortcut(&stage.ctx);
@@ -1871,6 +1882,7 @@ mod tests {
         let palette = open.read().into_iter().find(|id| open.node(*id).role() == egui::accesskit::Role::Dialog).unwrap();
         assert_eq!(open.node(palette).label(), Some("Command palette"));
         assert!(open.node(palette).is_modal());
+        assert!(open.node(workspace).is_hidden());
         let inside = open.read_from(palette);
         assert!(inside.contains(&open.tree.focus));
         for id in open.read() {
@@ -1883,6 +1895,7 @@ mod tests {
         let _ = stage.frame_with_events(1440.0, vec![escape(true), escape(false)]);
         let closed = stage.settled(1440.0);
         assert!(closed.reads("Settings"));
+        assert!(closed.read().contains(&workspace));
         assert_eq!(closed.tree.focus, opener.accesskit_id());
     }
 
@@ -1994,6 +2007,24 @@ mod tests {
         assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
         let after = stage.frame(width);
         assert_eq!(after.node(after.tree.focus).label(), Some("Close"));
+    }
+
+    #[test]
+    fn palette_agent_aliases_offer_one_actionable_result() {
+        let width = 900.0;
+        for query in ["agent session", "switch to agent session"] {
+            let mut stage = Stage::new(Screen::Terminal);
+            stage.preview.filter = query.to_owned();
+            stage.preview.open_palette_from_shortcut(&stage.ctx);
+            let palette = stage.settled(width);
+            assert!(palette.reads("Switch to agent session"));
+            assert!(!palette.reads("Agent session"));
+
+            let enter = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+            let _ = stage.frame_with_events(width, vec![enter]);
+            assert!(!stage.preview.palette);
+            assert!(stage.preview.screen == Screen::Agent);
+        }
     }
 
     #[test]
