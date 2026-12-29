@@ -178,10 +178,14 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     }
 
     fn active_cursor_affinity(&self) -> reflow::CursorAffinity {
-        if self.pending_wrap {
-            reflow::CursorAffinity::AfterEdge
-        } else {
-            self.cursor_affinity.filter(|&(position, _)| position == self.cursor).map_or(reflow::CursorAffinity::Natural, |(_, affinity)| affinity)
+        use reflow::CursorAffinity::{AfterEdge, Natural, PendingAtTabStop};
+
+        let affinity = self.cursor_affinity.filter(|&(position, _)| position == self.cursor).map_or(Natural, |(_, affinity)| affinity);
+        match (self.pending_wrap, affinity) {
+            (true, PendingAtTabStop) => PendingAtTabStop,
+            (true, _) => AfterEdge,
+            (false, PendingAtTabStop) => Natural,
+            (false, affinity) => affinity,
         }
     }
 

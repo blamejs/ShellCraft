@@ -1361,3 +1361,60 @@ fn writing_a_different_style_in_the_middle_preserves_both_sides_of_the_span() ->
     assert_eq!(grid.rendition_runs(1).next(), None);
     Ok(())
 }
+
+#[test]
+fn terminal_tabs_preserve_an_already_pending_wrap() -> Result<(), GridError> {
+    let mut outcomes = Vec::new();
+    for tab in [b"\t".as_slice(), b"\x1b[I", b"\x1b[Z"] {
+        let mut grid = Grid::new(12, 2, 0)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, b"abcdefghijkl");
+        feed.advance(&mut grid, tab);
+        let tabbed = grid.cursor();
+        feed.advance(&mut grid, b"X");
+        outcomes.push((tabbed, grid.cursor(), grid.cell(1, 0), grid.cell(0, 11)));
+    }
+
+    let wrapped_cursor = Cursor { row: 1, column: 1 };
+    let cell = Some(Cell::Single('X'));
+    let previous = Some(Cell::Single('l'));
+    assert_eq!(
+        outcomes,
+        [
+            (Cursor { row: 0, column: 11 }, wrapped_cursor, cell, previous),
+            (Cursor { row: 0, column: 11 }, wrapped_cursor, cell, previous),
+            (Cursor { row: 0, column: 8 }, wrapped_cursor, cell, previous),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn terminal_reflow_keeps_pending_wrap_at_a_backward_tab_stop() -> Result<(), GridError> {
+    let mut observed = Vec::new();
+    for line in ["abcdefghijkl", "abcdefg文jkl"] {
+        for (saved, width) in [(false, 12), (true, 12), (false, 9), (true, 9)] {
+            let mut grid = Grid::new(12, 2, 0)?;
+            let mut feed = TerminalFeed::new();
+            feed.advance(&mut grid, line.as_bytes());
+            feed.advance(&mut grid, b"\x1b[Z");
+            if saved {
+                feed.advance(&mut grid, b"\x1b7\x1b[H");
+            }
+
+            let mut grown = grid.resized(width, 3)?;
+            if width != 12 {
+                grown = grown.resized(12, 3)?;
+            }
+            if saved {
+                feed.advance(&mut grown, b"\x1b8");
+            }
+            let projected = grown.cursor();
+            feed.advance(&mut grown, b"X");
+            observed.push((projected, grown.cursor(), grown.cell(1, 0), grown.cell(0, 11)));
+        }
+    }
+    let expected = (Cursor { row: 0, column: 8 }, Cursor { row: 1, column: 1 }, Some(Cell::Single('X')), Some(Cell::Single('l')));
+    assert_eq!(observed, [expected; 8]);
+    Ok(())
+}
