@@ -21,6 +21,7 @@ pub struct ReflowedLine {
     id: RowId,
     cells: Vec<Cell>,
     styles: Vec<CellStyle>,
+    wrap_styles: Vec<(usize, CellStyle)>,
     caret: Option<Caret>,
     saved_caret: Option<Caret>,
     pub(super) columns: usize,
@@ -147,7 +148,15 @@ impl ReflowedLine {
     }
 
     pub(super) fn paint_row(&self, row: usize, slot: usize, target: &mut StylePlane) {
-        let range = self.rows.as_slice()[row].cells.clone();
+        let rows = self.rows.as_slice();
+        let projected = &rows[row];
+        let range = projected.cells.clone();
+        if row + 1 < rows.len()
+            && projected.used < self.columns
+            && let Ok(index) = self.wrap_styles.binary_search_by_key(&range.end, |&(boundary, _)| boundary)
+        {
+            target.paint_style(slot, self.columns, projected.used..self.columns, self.wrap_styles[index].1);
+        }
         if range.start >= self.styles.len() {
             return;
         }
@@ -272,6 +281,7 @@ impl<'a> BufferView<'a> {
         let saved = self.saved_cursor;
         let mut cells = Vec::new();
         let mut styles = Vec::new();
+        let mut wrap_styles = Vec::new();
         let mut caret = None;
         let mut saved_caret = None;
         let mut next = start;
@@ -318,12 +328,20 @@ impl<'a> BufferView<'a> {
                 );
             }
             cells.extend(physical[..used].iter().copied().filter_map(logical_cell));
+            if has_wide_padding {
+                // Wide glyphs leave one physical column unused without adding a logical cell.
+                let padding_style = stored.style.cell(self.columns - 1);
+                if padding_style != CellStyle::DEFAULT {
+                    wrap_styles.try_reserve(1).map_err(|_| GridError::OutOfMemory)?;
+                    wrap_styles.push((cells.len(), padding_style));
+                }
+            }
             next = row + 1;
             if stored.wrap_at.is_none() {
                 break;
             }
         }
-        let layout = ReflowedLine { id, cells, styles, caret, saved_caret, columns: 0, rows: LayoutRows::Empty };
+        let layout = ReflowedLine { id, cells, styles, wrap_styles, caret, saved_caret, columns: 0, rows: LayoutRows::Empty };
         Ok(Some((layout, next)))
     }
 }
