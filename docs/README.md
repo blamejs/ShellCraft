@@ -21,6 +21,16 @@ cargo run -p shellcraft -- --screenshot settings settings.png
 
 The preview opens, captures the requested screen, and closes. It uses sample data.
 
+## Preview keyboard controls
+
+Open the command palette with **Command+K** on macOS or **Ctrl+K** on Windows and Linux. Type to
+filter the commands. Group headings describe the matching results, and Tab skips the headings.
+Press **Down Arrow** to move from search to the results and **Up Arrow** or **Down Arrow** to
+move between enabled results. **Enter** runs the focused command, or the sole enabled match when
+search has focus. Press **Escape** to close the palette.
+
+Open Settings directly with **Command+,** on macOS or **Ctrl+,** on Windows and Linux.
+
 ## Importing terminal palettes in Rust
 
 Enable the `palette-import` feature on the workspace’s `shellcraft-model` dependency. The importer
