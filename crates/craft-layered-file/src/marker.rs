@@ -127,11 +127,11 @@ impl Markers {
     /// break and leading byte order marks (U+FEFF) are ignored.
     pub fn classify(&self, line: &str) -> Option<MarkerLine> {
         let line = line.trim_start_matches(BOM);
-        let trimmed = match self.syntax {
-            CommentSyntax::Html => line.trim(),
-            CommentSyntax::Hash => line.trim_end(),
+        let start = match self.syntax {
+            CommentSyntax::Html => line.trim_start(),
+            CommentSyntax::Hash => line,
         };
-        let after_colon = self.after_tag(trimmed)?;
+        let after_colon = self.after_tag(start)?;
         let rest = after_colon.trim_start();
         let Some(version) = rest.strip_prefix('v').or_else(|| rest.strip_prefix('V')) else {
             return Some(MarkerLine::Unreadable);
@@ -144,14 +144,20 @@ impl Markers {
         if !known {
             return Some(MarkerLine::UnknownVersion);
         }
-        Some(self.read_exact(trimmed, digits).unwrap_or(MarkerLine::Unreadable))
+        Some(self.read_exact(start.trim_end(), digits).unwrap_or(MarkerLine::Unreadable))
     }
 
-    /// Whether `line` is ordinary text only because [`CommentSyntax::Hash`] takes no white space
-    /// in front of a marker: without the white space, it is marker-shaped.
-    pub(crate) fn is_indented_marker(&self, line: &str) -> bool {
-        let unindented = line.trim_start_matches(BOM).trim_start();
-        self.syntax == CommentSyntax::Hash && self.classify(line).is_none() && self.classify(unindented).is_some()
+    /// The first marker-shaped line that is ordinary text because hash comments must be unindented.
+    pub(crate) fn first_indented_marker<'a>(&self, text: &'a str) -> Option<(usize, &'a str)> {
+        if self.syntax != CommentSyntax::Hash {
+            return None;
+        }
+        lines(text).find(|(_, line)| {
+            let line = line.trim_start_matches(BOM);
+            let unindented = line.trim_start();
+            // Removing whitespace can expose a second BOM before the comment opener.
+            unindented.len() != line.len() && self.after_tag(unindented.trim_start_matches(BOM)).is_some()
+        })
     }
 
     /// The text after `<opener> <tag> :` when `trimmed` is marker-shaped.
