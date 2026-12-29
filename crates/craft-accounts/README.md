@@ -15,7 +15,7 @@ of:
 
 | Field | Meaning | Merge across devices |
 |-------|---------|----------------------|
-| account mark | a limit on every meter until a time | the record (mark or end) with the later stamp wins |
+| account mark | a limit on every meter until a time | the record (mark, end or expired mark) with the later stamp wins |
 | meter marks | a limit on one meter until a time | per meter, the record with the later stamp wins |
 | limit kind | usage limit or rate limit | follows the winning mark |
 | on or off | the user's switch | the edit with the later position wins; with equal positions, off |
@@ -28,7 +28,9 @@ a reading that arrives out of order does not undo a newer one.
 
 The limit in effect for a call is the latest of the account mark and the marks of the meters the
 call draws on. A mark whose time has passed is not a limit. `SyncedState::prune` turns such marks
-into end records with the same stamp, so an older mark from another device does not come back.
+into expired records, which keep the mark's stamp and end time and win over the mark itself, so
+merging a copy from a device that still holds that mark or an older one changes nothing. A mark with
+a later stamp, or with the same stamp and a later end time, still wins over an expired record.
 
 `DeviceState` holds the facts about this device's sign-in, which never leave the device: whether it
 holds the login session, whether the session needs a new sign-in ("reconnect needed"), and when the

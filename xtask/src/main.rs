@@ -26,6 +26,9 @@ use craft_xtask::runner::{self, RunOptions, Step, StepLog, TestMode};
 /// This package, which the workspace test command leaves out (see [`test`]).
 const XTASK_PACKAGE: &str = "xtask";
 
+/// Optional features covered by workspace lint and tests without enabling them in the apps.
+const CHECK_FEATURES: &str = "craft-journal/fs,shellcraft-model/palette-import";
+
 /// The steps of `cargo xtask ci`, in the order they run.
 const CI_STEPS: &[&str] =
     &["fmt", "egui-fork", "clippy", "test", "test-lint", "layers", "unsafe", "assets", "brands", "licenses", "formats", "hotpath", "docs", "wasm"];
@@ -38,8 +41,8 @@ commands:
   egui-fork  every egui package in Cargo.lock comes from the egui fork that the pinned craft-libs rev
              is built with (craft::egui_fork), craft-libs and winit packages come from their pinned
              revs, and Cargo.lock holds one version of the windows crate at most
-  clippy     cargo clippy --workspace --all-targets -- -D warnings
-  test       the workspace tests, then the tests of this xtask package
+  clippy     cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings
+  test       the workspace tests with craft-journal/fs, then the tests of this xtask package
   test-lint  tests that a wrong result can pass, in the lines changed since a base (xtask/src/test_lint.rs);
              `test-lint --base <rev>` sets the base, `test-lint --all` lists every hit and does not fail
   layers     the crate layers, the apps' banned dependencies and the manifest rules (AGENTS.md)
@@ -65,6 +68,8 @@ commands:
   bench      the end-to-end benchmarks, or with `--platform` this operating system's own
              benchmarks; `--quick` makes a short run, and the report goes to bench/ in the
              target folder (`bench --help` lists the options)
+
+The clippy and test steps also enable the shellcraft-model/palette-import fixture suite.
 ";
 
 fn main() -> ExitCode {
@@ -196,8 +201,8 @@ fn fmt(root: &Path, log: &mut StepLog) -> Result<(), String> {
 
 fn clippy(root: &Path, log: &mut StepLog) -> Result<(), String> {
     let mut c = runner::cargo(root);
-    c.args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]);
-    runner::run(c, log.command("cargo clippy --workspace --all-targets -- -D warnings"))
+    c.args(["clippy", "--workspace", "--all-targets", "--features", CHECK_FEATURES, "--", "-D", "warnings"]);
+    runner::run(c, log.command(&format!("cargo clippy --workspace --all-targets --features {CHECK_FEATURES} -- -D warnings")))
 }
 
 /// The workspace tests without this package, then this package's own unit tests.
@@ -208,7 +213,8 @@ fn clippy(root: &Path, log: &mut StepLog) -> Result<(), String> {
 /// tests build into a test executable of their own, so the second command does not replace the
 /// running one either.
 fn test(root: &Path, log: &mut StepLog) -> Result<(), String> {
-    let (workspace, label) = runner::nextest_or_test(root, XTASK_PACKAGE, TestMode::CargoTest, &[] as &[&str]).map_err(String::from)?;
+    let (workspace, label) =
+        runner::nextest_or_test(root, XTASK_PACKAGE, TestMode::CargoTest, &["--features", CHECK_FEATURES]).map_err(String::from)?;
     let own_label = format!("cargo test --package {XTASK_PACKAGE} --bins");
     if workspace::members(root)?.iter().any(|name| name != XTASK_PACKAGE) {
         log.command(&format!("{label} && {own_label}"));

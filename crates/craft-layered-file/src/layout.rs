@@ -58,7 +58,8 @@ pub fn compose(scope: Scope, base: &str, section: &str, device: &DeviceId, marke
             let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
             let (begin, end) = (markers.begin(device), markers.end(device));
             let mut out = String::with_capacity(base.len() + section.len() + begin.len() + end.len() + 4 * nl.len());
-            out.push_str(&base_before_marker(base, nl));
+            out.push_str(base);
+            out.push_str(base_final_break(base, nl));
             out.push_str(&begin);
             out.push_str(nl);
             push_lines(&mut out, section, nl);
@@ -73,24 +74,18 @@ pub fn compose(scope: Scope, base: &str, section: &str, device: &DeviceId, marke
     Ok(text)
 }
 
-/// `text` with a line break after it when it is not empty and does not end with one.
-pub(crate) fn with_final_break(text: &str, nl: &str) -> String {
-    let mut out = String::with_capacity(text.len() + nl.len());
-    push_lines(&mut out, text, nl);
-    out
-}
-
-/// The base as [`compose`] writes it in front of the begin marker: with a final line break, except
-/// when it is only byte order marks, which stay at the start of the marker's line.
-fn base_before_marker(base: &str, nl: &str) -> String {
-    if base.trim_start_matches(BOM).is_empty() { base.to_owned() } else { with_final_break(base, nl) }
+/// The break before the begin marker. A base of only byte order marks stays on its line.
+fn base_final_break<'a>(base: &str, nl: &'a str) -> &'a str {
+    if base.trim_start_matches(BOM).is_empty() { "" } else { final_break(base, nl) }
 }
 
 fn push_lines(out: &mut String, text: &str, nl: &str) {
     out.push_str(text);
-    if !text.is_empty() && !text.ends_with('\n') {
-        out.push_str(nl);
-    }
+    out.push_str(final_break(text, nl));
+}
+
+fn final_break<'a>(text: &str, nl: &'a str) -> &'a str {
+    if !text.is_empty() && !text.ends_with('\n') { nl } else { "" }
 }
 
 /// A managed file read back into its parts by [`read_file`].
@@ -150,6 +145,22 @@ pub struct Damaged {
 /// order mark (U+FEFF) in front of a marker does not stop the line from being read as one; at the
 /// start of the file it stays in [`Parts::before`].
 pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers) -> Result<Parts, Damaged> {
+    read_parts(scope, file, device, markers).map(FileParts::into_owned)
+}
+
+struct FileParts<'a> {
+    before: &'a str,
+    section: Option<&'a str>,
+    after: &'a str,
+}
+
+impl FileParts<'_> {
+    fn into_owned(self) -> Parts {
+        Parts { before: self.before.to_owned(), section: self.section.map(str::to_owned), after: self.after.to_owned() }
+    }
+}
+
+fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, markers: &Markers) -> Result<FileParts<'a>, Damaged> {
     enum At<'a> {
         Before,
         /// Inside the section, which starts at this byte offset after the begin marker on this
@@ -180,7 +191,7 @@ pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers)
                     at = At::Inside(next, n, line);
                 }
                 (MarkerLine::End(_), At::Inside(start, _, _)) => {
-                    section = Some(file.get(*start..offset).unwrap_or_default().to_owned());
+                    section = Some(file.get(*start..offset).unwrap_or_default());
                     after_start = next;
                     at = At::After;
                 }
@@ -201,11 +212,7 @@ pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers)
             return Err(Damaged { kind: DamageKind::Indented, line: i + 1, text: line.to_owned() });
         }
     }
-    Ok(Parts {
-        before: file.get(..before_end).unwrap_or_default().to_owned(),
-        section,
-        after: file.get(after_start..).unwrap_or_default().to_owned(),
-    })
+    Ok(FileParts { before: file.get(..before_end).unwrap_or_default(), section, after: file.get(after_start..).unwrap_or_default() })
 }
 
 /// What changed in a managed file since its last write, from [`local_edit`].
@@ -227,18 +234,18 @@ pub enum LocalEdit {
 ///
 /// `base` and `section` are the parts [`compose`] was given for the last write.
 pub fn local_edit(scope: Scope, base: &str, section: &str, file: &str, device: &DeviceId, markers: &Markers) -> Result<LocalEdit, Damaged> {
-    let parts = read_file(scope, file, device, markers)?;
+    let parts = read_parts(scope, file, device, markers)?;
     if scope != Scope::SharedBase {
-        return Ok(if file == base { LocalEdit::None } else { LocalEdit::Whole(parts.before) });
+        return Ok(if file == base { LocalEdit::None } else { LocalEdit::Whole(parts.before.to_owned()) });
     }
     let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
-    if parts.before != base_before_marker(base, nl) || !parts.after.is_empty() {
-        return Ok(LocalEdit::Outside(parts));
+    if parts.before.strip_prefix(base) != Some(base_final_break(base, nl)) || !parts.after.is_empty() {
+        return Ok(LocalEdit::Outside(parts.into_owned()));
     }
     match parts.section {
-        Some(s) if s == with_final_break(section, nl) => Ok(LocalEdit::None),
-        Some(s) => Ok(LocalEdit::Section(s)),
-        None => Ok(LocalEdit::Outside(Parts { before: parts.before, section: None, after: parts.after })),
+        Some(s) if s.strip_prefix(section) == Some(final_break(section, nl)) => Ok(LocalEdit::None),
+        Some(s) => Ok(LocalEdit::Section(s.to_owned())),
+        None => Ok(LocalEdit::Outside(parts.into_owned())),
     }
 }
 
@@ -263,7 +270,8 @@ impl Parts {
             None => (false, self.before.as_str()),
         };
         let base = base.strip_prefix(BOM).unwrap_or(base);
-        let added = ["\n", "\r\n"].iter().find_map(|nl| before.strip_prefix(base_before_marker(base, nl).as_str()))?;
+        let tail = before.strip_prefix(base)?;
+        let added = ["\n", "\r\n"].iter().find_map(|nl| tail.strip_prefix(base_final_break(base, nl)))?;
         let mut section = added.to_owned();
         section.push_str(self.section.as_deref().unwrap_or_default());
         section.push_str(&self.after);

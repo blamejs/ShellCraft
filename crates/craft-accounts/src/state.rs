@@ -56,7 +56,8 @@ pub struct Limit {
 ///
 /// Of two records for the same target, the one with the later `stamp` wins. With equal stamps a
 /// mark wins over an end, because an end counts only when its event came after the mark was set;
-/// of two marks with equal stamps, the later `until` wins, then [`BlockKind::Usage`]. This is a
+/// of two marks with equal stamps, the later `until` wins, then [`BlockKind::Usage`]. An expired
+/// mark counts as a mark that wins over every mark with the same stamp and `until`. This is a
 /// total order, so merging is the same in every order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LimitRecord {
@@ -75,13 +76,21 @@ pub enum LimitRecord {
         /// The server time of the event that ended the mark.
         stamp: Timestamp,
     },
+    /// A mark whose time has passed, as [`SyncedState::prune`] leaves it. It puts no limit in
+    /// effect at any time.
+    Expired {
+        /// The server time of the reading or error that set the mark.
+        stamp: Timestamp,
+        /// When the limit ended, in server time.
+        until: Timestamp,
+    },
 }
 
 impl LimitRecord {
     /// The server time at which the record was made.
     pub fn stamp(&self) -> Timestamp {
         match *self {
-            Self::Mark { stamp, .. } | Self::End { stamp } => stamp,
+            Self::Mark { stamp, .. } | Self::End { stamp } | Self::Expired { stamp, .. } => stamp,
         }
     }
 
@@ -89,7 +98,7 @@ impl LimitRecord {
     pub fn limit_at(&self, now: Timestamp) -> Option<Limit> {
         match *self {
             Self::Mark { until, kind, .. } if until > now => Some(Limit { until, kind }),
-            Self::Mark { .. } | Self::End { .. } => None,
+            Self::Mark { .. } | Self::End { .. } | Self::Expired { .. } => None,
         }
     }
 
@@ -98,16 +107,18 @@ impl LimitRecord {
         let key = |r: &Self| match *r {
             Self::End { stamp } => (stamp, 0, Timestamp(i64::MIN), 0),
             Self::Mark { stamp, until, kind } => (stamp, 1, until, kind.rank()),
+            // Above the rank of every kind.
+            Self::Expired { stamp, until } => (stamp, 1, until, u8::MAX),
         };
         key(self).cmp(&key(other))
     }
 
-    /// The record with a mark that ended at or before `now` replaced by an end at the same stamp.
-    /// The end still beats every record with an earlier stamp, so an older mark that arrives
-    /// later from another device does not come back.
+    /// The record with a mark that ended at or before `now` replaced by [`Self::Expired`]. It wins
+    /// over the mark it replaces and over every record that mark won over, so neither that mark
+    /// nor an older one comes back when it arrives later from another device.
     fn pruned(self, now: Timestamp) -> Self {
         match self {
-            Self::Mark { stamp, until, .. } if until <= now => Self::End { stamp },
+            Self::Mark { stamp, until, .. } if until <= now => Self::Expired { stamp, until },
             other => other,
         }
     }
@@ -247,8 +258,9 @@ impl SyncedState {
         changed
     }
 
-    /// Turns every mark that ended at or before `now` into an end record with the same stamp,
-    /// so it is no longer stored as a limit. Returns whether the state changed.
+    /// Turns every mark that ended at or before `now` into [`LimitRecord::Expired`], so it is no
+    /// longer stored as a limit and merging a copy that still holds the mark does not bring it
+    /// back. Returns whether the state changed.
     pub fn prune(&mut self, now: Timestamp) -> bool {
         let mut changed = false;
         for record in self.account.iter_mut().chain(self.meters.values_mut()) {

@@ -116,10 +116,10 @@ impl Markers {
     }
 
     fn render(&self, device: &DeviceId, which: &str) -> String {
-        let body = format!("{}:v{MARKER_VERSION} machine {device} {which}", self.tag);
+        let tag = &self.tag;
         match self.syntax {
-            CommentSyntax::Html => format!("<!-- {body} -->"),
-            CommentSyntax::Hash => format!("# {body}"),
+            CommentSyntax::Html => format!("<!-- {tag}:v{MARKER_VERSION} machine {device} {which} -->"),
+            CommentSyntax::Hash => format!("# {tag}:v{MARKER_VERSION} machine {device} {which}"),
         }
     }
 
@@ -144,7 +144,7 @@ impl Markers {
         if !known {
             return Some(MarkerLine::UnknownVersion);
         }
-        Some(self.read_exact(trimmed).unwrap_or(MarkerLine::Unreadable))
+        Some(self.read_exact(trimmed, digits).unwrap_or(MarkerLine::Unreadable))
     }
 
     /// Whether `line` is ordinary text only because [`CommentSyntax::Hash`] takes no white space
@@ -170,13 +170,18 @@ impl Markers {
 
     /// The begin or end marker that `trimmed` is, written exactly as [`Markers::begin`] and
     /// [`Markers::end`] write it.
-    fn read_exact(&self, trimmed: &str) -> Option<MarkerLine> {
+    fn read_exact(&self, trimmed: &str, digits: usize) -> Option<MarkerLine> {
         let body = match self.syntax {
             CommentSyntax::Html => trimmed.strip_prefix("<!-- ")?.strip_suffix(" -->")?,
             CommentSyntax::Hash => trimmed.strip_prefix("# ")?,
         };
         let rest = body.strip_prefix(self.tag.as_str())?.strip_prefix(':')?;
-        let rest = rest.strip_prefix(&format!("v{MARKER_VERSION} machine "))?;
+        // The classifier has checked the value. Exact markers also require canonical digits.
+        let (version, rest) = rest.strip_prefix('v')?.split_at_checked(digits)?;
+        if version.len() > 1 && version.starts_with('0') {
+            return None;
+        }
+        let rest = rest.strip_prefix(" machine ")?;
         let (id, which) = rest.split_once(' ')?;
         let device = DeviceId::parse(id).ok()?;
         match which {
