@@ -63,7 +63,7 @@ const END_TO_END: &[Bench] = &[
 const PLATFORM: &[PlatformBench] = &[
     PlatformBench { bench: Bench { package: "craft-process", target: "process" }, os: &["linux", "macos", "windows"] },
     PlatformBench { bench: Bench { package: "craft-pty", target: "pty" }, os: &["linux", "macos", "windows"] },
-    PlatformBench { bench: Bench { package: "shellcraft-host-core", target: "session" }, os: &["linux", "windows"] },
+    PlatformBench { bench: Bench { package: "shellcraft-host-core", target: "session" }, os: &["linux", "macos", "windows"] },
 ];
 
 /// The environment variable whose value the report records as the host's name.
@@ -677,8 +677,11 @@ mod tests {
         assert_eq!(select(&on, "windows", &[A], &platform), [C]);
         assert!(select(&on, "linux", &[A], &platform).is_empty());
         let process = Bench { package: "craft-process", target: "process" };
+        let session = Bench { package: "shellcraft-host-core", target: "session" };
         for os in ["linux", "macos", "windows"] {
-            assert!(select(&on, os, END_TO_END, PLATFORM).contains(&process), "{os} is missing the ordinary process benchmark");
+            let selected = select(&on, os, END_TO_END, PLATFORM);
+            assert!(selected.contains(&process), "{os} is missing the ordinary process benchmark");
+            assert!(selected.contains(&session), "{os} is missing the terminal session benchmark");
         }
     }
 
