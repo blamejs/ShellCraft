@@ -1,0 +1,30 @@
+[package]
+name = "shellcraft-host-core"
+description = "The native owner of one ShellCraft terminal session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+craft-pty = { path = "../craft-pty" }
+craft-term-grid = { path = "../craft-term-grid" }
+shellcraft-model = { path = "../shellcraft-model" }
+shellcraft-proto = { path = "../shellcraft-proto", features = ["local-session"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+stats_alloc.workspace = true
+tempfile = "3"
+
+[[bench]]
+name = "session"
+harness = false
+
+[lints]
+workspace = true

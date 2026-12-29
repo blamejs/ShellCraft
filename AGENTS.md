@@ -149,6 +149,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-host-core` | L3 |
 | `shellcraft-model` | L0 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
@@ -157,6 +158,11 @@ check, and CI runs it on Linux, macOS and Windows.
 | `xtask` | tooling, outside the layers |
 
 `craft-queue`'s `mio` feature links an OS poller. Only crates at L2 or above turn it on.
+
+The `craft-chat` row covers its L0 model. Its optional `http` transport belongs to L2.
+The Anthropic and OpenAI adapters use the model in their production dependencies.
+`cargo xtask layers` checks their normal and build dependency graphs on release targets and
+WebAssembly. Their integration tests can use the transport through development dependencies.
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
 `craft-keywrap`, `craft-scrub`, `craft-term-grid`, `craft-oauth`, `craft-chat`'s `http` feature or
@@ -378,6 +384,7 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 | `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
 | `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
+| `crates/shellcraft-host-core/src/unix.rs` | nonblocking PTY input, output, and screen updates |
 | `crates/shellcraft-proto/src` | checking and applying screen frame sequence state |
 
 ### Translations

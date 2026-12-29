@@ -56,7 +56,10 @@ const END_TO_END: &[Bench] = &[
 /// The platform set, which `cargo xtask bench --platform` runs on the operating systems each row
 /// names. The pull request that adds one of these benchmarks adds its row here, in order by package
 /// and target.
-const PLATFORM: &[PlatformBench] = &[PlatformBench { bench: Bench { package: "craft-pty", target: "pty" }, os: &["linux", "macos", "windows"] }];
+const PLATFORM: &[PlatformBench] = &[
+    PlatformBench { bench: Bench { package: "craft-pty", target: "pty" }, os: &["linux", "macos", "windows"] },
+    PlatformBench { bench: Bench { package: "shellcraft-host-core", target: "session" }, os: &["linux"] },
+];
 
 /// The environment variable whose value the report records as the host's name.
 const HOST_LABEL: &str = "BENCH_HOST";
