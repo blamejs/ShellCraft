@@ -25,7 +25,7 @@ pub use unix::io_loop::{LoopWaker, Output, PtyLoop, Turn};
 #[cfg(unix)]
 pub use unix::pty::{Pty, ReadResult, TermMode, WriteResult};
 #[cfg(unix)]
-pub use unix::spawn::{Child, FALLBACK_SHELL, Spawn, login_shell, shell_from};
+pub use unix::spawn::{Child, FALLBACK_SHELL, ObservedExit, Spawn, login_shell, shell_from};
 
 /// The size of a terminal in cells and, where available, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
