@@ -239,7 +239,7 @@ pub(crate) fn marker_search_tail(mut remaining: &str, may_contain_marker: impl F
 /// Translate the one-based line number of a suffix back to the original text.
 pub(crate) fn absolute_line_number(text: &str, skipped: usize, line: usize) -> usize {
     let prefix = text.get(..skipped).unwrap_or_default();
-    prefix.bytes().filter(|byte| *byte == b'\n').count() + line
+    memchr::memchr_iter(b'\n', prefix.as_bytes()).count() + line
 }
 
 /// The lines of `text` with their numbers from 1, without their line breaks (`\n` or `\r\n`).

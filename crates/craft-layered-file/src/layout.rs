@@ -186,10 +186,9 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
         /// Inside the section, which starts at this byte offset after the begin marker on this
         /// line.
         Inside(usize, usize, &'a str),
-        After,
     }
     let mut at = At::Before;
-    let (mut before_end, mut section, mut after_start) = (file.len(), None, file.len());
+    let mut before_end = file.len();
     let remaining = markers.marker_search_tail(file);
     let skipped = file.len() - remaining.len();
     let mut offset = skipped;
@@ -202,23 +201,24 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
             if scope != Scope::SharedBase {
                 return Err(damaged(DamageKind::MarkerOutsideSharedBase));
             }
-            match (kind, &at) {
-                (MarkerLine::UnknownVersion, _) => return Err(damaged(DamageKind::UnknownVersion)),
-                (MarkerLine::Unreadable, _) => return Err(damaged(DamageKind::Unreadable)),
-                (MarkerLine::Begin(id) | MarkerLine::End(id), _) if &id != device => return Err(damaged(DamageKind::OtherDevice(id))),
-                (MarkerLine::Begin(_), At::Before) => {
+            match (device_marker(kind, device).map_err(damaged)?, &at) {
+                (DeviceMarker::Begin, At::Before) => {
                     // A byte order mark at the start of the file stays with the text before the
                     // section, so the file reads back as it was written.
                     before_end = if offset == 0 { line.len() - line.trim_start_matches(BOM).len() } else { offset };
                     at = At::Inside(next, n, line);
                 }
-                (MarkerLine::End(_), At::Inside(start, _, _)) => {
-                    section = Some(file.get(*start..offset).unwrap_or_default());
-                    after_start = next;
-                    at = At::After;
+                (DeviceMarker::End, At::Inside(start, _, _)) => {
+                    let after = file.get(next..).unwrap_or_default();
+                    if !after.is_empty() {
+                        check_trailing_markers(file, after, device, markers)?;
+                    }
+                    let before = file.get(..before_end).unwrap_or_default();
+                    let section = Some(file.get(*start..offset).unwrap_or_default());
+                    return Ok(FileParts { before, section, after });
                 }
-                (MarkerLine::End(_), At::Before) => return Err(damaged(DamageKind::EndWithoutBegin)),
-                (_, _) => return Err(damaged(DamageKind::Repeated)),
+                (DeviceMarker::End, At::Before) => return Err(damaged(DamageKind::EndWithoutBegin)),
+                (DeviceMarker::Begin, At::Inside(..)) => return Err(damaged(DamageKind::Repeated)),
             }
         }
         offset = next;
@@ -229,12 +229,39 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
     // `compose` always writes the markers unindented, so in a file without a section an indented
     // one was changed outside the program.
     if scope == Scope::SharedBase
-        && section.is_none()
         && let Some((n, line)) = markers.first_indented_marker(remaining)
     {
         return Err(Damaged { kind: DamageKind::Indented, line: absolute_line_number(file, skipped, n), text: line.to_owned() });
     }
-    Ok(FileParts { before: file.get(..before_end).unwrap_or_default(), section, after: file.get(after_start..).unwrap_or_default() })
+    Ok(FileParts { before: file, section: None, after: "" })
+}
+
+enum DeviceMarker {
+    Begin,
+    End,
+}
+
+fn device_marker(marker: MarkerLine, device: &DeviceId) -> Result<DeviceMarker, DamageKind> {
+    match marker {
+        MarkerLine::UnknownVersion => Err(DamageKind::UnknownVersion),
+        MarkerLine::Unreadable => Err(DamageKind::Unreadable),
+        MarkerLine::Begin(id) | MarkerLine::End(id) if &id != device => Err(DamageKind::OtherDevice(id)),
+        MarkerLine::Begin(_) => Ok(DeviceMarker::Begin),
+        MarkerLine::End(_) => Ok(DeviceMarker::End),
+    }
+}
+
+fn check_trailing_markers(file: &str, after: &str, device: &DeviceId, markers: &Markers) -> Result<(), Damaged> {
+    let remaining = markers.marker_search_tail(after);
+    let skipped = file.len() - remaining.len();
+    for (i, raw) in remaining.split_inclusive('\n').enumerate() {
+        let line = strip_break(raw);
+        if let Some(marker) = markers.classify(line) {
+            let kind = device_marker(marker, device).err().unwrap_or(DamageKind::Repeated);
+            return Err(Damaged { kind, line: absolute_line_number(file, skipped, i + 1), text: line.to_owned() });
+        }
+    }
+    Ok(())
 }
 
 /// What changed in a managed file since its last write, from [`local_edit`].
