@@ -41,9 +41,11 @@
 //! [`MAX_KEPT`] bytes. Past either limit the reply fails with [`Fault::Malformed`].
 
 use std::borrow::Cow;
+use std::fmt;
 
 use craft_chat::{CallError, Event, Fault, Opaque, SseEvent, StopReason, StreamDecoder, TokenUsage};
-use serde::Deserialize;
+use serde::de::Visitor;
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 use crate::encode::trim_json;
@@ -119,18 +121,25 @@ impl OpenAiDecoder {
             let skipped: AddedItem<'_> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
             return if skipped.kind.as_ref() == expected.as_ref() { Ok(()) } else { Err(MALFORMED) };
         }
-        let wire: WireItem<'_> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
-        match (item, wire.kind.as_ref()) {
+        let (kind, role, phase, arguments) = if matches!(item, Item::Call { streamed: false }) {
+            let wire: WireItem<'_, ItemString<'_>> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
+            (wire.kind, wire.role, wire.phase, wire.arguments.map(|value| value.0))
+        } else {
+            let wire: WireItem<'_, CheckedArguments> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
+            (wire.kind, wire.role, wire.phase, None)
+        };
+        match (item, kind.as_ref()) {
             // A message with a phase is kept, so the next request can send the phase back.
-            (Item::Message, "message") if wire.phase.is_some() && wire.role.as_deref() == Some("assistant") => self.keep(raw, out)?,
+            (Item::Message, "message") if phase.is_some() && role.as_deref() == Some("assistant") => self.keep(raw, out)?,
             (Item::Message, "message") => {}
             (Item::Reasoning, "reasoning") => self.keep(raw, out)?,
             (Item::Call { streamed }, "function_call") => {
                 // An item that arrives with its arguments and no nonempty deltas keeps those arguments.
-                if let (false, Some(arguments)) = (streamed, wire.arguments) {
-                    let arguments = trim_json(&arguments);
-                    if !arguments.is_empty() {
-                        out.push(Event::ToolArguments { index, delta: arguments.to_owned() });
+                if let (false, Some(arguments)) = (streamed, arguments) {
+                    let trimmed = trim_json(&arguments);
+                    if !trimmed.is_empty() {
+                        let delta = if trimmed.len() == arguments.len() { arguments.into_owned() } else { trimmed.to_owned() };
+                        out.push(Event::ToolArguments { index, delta });
                     }
                 }
                 out.push(Event::ToolCallEnd { index });
@@ -293,8 +302,29 @@ fn item_string(field: Option<&RawValue>) -> Result<Option<Cow<'_, str>>, CallErr
     field.map(|raw| serde_json::from_str::<ItemString<'_>>(raw.get()).map(|value| value.0).map_err(|_| MALFORMED)).transpose()
 }
 
+/// Checks the string in a completed item without keeping an echoed copy of arguments already sent.
+struct CheckedArguments;
+
+impl<'de> Deserialize<'de> for CheckedArguments {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(Self)
+    }
+}
+
+impl Visitor<'_> for CheckedArguments {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+}
+
 #[derive(Deserialize)]
-struct WireItem<'a> {
+struct WireItem<'a, Arguments> {
     #[serde(rename = "type", borrow)]
     kind: Cow<'a, str>,
     // Read only to check that a known item's `call_id` and `name` are strings.
@@ -302,8 +332,7 @@ struct WireItem<'a> {
     _call_id: Option<Cow<'a, str>>,
     #[serde(rename = "name", borrow)]
     _name: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    arguments: Option<Cow<'a, str>>,
+    arguments: Option<Arguments>,
     #[serde(borrow)]
     role: Option<Cow<'a, str>>,
     #[serde(borrow)]

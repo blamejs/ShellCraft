@@ -41,10 +41,11 @@
 //!
 //! # Thread model and costs
 //!
-//! [`Command::spawn`] starts the program synchronously. Each run then has one supervisor thread,
-//! one reader thread per output stream, and, for [`Stdin::Bytes`], one writer thread. A reader waits
-//! for its own pipe or for capture to stop. The supervisor waits on a channel that the
-//! readers and [`RunningProcess::kill`] write to, with a timeout of at most 25 ms between checks
+//! [`Command::spawn`] starts the program synchronously. Each run then has one supervisor thread
+//! and one reader thread per output stream. Nonempty [`Stdin::Bytes`] starts a writer thread.
+//! Empty input closes the pipe directly. A reader waits for its own pipe or for capture to stop.
+//! The supervisor waits on a channel that the readers and [`RunningProcess::kill`] write to, with
+//! a timeout of at most 25 ms between checks
 //! of the exit status, the cancel token and the deadlines. [`Command::run`] and
 //! [`RunningProcess::wait`] keep the caller waiting until the result is ready. To keep a UI
 //! responsive, call [`Command::spawn`] on a worker and poll [`RunningProcess::try_result`] on the
@@ -59,6 +60,7 @@ mod capture;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+mod input_pipe;
 mod output_pipe;
 mod platform;
 pub mod process;

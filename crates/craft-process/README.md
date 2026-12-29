@@ -21,12 +21,15 @@ fn main() -> Result<(), craft_process::Error> {
 - `Command` starts a program with stdin set to the null device, to bytes the caller gives
   (`Stdin::Bytes`), or to a pipe the caller writes to (`Stdin::Piped`). stdin is never inherited.
   A program that opens the terminal itself (`/dev/tty` on Unix) can still wait at a prompt
-  there until a deadline stops it. Writing `Stdin::Bytes` to a program that exits early relies on
+  there until a deadline stops it. On Unix and Windows, the supervisor stops the `Stdin::Bytes`
+  writer when the run ends, even if another process still holds the read end.
+  Writing `Stdin::Bytes` to a program that exits early relies on
   `SIGPIPE` being ignored, as the Rust runtime sets it.
 - Every run has a wall-clock deadline (2 minutes unless `timeout` sets another) and, with
   `idle_timeout`, an idle deadline: the run stops when the program writes nothing for that long.
   A `CancelToken`, `RunningProcess::kill` and dropping the `RunningProcess` stop it too.
-  `Output::end` says how the run ended: `Exited`, `TimedOut`, `Idle`, `Canceled` or `Killed`.
+  A canceled token wakes every run that uses it. `Output::end` says how the run ended: `Exited`,
+  `TimedOut`, `Idle`, `Canceled` or `Killed`.
 - stdout and stderr are read on their own threads into capped buffers (16 MiB and 1 MiB unless
   set). Past its cap a stream keeps counting its bytes and keeps its last bytes, at most 16 KiB,
   in `Stream::tail`. `on_stdout_line` and `on_stderr_line` get each line as it arrives; a line
@@ -64,10 +67,11 @@ the failure maps `Error::kind` to its own translated text.
 gets a handle once startup succeeds and can continue while the supervisor tracks the run.
 Startup counts toward the wall-clock deadline, which the supervisor begins checking after startup.
 
-Each run has one supervisor thread, one reader thread per output stream, and, for `Stdin::Bytes`,
-one writer thread that ends when the bytes are written. The supervisor waits on a channel that
-the readers and `RunningProcess::kill` write to. Its waits last at most 25 ms between checks of the
-exit status, the cancel token and the deadlines. After the run ends, the supervisor waits
+Each run has one supervisor thread and one reader thread per output stream. Nonempty
+`Stdin::Bytes` starts a writer thread that ends when the bytes are written. Empty input closes
+the pipe directly. The supervisor waits on a channel that the readers and `RunningProcess::kill`
+write to. Its waits last at most 25 ms between checks of the exit status, the cancel token and the
+deadlines. After the run ends, the supervisor waits
 at most 5 s for a killed program to be gone and at most 2 s for the output pipes to close. A
 program still running after the 5 s grace is reaped on a thread of its own once it exits, and the
 result does not wait for it; when no thread can be started, the supervisor waits for the killed

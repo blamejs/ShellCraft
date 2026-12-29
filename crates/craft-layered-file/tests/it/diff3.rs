@@ -94,6 +94,12 @@ fn a_merge_keeps_the_line_breaks_of_the_texts() {
 }
 
 #[test]
+fn a_crlf_outside_the_conflict_controls_the_marker_lines() {
+    let out = merge("start\nold\nsame\nend\n", "start\nmine\nsame\nend\r\n", "start\ntheirs\nsame\nend\n").unwrap();
+    assert_eq!(out.conflicts, 1);
+    assert_eq!(out.text, "start\n<<<<<<< mine\r\nmine\n=======\r\ntheirs\n>>>>>>> theirs\r\nsame\nend\r\n");
+}
+#[test]
 fn texts_with_more_lines_than_the_limit_are_not_diffed() {
     let long = "x\n".repeat(MAX_DIFF_LINES + 1);
     assert_eq!(diff3("", &long, "").unwrap_err(), DiffError::TooManyLines);

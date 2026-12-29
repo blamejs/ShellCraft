@@ -15,9 +15,6 @@ pub const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
 /// The longest access or refresh token accepted, in bytes.
 const MAX_TOKEN: usize = 16 * 1024;
 
-/// The longest `scope` value accepted, in bytes.
-const MAX_SCOPE: usize = 4096;
-
 /// The request that redeems an authorization code: a `POST` of a form body to the token endpoint.
 ///
 /// The body holds the code and the code verifier, so it is cleared when the request is dropped.
@@ -123,12 +120,12 @@ pub fn parse_token_response(status: u16, body: &[u8]) -> Result<Tokens, Error> {
     let Ok(wire) = serde_json::from_str::<Wire>(body) else { return Err(Error::BadTokenResponse) };
     let bearer = wire.token_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("bearer"));
     let token = |value: &Zeroizing<String>| all_in(value, MAX_TOKEN, is_vschar);
-    let scope_ok = |scope: &String| scope.split(' ').all(|part| all_in(part, MAX_SCOPE, is_nqchar)) && scope.len() <= MAX_SCOPE;
+    let scope_ok = |scope: &str| scope.split(' ').all(|part| all_in(part, MAX_TOKEN_RESPONSE, is_nqchar));
     let usable = wire.error.is_none()
         && bearer
         && wire.access_token.as_ref().is_some_and(token)
         && wire.refresh_token.as_ref().is_none_or(token)
-        && wire.scope.as_ref().is_none_or(scope_ok);
+        && wire.scope.as_deref().is_none_or(scope_ok);
     let (true, Some(access)) = (usable, wire.access_token) else { return Err(Error::BadTokenResponse) };
     Ok(Tokens {
         access: AccessToken::new(access),

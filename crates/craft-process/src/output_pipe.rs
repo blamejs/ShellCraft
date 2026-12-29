@@ -1,8 +1,10 @@
 //! Interruptible output reads used by the process supervisor.
 
+#[cfg(unix)]
+pub(crate) use imp::stop_signal;
 pub(crate) use imp::{Pipe, Stop, prepare};
 #[cfg(windows)]
-pub(crate) use imp::{pair, stdin_pair};
+pub(crate) use imp::{pair, stdin_pair, until_stopped};
 
 /// Reads into the capture loop's reusable buffer. Overlapped I/O takes ownership of the
 /// buffer until completion. It returns that same buffer instead of copying into a second one.
@@ -44,10 +46,15 @@ mod imp {
         }
     }
 
+    pub(crate) fn stop_signal() -> io::Result<(UnixStream, Stop)> {
+        let (wake, stop) = UnixStream::pair()?;
+        Ok((wake, Stop(stop)))
+    }
+
     pub(crate) fn prepare(pipe: Pipe) -> io::Result<(Prepared, Stop)> {
         fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
-        let (wake, stop) = UnixStream::pair()?;
-        Ok((Prepared { pipe, wake }, Stop(stop)))
+        let (wake, stop) = stop_signal()?;
+        Ok((Prepared { pipe, wake }, stop))
     }
 
     pub(crate) struct Prepared {
@@ -221,12 +228,16 @@ mod imp {
     }
 
     async fn read_until_stopped(pipe: &mut AsyncFd<File>, stopped: &mut oneshot::Receiver<()>, buffer: Vec<u8>) -> Option<BufResult<usize, Vec<u8>>> {
-        let mut reading = pin!(pipe.read(buffer));
+        until_stopped(stopped, pipe.read(buffer)).await
+    }
+
+    pub(crate) async fn until_stopped<T>(stopped: &mut oneshot::Receiver<()>, operation: impl Future<Output = T>) -> Option<T> {
+        let mut operation = pin!(operation);
         poll_fn(|cx| {
             if Pin::new(&mut *stopped).poll(cx).is_ready() {
                 return Poll::Ready(None);
             }
-            reading.as_mut().poll(cx).map(Some)
+            operation.as_mut().poll(cx).map(Some)
         })
         .await
     }

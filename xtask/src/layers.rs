@@ -480,11 +480,19 @@ impl<'v> Graph<'v> {
     }
 }
 
-/// The workspace members and their resolved dependencies, from `cargo metadata` output with its
-/// `resolve` graph (not `--no-deps`).
-pub fn packages(metadata: &[u8]) -> Result<Vec<Package>, String> {
-    let value: serde_json::Value = serde_json::from_slice(metadata).map_err(|e| format!("cargo metadata: {e}"))?;
-    let graph = Graph::parse(&value)?;
+fn parse_metadata(metadata: &[u8]) -> Result<serde_json::Value, String> {
+    serde_json::from_slice(metadata).map_err(|e| format!("cargo metadata: {e}"))
+}
+
+#[cfg(test)]
+fn packages(metadata: &[u8]) -> Result<Vec<Package>, String> {
+    packages_from(&parse_metadata(metadata)?)
+}
+
+/// The workspace members and their resolved dependencies, from `cargo metadata` with its
+/// `resolve` graph.
+fn packages_from(value: &serde_json::Value) -> Result<Vec<Package>, String> {
+    let graph = Graph::parse(value)?;
     graph
         .members
         .iter()
@@ -1710,9 +1718,12 @@ fn folder_problems(name: &str, root: &Path, dir: &Path) -> Vec<String> {
 /// Cargo's output folders in `cargo metadata` output: `target_directory`, and `build_directory`
 /// where Cargo reports one.
 pub fn output_dirs(metadata: &[u8]) -> Result<Vec<PathBuf>, String> {
-    let value: serde_json::Value = serde_json::from_slice(metadata).map_err(|e| format!("cargo metadata: {e}"))?;
-    let target = str_field(&value, "target_directory").ok_or("cargo metadata: no `target_directory`")?;
-    Ok([Some(target), str_field(&value, "build_directory")].into_iter().flatten().map(PathBuf::from).collect())
+    output_dirs_from(&parse_metadata(metadata)?)
+}
+
+fn output_dirs_from(value: &serde_json::Value) -> Result<Vec<PathBuf>, String> {
+    let target = str_field(value, "target_directory").ok_or("cargo metadata: no `target_directory`")?;
+    Ok([Some(target), str_field(value, "build_directory")].into_iter().flatten().map(PathBuf::from).collect())
 }
 
 /// Runs every rule over the workspace.
@@ -1735,13 +1746,13 @@ fn check_workspace(root: &Path, wasm_crates: &[&str], targets: &[&str]) -> Resul
     let agents_path = root.join("AGENTS.md");
     let agents = std::fs::read_to_string(&agents_path).map_err(|e| format!("read {}: {e}", agents_path.display()))?;
     let table = parse_table(&agents)?;
-    let metadata = workspace::resolved_metadata(root)?;
-    let packages = packages(&metadata)?;
-    let output_dirs = output_dirs(&metadata)?;
-    // The root as Cargo spells it, which the member paths share.
-    let cargo_root = {
-        let value: serde_json::Value = serde_json::from_slice(&metadata).map_err(|e| format!("cargo metadata: {e}"))?;
-        PathBuf::from(str_field(&value, "workspace_root").ok_or("cargo metadata: no `workspace_root`")?)
+    let (packages, output_dirs, cargo_root) = {
+        let metadata = parse_metadata(&workspace::resolved_metadata(root)?)?;
+        let packages = packages_from(&metadata)?;
+        let output_dirs = output_dirs_from(&metadata)?;
+        // The root as Cargo spells it, which the member paths share.
+        let cargo_root = PathBuf::from(str_field(&metadata, "workspace_root").ok_or("cargo metadata: no `workspace_root`")?);
+        (packages, output_dirs, cargo_root)
     };
     let mut problems = check_layers(&table, &packages);
     for p in &packages {
@@ -1829,17 +1840,24 @@ fn check_workspace(root: &Path, wasm_crates: &[&str], targets: &[&str]) -> Resul
         // On a static Linux target, the members that an app built for it links.
         let mut musl_linked: BTreeSet<String> = BTreeSet::new();
         for (p, app) in apps.iter().filter(|(_, app)| app.targets.contains(target)) {
-            let tree = package_tree(root, &p.name, &p.id, Features::Listed(&app_features(p)), target, "normal,build")?;
+            let features = app_features(p);
+            let tree = package_tree(root, &p.name, &p.id, Features::Listed(&features), target, "normal,build")?;
             if MUSL_TARGETS.contains(&target) {
                 musl_linked.extend(linked_members(&tree, &p.name, &members).into_iter().flatten());
             }
-            match app.dependencies(&tree, &p.name) {
-                Some(linked) => on_target.extend(check_links(&p.name, app.banned, &linked)),
+            let linked = app.dependencies(&tree, &p.name);
+            match &linked {
+                Some(dependencies) => on_target.extend(check_links(&p.name, app.banned, dependencies)),
                 None => on_target.push(format!("`{}`: cargo tree did not list the app, so its dependencies could not be checked", p.name)),
             }
             if !app.release_banned.is_empty() {
-                let tree = package_tree(root, &p.name, &p.id, Features::Listed(&[]), target, "normal,build")?;
-                match app.dependencies(&tree, &p.name) {
+                let release = if features.is_empty() {
+                    linked
+                } else {
+                    let tree = package_tree(root, &p.name, &p.id, Features::Listed(&[]), target, "normal,build")?;
+                    app.dependencies(&tree, &p.name)
+                };
+                match release {
                     Some(linked) => {
                         on_target.extend(check_links(&p.name, app.release_banned, &linked).into_iter().map(|m| format!("{m} in a release build")))
                     }

@@ -27,7 +27,7 @@ pub const CANON_LINE_MAX: usize = 1024;
 /// no line boundary, the piece is `limit` bytes, shortened so it does not end inside a UTF-8
 /// sequence. The result is never 0 while `pending` and `limit` are not empty.
 ///
-/// It reads at most `limit` bytes of `pending` and does not allocate.
+/// It examines up to `limit` bytes of `pending` plus one byte of lookahead and does not allocate.
 pub fn chunk_len(pending: &[u8], limit: usize) -> usize {
     if pending.len() <= limit {
         return pending.len();
@@ -36,7 +36,7 @@ pub fn chunk_len(pending: &[u8], limit: usize) -> usize {
         return 0;
     }
     let window = &pending[..limit];
-    if let Some(i) = window.iter().rposition(|&b| b == b'\n' || b == b'\r') {
+    if let Some(i) = memchr::memrchr2(b'\n', b'\r', window) {
         return i + 1;
     }
     // `pending[limit]` is the first byte of the next piece. Step back while it is a UTF-8

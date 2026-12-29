@@ -122,7 +122,8 @@ async fn a_flood_of_connections_keeps_the_reads_at_the_limit() {
     let metrics = tokio::runtime::Handle::current().metrics();
     let code = loop {
         let polled = poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await;
-        // The tasks are the reads: those going on, and at most one that is closed for a new one.
+        // Admission checks the number of active reads inside the listener. The runtime task
+        // count also stays bounded while pending and newly accepted sockets are processed.
         assert!(metrics.num_alive_tasks() <= MAX_CONNECTIONS + 1, "{} reads are kept", metrics.num_alive_tasks());
         match polled {
             Poll::Ready(code) => break code,

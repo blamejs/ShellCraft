@@ -148,10 +148,10 @@ pub fn parse_callback(head: &[u8], path: &str) -> Result<Option<Callback>, Error
 ///    A `?` after the first `#` is part of the fragment. When the URL has no query and the part
 ///    after its last `#` is `state`, it is read as in 3 instead, so a code such as `https://abc`
 ///    can be pasted with its `state`.
-/// 2. A query string: input that starts with `code=`, `state=` or `error=`, or holds one of them
-///    after a `&`. When no `state` parameter in it is `state` but the part after its last `#` is,
-///    the input is read as in 3 instead, so a code such as `code=abc` or `abc&error=d` can be
-///    pasted with its `state`.
+/// 2. A query string: input with a `code`, `state` or `error` field at the start or after an `&`.
+///    Field names may be percent-encoded. If the final `#` is followed by `state` and no `state`
+///    field matches it, the input is read as in 3. This allows a code such as `code=abc` or
+///    `abc&error=d` to be pasted with its `state`.
 /// 3. A code and its `state` joined by `#`, split at the last `#`, so the code may hold any
 ///    character RFC 6749 allows, spaces, `?`, `&` and `=` included.
 /// 4. A code alone, which [`Callback::accept`] refuses for want of a `state`.
@@ -170,13 +170,12 @@ pub(crate) fn parse_pasted(input: &str, state: &State) -> Result<Callback, Error
     }
     let joined = input.rsplit_once('#');
     let ends_in_state = || joined.is_some_and(|(_, given)| state.matches(given));
-    let names = ["code=", "state=", "error="];
     if ["http://", "https://"].iter().any(|scheme| input.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))) {
         let query = before_fragment(input).split_once('?').map(|(_, query)| query);
         if query.is_some() || !ends_in_state() {
             return parse_query(query.unwrap_or_default());
         }
-    } else if names.iter().any(|name| input.starts_with(name) || input.contains(&format!("&{name}"))) {
+    } else if has_callback_field(input) {
         let query = before_fragment(input);
         if !ends_in_state() || holds_state(query, state) {
             return parse_query(query);
@@ -186,6 +185,13 @@ pub(crate) fn parse_pasted(input: &str, state: &State) -> Result<Callback, Error
         return Ok(Callback { code: Some(hidden(code)), state: Some(hidden(given)), error: None });
     }
     Ok(Callback { code: Some(hidden(input)), state: None, error: None })
+}
+
+/// Recognizes explicit name-value fields without decoding their values.
+fn has_callback_field(input: &str) -> bool {
+    input.split('&').filter_map(|field| field.split_once('=')).any(|(name, _)| {
+        form_urlencoded::parse(name.as_bytes()).next().is_some_and(|(name, _)| matches!(QueryField::from(name).as_str(), "code" | "state" | "error"))
+    })
 }
 
 /// The part of a URL or query before its fragment.

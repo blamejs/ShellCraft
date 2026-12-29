@@ -80,9 +80,10 @@ fn a_loopback_redirect_uri_has_its_port_in_plain_decimal() {
 #[test]
 fn a_pasted_code_in_every_accepted_form_redeems_at_the_server() {
     let mut server = ScriptedServer::default();
-    let forms: [fn(&crate::support::Issued) -> String; 4] = [
+    let forms: [fn(&crate::support::Issued) -> String; 5] = [
         |issued| issued.redirect_url(),
         |issued| issued.redirect_url().split_once('?').unwrap().1.to_owned(),
+        |issued| format!("%63ode={}&%73tate={}", issued.code, issued.state),
         |issued| format!("  {}#{}\n", issued.code, issued.state),
         |issued| format!("{}#fragment", issued.redirect_url()),
     ];
@@ -127,7 +128,6 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
         (format!("abc123#{}", &state[..42]), Error::StateMismatch),
         (format!("{PASTE_PAGE}?code=abc123&state={other}"), Error::StateMismatch),
         (format!("{PASTE_PAGE}?error=access_denied&state={other}"), Error::StateMismatch),
-        (format!("{PASTE_PAGE}?error=access_denied&state={state}"), Error::Denied(error_code("access_denied"))),
         (format!("{PASTE_PAGE}?state={state}"), Error::MissingCode),
         (format!("{PASTE_PAGE}#{other}"), Error::MissingState),
         (format!("{PASTE_PAGE}#?code=abc123&state={state}"), Error::MissingState),
@@ -138,6 +138,8 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
         (format!("{PASTE_PAGE}?code=a&state={state}&state={state}"), Error::Malformed),
         (format!("code=a&code=b&state={state}#{state}"), Error::Malformed),
         (format!("code=a&state={state}&state={state}#{state}"), Error::Malformed),
+        (format!("%63ode=a&%73tate={other}"), Error::StateMismatch),
+        (format!("%63ode=a&%73tate={state}&state={state}"), Error::Malformed),
         (format!("ab\u{7}c#{state}"), Error::Malformed),
         (format!("abc\tdef#{state}"), Error::Malformed),
         (format!("abc\u{7f}def#{state}"), Error::Malformed),
@@ -152,12 +154,12 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
     }
 }
 
-fn error_code(code: &str) -> craft_oauth::ErrorCode {
+#[test]
+fn a_pasted_provider_denial_preserves_its_error_code() {
     let flow = AuthorizationFlow::new(endpoints(), PASTE_PAGE).unwrap();
     let state = param(&flow.authorization_url(), "state").unwrap();
-    match flow.check_pasted(&format!("{PASTE_PAGE}?error={code}&state={state}")) {
-        Err(Error::Denied(code)) => code,
-        _ => panic!("no error code"),
+    for input in [format!("{PASTE_PAGE}?error=access_denied&state={state}"), format!("%65rror=access_denied&%73tate={state}")] {
+        assert!(matches!(flow.check_pasted(&input), Err(Error::Denied(code)) if code.as_str() == "access_denied"));
     }
 }
 

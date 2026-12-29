@@ -41,6 +41,87 @@ fn reads_records_in_increasing_order_with_both_clocks_and_original_bytes() -> io
 }
 
 #[test]
+fn reads_the_frozen_version_one_fixture() -> io::Result<()> {
+    // The first 32 bytes are a public test key. The remaining bytes are synthetic records
+    // generated for this test with the journal v1 writer in commit f3825ff2.
+    let fixture = include_str!("../fixtures/journal/v1/records.hex");
+    let bytes = fixture
+        .split_ascii_whitespace()
+        .flat_map(|line| (0..line.len()).step_by(2).map(move |index| u8::from_str_radix(&line[index..index + 2], 16)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)?;
+    let (key, records) = bytes.split_at_checked(32).ok_or(ErrorKind::InvalidData)?;
+    let first = NonZeroU64::new(7).ok_or(ErrorKind::InvalidInput)?;
+    let key = key.try_into().map_err(io::Error::other)?;
+    let mut reader = Reader::new(records, STREAM, key, first)?;
+    for (sequence, timestamp, kind, payload) in [
+        (7, Timestamp { elapsed_nanos: 70, unix_millis: -5 }, Kind::Output, b"v1 fixture\r\n\x1b[32mgreen\x1b[0m\r\n".as_slice()),
+        (8, Timestamp { elapsed_nanos: 80, unix_millis: 5 }, Kind::Resize, &[80, 0, 24, 0, 0x20, 3, 0xe0, 1]),
+        (9, Timestamp { elapsed_nanos: 90, unix_millis: 6 }, Kind::Mark, b""),
+    ] {
+        let frame = reader.read_next()?.ok_or(ErrorKind::UnexpectedEof)?;
+        assert_eq!(frame.sequence.get(), sequence);
+        assert_eq!(frame.timestamp, timestamp);
+        assert_eq!(frame.kind, kind);
+        assert_eq!(frame.payload, payload);
+    }
+    assert!(reader.read_next()?.is_none());
+
+    #[cfg(feature = "fs")]
+    {
+        use std::io::Seek;
+
+        let mut file = tempfile::tempfile()?;
+        file.write_all(records)?;
+        let prefix = craft_journal::scan_tail(&mut file, STREAM, key, first)?;
+        assert_eq!(prefix.bytes, records.len() as u64);
+        assert_eq!(prefix.next_sequence.get(), 10);
+        assert!(!prefix.unverified_tail);
+        assert_eq!(file.stream_position()?, prefix.bytes);
+    }
+    Ok(())
+}
+#[cfg(feature = "fs")]
+#[test]
+fn file_recovery_batches_reads_over_multiple_buffer_fills() -> io::Result<()> {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+
+    struct ReadTally<'a> {
+        bytes: Cursor<&'a [u8]>,
+        reads: usize,
+    }
+
+    impl Read for ReadTally<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            self.bytes.read(buffer)
+        }
+    }
+
+    impl Seek for ReadTally<'_> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(position)
+        }
+    }
+
+    let key = fixture_key()?;
+    let mut writer = Writer::new(Vec::new(), STREAM, &key, INITIAL)?;
+    for _ in 0..1024 {
+        writer.append(Kind::Output, METADATA, b"test record", &mut SysRng)?;
+    }
+    let records = writer.into_inner();
+    let max_reads = records.len().div_ceil(32 * 1024) + 1;
+    let mut source = ReadTally { bytes: Cursor::new(&records), reads: 0 };
+    let prefix = craft_journal::scan_tail(&mut source, STREAM, &key, INITIAL)?;
+
+    assert_eq!(prefix.bytes, records.len() as u64);
+    assert_eq!(prefix.next_sequence.get(), 1025);
+    assert!(!prefix.unverified_tail);
+    assert!(source.reads <= max_reads, "expected at most {max_reads} reads, found {}", source.reads);
+    Ok(())
+}
+
+#[test]
 fn a_truncated_record_fails_after_the_last_complete_frame() -> io::Result<()> {
     let key = fixture_key()?;
     let mut writer = Writer::new(Vec::new(), STREAM, &key, INITIAL)?;
