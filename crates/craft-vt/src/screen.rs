@@ -70,6 +70,8 @@ pub enum ScreenControl {
     ScrollUp(u16),
     ScrollDown(u16),
     Tabs(TabControl),
+    /// Display the DEC screen alignment pattern.
+    ScreenAlignment,
 }
 
 pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl> {

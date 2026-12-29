@@ -38,7 +38,8 @@ the visible screen. These controls follow the [xterm control-sequence reference]
 Scrolling margins limit line feed and reverse index to a region of the viewport. Partial
 scrolls keep rows outside the region and report changes only inside it. Origin mode makes
 cursor addresses and cursor reports relative to the top margin. The visible cursor position
-remains in viewport coordinates.
+remains in viewport coordinates. The DEC screen alignment command fills the active viewport
+with E cells using the default style, restores full-screen margins, and homes the cursor.
 
 Character editing shifts or erases cells within the current line and clears wide characters
 cut by an edit boundary. Line editing and explicit scrolling stay within the scrolling

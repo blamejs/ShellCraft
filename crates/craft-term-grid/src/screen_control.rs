@@ -4,7 +4,7 @@ use craft_vt::{CursorMove, EraseRange, ScreenControl};
 
 use crate::cell_style::CellStyle;
 use crate::reflow::CursorAffinity;
-use crate::{Cell, Cursor, TerminalGrid};
+use crate::{Cell, Cursor, TerminalGrid, next_row_id};
 
 impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     pub(super) fn apply_screen_control(&mut self, control: ScreenControl) {
@@ -48,7 +48,31 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
                 self.scroll_margin(count, matches!(control, ScreenControl::ScrollUp(_)));
             }
             ScreenControl::Tabs(tab) => self.apply_tab_control(tab),
+            ScreenControl::ScreenAlignment => self.screen_alignment(),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn screen_alignment(&mut self) {
+        self.screen.clear_resize_context();
+        if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|row| self.history_row(row)) {
+            // The diagnostic pattern starts a new line after existing scrollback.
+            self.screen.wrap_at[slot] = None;
+        }
+        for row in 0..self.rows {
+            let slot = self.screen_row(row);
+            self.row_cells_mut(slot).fill(Cell::Single('E'));
+            if RENDITION {
+                self.screen.styles.clear_row_style(slot, self.columns, CellStyle::DEFAULT);
+            }
+            self.screen.wrap_at[slot] = None;
+            self.screen.row_ids[slot] = next_row_id(&mut self.next_row_serial);
+        }
+        self.scroll_region.top = 0;
+        self.scroll_region.bottom = self.rows - 1;
+        self.set_cursor(0, 0);
+        self.damage.mark_all();
     }
 
     fn move_cursor(&mut self, movement: CursorMove) {
