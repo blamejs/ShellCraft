@@ -5,7 +5,9 @@
 //! - `capture`: `cat` copies 64 MiB from stdin to stdout, captured with a 1 MiB cap; prints the
 //!   throughput.
 //! - On Windows, "windows-spawn" and "windows-run" record native process startup and completion.
-//!   "windows-capture" verifies output after the child is ready. Pass --quick for 20 runs and 8 MiB.
+//!   "windows-capture" verifies output after the child is ready.
+//!
+//! Pass `--quick` for 20 runs and 8 MiB on either platform.
 
 #[cfg(unix)]
 fn main() {
@@ -13,23 +15,24 @@ fn main() {
 
     use craft_process::Command;
 
-    const RUNS: u32 = 200;
+    let quick = std::env::args_os().any(|arg| arg == "--quick");
+    let (runs, mib) = if quick { (20, 8) } else { (200, 64) };
     let start = Instant::now();
-    for _ in 0..RUNS {
+    for _ in 0..runs {
         let out = Command::new("true").run();
         assert!(out.is_ok_and(|o| o.success()), "`true` did not run");
     }
-    let per_run = start.elapsed() / RUNS;
-    println!("run: {RUNS} runs of `true`, {per_run:?} per run");
+    let per_run = start.elapsed() / runs;
+    println!("run: {runs} runs of `true`, {per_run:?} per run");
 
-    const BYTES: usize = 64 * 1024 * 1024;
-    let data = vec![b'x'; BYTES];
+    let bytes = mib * 1024 * 1024;
+    let data = vec![b'x'; bytes];
     let start = Instant::now();
     let out = Command::new("cat").stdin_bytes(data).stdout_cap(1024 * 1024).run();
     let elapsed = start.elapsed();
-    assert!(out.is_ok_and(|o| o.success() && o.stdout.total == BYTES as u64), "`cat` did not copy its input");
-    let mib_per_s = (BYTES as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
-    println!("capture: 64 MiB through `cat` in {elapsed:?}, {mib_per_s:.0} MiB/s");
+    assert!(out.is_ok_and(|o| o.success() && o.stdout.total == bytes as u64), "`cat` did not copy its input");
+    let mib_per_s = mib as f64 / elapsed.as_secs_f64();
+    println!("capture: {mib} MiB through `cat` in {elapsed:?}, {mib_per_s:.0} MiB/s");
 }
 
 #[cfg(windows)]

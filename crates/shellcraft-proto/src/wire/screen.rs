@@ -141,13 +141,17 @@ fn decode_cell(bytes: &[u8; CELL_BYTES]) -> Option<ScreenCell> {
 }
 
 fn valid_cells(cells: &[[u8; CELL_BYTES]]) -> bool {
+    // Both scalar tags set the SINGLE bit.
     let mut expects_continuation = false;
-    for cell in cells {
-        let Some(cell) = decode_cell(cell) else { return false };
-        if expects_continuation != matches!(cell, ScreenCell::Continuation) {
+    for word in cells.iter().copied().map(u32::from_le_bytes) {
+        if expects_continuation {
+            if word != CONTINUATION {
+                return false;
+            }
+        } else if word != 0 && (word & SINGLE == 0 || char::from_u32(word & !CELL_TAG).is_none()) {
             return false;
         }
-        expects_continuation = matches!(cell, ScreenCell::Wide(_));
+        expects_continuation = word & CELL_TAG == WIDE;
     }
     !expects_continuation
 }

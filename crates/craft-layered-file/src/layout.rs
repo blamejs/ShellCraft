@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::device::DeviceId;
-use crate::marker::{BOM, MarkerInText, MarkerLine, Markers, strip_break};
+use crate::marker::{BOM, MarkerInText, MarkerLine, Markers, absolute_line_number, strip_break};
 
 /// The most bytes a managed file holds. A larger file is shown, not managed.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
@@ -43,45 +43,65 @@ pub enum ComposeError {
 /// The markers use `\r\n` when the base or the section does. An empty section still
 /// writes both markers, so the device's place in the file stays marked.
 pub fn compose(scope: Scope, base: &str, section: &str, device: &DeviceId, markers: &Markers) -> Result<String, ComposeError> {
-    if scope != Scope::SharedBase && !section.is_empty() {
+    if scope == Scope::SharedBase {
+        return Ok(shared_composition(base, section, device, markers)?.parts().concat());
+    }
+    if !section.is_empty() {
         return Err(ComposeError::SectionOutsideSharedBase);
     }
-    // Before anything is copied. The check at the end counts the markers and added line breaks.
+    validate_base(base, section, markers)?;
+    Ok(base.to_owned())
+}
+
+pub(crate) fn validate_shared_composition(base: &str, section: &str, device: &DeviceId, markers: &Markers) -> Result<(), ComposeError> {
+    shared_composition(base, section, device, markers).map(|_| ())
+}
+
+fn validate_base(base: &str, section: &str, markers: &Markers) -> Result<(), ComposeError> {
     if base.len().saturating_add(section.len()) > MAX_FILE_BYTES {
         return Err(ComposeError::TooLarge);
     }
-    markers.check_text(base).map_err(ComposeError::MarkerInBase)?;
-    let text = match scope {
-        Scope::MachineSpecific | Scope::Synced => base.to_owned(),
-        Scope::SharedBase => {
-            markers.check_text(section).map_err(ComposeError::MarkerInSection)?;
-            let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
-            let (begin, end) = (markers.begin(device), markers.end(device));
-            let mut out = String::with_capacity(base.len() + section.len() + begin.len() + end.len() + 4 * nl.len());
-            out.push_str(base);
-            out.push_str(base_final_break(base, nl));
-            out.push_str(&begin);
-            out.push_str(nl);
-            push_lines(&mut out, section, nl);
-            out.push_str(&end);
-            out.push_str(nl);
-            out
-        }
+    markers.check_text(base).map_err(ComposeError::MarkerInBase)
+}
+
+fn shared_composition<'a>(base: &'a str, section: &'a str, device: &DeviceId, markers: &Markers) -> Result<SharedComposition<'a>, ComposeError> {
+    validate_base(base, section, markers)?;
+    markers.check_text(section).map_err(ComposeError::MarkerInSection)?;
+    let newline = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
+    let composition = SharedComposition {
+        base,
+        section,
+        begin: markers.begin(device),
+        end: markers.end(device),
+        newline,
+        base_break: base_final_break(base, newline),
+        section_break: final_break(section, newline),
     };
-    if text.len() > MAX_FILE_BYTES {
+    if composition.parts().iter().map(|part| part.len()).sum::<usize>() > MAX_FILE_BYTES {
         return Err(ComposeError::TooLarge);
     }
-    Ok(text)
+    Ok(composition)
+}
+
+struct SharedComposition<'a> {
+    base: &'a str,
+    section: &'a str,
+    begin: String,
+    end: String,
+    newline: &'static str,
+    base_break: &'static str,
+    section_break: &'static str,
+}
+
+impl SharedComposition<'_> {
+    fn parts(&self) -> [&str; 8] {
+        [self.base, self.base_break, &self.begin, self.newline, self.section, self.section_break, &self.end, self.newline]
+    }
 }
 
 /// The break before the begin marker. A base of only byte order marks stays on its line.
 fn base_final_break<'a>(base: &str, nl: &'a str) -> &'a str {
     if base.trim_start_matches(BOM).is_empty() { "" } else { final_break(base, nl) }
-}
-
-fn push_lines(out: &mut String, text: &str, nl: &str) {
-    out.push_str(text);
-    out.push_str(final_break(text, nl));
 }
 
 fn final_break<'a>(text: &str, nl: &'a str) -> &'a str {
@@ -148,10 +168,10 @@ pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers)
     read_parts(scope, file, device, markers).map(FileParts::into_owned)
 }
 
-struct FileParts<'a> {
-    before: &'a str,
-    section: Option<&'a str>,
-    after: &'a str,
+pub(crate) struct FileParts<'a> {
+    pub(crate) before: &'a str,
+    pub(crate) section: Option<&'a str>,
+    pub(crate) after: &'a str,
 }
 
 impl FileParts<'_> {
@@ -160,7 +180,7 @@ impl FileParts<'_> {
     }
 }
 
-fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, markers: &Markers) -> Result<FileParts<'a>, Damaged> {
+pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, markers: &Markers) -> Result<FileParts<'a>, Damaged> {
     enum At<'a> {
         Before,
         /// Inside the section, which starts at this byte offset after the begin marker on this
@@ -170,13 +190,15 @@ fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, markers: &Mark
     }
     let mut at = At::Before;
     let (mut before_end, mut section, mut after_start) = (file.len(), None, file.len());
-    let mut offset = 0;
-    for (i, raw) in file.split_inclusive('\n').enumerate() {
+    let remaining = markers.marker_search_tail(file);
+    let skipped = file.len() - remaining.len();
+    let mut offset = skipped;
+    for (i, raw) in remaining.split_inclusive('\n').enumerate() {
         let n = i + 1;
         let next = offset + raw.len();
         let line = strip_break(raw);
         if let Some(kind) = markers.classify(line) {
-            let damaged = |kind| Damaged { kind, line: n, text: line.to_owned() };
+            let damaged = |kind| Damaged { kind, line: absolute_line_number(file, skipped, n), text: line.to_owned() };
             if scope != Scope::SharedBase {
                 return Err(damaged(DamageKind::MarkerOutsideSharedBase));
             }
@@ -202,15 +224,15 @@ fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, markers: &Mark
         offset = next;
     }
     if let At::Inside(_, line, text) = at {
-        return Err(Damaged { kind: DamageKind::BeginWithoutEnd, line, text: text.to_owned() });
+        return Err(Damaged { kind: DamageKind::BeginWithoutEnd, line: absolute_line_number(file, skipped, line), text: text.to_owned() });
     }
     // `compose` always writes the markers unindented, so in a file without a section an indented
     // one was changed outside the program.
-    if scope == Scope::SharedBase && section.is_none() {
-        let found = file.split_inclusive('\n').map(strip_break).enumerate().find(|(_, line)| markers.is_indented_marker(line));
-        if let Some((i, line)) = found {
-            return Err(Damaged { kind: DamageKind::Indented, line: i + 1, text: line.to_owned() });
-        }
+    if scope == Scope::SharedBase
+        && section.is_none()
+        && let Some((n, line)) = markers.first_indented_marker(remaining)
+    {
+        return Err(Damaged { kind: DamageKind::Indented, line: absolute_line_number(file, skipped, n), text: line.to_owned() });
     }
     Ok(FileParts { before: file.get(..before_end).unwrap_or_default(), section, after: file.get(after_start..).unwrap_or_default() })
 }
@@ -238,12 +260,16 @@ pub fn local_edit(scope: Scope, base: &str, section: &str, file: &str, device: &
     if scope != Scope::SharedBase {
         return Ok(if file == base { LocalEdit::None } else { LocalEdit::Whole(parts.before.to_owned()) });
     }
-    let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
-    if parts.before.strip_prefix(base) != Some(base_final_break(base, nl)) || !parts.after.is_empty() {
+    let base_needs_break = !base_final_break(base, "\n").is_empty();
+    let section_needs_break = !final_break(section, "\n").is_empty();
+    let nl = if (base_needs_break || section_needs_break) && (base.contains("\r\n") || section.contains("\r\n")) { "\r\n" } else { "\n" };
+    let base_break = if base_needs_break { nl } else { "" };
+    let section_break = if section_needs_break { nl } else { "" };
+    if parts.before.strip_prefix(base) != Some(base_break) || !parts.after.is_empty() {
         return Ok(LocalEdit::Outside(parts.into_owned()));
     }
     match parts.section {
-        Some(s) if s.strip_prefix(section) == Some(final_break(section, nl)) => Ok(LocalEdit::None),
+        Some(s) if s.strip_prefix(section) == Some(section_break) => Ok(LocalEdit::None),
         Some(s) => Ok(LocalEdit::Section(s.to_owned())),
         None => Ok(LocalEdit::Outside(parts.into_owned())),
     }

@@ -404,7 +404,11 @@ struct Kind<'a> {
 fn reasoning(opaque: &Opaque) -> Result<&str, CallError> {
     let fault = || invalid("a reasoning block is not one this API sent");
     let text = std::str::from_utf8(opaque.data()).map_err(|_| fault())?;
-    let text = object(text).ok_or_else(fault)?;
+    let text = trim_json(text);
+    // Serde also accepts a sequence for a struct. Retained blocks must be objects.
+    if !text.starts_with('{') {
+        return Err(fault());
+    }
     let kind: Kind<'_> = serde_json::from_str(text).map_err(|_| fault())?;
     if !REASONING_TYPES.contains(&kind.kind.as_ref()) {
         return Err(fault());

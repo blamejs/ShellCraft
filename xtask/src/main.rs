@@ -83,7 +83,7 @@ fn main() -> ExitCode {
             root().and_then(|root| test_lint::run(&root, &rest))
         }),
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
-        Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
+        Some(Some("version")) => version::run_command(rest),
         Some(Some("release-ready")) => return release_ready::main(rest),
         Some(Some("bench")) => root().and_then(|root| bench::run(&root, rest)),
         Some(Some("-h" | "--help" | "help")) | None => {

@@ -127,11 +127,11 @@ impl Markers {
     /// break and leading byte order marks (U+FEFF) are ignored.
     pub fn classify(&self, line: &str) -> Option<MarkerLine> {
         let line = line.trim_start_matches(BOM);
-        let trimmed = match self.syntax {
-            CommentSyntax::Html => line.trim(),
-            CommentSyntax::Hash => line.trim_end(),
+        let start = match self.syntax {
+            CommentSyntax::Html => line.trim_start(),
+            CommentSyntax::Hash => line,
         };
-        let after_colon = self.after_tag(trimmed)?;
+        let after_colon = self.after_tag(start)?;
         let rest = after_colon.trim_start();
         let Some(version) = rest.strip_prefix('v').or_else(|| rest.strip_prefix('V')) else {
             return Some(MarkerLine::Unreadable);
@@ -144,14 +144,20 @@ impl Markers {
         if !known {
             return Some(MarkerLine::UnknownVersion);
         }
-        Some(self.read_exact(trimmed, digits).unwrap_or(MarkerLine::Unreadable))
+        Some(self.read_exact(start.trim_end(), digits).unwrap_or(MarkerLine::Unreadable))
     }
 
-    /// Whether `line` is ordinary text only because [`CommentSyntax::Hash`] takes no white space
-    /// in front of a marker: without the white space, it is marker-shaped.
-    pub(crate) fn is_indented_marker(&self, line: &str) -> bool {
-        let unindented = line.trim_start_matches(BOM).trim_start();
-        self.syntax == CommentSyntax::Hash && self.classify(line).is_none() && self.classify(unindented).is_some()
+    /// The first marker-shaped line that is ordinary text because hash comments must be unindented.
+    pub(crate) fn first_indented_marker<'a>(&self, text: &'a str) -> Option<(usize, &'a str)> {
+        if self.syntax != CommentSyntax::Hash {
+            return None;
+        }
+        lines(text).find(|(_, line)| {
+            let line = line.trim_start_matches(BOM);
+            let unindented = line.trim_start();
+            // Removing whitespace can expose a second BOM before the comment opener.
+            unindented.len() != line.len() && self.after_tag(unindented.trim_start_matches(BOM)).is_some()
+        })
     }
 
     /// The text after `<opener> <tag> :` when `trimmed` is marker-shaped.
@@ -193,11 +199,47 @@ impl Markers {
 
     /// Checks that `text` holds no marker-shaped line, as a base or a section body must not.
     pub fn check_text(&self, text: &str) -> Result<(), MarkerInText> {
-        match lines(text).find(|(_, line)| self.classify(line).is_some()) {
-            Some((n, line)) => Err(MarkerInText { line: n, text: line.to_owned() }),
+        let remaining = self.marker_search_tail(text);
+        let skipped = text.len() - remaining.len();
+        match lines(remaining).find(|(_, line)| self.classify(line).is_some()) {
+            Some((n, line)) => Err(MarkerInText { line: absolute_line_number(text, skipped, n), text: line.to_owned() }),
             None => Ok(()),
         }
     }
+
+    /// The suffix starting before the first possible marker-shaped line.
+    pub(crate) fn marker_search_tail<'a>(&self, text: &'a str) -> &'a str {
+        let opener_start = match self.syntax {
+            CommentSyntax::Html => '<',
+            CommentSyntax::Hash => '#',
+        };
+        marker_search_tail(text, |prefix| prefix.contains(opener_start))
+    }
+}
+
+/// Skip complete lines whose prefix contains no possible marker. Leave long lines to the parser.
+pub(crate) fn marker_search_tail(mut remaining: &str, may_contain_marker: impl Fn(&str) -> bool) -> &str {
+    const SCAN_BYTES: usize = 8 * 1024;
+    loop {
+        let limit = remaining.floor_char_boundary(remaining.len().min(SCAN_BYTES));
+        let prefix = remaining.get(..limit).unwrap_or_default();
+        if may_contain_marker(prefix) {
+            break;
+        }
+        if limit == remaining.len() {
+            return "";
+        }
+        let Some(last_break) = prefix.rfind('\n') else { break };
+        remaining = remaining.get(last_break + 1..).unwrap_or_default();
+    }
+
+    remaining
+}
+
+/// Translate the one-based line number of a suffix back to the original text.
+pub(crate) fn absolute_line_number(text: &str, skipped: usize, line: usize) -> usize {
+    let prefix = text.get(..skipped).unwrap_or_default();
+    prefix.bytes().filter(|byte| *byte == b'\n').count() + line
 }
 
 /// The lines of `text` with their numbers from 1, without their line breaks (`\n` or `\r\n`).

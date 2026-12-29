@@ -65,11 +65,47 @@ fn main() {
         let _ = black_box(merge(black_box(&base), black_box(&mine), black_box(&theirs)));
     });
 
-    // The slowest case the line limit allows: every line differs on both sides.
+    // A complete rewrite at the line limit, with no shared lines.
     let a = "a\n".repeat(10_000);
     let m = "m\n".repeat(10_000);
     let t = "t\n".repeat(10_000);
     bench("diff3, 10,000 lines, every line changed on both sides", 5, || {
+        let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
+    });
+
+    // A short shared header is kept outside the replaced body.
+    let a = format!("header\n{}", "a\n".repeat(9_999));
+    let m = format!("header\n{}", "m\n".repeat(9_999));
+    let t = format!("header\n{}", "t\n".repeat(9_999));
+    bench("diff3, 10,000 lines, only the header shared", 5, || {
+        let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
+    });
+
+    // The unique common line stays between two replacements.
+    let a = format!("{}common\n{}", "a\n".repeat(4_999), "a\n".repeat(5_000));
+    let m = format!("{}common\n{}", "m\n".repeat(4_999), "m\n".repeat(5_000));
+    let t = format!("{}common\n{}", "t\n".repeat(4_999), "t\n".repeat(5_000));
+    bench("diff3, 10,000 lines, one shared interior line", 5, || {
+        let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
+    });
+
+    let separated = |line: &str| format!("{}first\n{}second\n{}", line.repeat(3_333), line.repeat(3_332), line.repeat(3_333));
+    let a = separated("a\n");
+    let m = separated("m\n");
+    let t = separated("t\n");
+    bench("diff3, 10,000 lines, two shared interior lines", 5, || {
+        let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
+    });
+
+    // Five common lines still exercise the general diff.
+    let separated = |line: &str| {
+        let body = line.repeat(1_666);
+        format!("{body}first\n{body}second\n{body}third\n{body}fourth\n{body}fifth\n{}", line.repeat(1_665))
+    };
+    let a = separated("a\n");
+    let m = separated("m\n");
+    let t = separated("t\n");
+    bench("diff3, 10,000 lines, five shared interior lines", 5, || {
         let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
     });
 }

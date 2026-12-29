@@ -65,6 +65,7 @@
 //! in an assistant message, a media type that is not a plain `type/subtype` name, and a tool
 //! result longer than the 10,485,760 characters the API accepts.
 
+use std::borrow::Cow;
 use std::io::Write as _;
 
 use base64::Engine as _;
@@ -470,7 +471,11 @@ enum Kept {
 fn kept(opaque: &Opaque) -> Result<(&str, Kept), CallError> {
     let fault = || invalid("a kept output item is not one this API sent");
     let text = std::str::from_utf8(opaque.data()).map_err(|_| fault())?;
-    let text = object(text).ok_or_else(fault)?;
+    let text = trim_json(text);
+    // Serde also accepts a sequence for a struct. Retained items must be objects.
+    if !text.starts_with('{') {
+        return Err(fault());
+    }
     let item: Kind<'_> = serde_json::from_str(text).map_err(|_| fault())?;
     match (item.kind.as_ref(), item.role.as_deref()) {
         ("reasoning", _) => Ok((text, Kept::Reasoning)),
@@ -495,9 +500,10 @@ enum Plan {
 /// text that streamed right before it, so when the run of text parts before it ends with the
 /// item's text, the item is sent in place of that text and any text before it stays a text item.
 /// When the run ends with other text, the caller changed it, so the text is sent and the item
-/// is not. An item with no text parts before it is sent alone.
+/// is not. An item with no text parts before it is sent alone. An empty plan sends every part
+/// as usual.
 fn plan(wire: &OpenAiWire, message: &Message) -> Vec<Plan> {
-    let mut plan = vec![Plan::Send; message.parts.len()];
+    let mut plan = Vec::new();
     if message.role != Role::Assistant {
         return plan;
     }
@@ -507,12 +513,19 @@ fn plan(wire: &OpenAiWire, message: &Message) -> Vec<Plan> {
             run += 1;
             continue;
         }
-        if let Part::Opaque(opaque) = part
+        if run > 0
+            && let Part::Opaque(opaque) = part
             && opaque.provider() == wire.provider
             && let Ok((item, Kept::AssistantMessage)) = kept(opaque)
         {
+            if plan.is_empty() {
+                plan = vec![Plan::Send; message.parts.len()];
+            }
             let before = message.parts.get(i - run..i).unwrap_or_default();
-            let joined: String = before.iter().filter_map(|part| if let Part::Text(text) = part { Some(text.as_str()) } else { None }).collect();
+            let joined = match before {
+                [Part::Text(text)] => Cow::Borrowed(text.as_str()),
+                _ => Cow::Owned(before.iter().filter_map(|part| if let Part::Text(text) = part { Some(text.as_str()) } else { None }).collect()),
+            };
             let said = said(item);
             match said.as_deref().and_then(|said| joined.strip_suffix(said)) {
                 Some(prefix) => {
@@ -521,7 +534,6 @@ fn plan(wire: &OpenAiWire, message: &Message) -> Vec<Plan> {
                         *step = Plan::After(prefix.to_owned());
                     }
                 }
-                None if run == 0 => {}
                 None => {
                     if let Some(step) = plan.get_mut(i) {
                         *step = Plan::Skip;
@@ -550,9 +562,13 @@ struct SaidPart<'a> {
 
 /// The text of a message item: its `output_text` and `refusal` parts, in order, as the decoder
 /// passed them on.
-fn said(item: &str) -> Option<String> {
-    let said: Said<'_> = serde_json::from_str(item).ok()?;
-    Some(said.content.iter().filter_map(|part| part.text.as_deref().or(part.refusal.as_deref())).collect())
+fn said(item: &str) -> Option<Cow<'_, str>> {
+    let mut said: Said<'_> = serde_json::from_str(item).ok()?;
+    let text = match said.content.as_mut_slice() {
+        [part] => part.text.take().or_else(|| part.refusal.take()).unwrap_or_default(),
+        parts => Cow::Owned(parts.iter().filter_map(|part| part.text.as_deref().or(part.refusal.as_deref())).collect()),
+    };
+    Some(text)
 }
 
 /// `text` without surrounding whitespace, when it is exactly one JSON object.
