@@ -147,6 +147,7 @@ fn kill_ends_a_job_that_survives_its_group_leader() {
     let pid = Pid::from_raw(child.pid() as i32).unwrap();
     // Wait for the shell's exit without reaping it, so its group id cannot be reused.
     rustix::process::waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT).unwrap();
+    assert_eq!(child.observe_exit().unwrap(), Some(craft_pty::ObservedExit { code: None }));
     child.kill().unwrap();
     // The job ignored SIGHUP, so only SIGKILL to the group closes the terminal.
     read_to_close(&mut lp);
