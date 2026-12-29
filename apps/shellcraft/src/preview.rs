@@ -11,6 +11,7 @@ use craft::ui::runtime::{
 use craft::ui::style::rgba_color;
 
 const MIN_CONTROL_TARGET: f32 = 24.0;
+const COMMAND_PALETTE_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::K);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Screen {
@@ -77,6 +78,7 @@ pub struct Preview {
     palette_result_focus: Option<egui::Id>,
     palette_return_focus: Option<egui::Id>,
     filter: String,
+    shortcut_filter: String,
     vault_filter: String,
     vault_kind: &'static str,
     notifications: bool,
@@ -162,8 +164,9 @@ fn is_palette_arrow(event: &egui::Event) -> bool {
 fn consume_palette_shortcut(input: &mut egui::InputState) -> bool {
     let mut pressed = false;
     input.events.retain(|event| {
-        if let egui::Event::Key { key: Key::K, modifiers, pressed: true, repeat, .. } = event
-            && modifiers.matches_logically(egui::Modifiers::COMMAND)
+        if let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event
+            && *key == COMMAND_PALETTE_SHORTCUT.logical_key
+            && modifiers.matches_logically(COMMAND_PALETTE_SHORTCUT.modifiers)
         {
             pressed |= !*repeat;
             return false;
@@ -371,6 +374,7 @@ impl Preview {
             palette_result_focus: None,
             palette_return_focus: None,
             filter: if screen == Screen::Palette { "run".into() } else { String::new() },
+            shortcut_filter: String::new(),
             vault_filter: String::new(),
             vault_kind: "",
             notifications: false,
@@ -569,12 +573,12 @@ impl Preview {
             if search.clicked() {
                 self.open_palette(ui.ctx(), Some(search.id));
             }
-            let palette_shortcut = if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl+K" };
-            ui.weak(palette_shortcut);
+            let palette_shortcut = ui.ctx().format_shortcut(&COMMAND_PALETTE_SHORTCUT);
+            ui.weak(palette_shortcut.as_str());
             ui.ctx().accesskit_node_builder(search.id, |node| {
-                node.set_keyboard_shortcut(palette_shortcut);
+                node.set_keyboard_shortcut(palette_shortcut.as_str());
                 // Native accessibility adapters can expose the shortcut as a description.
-                node.set_description(palette_shortcut);
+                node.set_description(palette_shortcut.as_str());
             });
             ui.horizontal_wrapped(|ui| {
                 // These buttons remain in the toolbar after navigation, so focus can stay on the active control.
@@ -1001,12 +1005,46 @@ impl Preview {
                 self.theme_button(ui, words);
                 actions(ui, words, &["Interface font", "Terminal font", "Font size"]);
             }
-            "Keys and shortcuts" => actions(ui, words, &["Search shortcuts", "Edit shortcut", "Reset shortcuts"]),
+            "Keys and shortcuts" => self.shortcut_settings(ui),
             "Accounts" => self.accounts(ui),
             "Hosts" => self.hosts(ui),
             "Privacy" => actions(ui, words, &["Clear session history", "Export local data", "Diagnostic reports"]),
             _ => actions(ui, words, &["Default shell", "Default working folder", "Restore tabs on launch"]),
         }
+    }
+
+    fn shortcut_settings(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        let Metrics { size, space, .. } = Metrics::of(ui.ctx());
+        let search = text(words, "Search shortcuts");
+        let query = egui::TextEdit::singleline(&mut self.shortcut_filter).desired_width(size.length.field.sm).hint_text(search.clone());
+        field(ui, query).accessible_name(search);
+        ui.add_space(space.gap.item);
+
+        let query = self.shortcut_filter.trim().to_lowercase();
+        let palette_shortcut = ui.ctx().format_shortcut(&COMMAND_PALETTE_SHORTCUT);
+        let shortcuts = [
+            (text(words, "Open or close the command palette"), Cow::Owned(palette_shortcut)),
+            (text(words, "Move through command palette results"), text(words, "Up / Down")),
+            (text(words, "Run a command palette result"), text(words, "Enter")),
+            (text(words, "Close the command palette"), text(words, "Escape")),
+        ];
+        let mut matches =
+            shortcuts.into_iter().filter(|(action, keys)| action.to_lowercase().contains(&query) || keys.to_lowercase().contains(&query)).peekable();
+        if matches.peek().is_some() {
+            egui::Grid::new("preview-shortcuts").striped(true).show(ui, |ui| {
+                for (action, keys) in matches {
+                    ui.label(action);
+                    ui.monospace(keys);
+                    ui.end_row();
+                }
+            });
+        } else {
+            let empty = ui.label(text(words, "No matching shortcuts"));
+            ui.ctx().accesskit_node_builder(empty.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+        ui.add_space(space.gap.item);
+        actions(ui, words, &["Edit shortcut", "Reset shortcuts"]);
     }
 
     fn show_notifications(&mut self, ctx: &egui::Context) {
