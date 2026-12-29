@@ -1404,7 +1404,7 @@ mod tests {
     impl Stage {
         fn new(screen: Screen) -> Self {
             let ctx = egui::Context::default();
-            let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
+            let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::NoWindows));
             craft::ui::install(&ctx, spec).unwrap();
             ctx.enable_accesskit();
             // A dialog fades in, which dims its colors.
@@ -1769,13 +1769,12 @@ mod tests {
             .find(|(_, _, target)| target.left() > sidebar_width / 2.0 && target.right() <= sidebar_width && target.height() > target.width())
             .expect("Expected a vertical scrollbar in the project sidebar at minimum size");
         drawn.assert_pointer_target(id, node, target);
-        assert!(
-            drawn
-                .nodes
-                .iter()
-                .all(|(id, node)| { node.role() != Role::Button || drawn.name(node) != "Claude 1" || drawn.pointer_target(*id).is_none() }),
-            "Claude 1 should start below the sidebar viewport"
-        );
+        let visible_claude_buttons = drawn
+            .nodes
+            .iter()
+            .filter(|(id, node)| node.role() == Role::Button && drawn.name(node) == "Claude 1" && drawn.pointer_target(*id).is_some())
+            .count();
+        assert_eq!(visible_claude_buttons, 0, "Claude 1 should start below the sidebar viewport");
 
         // At minimum size the initial sidebar thumb covers the point 35% down the track.
         let track = node.bounds().unwrap();
