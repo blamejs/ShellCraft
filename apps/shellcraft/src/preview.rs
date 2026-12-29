@@ -77,6 +77,9 @@ pub struct Preview {
     vault_filter: String,
     vault_kind: &'static str,
     notifications: bool,
+    notifications_collapsed: bool,
+    focus_notifications: bool,
+    notifications_opener: Option<egui::Id>,
     sample_notice: bool,
     show_tools_in_capture: bool,
     capture: Option<SyncSender<Arc<egui::ColorImage>>>,
@@ -212,6 +215,28 @@ fn action_button(ui: &mut Ui, words: &Env, label: Cow<'static, str>, enabled: bo
     response.clicked()
 }
 
+// Focus moves between the opener and Close, so one held key must not activate both.
+fn notifications_activated(response: &egui::Response) -> bool {
+    if !response.clicked() {
+        return false;
+    }
+    if response.clicked_by(egui::PointerButton::Primary) {
+        return true;
+    }
+    response.ctx.input(|input| {
+        let mut repeated = false;
+        for event in &input.events {
+            if let egui::Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat, .. } = event {
+                if !*repeat {
+                    return true;
+                }
+                repeated = true;
+            }
+        }
+        !repeated || input.has_accesskit_action_request(response.id, egui::accesskit::Action::Click)
+    })
+}
+
 fn actions(ui: &mut Ui, words: &Env, labels: &[&'static str]) {
     ui.horizontal_wrapped(|ui| {
         for &label in labels {
@@ -345,6 +370,9 @@ impl Preview {
             vault_filter: String::new(),
             vault_kind: "",
             notifications: false,
+            notifications_collapsed: false,
+            focus_notifications: false,
+            notifications_opener: None,
             sample_notice: true,
             show_tools_in_capture: screen == Screen::Tools,
             capture,
@@ -549,8 +577,11 @@ impl Preview {
                 if action(ui, words, "Build host · Swap rising", true) {
                     self.open_host("cargo-build");
                 }
-                if action(ui, words, "Notifications", true) {
+                let notifications = ui.button(text(words, "Notifications"));
+                self.notifications_opener = Some(notifications.id);
+                if notifications_activated(&notifications) {
                     self.notifications = true;
+                    self.focus_notifications = true;
                 }
                 if action(ui, words, "Settings", true) {
                     self.open_screen(Screen::Settings);
@@ -959,6 +990,41 @@ impl Preview {
             "Hosts" => self.hosts(ui),
             "Privacy" => actions(ui, words, &["Clear session history", "Export local data", "Diagnostic reports"]),
             _ => actions(ui, words, &["Default shell", "Default working folder", "Restore tabs on launch"]),
+        }
+    }
+
+    fn show_notifications(&mut self, ctx: &egui::Context) {
+        let words = &Env::of_root(ctx);
+        let button_size = egui::Vec2::splat(Metrics::of(ctx).size.button);
+        let window = egui::Window::new(text(words, "Notifications")).collapsible(false).resizable(!self.notifications_collapsed).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let toggle = if self.notifications_collapsed { "Show" } else { "Hide" };
+                let toggle = ui.add(egui::Button::new(text(words, toggle)).min_size(button_size));
+                if notifications_activated(&toggle) {
+                    self.notifications_collapsed = !self.notifications_collapsed;
+                }
+
+                let close = ui.add(egui::Button::new(text(words, "Close")).min_size(button_size)).accessible_name(text(words, "Close window"));
+                if notifications_activated(&close) {
+                    self.notifications = false;
+                    self.focus_notifications = false;
+                    if let Some(opener) = self.notifications_opener {
+                        ctx.memory_mut(|memory| memory.request_focus(opener));
+                    }
+                    ctx.request_repaint();
+                } else if self.focus_notifications && !self.palette && !ui.is_sizing_pass() {
+                    close.request_focus();
+                    self.focus_notifications = false;
+                }
+            });
+            if !self.notifications_collapsed {
+                ui.label(text(words, "No live notifications in this preview."));
+            }
+        });
+        if let Some(window) = window
+            && self.palette
+        {
+            hide_from_accessibility(ctx, window.response.id);
         }
     }
 
@@ -1380,15 +1446,7 @@ impl eframe::App for Preview {
             });
         }
         if self.notifications {
-            let words = &Env::of_root(&ctx);
-            let window = egui::Window::new(text(words, "Notifications")).open(&mut self.notifications).show(&ctx, |ui| {
-                ui.label(text(words, "No live notifications in this preview."));
-            });
-            if let Some(window) = window
-                && self.palette
-            {
-                hide_from_accessibility(&ctx, window.response.id);
-            }
+            self.show_notifications(&ctx);
         }
         if !self.palette && (self.focus_screen || self.palette_return_focus.is_some()) {
             ctx.request_repaint();
@@ -1891,6 +1949,36 @@ mod tests {
 
         let _ = stage.frame_with_events(width, vec![key(Key::Enter, false), enter]);
         assert!(!stage.preview.palette && stage.preview.screen == Screen::Settings);
+    }
+
+    #[test]
+    fn notifications_focus_close_and_return_to_the_opening_button() {
+        let mut stage = Stage::new(Screen::Terminal);
+        let width = 900.0;
+        let _ = stage.settled(width);
+        let opener = stage.preview.notifications_opener.unwrap();
+        stage.ctx.memory_mut(|memory| memory.request_focus(opener));
+        let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+
+        let _ = stage.frame_with_events(width, vec![enter(true)]);
+        let opened = stage.settled(width);
+        assert!(stage.preview.notifications);
+        assert_eq!(opened.node(opened.tree.focus).label(), Some("Close window"));
+        let held_opening_key = stage.frame_with_events(width, vec![enter(true)]);
+        assert!(stage.preview.notifications);
+        assert_eq!(held_opening_key.node(held_opening_key.tree.focus).label(), Some("Close window"));
+        let _ = stage.frame_with_events(width, vec![enter(false)]);
+        for label in ["Hide", "Close window"] {
+            let node = opened.tree.nodes.iter().find(|(_, node)| node.role() == Role::Button && node.label() == Some(label)).unwrap();
+            let bounds = node.1.bounds().unwrap();
+            assert!(bounds.width() >= 24.0 && bounds.height() >= 24.0, "{label} target is {bounds:?}");
+        }
+
+        let _ = stage.frame_with_events(width, vec![enter(true)]);
+        let held_closing_key = stage.frame_with_events(width, vec![enter(true)]);
+        assert!(!stage.preview.notifications);
+        assert_eq!(held_closing_key.tree.focus, opener.accesskit_id());
+        let _ = stage.frame_with_events(width, vec![enter(false)]);
     }
 
     #[test]
