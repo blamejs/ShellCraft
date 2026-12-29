@@ -40,6 +40,7 @@ pub(super) enum CursorAffinity {
     #[default]
     Natural,
     AfterEdge,
+    PendingAtTabStop,
     WidePadding,
 }
 
@@ -224,7 +225,7 @@ impl ReflowedLine {
     fn project_caret(&self, caret: Caret, columns: usize, rows: &[LineRow]) -> Option<ReflowCursor> {
         let (row, cells) = rows.iter().enumerate().find(|(index, row)| {
             let keep_previous = match caret.affinity {
-                CursorAffinity::Natural => false,
+                CursorAffinity::Natural | CursorAffinity::PendingAtTabStop => false,
                 CursorAffinity::AfterEdge => true,
                 CursorAffinity::WidePadding => row.used < columns,
             };
@@ -233,7 +234,8 @@ impl ReflowedLine {
         let column = self.cells[cells.cells.start..caret.cell].iter().map(|&cell| width_at(cell, columns)).sum::<usize>()
             + usize::from(caret.within_wide && columns > 1);
         let margin_gap = row + 1 < rows.len() && caret.cell == cells.cells.end && cells.used < columns;
-        let pending_wrap = caret.affinity == CursorAffinity::AfterEdge && (column == columns || margin_gap);
+        let pending_wrap =
+            caret.affinity == CursorAffinity::PendingAtTabStop || caret.affinity == CursorAffinity::AfterEdge && (column == columns || margin_gap);
         let column = if margin_gap { columns - 1 } else { column.min(columns - 1) };
         Some(ReflowCursor { position: Cursor { row, column }, pending_wrap })
     }
@@ -299,6 +301,9 @@ impl<'a> BufferView<'a> {
         let start = self.screen.logical_line_start(row, self.columns, self.rows);
         let id = self.screen.stored_row(start, self.columns, self.rows).ok_or(GridError::Empty)?.id;
         let saved = self.saved_cursor;
+        let (cursor_position, cursor_affinity) = capture_position(self.cursor, self.cursor_affinity, self.columns);
+        let (saved_position, saved_affinity) =
+            capture_position(ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap }, saved.affinity, self.columns);
         let mut cells = Vec::new();
         let mut styles = Vec::new();
         let mut wrap_styles = Vec::new();
@@ -309,8 +314,8 @@ impl<'a> BufferView<'a> {
         for row in start..end {
             let stored = self.screen.stored_row(row, self.columns, self.rows).ok_or(GridError::Empty)?;
             let physical = stored.cells;
-            let cursor = (row == self.cursor_row).then_some(self.cursor.position.column + usize::from(self.cursor.pending_wrap));
-            let saved_column = (row == self.saved_row).then_some(saved.cursor.column + usize::from(saved.pending_wrap));
+            let cursor = (row == self.cursor_row).then_some(cursor_position);
+            let saved_column = (row == self.saved_row).then_some(saved_position);
             let styled_columns = stored.style.used();
             let used = stored.wrap_at.unwrap_or_else(|| {
                 physical
@@ -324,17 +329,10 @@ impl<'a> BufferView<'a> {
             let has_wide_padding = stored.wrap_at.is_some_and(|wrap| wrap < self.columns);
             cells.try_reserve(used).map_err(|_| GridError::OutOfMemory)?;
             if let Some(column) = cursor {
-                caret = Some(capture_caret(
-                    &physical[..used],
-                    cells.len(),
-                    column,
-                    self.cursor_affinity,
-                    self.cursor_wide_trail_hidden,
-                    has_wide_padding,
-                ));
+                caret = Some(capture_caret(&physical[..used], cells.len(), column, cursor_affinity, self.cursor_wide_trail_hidden, has_wide_padding));
             }
             if let Some(column) = saved_column {
-                saved_caret = Some(capture_caret(&physical[..used], cells.len(), column, saved.affinity, saved.wide_trail_hidden, has_wide_padding));
+                saved_caret = Some(capture_caret(&physical[..used], cells.len(), column, saved_affinity, saved.wide_trail_hidden, has_wide_padding));
             }
             let styled = styled_columns.min(used);
             if styled != 0 {
@@ -378,6 +376,20 @@ impl<'a> BufferView<'a> {
     }
 }
 
+fn capture_position(cursor: ReflowCursor, affinity: CursorAffinity, columns: usize) -> (usize, CursorAffinity) {
+    let column = cursor.position.column;
+    // A backward tab moves the caret away from the edge without consuming the next glyph's wrap.
+    // Anchor that caret at the tab stop rather than one cell past its current position.
+    if cursor.pending_wrap {
+        if column + 1 < columns || affinity == CursorAffinity::PendingAtTabStop {
+            return (column, CursorAffinity::PendingAtTabStop);
+        }
+        return (column + 1, CursorAffinity::AfterEdge);
+    }
+    let affinity = if affinity == CursorAffinity::PendingAtTabStop { CursorAffinity::Natural } else { affinity };
+    (column, affinity)
+}
+
 fn capture_caret(
     row: &[Cell],
     earlier_cells: usize,
@@ -399,7 +411,7 @@ fn capture_caret(
         cell: earlier_cells + previous_cells.saturating_sub(usize::from(continuation)),
         within_wide,
         // Output can put a wide glyph across a saved interior position after a resize.
-        affinity: if within_wide { CursorAffinity::Natural } else { affinity },
+        affinity: if within_wide && affinity != CursorAffinity::PendingAtTabStop { CursorAffinity::Natural } else { affinity },
     }
 }
 

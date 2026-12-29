@@ -1326,3 +1326,33 @@ fn terminal_tabs_preserve_an_already_pending_wrap() -> Result<(), GridError> {
     );
     Ok(())
 }
+
+#[test]
+fn terminal_reflow_keeps_pending_wrap_at_a_backward_tab_stop() -> Result<(), GridError> {
+    let mut observed = Vec::new();
+    for line in ["abcdefghijkl", "abcdefg文jkl"] {
+        for (saved, width) in [(false, 12), (true, 12), (false, 9), (true, 9)] {
+            let mut grid = Grid::new(12, 2, 0)?;
+            let mut feed = TerminalFeed::new();
+            feed.advance(&mut grid, line.as_bytes());
+            feed.advance(&mut grid, b"\x1b[Z");
+            if saved {
+                feed.advance(&mut grid, b"\x1b7\x1b[H");
+            }
+
+            let mut grown = grid.resized(width, 3)?;
+            if width != 12 {
+                grown = grown.resized(12, 3)?;
+            }
+            if saved {
+                feed.advance(&mut grown, b"\x1b8");
+            }
+            let projected = grown.cursor();
+            feed.advance(&mut grown, b"X");
+            observed.push((projected, grown.cursor(), grown.cell(1, 0), grown.cell(0, 11)));
+        }
+    }
+    let expected = (Cursor { row: 0, column: 8 }, Cursor { row: 1, column: 1 }, Some(Cell::Single('X')), Some(Cell::Single('l')));
+    assert_eq!(observed, [expected; 8]);
+    Ok(())
+}
