@@ -7,6 +7,7 @@ its contents and distinguish a clean end from a truncated frame.
 
 `Writer` accepts a caller-owned output stream. Its `append` result confirms that the writer accepted
 the whole frame. With the `fs` feature, `Writer<File>::sync` separately requests durable storage.
+It requests `F_FULLFSYNC` on macOS and uses `File::sync_all` on Linux and Windows.
 Create new segments in a private directory, and finish syncing a segment before treating its contents
 as durable. The caller provides the key, the nonce source, the first sequence, and the retention policy.
 After creating a named segment on Linux, also sync the containing directory to make the name durable.

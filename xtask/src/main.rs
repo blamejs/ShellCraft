@@ -39,7 +39,7 @@ commands:
              is built with (craft::egui_fork), craft-libs and winit packages come from their pinned
              revs, and Cargo.lock holds one version of the windows crate at most
   clippy     cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings
-  test       the workspace tests, then the tests of this xtask package
+  test       the workspace tests with craft-journal/fs, then the tests of this xtask package
   test-lint  tests that a wrong result can pass, in the lines changed since a base (xtask/src/test_lint.rs);
              `test-lint --base <rev>` sets the base, `test-lint --all` lists every hit and does not fail
   layers     the crate layers, the apps' banned dependencies and the manifest rules (AGENTS.md)
