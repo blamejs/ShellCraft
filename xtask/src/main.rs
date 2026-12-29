@@ -33,6 +33,8 @@ const CHECK_FEATURES: &str = "craft-journal/fs,shellcraft-model/palette-import";
 const CI_STEPS: &[&str] =
     &["fmt", "egui-fork", "clippy", "test", "test-lint", "layers", "unsafe", "assets", "brands", "licenses", "formats", "hotpath", "docs", "wasm"];
 
+const CI_USAGE: &str = "usage: cargo xtask ci [--report <file>]";
+
 const USAGE: &str = "\
 usage: cargo xtask <command>
 
@@ -76,7 +78,16 @@ fn main() -> ExitCode {
     // Arguments are read as `OsString`, so a report path that is not UTF-8 is accepted.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let rest = args.get(1..).unwrap_or(&[]);
+    let help = matches!(rest, [flag] if flag == "--help" || flag == "-h");
     let result = match args.first().map(|a| a.to_str()) {
+        Some(Some("ci")) if help => {
+            println!("{CI_USAGE}");
+            Ok(())
+        }
+        Some(Some("test-lint")) if help => {
+            println!("usage: cargo xtask test-lint [--all | --base <rev>]");
+            Ok(())
+        }
         Some(Some("ci")) => root().and_then(|root| ci(&root, rest)),
         Some(Some("test-lint")) if !rest.is_empty() => text_args(rest).and_then(|rest| {
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -85,7 +96,7 @@ fn main() -> ExitCode {
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
         Some(Some("version")) => version::run_command(rest),
         Some(Some("release-ready")) => return release_ready::main(rest),
-        Some(Some("bench")) => root().and_then(|root| bench::run(&root, rest)),
+        Some(Some("bench")) => bench::run(root, rest),
         Some(Some("-h" | "--help" | "help")) | None => {
             print!("{USAGE}");
             Ok(())
@@ -119,7 +130,7 @@ fn ci(root: &Path, args: &[OsString]) -> Result<(), String> {
     let options = match args {
         [] => RunOptions::default(),
         [flag, path] if flag == "--report" => RunOptions::default().with_report(path),
-        _ => return Err(format!("usage: cargo xtask ci [--report <file>]\n\n{USAGE}")),
+        _ => return Err(format!("{CI_USAGE}\n\n{USAGE}")),
     };
     let names = ci_steps(wasm::crates());
     if names.len() < CI_STEPS.len() {
