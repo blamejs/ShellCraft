@@ -148,10 +148,10 @@ pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers)
     read_parts(scope, file, device, markers).map(FileParts::into_owned)
 }
 
-struct FileParts<'a> {
-    before: &'a str,
-    section: Option<&'a str>,
-    after: &'a str,
+pub(crate) struct FileParts<'a> {
+    pub(crate) before: &'a str,
+    pub(crate) section: Option<&'a str>,
+    pub(crate) after: &'a str,
 }
 
 impl FileParts<'_> {
@@ -160,7 +160,7 @@ impl FileParts<'_> {
     }
 }
 
-fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, markers: &Markers) -> Result<FileParts<'a>, Damaged> {
+pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, markers: &Markers) -> Result<FileParts<'a>, Damaged> {
     enum At<'a> {
         Before,
         /// Inside the section, which starts at this byte offset after the begin marker on this
