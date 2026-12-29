@@ -1870,6 +1870,7 @@ dependencies = [
  "futures-channel",
  "getrandom 0.4.4",
  "interprocess",
+ "memchr",
  "process-wrap",
  "rustix 1.1.6",
  "widestring",
