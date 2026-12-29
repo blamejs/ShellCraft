@@ -695,17 +695,22 @@ impl Preview {
         )
     }
 
-    fn terminal(&mut self, ui: &mut Ui) {
+    fn session_tabs(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         ui.horizontal_wrapped(|ui| {
             for (index, label) in TABS.iter().enumerate() {
-                if ui.selectable_label(self.tab == index, text(words, label)).clicked() {
-                    self.select_tab(index, true);
+                let tab = ui.selectable_label(self.tab == index, text(words, label));
+                if tab.clicked() {
+                    self.select_tab(index, !tab.has_focus());
                 }
             }
             actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
         });
         ui.separator();
+    }
+
+    fn terminal(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
         let size = ui.available_size();
         let width = (size.x - ui.spacing().item_spacing.x).max(0.0);
         ui.horizontal_top(|ui| {
@@ -1487,25 +1492,30 @@ impl eframe::App for Preview {
                 }
             });
         }
-        egui::CentralPanel::default().show(ui, |ui| match self.screen {
-            Screen::Terminal => self.terminal(ui),
-            screen => {
-                let scrollbar = match screen {
-                    Screen::Accounts => "Accounts and usage",
-                    Screen::Settings => self.settings,
-                    _ => screen.label(),
-                };
-                ScrollArea::vertical()
-                    .id_salt(screen.label())
-                    .vertical_scroll_bar_label(text(&Env::of(ui), scrollbar))
-                    .show(ui, |ui| match screen {
-                        Screen::Accounts => self.accounts(ui),
-                        Screen::Hosts => self.hosts(ui),
-                        Screen::Agent => self.agent(ui),
-                        Screen::Settings => self.settings(ui),
-                        Screen::Terminal | Screen::Palette | Screen::Tools => {}
-                    })
-                    .inner
+        egui::CentralPanel::default().show(ui, |ui| {
+            if matches!(self.screen, Screen::Terminal | Screen::Agent) {
+                self.session_tabs(ui);
+            }
+            match self.screen {
+                Screen::Terminal => self.terminal(ui),
+                screen => {
+                    let scrollbar = match screen {
+                        Screen::Accounts => "Accounts and usage",
+                        Screen::Settings => self.settings,
+                        _ => screen.label(),
+                    };
+                    ScrollArea::vertical()
+                        .id_salt(screen.label())
+                        .vertical_scroll_bar_label(text(&Env::of(ui), scrollbar))
+                        .show(ui, |ui| match screen {
+                            Screen::Accounts => self.accounts(ui),
+                            Screen::Hosts => self.hosts(ui),
+                            Screen::Agent => self.agent(ui),
+                            Screen::Settings => self.settings(ui),
+                            Screen::Terminal | Screen::Palette | Screen::Tools => {}
+                        })
+                        .inner
+                }
             }
         });
 
@@ -1911,6 +1921,39 @@ mod tests {
 
         let released = stage.frame_with_events(width, vec![event(Key::Escape, false)]);
         assert_eq!(released.tree.focus, entry.accesskit_id());
+    }
+
+    #[test]
+    fn session_tab_focus_stays_with_the_tab_across_agent_and_terminal() {
+        let width = 900.0;
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        let mut stage = Stage::new(Screen::Terminal);
+        let mut picture = stage.settled(width);
+        for _ in 0..40 {
+            if picture.node(picture.tree.focus).label() == Some("Agent session") {
+                break;
+            }
+            picture = stage.frame_with_events(width, tap(Key::Tab));
+        }
+        let agent_tab = picture.tree.focus;
+        assert_eq!(picture.node(agent_tab).label(), Some("Agent session"));
+
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        let agent = stage.settled(width);
+        assert!(agent.reads("Conversation"));
+        assert_eq!(agent.tree.focus, agent_tab);
+        let next = stage.frame_with_events(width, tap(Key::Tab));
+        let terminal_tab = next.tree.focus;
+        assert_eq!(next.node(terminal_tab).label(), Some("craft-libs"));
+
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        let terminal = stage.settled(width);
+        assert!(stage.preview.screen == Screen::Terminal && stage.preview.tab == 3);
+        assert_eq!(terminal.tree.focus, terminal_tab);
     }
 
     #[test]
