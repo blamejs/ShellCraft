@@ -37,6 +37,28 @@ fn a_client_recovery_entry_follows_enrollment() {
     let view = VaultEntries.read(&bytes).unwrap();
     assert_eq!((view.vault, view.position, view.previous, view.device, view.added), (VAULT, 1, hash(&first), device.id, None));
     assert!(VaultEntries.signed_by(&bytes, &device.key.verifying_key()));
+    for position in [0_u64, 2] {
+        let mut elsewhere = bytes.clone();
+        elsewhere[20..28].copy_from_slice(&position.to_be_bytes());
+        assert_eq!(VaultEntries.read(&elsewhere), None, "a recovery entry at position {position}");
+    }
+}
+
+#[test]
+fn key_entries_leave_the_item_header_fields_zero() {
+    let device = Device::new(1);
+    let first = device.enroll(VAULT, EMPTY, &device);
+    let key = craft_vault::WrapSecretKey::from_seed(&[2; 32]);
+    let recovery = craft_vault::EntryDraft::recovery_key(key.public_key(), 1);
+    let recovery = device.client_entry(VAULT, after(EMPTY, &first), &recovery);
+    // The first byte of each reserved v1 field: item ID, counter and wrap-set hash.
+    for offset in [84, 100, 108] {
+        for key_entry in [&first, &recovery] {
+            let mut changed = key_entry.clone();
+            changed[offset] = 1;
+            assert_eq!(VaultEntries.read(&changed), None, "a key entry with a nonzero item field");
+        }
+    }
 }
 
 #[test]
@@ -76,9 +98,10 @@ fn a_device_add_whose_body_is_not_a_device_and_key_is_unreadable() {
 #[test]
 fn a_recovery_entry_with_the_wrong_length_is_unreadable() {
     let device = Device::new(1);
+    let first = device.enroll(VAULT, EMPTY, &device);
     let len = craft_vault::RECOVERY_KEY_BODY_LEN;
     for len in [0, len - 1, len + 1] {
-        let malformed = entry(VAULT, EMPTY, device.id, &device.key, KIND_RECOVERY_KEY, &vec![7; len]);
+        let malformed = entry(VAULT, after(EMPTY, &first), device.id, &device.key, KIND_RECOVERY_KEY, &vec![7; len]);
         assert_eq!(VaultEntries.read(&malformed), None, "{len}-byte recovery key body");
     }
 }

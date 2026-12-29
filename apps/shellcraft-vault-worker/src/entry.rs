@@ -15,9 +15,9 @@
 //! - A device-add entry's body is the new device's id, signing key and wrapping key. A recovery
 //!   entry's body holds just the wrapping key. The relay keeps wrapping keys as opaque bytes.
 //!
-//! The reader refuses an entry whose body does not match its header's hash and length, and a
-//! key entry whose body has the wrong length, so the relay stores only entries that the
-//! clients read the same way. It reads no clock and allocates one buffer per signature check.
+//! The reader checks each body's hash and length. Key entries reserve the item fields as zero,
+//! and a recovery key follows the vault's initial device at position one. It reads no clock
+//! and allocates one buffer per signature check.
 
 use craft_vault_relay::{DeviceId, EntryFormat, EntryView, VaultId};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -73,12 +73,15 @@ impl EntryFormat for VaultEntries {
         let previous: [u8; 32] = take(&mut fields)?;
         let device = DeviceId::from_bytes(take(&mut fields)?);
         let _time: [u8; 8] = take(&mut fields)?;
-        let _item: [u8; 16] = take(&mut fields)?;
-        let _counter: [u8; 8] = take(&mut fields)?;
-        let _wrap_set: [u8; 32] = take(&mut fields)?;
+        let item: [u8; 16] = take(&mut fields)?;
+        let counter: [u8; 8] = take(&mut fields)?;
+        let wrap_set: [u8; 32] = take(&mut fields)?;
         let body_hash: [u8; 32] = take(&mut fields)?;
         let body_len = usize::try_from(u32::from_be_bytes(take(&mut fields)?)).ok()?;
         if version != FORMAT_VERSION || body_len != body.len() || body_len > MAX_BODY || blake3::derive_key(BODY_HASH_CONTEXT, body) != body_hash {
+            return None;
+        }
+        if matches!(kind, KIND_DEVICE_ADD | KIND_RECOVERY_KEY) && (item != [0; 16] || counter != [0; 8] || wrap_set != [0; 32]) {
             return None;
         }
         let added = match kind {
@@ -88,7 +91,7 @@ impl EntryFormat for VaultEntries {
                 Some((DeviceId::from_bytes(*id), *key))
             }
             KIND_ITEM => None,
-            KIND_RECOVERY_KEY if body.len() == WRAP_KEY_LEN => None,
+            KIND_RECOVERY_KEY if position == 1 && body.len() == WRAP_KEY_LEN => None,
             _ => return None,
         };
         let mut hasher = blake3::Hasher::new_derive_key(ENTRY_HASH_CONTEXT);
