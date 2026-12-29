@@ -26,6 +26,9 @@ shellcraft-proto = { path = "../../crates/shellcraft-proto", features = ["local-
 signal-hook = "0.3"
 tokio = { workspace = true, features = ["process", "sync"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(windows)'.dependencies]
 interprocess = { workspace = true, features = ["tokio"] }
 widestring = "1"

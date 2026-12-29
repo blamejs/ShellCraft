@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use craft_ipc::{Endpoint, RuntimeDir};
 use serde_json::{Value, json};
-use shellcraft_daemon_client::DaemonError;
+use shellcraft_daemon_client::{DaemonError, discovery_io};
 use shellcraft_proto::session::{ScreenSize, SessionId};
 use shellcraft_proto::wire::terminal::supports_native_size;
 use tokio::io::AsyncReadExt;
@@ -39,6 +39,7 @@ const HOST_START_TIMED_OUT: DaemonError = DaemonError::Message("The terminal hos
 const MAX_START_ERROR_BYTES: usize = 512;
 const START_READY: u8 = 0;
 const START_ERROR: u8 = 1;
+static CLEANUP_SLOTS: Semaphore = Semaphore::const_new(2);
 
 #[derive(Clone)]
 pub(crate) struct Hosts {
@@ -205,13 +206,23 @@ impl Drop for Launch {
             runtime.spawn(async move {
                 let _ = child.wait().await;
                 if let Some(cleanup) = cleanup {
-                    cleanup.remove();
+                    let _ = terminal_cleanup_io(move || cleanup.remove()).await;
                 }
                 drop(registration);
                 drop(start);
             });
         }
     }
+}
+
+async fn terminal_cleanup_io<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, DaemonError> {
+    let permit = CLEANUP_SLOTS.acquire().await.map_err(io::Error::other)?;
+    discovery_io(move || {
+        // Keep the slot occupied if the awaiting task is canceled during cleanup.
+        let _permit = permit;
+        work()
+    })
+    .await
 }
 
 pub(crate) fn run_host(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -334,14 +345,25 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
+    async fn terminal_cleanup_leaves_the_daemon_executor() -> Result<(), DaemonError> {
+        let executor = thread::current().id();
+        let worker = terminal_cleanup_io(|| thread::current().id()).await?;
+        assert_ne!(worker, executor);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn translates_the_terminal_start_failure_and_preserves_the_system_detail() {
         let (startup, mut reporter) = tokio::net::UnixStream::pair().unwrap();
         let detail = "No such file or directory (os error 2)";
         reporter.write_all(&[START_ERROR]).await.unwrap();
         reporter.write_all(detail.as_bytes()).await.unwrap();
         drop(reporter);
+        // Register readiness before starting the deadline so the paused clock never races I/O.
+        startup.readable().await.unwrap();
         let mut launch = Launch { response: Value::Null, process: None, startup, start: None };
         let error = launch.wait_ready(Instant::now() + Duration::from_secs(2)).await.unwrap_err();
+        assert!(error.is::<HostStartupFailure>());
 
         let text = "\tCould not start the terminal: {error}\tTerminal konnte nicht starten: {error}";
         let (catalog, problems) = I18n::from_owned([("de".into(), String::new(), text.to_owned())], &["de"]);
