@@ -1106,32 +1106,39 @@ impl Preview {
                     let _ = action(ui, words, "Add item", false);
                 });
                 let query = self.vault_filter.to_ascii_lowercase();
+                let mut matches = [
+                    ("cargo-build", "SSH host", "Shared build host"),
+                    ("build-host", "SSH key", "Ed25519"),
+                    ("build-host-monitor", "SSH key", "Read-only metrics"),
+                    ("github-deploy", "SSH key", "Ed25519"),
+                    ("Anthropic API", "API key", "••••••••3f9a"),
+                    ("OpenAI API", "API key", "••••••••b21c"),
+                    ("Gemini API", "API key", "••••••••7Qe0"),
+                ]
+                .into_iter()
+                .filter(|(name, kind, _)| (self.vault_kind.is_empty() || self.vault_kind == *kind) && name.to_ascii_lowercase().contains(&query))
+                .peekable();
+                if matches.peek().is_none() {
+                    let empty = ui.label(text(words, "No matching items"));
+                    ui.ctx().accesskit_node_builder(empty.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                    return;
+                }
                 egui::Grid::new("vault-items").striped(true).min_row_height(size.control.md).show(ui, |ui| {
                     for label in ["Name", "Type", "Details", "Actions"] {
                         ui.strong(text(words, label));
                     }
                     ui.end_row();
-                    for (name, kind, detail) in [
-                        ("cargo-build", "SSH host", "Shared build host"),
-                        ("build-host", "SSH key", "Ed25519"),
-                        ("build-host-monitor", "SSH key", "Read-only metrics"),
-                        ("github-deploy", "SSH key", "Ed25519"),
-                        ("Anthropic API", "API key", "••••••••3f9a"),
-                        ("OpenAI API", "API key", "••••••••b21c"),
-                        ("Gemini API", "API key", "••••••••7Qe0"),
-                    ] {
-                        if (self.vault_kind.is_empty() || self.vault_kind == kind) && name.to_ascii_lowercase().contains(&query) {
-                            ui.label(name);
-                            ui.label(text(words, kind));
-                            ui.monospace(text(words, detail));
-                            ui.horizontal(|ui| {
-                                for label in ["Show", "Copy"] {
-                                    let button = egui::Button::new(text(words, label)).wrap_mode(egui::TextWrapMode::Extend);
-                                    ui.add_enabled(false, button).on_disabled_hover_text(text(words, "Unavailable in this preview"));
-                                }
-                            });
-                            ui.end_row();
-                        }
+                    for (name, kind, detail) in matches {
+                        ui.label(name);
+                        ui.label(text(words, kind));
+                        ui.monospace(text(words, detail));
+                        ui.horizontal(|ui| {
+                            for label in ["Show", "Copy"] {
+                                let button = egui::Button::new(text(words, label)).wrap_mode(egui::TextWrapMode::Extend);
+                                ui.add_enabled(false, button).on_disabled_hover_text(text(words, "Unavailable in this preview"));
+                            }
+                        });
+                        ui.end_row();
                     }
                 });
             });
