@@ -330,6 +330,8 @@ impl<S: Sink> Perform for Actions<'_, S> {
                 b'c' => self.sink.screen_control(ScreenControl::HardReset),
                 _ => {}
             }
+        } else if !ignore && intermediates == b"#" && byte == b'8' {
+            self.sink.screen_control(ScreenControl::ScreenAlignment);
         }
     }
 

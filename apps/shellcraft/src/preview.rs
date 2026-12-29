@@ -11,6 +11,9 @@ use craft::ui::runtime::{
 use craft::ui::style::rgba_color;
 
 const MIN_CONTROL_TARGET: f32 = 24.0;
+const COMMAND_PALETTE_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::K);
+const SETTINGS_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Comma);
+const SETTINGS_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") { "⌘ ," } else { "Ctrl+," };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Screen {
@@ -74,8 +77,10 @@ pub struct Preview {
     palette: bool,
     focus_palette: bool,
     palette_submit_held: bool,
+    palette_result_focus: Option<egui::Id>,
     palette_return_focus: Option<egui::Id>,
     filter: String,
+    shortcut_filter: String,
     vault_filter: String,
     vault_kind: &'static str,
     notifications: bool,
@@ -154,11 +159,31 @@ fn is_traversal_tab(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if !modifiers.any() || modifiers.shift_only())
 }
 
+fn is_palette_arrow(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. } if !modifiers.any())
+}
+
 fn consume_palette_shortcut(input: &mut egui::InputState) -> bool {
     let mut pressed = false;
     input.events.retain(|event| {
-        if let egui::Event::Key { key: Key::K, modifiers, pressed: true, repeat, .. } = event
-            && modifiers.matches_logically(egui::Modifiers::COMMAND)
+        if let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event
+            && *key == COMMAND_PALETTE_SHORTCUT.logical_key
+            && modifiers.matches_logically(COMMAND_PALETTE_SHORTCUT.modifiers)
+        {
+            pressed |= !*repeat;
+            return false;
+        }
+        true
+    });
+    pressed
+}
+
+fn consume_settings_shortcut(input: &mut egui::InputState) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event
+            && *key == SETTINGS_SHORTCUT.logical_key
+            && modifiers.matches_exact(SETTINGS_SHORTCUT.modifiers)
         {
             pressed |= !*repeat;
             return false;
@@ -205,16 +230,12 @@ impl Metrics {
 }
 
 fn action(ui: &mut Ui, words: &Env, label: &'static str, enabled: bool) -> bool {
-    action_button(ui, words, text(words, label), enabled)
+    action_button(ui, words, text(words, label), enabled).clicked()
 }
 
-fn action_button(ui: &mut Ui, words: &Env, label: Cow<'static, str>, enabled: bool) -> bool {
+fn action_button(ui: &mut Ui, words: &Env, label: Cow<'static, str>, enabled: bool) -> egui::Response {
     let response = ui.add_enabled(enabled, egui::Button::new(label));
-    if !enabled {
-        response.on_disabled_hover_text(text(words, "Unavailable in this preview"));
-        return false;
-    }
-    response.clicked()
+    if enabled { response } else { response.on_disabled_hover_text(text(words, "Unavailable in this preview")) }
 }
 
 // Focus moves between the opener and Close, so one held key must not activate both.
@@ -265,6 +286,12 @@ fn mark_heading(ui: &Ui, response: &egui::Response, level: usize) {
 fn heading(ui: &mut Ui, title: impl Into<RichText>, level: usize) {
     let response = ui.heading(title);
     mark_heading(ui, &response, level);
+}
+
+fn reveal_keyboard_focus(response: &egui::Response) {
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
 }
 
 fn group_heading(ui: &mut Ui, words: &Env, title: &'static str) {
@@ -367,8 +394,10 @@ impl Preview {
             palette: screen == Screen::Palette,
             focus_palette: screen == Screen::Palette,
             palette_submit_held: false,
+            palette_result_focus: None,
             palette_return_focus: None,
             filter: if screen == Screen::Palette { "run".into() } else { String::new() },
+            shortcut_filter: String::new(),
             vault_filter: String::new(),
             vault_kind: "",
             notifications: false,
@@ -411,6 +440,7 @@ impl Preview {
         self.palette = true;
         self.focus_palette = true;
         self.palette_return_focus = return_focus;
+        self.palette_result_focus = None;
     }
 
     fn close_palette(&mut self, ctx: &egui::Context) {
@@ -497,7 +527,7 @@ impl Preview {
         }
     }
 
-    fn chrome(&mut self, ui: &mut Ui) {
+    fn chrome(&mut self, ui: &mut Ui, open_settings: bool) {
         let words = &Env::of(ui);
         let Metrics { size, space, title, .. } = Metrics::of(ui.ctx());
         ui.horizontal_wrapped(|ui| {
@@ -566,12 +596,12 @@ impl Preview {
             if search.clicked() {
                 self.open_palette(ui.ctx(), Some(search.id));
             }
-            let palette_shortcut = if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl+K" };
-            ui.weak(palette_shortcut);
+            let palette_shortcut = ui.ctx().format_shortcut(&COMMAND_PALETTE_SHORTCUT);
+            ui.weak(palette_shortcut.as_str());
             ui.ctx().accesskit_node_builder(search.id, |node| {
-                node.set_keyboard_shortcut(palette_shortcut);
+                node.set_keyboard_shortcut(palette_shortcut.as_str());
                 // Native accessibility adapters can expose the shortcut as a description.
-                node.set_description(palette_shortcut);
+                node.set_description(palette_shortcut.as_str());
             });
             ui.horizontal_wrapped(|ui| {
                 // These buttons remain in the toolbar after navigation, so focus can stay on the active control.
@@ -588,7 +618,15 @@ impl Preview {
                     self.notifications = true;
                     self.focus_notifications = true;
                 }
-                if action(ui, words, "Settings", true) {
+                let settings = ui.button(text(words, "Settings")).on_hover_text(SETTINGS_SHORTCUT_LABEL);
+                ui.ctx().accesskit_node_builder(settings.id, |node| {
+                    node.set_keyboard_shortcut(SETTINGS_SHORTCUT_LABEL);
+                    node.set_description(SETTINGS_SHORTCUT_LABEL);
+                });
+                if open_settings && self.screen != Screen::Settings {
+                    settings.request_focus();
+                }
+                if open_settings || settings.clicked() {
                     self.change_screen(Screen::Settings, false);
                 }
             });
@@ -598,7 +636,7 @@ impl Preview {
     fn sidebar(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         let Metrics { size, space, .. } = Metrics::of(ui.ctx());
-        ScrollArea::vertical().show(ui, |ui| {
+        ScrollArea::vertical().vertical_scroll_bar_label(text(words, "Projects sidebar")).show(ui, |ui| {
             group_heading(ui, words, "Projects");
             ui.horizontal(|ui| {
                 ui.strong(PROJECT);
@@ -618,6 +656,7 @@ impl Preview {
                 (3, "craft-libs", "Idle"),
             ] {
                 let session = ui.selectable_label(self.tab == index, text(words, label));
+                reveal_keyboard_focus(&session);
                 if session.clicked() {
                     // The Projects sidebar stays visible on both session screens.
                     self.select_tab(index, !session.has_focus());
@@ -628,7 +667,9 @@ impl Preview {
             group_heading(ui, words, "Hosts");
             for (name, state) in HOSTS {
                 ui.horizontal(|ui| {
-                    if ui.button(name).clicked() {
+                    let host = ui.button(name);
+                    reveal_keyboard_focus(&host);
+                    if host.clicked() {
                         self.open_host(name);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, state)));
@@ -639,7 +680,9 @@ impl Preview {
             for (name, value, label) in ACCOUNTS {
                 let quota = ui
                     .horizontal(|ui| {
-                        if ui.button(name).clicked() {
+                        let account = ui.button(name);
+                        reveal_keyboard_focus(&account);
+                        if account.clicked() {
                             self.open_screen(Screen::Accounts);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.colored_label(self.quota_color(ui, value), text(words, label)))
@@ -669,17 +712,22 @@ impl Preview {
         )
     }
 
-    fn terminal(&mut self, ui: &mut Ui) {
+    fn session_tabs(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         ui.horizontal_wrapped(|ui| {
             for (index, label) in TABS.iter().enumerate() {
-                if ui.selectable_label(self.tab == index, text(words, label)).clicked() {
-                    self.select_tab(index, true);
+                let tab = ui.selectable_label(self.tab == index, text(words, label));
+                if tab.clicked() {
+                    self.select_tab(index, !tab.has_focus());
                 }
             }
             actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
         });
         ui.separator();
+    }
+
+    fn terminal(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
         let size = ui.available_size();
         let width = (size.x - ui.spacing().item_spacing.x).max(0.0);
         ui.horizontal_top(|ui| {
@@ -768,22 +816,28 @@ impl Preview {
             let footer_top = available.bottom() - footer_height;
             let transcript = footer_top - space.gap.row - available.top();
             if transcript > 0.0 {
-                ScrollArea::vertical().id_salt((self.tab, index)).min_scrolled_height(0.0).max_height(transcript).show(ui, |ui| {
-                    ui.colored_label(ui.visuals().hyperlink_color, RichText::new(format!("{host} {path} ({branch})")).monospace());
-                    let success = self.quota_color(ui, Some(1.0));
-                    for line in sample.split('\n') {
-                        let color = if line.contains(" ... ok") || line.trim_start().starts_with("Compiling") {
-                            success
-                        } else if line.trim_start().starts_with("modified:") {
-                            ui.visuals().error_fg_color
-                        } else if line.trim_start().starts_with("Building") {
-                            ui.visuals().hyperlink_color
-                        } else {
-                            ui.visuals().text_color()
-                        };
-                        ui.colored_label(color, RichText::new(line).monospace());
-                    }
-                });
+                let scrollbar = text(words, if index == 0 { "First terminal transcript" } else { "Second terminal transcript" });
+                ScrollArea::vertical()
+                    .id_salt((self.tab, index))
+                    .min_scrolled_height(0.0)
+                    .max_height(transcript)
+                    .vertical_scroll_bar_label(scrollbar)
+                    .show(ui, |ui| {
+                        ui.colored_label(ui.visuals().hyperlink_color, RichText::new(format!("{host} {path} ({branch})")).monospace());
+                        let success = self.quota_color(ui, Some(1.0));
+                        for line in sample.split('\n') {
+                            let color = if line.contains(" ... ok") || line.trim_start().starts_with("Compiling") {
+                                success
+                            } else if line.trim_start().starts_with("modified:") {
+                                ui.visuals().error_fg_color
+                            } else if line.trim_start().starts_with("Building") {
+                                ui.visuals().hyperlink_color
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            ui.colored_label(color, RichText::new(line).monospace());
+                        }
+                    });
             }
             let footer_rect = egui::Rect::from_min_max(egui::pos2(available.left(), footer_top), available.max);
             let mut footer = ui.new_child(
@@ -992,12 +1046,47 @@ impl Preview {
                 self.theme_button(ui, words);
                 actions(ui, words, &["Interface font", "Terminal font", "Font size"]);
             }
-            "Keys and shortcuts" => actions(ui, words, &["Search shortcuts", "Edit shortcut", "Reset shortcuts"]),
+            "Keys and shortcuts" => self.shortcut_settings(ui),
             "Accounts" => self.accounts(ui),
             "Hosts" => self.hosts(ui),
             "Privacy" => actions(ui, words, &["Clear session history", "Export local data", "Diagnostic reports"]),
             _ => actions(ui, words, &["Default shell", "Default working folder", "Restore tabs on launch"]),
         }
+    }
+
+    fn shortcut_settings(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
+        let Metrics { size, space, .. } = Metrics::of(ui.ctx());
+        let search = text(words, "Search shortcuts");
+        let query = egui::TextEdit::singleline(&mut self.shortcut_filter).desired_width(size.length.field.sm).hint_text(search.clone());
+        field(ui, query).accessible_name(search);
+        ui.add_space(space.gap.item);
+
+        let query = self.shortcut_filter.trim().to_lowercase();
+        let palette_shortcut = ui.ctx().format_shortcut(&COMMAND_PALETTE_SHORTCUT);
+        let shortcuts = [
+            (text(words, "Open or close the command palette"), Cow::Owned(palette_shortcut)),
+            (text(words, "Open settings"), Cow::Borrowed(SETTINGS_SHORTCUT_LABEL)),
+            (text(words, "Move through command palette results"), text(words, "Up / Down")),
+            (text(words, "Run a command palette result"), text(words, "Enter")),
+            (text(words, "Close the command palette"), text(words, "Escape")),
+        ];
+        let mut matches =
+            shortcuts.into_iter().filter(|(action, keys)| action.to_lowercase().contains(&query) || keys.to_lowercase().contains(&query)).peekable();
+        if matches.peek().is_some() {
+            egui::Grid::new("preview-shortcuts").striped(true).show(ui, |ui| {
+                for (action, keys) in matches {
+                    ui.label(action);
+                    ui.monospace(keys);
+                    ui.end_row();
+                }
+            });
+        } else {
+            let empty = ui.label(text(words, "No matching shortcuts"));
+            ui.ctx().accesskit_node_builder(empty.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+        ui.add_space(space.gap.item);
+        actions(ui, words, &["Edit shortcut", "Reset shortcuts"]);
     }
 
     fn show_notifications(&mut self, ctx: &egui::Context) {
@@ -1110,6 +1199,7 @@ impl Preview {
     fn command_palette(&mut self, ctx: &egui::Context) {
         let words = &Env::of_root(ctx);
         let mut selection = None;
+        let mut result_focus = None;
         let screen = ctx.content_rect().size();
         let Metrics { size, space, .. } = Metrics::of(ctx);
         let id = egui::Id::unique("command-palette");
@@ -1160,7 +1250,7 @@ impl Preview {
             };
             input.accessible_name(text(words, "Search commands"));
             ui.separator();
-            ScrollArea::vertical().max_height(screen.y * 0.65).show(ui, |ui| {
+            ScrollArea::vertical().max_height(screen.y * 0.65).vertical_scroll_bar_label(text(words, "Command palette results")).show(ui, |ui| {
                 let query = self.filter.trim().to_lowercase();
                 let commands = [
                     ("Run on build host: tests of changed crates", None),
@@ -1190,7 +1280,14 @@ impl Preview {
                     let agent_alias_matches = matches!(command, Some(PaletteAction::Tab(2))) && agent_session_alias.contains(&query);
                     if label.to_lowercase().contains(&query) || agent_alias_matches {
                         has_match = true;
-                        if action_button(ui, words, label, command.is_some()) {
+                        let result = action_button(ui, words, label, command.is_some());
+                        if result.has_focus() {
+                            result_focus = Some(result.id);
+                            if self.palette_result_focus != result_focus {
+                                result.scroll_to_me(None);
+                            }
+                        }
+                        if result.clicked() {
                             selection = command;
                         } else if submit && let Some(command) = command {
                             multiple_enabled_matches |= submitted_match.replace(command).is_some();
@@ -1206,6 +1303,7 @@ impl Preview {
                 }
             });
         });
+        self.palette_result_focus = result_focus;
         ctx.accesskit_node_builder(id, |node| node.set_modal());
         if dialog.should_close() || selection.is_some() {
             self.close_palette(ctx);
@@ -1262,16 +1360,43 @@ impl eframe::App for Preview {
         self.track_header_menu_keys(input);
         self.restore_header_focus_after_release(ctx);
         self.palette_submit_held &= input.focused;
-        let mut query_has_traversal =
-            self.palette && input.focused && input.events.iter().any(is_traversal_tab) && ctx.memory(|memory| memory.has_focus(palette_search_id()));
-        if self.palette_submit_held || query_has_traversal {
+        let query_id = palette_search_id();
+        let palette_focused = self.palette && input.focused;
+        let query_focused = palette_focused && ctx.memory(|memory| memory.has_focus(query_id));
+        let composing = query_focused
+            && (egui::TextEdit::load_state(ctx, query_id).is_some_and(|state| state.preedit().is_some())
+                || input.events.iter().any(|event| matches!(event, egui::Event::Ime(_))));
+        let arrow_navigation = palette_focused
+            && !composing
+            && input
+                .events
+                .iter()
+                .rfind(|event| is_palette_arrow(event))
+                .is_some_and(|event| !query_focused || matches!(event, egui::Event::Key { key: Key::ArrowDown, .. }));
+        if arrow_navigation {
+            // Cardinal focus is finalized after this pass. Repaint to reveal the focused result.
+            ctx.request_repaint();
+        }
+        if query_focused && arrow_navigation {
+            // Let egui move from the search field into the result list. During composition the text field keeps its arrows.
+            ctx.memory_mut(|memory| {
+                if let Some(mut filter) = memory.focus_lock_filter() {
+                    filter.vertical_arrows = false;
+                    memory.set_focus_lock_filter(query_id, filter);
+                }
+            });
+        }
+        let mut query_has_traversal = query_focused && input.events.iter().any(is_traversal_tab);
+        if self.palette_submit_held || query_has_traversal || arrow_navigation {
             let mut before_tab = true;
             let mut after_backward_tab = false;
             // Read traversal order before egui consumes Tab. Backward focus can be deferred.
             input.events.retain(|event| match event {
                 egui::Event::Key { key: Key::Enter, pressed, modifiers, .. }
                     if self.palette_submit_held
-                        || (query_has_traversal && (before_tab || after_backward_tab) && *pressed && *modifiers == egui::Modifiers::NONE) =>
+                        || ((arrow_navigation || (query_has_traversal && (before_tab || after_backward_tab)))
+                            && *pressed
+                            && *modifiers == egui::Modifiers::NONE) =>
                 {
                     self.palette_submit_held = *pressed;
                     !*pressed
@@ -1365,6 +1490,7 @@ impl eframe::App for Preview {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let open_settings = !self.palette && !egui::Popup::is_any_open(&ctx) && ctx.input_mut(consume_settings_shortcut);
         if ctx.input_mut(consume_palette_shortcut) {
             if self.palette {
                 self.close_palette(&ctx);
@@ -1375,7 +1501,7 @@ impl eframe::App for Preview {
 
         let Metrics { size, space, .. } = Metrics::of(&ctx);
         let chrome_frame = Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(space.pad.control).stroke(ui.visuals().window_stroke);
-        egui::Panel::top("chrome").frame(chrome_frame).show(ui, |ui| self.chrome(ui));
+        egui::Panel::top("chrome").frame(chrome_frame).show(ui, |ui| self.chrome(ui, open_settings && !self.palette));
         egui::Panel::bottom("status").frame(chrome_frame).show(ui, |ui| {
             let words = &Env::of(ui);
             ui.horizontal_wrapped(|ui| {
@@ -1418,19 +1544,30 @@ impl eframe::App for Preview {
                 }
             });
         }
-        egui::CentralPanel::default().show(ui, |ui| match self.screen {
-            Screen::Terminal => self.terminal(ui),
-            screen => {
-                ScrollArea::vertical()
-                    .id_salt(screen.label())
-                    .show(ui, |ui| match screen {
-                        Screen::Accounts => self.accounts(ui),
-                        Screen::Hosts => self.hosts(ui),
-                        Screen::Agent => self.agent(ui),
-                        Screen::Settings => self.settings(ui),
-                        Screen::Terminal | Screen::Palette | Screen::Tools => {}
-                    })
-                    .inner
+        egui::CentralPanel::default().show(ui, |ui| {
+            if matches!(self.screen, Screen::Terminal | Screen::Agent) {
+                self.session_tabs(ui);
+            }
+            match self.screen {
+                Screen::Terminal => self.terminal(ui),
+                screen => {
+                    let scrollbar = match screen {
+                        Screen::Accounts => "Accounts and usage",
+                        Screen::Settings => self.settings,
+                        _ => screen.label(),
+                    };
+                    ScrollArea::vertical()
+                        .id_salt(screen.label())
+                        .vertical_scroll_bar_label(text(&Env::of(ui), scrollbar))
+                        .show(ui, |ui| match screen {
+                            Screen::Accounts => self.accounts(ui),
+                            Screen::Hosts => self.hosts(ui),
+                            Screen::Agent => self.agent(ui),
+                            Screen::Settings => self.settings(ui),
+                            Screen::Terminal | Screen::Palette | Screen::Tools => {}
+                        })
+                        .inner
+                }
             }
         });
 
@@ -1456,8 +1593,15 @@ impl eframe::App for Preview {
                         if action(ui, words, "Account details", true) {
                             self.open_screen(Screen::Accounts);
                         }
-                        if action(ui, words, "Dismiss", true) {
+                        let dismiss = ui.button(text(words, "Dismiss"));
+                        if notifications_activated(&dismiss) {
                             self.sample_notice = false;
+                            if dismiss.has_focus()
+                                && let Some(opener) = self.notifications_opener
+                            {
+                                ctx.memory_mut(|memory| memory.request_focus(opener));
+                            }
+                            ctx.request_repaint();
                         }
                     });
                 });
@@ -1839,6 +1983,74 @@ mod tests {
     }
 
     #[test]
+    fn session_tab_focus_stays_with_the_tab_across_agent_and_terminal() {
+        let width = 900.0;
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        let mut stage = Stage::new(Screen::Terminal);
+        let mut picture = stage.settled(width);
+        for _ in 0..40 {
+            if picture.node(picture.tree.focus).label() == Some("Agent session") {
+                break;
+            }
+            picture = stage.frame_with_events(width, tap(Key::Tab));
+        }
+        let agent_tab = picture.tree.focus;
+        assert_eq!(picture.node(agent_tab).label(), Some("Agent session"));
+
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        let agent = stage.settled(width);
+        assert!(agent.reads("Conversation"));
+        assert_eq!(agent.tree.focus, agent_tab);
+        let next = stage.frame_with_events(width, tap(Key::Tab));
+        let terminal_tab = next.tree.focus;
+        assert_eq!(next.node(terminal_tab).label(), Some("craft-libs"));
+
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        let terminal = stage.settled(width);
+        assert!(stage.preview.screen == Screen::Terminal && stage.preview.tab == 3);
+        assert_eq!(terminal.tree.focus, terminal_tab);
+    }
+
+    #[test]
+    fn settings_shortcut_respects_the_modal_and_uses_toolbar_focus() {
+        let width = 900.0;
+        let shortcut =
+            |pressed| egui::Event::Key { key: Key::Comma, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        let activate = || vec![shortcut(true), shortcut(false)];
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
+        let _ = stage.settled(width);
+        let _ = stage.frame_with_events(width, vec![shortcut(true)]);
+        let modal = stage.settled(width);
+        assert_eq!(modal.node(modal.tree.focus).label(), Some("Search commands"));
+        assert_eq!(stage.preview.screen.label(), Screen::Terminal.label());
+
+        let _ = stage.frame_with_events(width, tap(Key::Escape));
+        let _ = stage.settled(width);
+        let _ = stage.frame_with_events(width, vec![shortcut(true), shortcut(false)]);
+        assert_eq!(stage.preview.screen.label(), Screen::Terminal.label());
+
+        let _ = stage.frame_with_events(width, activate());
+        let settings = stage.settled(width);
+        assert_eq!(settings.node(settings.tree.focus).label(), Some("Settings"));
+        let next = stage.frame_with_events(width, tap(Key::Tab));
+        assert_eq!(next.node(next.tree.focus).label(), Some("General"));
+
+        let _ = stage.frame_with_events(width, activate());
+        let repeated = stage.settled(width);
+        assert_eq!(repeated.node(repeated.tree.focus).label(), Some("General"));
+    }
+
+    #[test]
     fn direct_toolbar_navigation_keeps_focus_and_tab_order() {
         let width = 900.0;
         let tap = |key| {
@@ -2051,6 +2263,40 @@ mod tests {
     }
 
     #[test]
+    fn palette_arrows_move_focus_without_running_another_result() {
+        let width = 900.0;
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.filter = "open".to_owned();
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
+        let open = stage.settled(width);
+        assert_eq!(open.node(open.tree.focus).label(), Some("Search commands"));
+
+        for (key, next) in
+            [(Key::ArrowDown, "Open settings"), (Key::ArrowDown, "Open accounts"), (Key::ArrowUp, "Open settings"), (Key::ArrowUp, "Search commands")]
+        {
+            let _ = stage.frame_with_events(width, tap(key));
+            let moved = stage.settled(width);
+            assert_eq!(moved.node(moved.tree.focus).label(), Some(next));
+        }
+
+        let mut navigation = tap(Key::ArrowDown);
+        navigation.extend(tap(Key::Enter));
+        let _ = stage.frame_with_events(width, navigation);
+        let moved = stage.settled(width);
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+        assert_eq!(moved.node(moved.tree.focus).label(), Some("Open settings"));
+
+        let _ = stage.frame_with_events(width, tap(Key::ArrowDown));
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        assert!(!stage.preview.palette && stage.preview.screen == Screen::Accounts);
+    }
+
+    #[test]
     fn palette_agent_aliases_offer_one_actionable_result() {
         let width = 900.0;
         for query in ["agent session", "switch to agent session"] {
@@ -2123,6 +2369,33 @@ mod tests {
         assert!(!stage.preview.notifications);
         assert_eq!(held_closing_key.tree.focus, opener.accesskit_id());
         let _ = stage.frame_with_events(width, vec![enter(false)]);
+    }
+
+    #[test]
+    fn dismissing_the_startup_notice_moves_focus_without_reusing_held_enter() {
+        let mut stage = Stage::new(Screen::Terminal);
+        let width = 900.0;
+        let open = stage.settled(width);
+        let opener = stage.preview.notifications_opener.unwrap().accesskit_id();
+        let dismiss = open.read().into_iter().find(|id| open.node(*id).label() == Some("Dismiss")).unwrap();
+        let focus = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: dismiss,
+            data: None,
+        });
+        let focused = stage.frame_with_events(width, vec![focus]);
+        assert_eq!(focused.tree.focus, dismiss);
+
+        let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let _ = stage.frame_with_events(width, vec![enter(true)]);
+        let held = stage.frame_with_events(width, vec![enter(true)]);
+        assert!(!held.reads("Dismiss"));
+        assert!(!stage.preview.notifications);
+        assert_eq!(held.tree.focus, opener);
+
+        let _ = stage.frame_with_events(width, vec![enter(false), enter(true)]);
+        assert!(stage.preview.notifications);
     }
 
     #[test]
@@ -2370,6 +2643,24 @@ mod tests {
         frame(vec![button(end, false)]);
         let scrolled = frame(Vec::new());
         scrolled.assert_named_button_target("Claude 1");
+    }
+
+    #[test]
+    fn preview_scrollbars_identify_the_area_they_scroll() {
+        let size = vec2(900.0, 600.0);
+        for (screen, filter, expected) in [
+            (Screen::Terminal, None, &["First terminal transcript", "Projects sidebar", "Second terminal transcript"][..]),
+            (Screen::Settings, None, &["Vault"][..]),
+            (Screen::Palette, Some(""), &["Command palette results"][..]),
+        ] {
+            let drawn = Drawn::draw(screen, ModeChoice::Dark, size, filter);
+            let mut visible = Vec::new();
+            drawn.visible_order(drawn.root, &mut visible);
+            let mut labels: Vec<_> =
+                visible.into_iter().filter(|(_, node)| node.role() == Role::ScrollBar).map(|(_, node)| drawn.name(node)).collect();
+            labels.sort_unstable();
+            assert_eq!(labels, expected, "Unexpected scrollbar names on {}", screen.label());
+        }
     }
 
     #[test]

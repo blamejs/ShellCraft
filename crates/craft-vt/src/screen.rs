@@ -72,6 +72,8 @@ pub enum ScreenControl {
     Tabs(TabControl),
     /// Start with a clean display and restore the terminal's initial screen state.
     HardReset,
+    /// Display the DEC screen alignment pattern.
+    ScreenAlignment,
 }
 
 pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl> {

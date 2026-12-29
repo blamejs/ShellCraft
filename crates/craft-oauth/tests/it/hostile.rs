@@ -1,10 +1,13 @@
-//! Damaged redirects, redirect URIs, pasted codes, token responses, provider URLs and allowlist
-//! entries fail cleanly, and whatever is accepted keeps the rules of RFC 6749 and the checks the
-//! crate documents.
+//! Damaged redirects, redirect URIs, pasted codes, token responses, provider URLs, allowlist
+//! entries, proxy hosts and proxy answers fail cleanly, and whatever is accepted keeps the rules of
+//! RFC 6749 and RFC 9110 and the checks the crate documents.
 
 use std::net::{IpAddr, Ipv6Addr};
 
-use craft_oauth::{AuthorizationFlow, Endpoints, Error, Field, LoopbackListener, TokenClient, parse_callback, parse_token_response};
+use craft_oauth::{
+    AuthorizationFlow, Endpoints, Error, Field, LoopbackListener, MAX_PROXY_HEAD, Proxy, TokenClient, parse_callback, parse_connect_reply,
+    parse_token_response,
+};
 use craft_testkit::hostile::{HammerConfig, hammer};
 
 use crate::support::{AUTHORIZE, CLIENT, TOKEN, endpoints, param, params, target};
@@ -30,6 +33,11 @@ const HEADS: [&str; 3] = [
 const TOKENS: [&str; 2] = [
     r#"{"access_token":"at.1-2","token_type":"Bearer","expires_in":3600,"refresh_token":"rt_9","scope":"a b"}"#,
     r#"{"error":"invalid_grant","error_description":"The code has expired"}"#,
+];
+
+const PROXY_ANSWERS: [&str; 2] = [
+    "HTTP/1.1 200 Connection established\r\n\r\n",
+    "HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\n\r\n",
 ];
 
 #[test]
@@ -74,6 +82,88 @@ fn damaged_redirects_and_pasted_codes_fail_cleanly() {
             }
         });
     }
+}
+
+#[test]
+fn damaged_proxy_hosts_fail_cleanly() {
+    for (i, seed) in ["Proxy-1.example", "[2001:db8::1]", "2001:db8::1", "10.0.0.1"].iter().enumerate() {
+        hammer(&HammerConfig::new(&format!("craft-oauth proxy host {i}"), 4_000), seed.as_bytes(), |data| {
+            let Ok(host) = std::str::from_utf8(data) else { return };
+            match Proxy::new(host, 8080) {
+                Ok(_) => {
+                    let usable = match host.strip_prefix('[') {
+                        Some(rest) => rest.strip_suffix(']').is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok()),
+                        None if host.parse::<IpAddr>().is_ok() => true,
+                        None => !host.is_empty() && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.'),
+                    };
+                    assert!(usable, "{host:?} was accepted as a proxy host");
+                }
+                Err(Error::Invalid(Field::Proxy)) => {}
+                Err(other) => panic!("a proxy host failed with {other:?}"),
+            }
+        });
+    }
+}
+
+#[test]
+fn damaged_proxy_answers_fail_cleanly() {
+    for (i, seed) in PROXY_ANSWERS.iter().enumerate() {
+        hammer(&HammerConfig::new(&format!("craft-oauth proxy answer {i}"), 4_000), seed.as_bytes(), |data| match parse_connect_reply(data) {
+            Ok(Some(length)) => {
+                assert!(length <= data.len() && length <= MAX_PROXY_HEAD, "the head runs past what was read");
+                assert!(data[..length].ends_with(b"\r\n\r\n"), "the head does not end with an empty line");
+            }
+            Ok(None) => assert!(data.len() < MAX_PROXY_HEAD, "an unfinished head past the limit was accepted"),
+            Err(Error::ProxyRefused(status)) => assert!((100..600).contains(&status) && !(200..300).contains(&status), "{status}"),
+            Err(error) => assert_eq!(error, Error::ProxyHttp),
+        });
+    }
+}
+
+#[test]
+fn a_proxy_answer_with_control_bytes_or_a_line_without_a_colon_is_refused() {
+    let refused: [&[u8]; 11] = [
+        b"HTTP/1.1 200 OK\r\nX-Note: a\x01b\r\n\r\n",
+        b"HTTP/1.1 200 OK\x7f\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-Not\xe9: x\r\n\r\n",
+        b"HTTP/1.1 200\xe9OK\r\n\r\n",
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nX-Note: \x00\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nno colon here\r\n\r\n",
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\n: x\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-Note : x\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\n X-Note: x\r\n\r\n",
+        b"HTTP/1.1 100 Continue\r\n: x\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+    ];
+    for answer in refused {
+        assert_eq!(parse_connect_reply(answer), Err(Error::ProxyHttp), "{:?}", String::from_utf8_lossy(answer));
+    }
+    let accepted = b"HTTP/1.1 200 OK\r\nX-Note: a\tb\r\nVia: 1.1 proxy\r\n\r\n";
+    assert_eq!(parse_connect_reply(accepted), Ok(Some(accepted.len())));
+    // A reason phrase and a header value may hold bytes above ASCII, in any encoding (RFC 9110
+    // section 5.5 and RFC 9112 section 4).
+    let opaque = b"HTTP/1.1 200 Connexion \xe9tablie\r\nX-Note: caf\xc3\xa9 \xff\r\n\r\n";
+    assert_eq!(parse_connect_reply(opaque), Ok(Some(opaque.len())));
+    let folded = b"HTTP/1.1 103 Early Hints\r\nLink: </a>;\r\n rel=preload\r\n\r\n\
+                   HTTP/1.1 200 OK\r\nX-Note: a\r\n\tb\r\n\r\n";
+    assert_eq!(parse_connect_reply(folded), Ok(Some(folded.len())));
+}
+
+#[test]
+fn interim_1xx_heads_before_the_proxy_answer_are_skipped() {
+    let interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+    let accepted = format!("{interim}HTTP/1.1 200 Connection established\r\n\r\n");
+    assert_eq!(parse_connect_reply(accepted.as_bytes()), Ok(Some(accepted.len())));
+    assert_eq!(parse_connect_reply(format!("{interim}HTTP/1.1 200 OK\r\n").as_bytes()), Ok(None));
+    assert_eq!(parse_connect_reply(interim.as_bytes()), Ok(None));
+    let refused = format!("{interim}HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+    assert_eq!(parse_connect_reply(refused.as_bytes()), Err(Error::ProxyRefused(407)));
+    assert_eq!(parse_connect_reply(b"HTTP/1.1 101 Switching Protocols\r\n\r\n"), Err(Error::ProxyRefused(101)));
+    assert_eq!(parse_connect_reply(b"HTTP/1.1 100 Continue\r\n\x01\r\n\r\n"), Err(Error::ProxyHttp));
+    // The limit covers the interim heads and the final head together.
+    let mut long = "HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_PROXY_HEAD / 25 + 1);
+    long.push_str("HTTP/1.1 200 OK\r\n\r\n");
+    assert_eq!(parse_connect_reply(long.as_bytes()), Err(Error::ProxyHttp));
 }
 
 #[test]

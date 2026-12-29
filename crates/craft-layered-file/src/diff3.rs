@@ -341,8 +341,16 @@ pub fn merge(ancestor: &str, mine: &str, theirs: &str) -> Result<Merged, DiffErr
 
 fn merge_agreement(ancestor: &str, text: &str, unchanged: bool) -> Result<Merged, DiffError> {
     let exceeds_line_limit = |input: &str| {
-        let final_line = usize::from(!input.is_empty() && !input.ends_with('\n'));
-        memchr::memchr_iter(b'\n', input.as_bytes()).nth(MAX_DIFF_LINES - final_line).is_some()
+        if input.len() <= MAX_DIFF_LINES {
+            return false;
+        }
+        let final_line = usize::from(!input.ends_with('\n'));
+        // Count in blocks so newline-dense input can still be rejected before scanning it all.
+        input
+            .as_bytes()
+            .chunks(16 * 1024)
+            .try_fold(MAX_DIFF_LINES - final_line, |remaining, block| remaining.checked_sub(memchr::memchr_iter(b'\n', block).count()))
+            .is_none()
     };
     if exceeds_line_limit(ancestor) || (!unchanged && exceeds_line_limit(text)) {
         return Err(DiffError::TooManyLines);
