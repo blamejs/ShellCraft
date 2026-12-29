@@ -125,9 +125,6 @@ mod imp {
 mod tests {
     use std::io::{self, Read};
     use std::process::ChildStdin;
-    use std::sync::mpsc;
-    use std::thread;
-    use std::time::Duration;
 
     #[cfg(unix)]
     fn pair() -> io::Result<(ChildStdin, impl Read)> {
@@ -144,16 +141,10 @@ mod tests {
     #[test]
     fn stopping_owned_input_closes_the_writer_without_delivering_the_remaining_bytes() {
         const BYTES: usize = 2 * 1024 * 1024;
-        let (writer, mut reader) = pair().unwrap();
+        let (writer, reader) = pair().unwrap();
         let stop = super::spawn(writer, vec![b'x'; BYTES]).unwrap();
         drop(stop);
-        let (send, receive) = mpsc::channel();
-        let draining = thread::spawn(move || {
-            let copied = io::copy(&mut reader, &mut io::sink());
-            let _ = send.send(copied);
-        });
-        let copied = receive.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        draining.join().unwrap();
+        let copied = io::copy(&mut reader.take(BYTES as u64), &mut io::sink()).unwrap();
         assert!(copied < BYTES as u64, "stop still delivered the entire input");
     }
 }
