@@ -110,7 +110,7 @@ impl Lines {
     }
 
     pub(crate) fn feed(&mut self, mut data: &[u8], emit: &mut dyn FnMut(&[u8])) {
-        while let Some(i) = data.iter().position(|&b| b == b'\n') {
+        while let Some(i) = memchr::memchr(b'\n', data) {
             let (line, rest) = data.split_at(i);
             self.append(line, emit);
             let end = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf);
