@@ -6,6 +6,9 @@ use crate::output_pipe::Pipe;
 
 pub(crate) use imp::{Child, Group, launch};
 
+#[cfg(windows)]
+mod windows_native;
+
 pub(crate) struct Pipes {
     pub(crate) stdin: Option<ChildStdin>,
     pub(crate) stdout: Option<Pipe>,
@@ -111,13 +114,17 @@ mod imp {
     /// its output is piped, so it never needs one.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    pub(crate) fn launch(mut cmd: Command) -> io::Result<(Child, Group, Pipes)> {
+    pub(crate) fn launch(mut cmd: Command, env_clear: bool, piped_stdin: bool) -> io::Result<(Child, Group, Pipes)> {
         let (stdout, child_stdout) = output_pipe::pair()?;
         let (stderr, child_stderr) = output_pipe::pair()?;
-        cmd.stdout(Stdio::from(child_stdout)).stderr(Stdio::from(child_stderr));
-        let mut command = CommandWrap::from(cmd);
-        command.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(KillOnDrop).wrap(JobObject);
-        let mut child = command.spawn()?;
+        let mut child = if super::windows_native::can_launch(&cmd) {
+            super::windows_native::launch(&cmd, env_clear, piped_stdin, child_stdout, child_stderr)?
+        } else {
+            cmd.stdout(Stdio::from(child_stdout)).stderr(Stdio::from(child_stderr));
+            let mut command = CommandWrap::from(cmd);
+            command.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(KillOnDrop).wrap(JobObject);
+            command.spawn()?
+        };
         let pipes = Pipes { stdin: child.stdin().take(), stdout: Some(stdout), stderr: Some(stderr) };
         Ok((child, Group, pipes))
     }

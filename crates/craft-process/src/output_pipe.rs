@@ -1,8 +1,8 @@
 //! Interruptible output reads used by the process supervisor.
 
-#[cfg(windows)]
-pub(crate) use imp::pair;
 pub(crate) use imp::{Pipe, Stop, prepare};
+#[cfg(windows)]
+pub(crate) use imp::{pair, stdin_pair};
 
 /// Reads into the capture loop's reusable buffer. Overlapped I/O takes ownership of the
 /// buffer until completion. It returns that same buffer instead of copying into a second one.
@@ -135,15 +135,24 @@ mod imp {
         startup_writer: File,
     }
 
-    /// The parent is overlapped. The handle passed to the child is a normal blocking pipe.
-    pub(crate) fn pair() -> io::Result<(Pipe, File)> {
+    fn private_pipe_path(stream: &str) -> io::Result<String> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
-        let path = format!(r"\\.\pipe\craft-process-output-{:032x}", u128::from_le_bytes(nonce)); // format-tag-ok: temporary Windows pipe address
+        Ok(format!(r"\\.\pipe\craft-process-{stream}-{:032x}", u128::from_le_bytes(nonce))) // format-tag-ok: temporary Windows pipe address
+    }
+
+    fn private_pipe_options(path: &str) -> io::Result<PipeListenerOptions<'_>> {
         let acl = U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)").map_err(io::Error::other)?;
-        let mut options = PipeListenerOptions::new().path(path.as_str());
+        let mut options = PipeListenerOptions::new().path(path);
         options.security_descriptor = Some(SecurityDescriptor::deserialize(acl.as_ucstr())?);
         options.accept_remote = false;
+        Ok(options)
+    }
+
+    /// The parent is overlapped. The handle passed to the child is a normal blocking pipe.
+    pub(crate) fn pair() -> io::Result<(Pipe, File)> {
+        let path = private_pipe_path("output")?;
+        let mut options = private_pipe_options(&path)?;
         // Match the receive capacity of the standard Windows child pipe. The listener's
         // default is smaller than each working chunk and throttles large captures.
         options.input_buffer_size_hint = 64 * 1024;
@@ -152,6 +161,16 @@ mod imp {
         let writer = OpenOptions::new().write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(path)?;
         let startup_writer = writer.try_clone()?;
         Ok((Pipe { reader, startup_writer }, writer))
+    }
+
+    /// Keeps the parent's end overlapped, as required by the standard library's `ChildStdin`.
+    pub(crate) fn stdin_pair() -> io::Result<(std::process::ChildStdin, File)> {
+        let path = private_pipe_path("input")?;
+        let mut options = private_pipe_options(&path)?;
+        options.output_buffer_size_hint = 64 * 1024;
+        let writer = OwnedHandle::from(options.create_send_only::<Bytes>()?);
+        let reader = OpenOptions::new().read(true).security_qos_flags(SECURITY_IDENTIFICATION).open(path)?;
+        Ok((std::process::ChildStdin::from(writer), reader))
     }
 
     /// Dropping the sender ends the pending read on the worker's own completion port.

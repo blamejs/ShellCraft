@@ -34,7 +34,7 @@ pub const DEFAULT_MAX_LINE: usize = 1024 * 1024;
 /// waiting for them.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// How long cleanup waits for a killed program before a thread of its own reaps it once it exits.
-const REAP_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const REAP_GRACE: Duration = Duration::from_secs(5);
 /// The longest wait between two checks of the exit status, the cancel token and the deadlines.
 const MAX_TICK: Duration = Duration::from_millis(25);
 /// The read buffer of each output stream.
@@ -252,7 +252,11 @@ impl Command {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // The time it takes to start the program and group it counts against the wall-clock deadline.
         let start = Instant::now();
-        let (mut child, mut group, mut pipes) = platform::launch(cmd).map_err(|e| Error::start(&self.program, e))?;
+        #[cfg(windows)]
+        let launched = platform::launch(cmd, self.env_clear, !matches!(self.stdin, Stdin::Null));
+        #[cfg(not(windows))]
+        let launched = platform::launch(cmd);
+        let (mut child, mut group, mut pipes) = launched.map_err(|e| Error::start(&self.program, e))?;
 
         let pid = child.id();
         // The idle deadline counts from here, so a slow start does not use it up.
