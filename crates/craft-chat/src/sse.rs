@@ -72,7 +72,8 @@ impl SseDecoder {
                     continue;
                 }
             }
-            match chunk.iter().position(|&b| b == b'\n' || b == b'\r') {
+            let end = if first == b'\n' || first == b'\r' { Some(0) } else { memchr::memchr2(b'\n', b'\r', chunk) };
+            match end {
                 Some(end) => {
                     let (line, rest) = chunk.split_at(end);
                     self.push_line(line)?;
