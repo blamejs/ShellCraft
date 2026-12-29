@@ -26,15 +26,33 @@ pub fn which(name: impl AsRef<OsStr>) -> Option<PathBuf> {
 /// or `.CMD` is checked as written before trying suffixes. Names already ending in another
 /// configured suffix are tried as written. Explicit filesystem paths also allow a literal file
 /// with an unlisted suffix. Suffix lookup uses the order in `PATHEXT`, defaulting to those four
-/// suffixes when unset.
+/// suffixes when unset. Case variants of the same file retain the first PATH spelling.
 pub fn which_in(name: impl AsRef<OsStr>, path: Option<impl AsRef<OsStr>>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for hit in executable_paths(name.as_ref(), path.as_ref().map(AsRef::as_ref)) {
-        if !found.contains(&hit) {
-            found.push(hit);
+        if found.contains(&hit) {
+            continue;
         }
+        #[cfg(windows)]
+        if found.iter().any(|previous| same_windows_case_variant(previous, &hit)) {
+            continue;
+        }
+        found.push(hit);
     }
     found
+}
+
+#[cfg(windows)]
+fn same_windows_case_variant(first: &Path, second: &Path) -> bool {
+    let first_text = first.to_string_lossy();
+    let second_text = second.to_string_lossy();
+    let matching_case = first_text.eq_ignore_ascii_case(&second_text)
+        || (!first_text.is_ascii() || !second_text.is_ascii()) && first_text.to_lowercase() == second_text.to_lowercase();
+    if !matching_case {
+        return false;
+    }
+    // Case-sensitive Windows directories can hold distinct files with case-variant names.
+    matches!((first.canonicalize(), second.canonicalize()), (Ok(first), Ok(second)) if first == second)
 }
 
 fn executable_paths<'a>(name: &'a OsStr, path: Option<&'a OsStr>) -> impl Iterator<Item = PathBuf> + 'a {
