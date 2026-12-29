@@ -50,10 +50,12 @@ fn serve(listener: &UnixListener, child_events: &mut UnixStream, poll: &mut Poll
     let until_first_attach = Instant::now() + ATTACH_TIMEOUT;
     let mut had_attachment = false;
     loop {
+        let dropped_replies = session.dropped_query_replies();
         let progress = session.poll()?;
         output_closed |= progress.output_closed;
         input_overflow |= progress.input_line_overflow;
-        let mut immediate = progress.bytes_read != 0 || progress.bytes_written != 0;
+        // Discarding a reply can expose another on the same writable edge.
+        let mut immediate = progress.bytes_read != 0 || progress.bytes_written != 0 || session.dropped_query_replies() != dropped_replies;
         let mut deadline = (!had_attachment).then_some(until_first_attach);
         let now = Instant::now();
         if let Some(client) = &mut peer {

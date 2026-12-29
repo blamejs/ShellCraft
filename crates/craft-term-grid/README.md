@@ -2,7 +2,7 @@
 
 A fixed-size terminal screen and bounded scrollback behind the `TerminalModel` trait.
 The caller decodes terminal output and sends printable characters, carriage returns, line
-feeds, backspaces, and tabs to the model. Screen coordinates are zero-based. History is
+feeds, backspaces, tabs, and screen controls to the model. Screen coordinates are zero-based. History is
 read oldest first, and each row says whether printing automatically wrapped to the next.
 
 ```rust
@@ -25,12 +25,33 @@ owns the feed and model and supplies the bytes directly.
 Newly exposed rows are blank. Scrolling keeps the last requested number of rows and
 discards the oldest when that space is full. Printing in the final column leaves wrapping
 pending until the next printable character. Carriage return, line feed, and backspace
-cancel the pending wrap. Tabs stop every eight columns up to the right margin.
+cancel the pending wrap. Tab stops start every eight columns. Programs can set or clear
+stops and move forward or backward by a counted number, staying within the viewport.
+
+Cursor controls set positions or move within the visible screen. Erase controls clear an
+inclusive range of cells and preserve the cursor position. Erasing either half of a wide
+character clears the whole character. Erasing saved lines clears scrollback and preserves
+the visible screen. These controls follow the [xterm control-sequence reference](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html).
+
+Scrolling margins limit line feed and reverse index to a region of the viewport. Partial
+scrolls keep rows outside the region and report changes only inside it. Origin mode makes
+cursor addresses and cursor reports relative to the top margin. The visible cursor position
+remains in viewport coordinates.
+
+Character editing shifts or erases cells within the current line and clears wide characters
+cut by an edit boundary. Line editing and explicit scrolling stay within the scrolling
+margins. A full-screen upward scroll can preserve rows in primary scrollback.
+
+Fullscreen applications can switch to an alternate screen without discarding the primary
+screen's contents or scrollback. The alternate buffer is the size of the viewport and has
+no scrollback. Cursor saves are independent for each buffer and restore the position,
+origin mode, and pending wrap. Entering mode 1049 clears the alternate screen while keeping
+the cursor in place. A screen switch damages the entire viewport.
 
 Two-column characters have a leading cell and a trailing spacer. Writing over either half
 clears both halves before storing the new character. A two-column character wraps before
 printing when only one cell remains. A one-column screen stores it in one cell. The model
-drops zero-width characters. Resize, grapheme clusters, styles, and alternate screens are
+drops zero-width characters. Resize, grapheme clusters, and styles are
 outside this first fixed-size model.
 
 ## Changed screen rows
@@ -42,7 +63,7 @@ can read the changed rows again until it consumes them and calls `Grid::clear_ro
 
 ## Threads and cost
 
-The caller owns the model on one thread. The constructor allocates a fixed row ring and
+The caller owns the model on one thread. The constructor allocates both fixed row rings and
 rejects dimensions exceeding the cell limit. Printing changes at most a fixed number of
 cells, and scrolling clears one row. The row damage set uses one preallocated bit per visible
 row. Writes to the current row share one flag until the cursor changes rows. Marking a row or a

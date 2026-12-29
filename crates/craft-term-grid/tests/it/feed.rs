@@ -1,4 +1,173 @@
-use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel};
+use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel, TerminalQuery};
+
+#[test]
+fn programmable_tab_stops_move_across_words_in_both_directions() -> Result<(), GridError> {
+    let mut grid = Grid::new(140, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[3g\x1b[6G\x1bH\x1b[65G\x1bH\x1b[129G\x1bH\r");
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\t");
+    assert_eq!(grid.cursor().column, 5);
+    feed.advance(&mut grid, b"\x1b[2I");
+    assert_eq!(grid.cursor().column, 128);
+    feed.advance(&mut grid, b"\x1b[2Z");
+    assert_eq!(grid.cursor().column, 5);
+    feed.advance(&mut grid, b"\x1b[g\r\t");
+    assert_eq!(grid.cursor().column, 64);
+    feed.advance(&mut grid, b"\x1b[65535I");
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 139 });
+    feed.advance(&mut grid, b"\x1b[65535Z");
+    assert_eq!(grid.cursor(), Cursor::default());
+    assert_eq!(grid.changed_rows().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn tab_reset_restores_defaults_and_ignores_unrelated_parameters() -> Result<(), GridError> {
+    let mut grid = Grid::new(17, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[3g\x1b[?5;1W\t");
+    assert_eq!(grid.cursor().column, 16);
+    feed.advance(&mut grid, b"\r\x1b[?5W\x1b[0I");
+    assert_eq!(grid.cursor().column, 8);
+    feed.advance(&mut grid, b"\x1b[1g\r\t");
+    assert_eq!(grid.cursor().column, 8);
+    feed.advance(&mut grid, b"\x1b[9G\x1b[g\r\t");
+    assert_eq!(grid.cursor().column, 16);
+    feed.advance(&mut grid, b"\x1b[?5W\x1b[Z");
+    assert_eq!(grid.cursor().column, 8);
+    let mut narrow = Grid::new(1, 1, 0)?;
+    feed.advance(&mut narrow, b"\x1b[3g\t\x1b[65535Z\x1b[65535I");
+    assert_eq!(narrow.cursor(), Cursor::default());
+    Ok(())
+}
+
+#[test]
+fn character_edits_handle_wide_cell_cuts_and_keep_the_cursor() -> Result<(), GridError> {
+    let mut grid = Grid::new(8, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "ab文cd語\r\na文bc語Z\x1b[1;4H".as_bytes());
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[@");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0]);
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 3 });
+    assert_eq!(
+        row_cells(&grid, 0),
+        [Cell::Single('a'), Cell::Single('b'), Cell::Blank, Cell::Blank, Cell::Blank, Cell::Single('c'), Cell::Single('d'), Cell::Blank]
+    );
+
+    feed.advance(&mut grid, b"\x1b[2;2H\x1b[0P");
+    assert_eq!(
+        row_cells(&grid, 1),
+        [Cell::Single('a'), Cell::Blank, Cell::Single('b'), Cell::Single('c'), Cell::Wide('語'), Cell::Continuation, Cell::Single('Z'), Cell::Blank]
+    );
+    feed.advance(&mut grid, b"\x1b[2;6H\x1b[X");
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 5 });
+    assert_eq!(&row_cells(&grid, 1)[3..7], [Cell::Single('c'), Cell::Blank, Cell::Blank, Cell::Single('Z')]);
+    feed.advance(&mut grid, b"\x1b[65535P");
+    assert_eq!(&row_cells(&grid, 1)[4..], [Cell::Blank; 4]);
+    Ok(())
+}
+
+#[test]
+fn line_edits_and_explicit_scroll_keep_rows_outside_wrapped_margins() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 6, 3)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk\r\nl\x1b[2;5r\x1b[6;2H");
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[9L\x1b[1;2;3;4;5T");
+    assert_eq!(grid.cursor(), Cursor { row: 5, column: 1 });
+    assert_eq!(grid.changed_rows().count(), 0);
+    feed.advance(&mut grid, b"\x1b[2S");
+    let first_cells = |grid: &Grid| (0..6).filter_map(|row| grid.cell(row, 0)).collect::<Vec<_>>();
+    assert_eq!(first_cells(&grid), [Cell::Single('g'), Cell::Single('j'), Cell::Single('k'), Cell::Blank, Cell::Blank, Cell::Single('l')]);
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [1, 2, 3, 4]);
+    feed.advance(&mut grid, b"\x1b[2^\x1b[4;3H\x1b[L");
+    assert_eq!(first_cells(&grid), [Cell::Single('g'), Cell::Blank, Cell::Blank, Cell::Blank, Cell::Single('j'), Cell::Single('l')]);
+    assert_eq!(grid.cursor(), Cursor { row: 3, column: 0 });
+    feed.advance(&mut grid, b"\x1b[M");
+    assert_eq!(first_cells(&grid), [Cell::Single('g'), Cell::Blank, Cell::Blank, Cell::Single('j'), Cell::Blank, Cell::Single('l')]);
+    assert_eq!(grid.history_cell(2, 0), Some(Cell::Single('f')));
+    feed.advance(&mut grid, b"\x1b[65535T");
+    assert_eq!(first_cells(&grid), [Cell::Single('g'), Cell::Blank, Cell::Blank, Cell::Blank, Cell::Blank, Cell::Single('l')]);
+    Ok(())
+}
+
+#[test]
+fn explicit_full_screen_scroll_up_retains_primary_history() -> Result<(), GridError> {
+    let mut grid = Grid::new(3, 2, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"A\r\nB\x1b[65535S");
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 1 });
+    assert_eq!(grid.history_len(), 2);
+    assert_eq!(grid.history_cell(0, 0), Some(Cell::Single('A')));
+    assert_eq!(grid.history_cell(1, 0), Some(Cell::Single('B')));
+    assert_eq!(grid.cell(0, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Blank));
+    Ok(())
+}
+
+fn row_cells(grid: &Grid, row: usize) -> Vec<Cell> {
+    (0..grid.columns()).filter_map(|column| grid.cell(row, column)).collect()
+}
+
+#[test]
+fn fullscreen_program_returns_to_the_shell_cursor_and_output() -> Result<(), GridError> {
+    let bytes = b"old\r\nmain\r\ntail\x1b[2;3H\x1b[?1049h\x1b[HALT\r\nX\r\nY\x1b[?1049l";
+    for split in 0..=bytes.len() {
+        let mut grid = Grid::new(6, 2, 2)?;
+        let mut feed = TerminalFeed::new();
+        let (first, rest) = bytes.split_at(split);
+        feed.advance(&mut grid, first);
+        feed.advance(&mut grid, rest);
+        assert_eq!(grid.cursor(), Cursor { row: 1, column: 2 }, "split at {split}");
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single('m')), "split at {split}");
+        assert_eq!(grid.cell(1, 0), Some(Cell::Single('t')), "split at {split}");
+        assert_eq!(grid.history_len(), 1);
+        assert_eq!(grid.history_cell(0, 0), Some(Cell::Single('o')));
+        grid.clear_row_damage();
+        feed.advance(&mut grid, b"\x1b[?47h");
+        assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(grid.history_len(), 0);
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single('X')));
+        assert_eq!(grid.cursor(), Cursor { row: 1, column: 2 });
+        feed.advance(&mut grid, b"\x1b[?1047l\x1b[?47h");
+        assert_eq!(grid.cell(0, 0), Some(Cell::Blank));
+    }
+    Ok(())
+}
+
+#[test]
+fn entering_1049_clears_the_alternate_cells_and_keeps_the_cursor_position() -> Result<(), GridError> {
+    let mut grid = Grid::new(5, 3, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[?47hstale\x1b[?47l\x1b[2;3H\x1b[?1049hX");
+    assert_eq!(grid.cell(0, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell(1, 2), Some(Cell::Single('X')));
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 3 });
+    feed.advance(&mut grid, b"\x1b[?1049l");
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 2 });
+    Ok(())
+}
+
+#[test]
+fn cursor_saves_are_screen_local_and_restore_origin_and_pending_wrap() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 4, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[4;3H\x1b8");
+    assert_eq!(grid.cursor(), Cursor::default());
+    feed.advance(&mut grid, b"\x1b[2;4r\x1b[?6h\x1b[2;4HX\x1b7\x1b[?47h\x1b[?6l\x1b[1;2H\x1b[s\x1b[4;4H\x1b[u");
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 1 });
+    feed.advance(&mut grid, b"\x1b[?47l\x1b[?1048l");
+    assert_eq!(grid.cursor(), Cursor { row: 2, column: 3 });
+    assert_eq!(grid.reported_cursor(), Cursor { row: 1, column: 3 });
+    feed.advance(&mut grid, b"Y\x1b[?1048h\x1b[1;4H\x1b[1u");
+    assert_eq!(grid.cell(3, 0), Some(Cell::Single('Y')));
+    assert_eq!(grid.reported_cursor(), Cursor { row: 0, column: 3 });
+    feed.advance(&mut grid, b"\x1b[?1048l");
+    assert_eq!(grid.reported_cursor(), Cursor { row: 2, column: 1 });
+    Ok(())
+}
 
 #[test]
 fn output_decoding_preserves_grid_content_at_every_split() -> Result<(), GridError> {
@@ -33,5 +202,129 @@ fn one_byte_reads_keep_editing_and_scrolling_in_order() -> Result<(), GridError>
     assert_eq!(grid.cell(0, 0), Some(Cell::Single('n')));
     assert_eq!(grid.cell(1, 0), Some(Cell::Single('l')));
     assert_eq!(grid.cursor(), Cursor { row: 1, column: 4 });
+    Ok(())
+}
+
+#[test]
+fn cursor_addressing_clips_to_the_screen_and_precedes_queries() -> Result<(), GridError> {
+    let bytes = b"12345\x1b[0;0H!\x1b[999;999fZ\x1b[6n\x1b[0FX\x1b[1:2H\x1b[1;2;3H\x1b[?1H\x1b[6n";
+    for split in 0..=bytes.len() {
+        let mut grid = Grid::new(5, 3, 1)?;
+        let mut feed = TerminalFeed::new();
+        let mut answers = Vec::new();
+        let (first, rest) = bytes.split_at(split);
+        for part in [first, rest] {
+            feed.advance_with_queries(&mut grid, part, |model, query| {
+                assert_eq!(query, TerminalQuery::CursorPosition);
+                answers.push(model.cursor());
+            });
+        }
+        assert_eq!(answers, [Cursor { row: 2, column: 4 }, Cursor { row: 1, column: 1 }], "split at {split}");
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single('!')));
+        assert_eq!(grid.cell(1, 0), Some(Cell::Single('X')));
+        assert_eq!(grid.cell(2, 4), Some(Cell::Single('Z')));
+        assert_eq!(grid.history_len(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn erase_preserves_the_cursor_and_damages_only_changed_rows() -> Result<(), GridError> {
+    let mut grid = Grid::new(6, 3, 3)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "ab文de\r\nuvwxyz\r\nlast".as_bytes());
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[1;4H\x1b[K");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0]);
+    assert_eq!(grid.cell(0, 1), Some(Cell::Single('b')));
+    assert_eq!(grid.cell(0, 2), Some(Cell::Blank));
+    assert_eq!(grid.cell(0, 3), Some(Cell::Blank));
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 3 });
+
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[2;3H\x1b[1J");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(grid.cell(0, 1), Some(Cell::Blank));
+    assert_eq!(grid.cell(1, 2), Some(Cell::Blank));
+    assert_eq!(grid.cell(1, 3), Some(Cell::Single('x')));
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('l')));
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 2 });
+
+    feed.advance(&mut grid, b"\x1b[3;1H\r\nnext");
+    assert_eq!(grid.history_len(), 1);
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[3J");
+    assert_eq!(grid.history_len(), 0);
+    assert_eq!(grid.changed_rows().next(), None);
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('n')));
+    Ok(())
+}
+
+#[test]
+fn partial_scrolling_preserves_rows_outside_the_margins() -> Result<(), GridError> {
+    // The second screen crosses the physical history ring boundary inside its margins.
+    for initial_scrolls in [0, 5] {
+        check_partial_scrolling(initial_scrolls)?;
+    }
+    Ok(())
+}
+
+fn check_partial_scrolling(initial_scrolls: usize) -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 5, 3)?;
+    let mut feed = TerminalFeed::new();
+    for _ in 0..initial_scrolls {
+        feed.advance(&mut grid, b"\x1b[5H\n");
+    }
+    let previous_history = grid.history_len();
+    feed.advance(&mut grid, b"\x1b[HHEAD\x1b[2HBbbb\x1b[3HCccc\x1b[4HDddd\x1b[5HTAIL");
+    feed.advance(&mut grid, b"\x1b[2;4r");
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 0 });
+
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[4H\x1bD");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(grid.cell(0, 0), Some(Cell::Single('H')));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('C')));
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('D')));
+    assert_eq!(grid.cell(3, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell(4, 0), Some(Cell::Single('T')));
+    assert_eq!(grid.history_len(), previous_history);
+
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[2H\x1bM");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(grid.cell(0, 0), Some(Cell::Single('H')));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell(2, 0), Some(Cell::Single('C')));
+    assert_eq!(grid.cell(3, 0), Some(Cell::Single('D')));
+    assert_eq!(grid.cell(4, 0), Some(Cell::Single('T')));
+    assert_eq!(grid.history_len(), previous_history);
+
+    feed.advance(&mut grid, b"\x1b[r\x1b[5H\n");
+    assert_eq!(grid.history_len(), (previous_history + 1).min(3));
+    assert_eq!(grid.history_cell(grid.history_len() - 1, 0), Some(Cell::Single('H')));
+    Ok(())
+}
+
+#[test]
+fn origin_mode_reports_margin_relative_rows_and_resets_home() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 5, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[2;4r\x1b[99B");
+    assert_eq!(grid.cursor(), Cursor { row: 3, column: 0 });
+
+    let mut reports = Vec::new();
+    feed.advance_with_queries(&mut grid, b"\x1b[?6;25h\x1b[6n\x1b[99;99H\x1b[6n\x1b[?6l\x1b[6n", |model, query| {
+        assert_eq!(query, TerminalQuery::CursorPosition);
+        reports.push((model.cursor(), model.reported_cursor()));
+    });
+    assert_eq!(
+        reports,
+        [
+            (Cursor { row: 1, column: 0 }, Cursor { row: 0, column: 0 }),
+            (Cursor { row: 3, column: 3 }, Cursor { row: 2, column: 3 }),
+            (Cursor { row: 0, column: 0 }, Cursor { row: 0, column: 0 }),
+        ]
+    );
     Ok(())
 }
