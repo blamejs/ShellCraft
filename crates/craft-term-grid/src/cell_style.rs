@@ -92,6 +92,13 @@ enum StyleRow {
         end: u32,
         style: CellStyle,
     },
+    Separated {
+        start: u32,
+        gap_start: u32,
+        gap_end: u32,
+        end: u32,
+        style: CellStyle,
+    },
     Dense(u32),
 }
 
@@ -130,6 +137,7 @@ impl StyleRow {
 pub(super) enum RowStyle<'a> {
     Default,
     Span { start: usize, end: usize, style: CellStyle },
+    Separated { start: usize, gap_start: usize, gap_end: usize, end: usize, style: CellStyle },
     Dense(&'a [CellStyle]),
 }
 
@@ -137,6 +145,9 @@ impl<'a> RowStyle<'a> {
     pub(super) fn cell(self, column: usize) -> CellStyle {
         match self {
             Self::Span { start, end, style } if (start..end).contains(&column) => style,
+            Self::Separated { start, gap_start, gap_end, end, style } if (start..gap_start).contains(&column) || (gap_end..end).contains(&column) => {
+                style
+            }
             Self::Dense(styles) => styles[column],
             _ => CellStyle::DEFAULT,
         }
@@ -145,7 +156,7 @@ impl<'a> RowStyle<'a> {
     pub(super) fn used(self) -> usize {
         match self {
             Self::Default => 0,
-            Self::Span { end, .. } => end,
+            Self::Span { end, .. } | Self::Separated { end, .. } => end,
             Self::Dense(styles) => styles.iter().rposition(|&style| style != CellStyle::DEFAULT).map_or(0, |column| column + 1),
         }
     }
@@ -159,6 +170,15 @@ impl<'a> RowStyle<'a> {
                 Some((start..end, style))
             }
             Self::Span { .. } => None,
+            Self::Separated { start, gap_start, style, .. } if column < gap_start => {
+                column = gap_start;
+                Some((start..gap_start, style))
+            }
+            Self::Separated { gap_end, end, style, .. } if column < end => {
+                column = end;
+                Some((gap_end..end, style))
+            }
+            Self::Separated { .. } => None,
             Self::Dense(styles) => {
                 let start = column + styles[column..].iter().position(|&style| style != CellStyle::DEFAULT)?;
                 let style = styles[start];
@@ -195,10 +215,34 @@ impl StylePlane {
         self.styled
     }
 
+    pub(super) fn compact_retained_row(&mut self, slot: usize, columns: usize) {
+        let StyleRow::Dense(row) = self.rows[slot] else { return };
+        let replacement = {
+            let mut runs = self.row(slot, columns).runs();
+            match (runs.next(), runs.next()) {
+                (None, _) => StyleRow::Default,
+                (Some((range, style)), None) => StyleRow::span(range.start as u32, range.end as u32, style),
+                (Some((first, style)), Some((second, other))) if style == other && runs.next().is_none() => StyleRow::Separated {
+                    start: first.start as u32,
+                    gap_start: first.end as u32,
+                    gap_end: second.start as u32,
+                    end: second.end as u32,
+                    style,
+                },
+                _ => return,
+            }
+        };
+        self.rows[slot] = replacement;
+        self.free_rows.push(row as usize);
+    }
+
     pub(super) fn row(&self, slot: usize, columns: usize) -> RowStyle<'_> {
         match self.rows[slot] {
             StyleRow::Default => RowStyle::Default,
             StyleRow::Span { start, end, style } => RowStyle::Span { start: start as usize, end: end as usize, style },
+            StyleRow::Separated { start, gap_start, gap_end, end, style } => {
+                RowStyle::Separated { start: start as usize, gap_start: gap_start as usize, gap_end: gap_end as usize, end: end as usize, style }
+            }
             StyleRow::Dense(row) => {
                 let start = row as usize * columns;
                 RowStyle::Dense(&self.styles[start..start + columns])
@@ -256,9 +300,14 @@ impl StylePlane {
             self.styles.resize(self.styles.len() + columns, CellStyle::DEFAULT);
             row
         };
-        if let StyleRow::Span { start, end, style } = previous {
-            let row_start = row * columns;
-            self.styles[row_start + start as usize..row_start + end as usize].fill(style);
+        let row_start = row * columns;
+        match previous {
+            StyleRow::Span { start, end, style } => self.styles[row_start + start as usize..row_start + end as usize].fill(style),
+            StyleRow::Separated { start, gap_start, gap_end, end, style } => {
+                self.styles[row_start + start as usize..row_start + gap_start as usize].fill(style);
+                self.styles[row_start + gap_end as usize..row_start + end as usize].fill(style);
+            }
+            StyleRow::Default | StyleRow::Dense(_) => {}
         }
         self.styled = true;
         self.rows[slot] = StyleRow::Dense(row as u32);

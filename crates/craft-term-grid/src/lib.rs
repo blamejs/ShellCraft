@@ -307,6 +307,10 @@ impl Grid {
         }
         let slots = self.screen.wrap_at.len();
         let capacity = self.primary_history.min(slots - self.rows);
+        if capacity != 0 && self.screen.styles.has_styled_cells() {
+            let leaving_slot = self.screen_row(0);
+            self.screen.styles.compact_retained_row(leaving_slot, self.columns);
+        }
         let previous_history = self.screen.history_len;
         let history = (previous_history + 1).min(capacity);
         let discarded = previous_history + 1 - history;
@@ -507,4 +511,68 @@ fn clear_wide_partner(row: &mut [Cell], column: usize) -> Option<usize> {
     };
     row[sibling] = Cell::Blank;
     Some(sibling)
+}
+
+#[cfg(test)]
+mod rendition_tests {
+    use super::*;
+
+    #[test]
+    fn scrollback_keeps_compact_and_mixed_rendition_rows_exact() -> Result<(), GridError> {
+        let mut grid = Grid::new(8, 2, 4)?;
+        let red = Rendition { foreground: RenditionColor::Indexed(1), ..Rendition::default() };
+        let green = Rendition { foreground: RenditionColor::Indexed(2), ..Rendition::default() };
+        grid.set_rendition(red);
+        for glyph in ['A', 'B', 'C'] {
+            grid.print(glyph);
+        }
+        grid.set_cursor(0, 1);
+        grid.set_rendition(green);
+        grid.print('B');
+        grid.set_cursor(0, 1);
+        grid.set_rendition(red);
+        grid.print('B');
+        assert!(matches!(grid.screen.styles.row(grid.screen_row(0), 8), RowStyle::Dense(_)));
+
+        grid.set_cursor(1, 0);
+        grid.print('R');
+        grid.set_rendition(green);
+        grid.print('G');
+        grid.line_feed();
+        grid.line_feed();
+
+        let uniform = grid.history_row(0).ok_or(GridError::Empty)?;
+        let mixed = grid.history_row(1).ok_or(GridError::Empty)?;
+        assert!(matches!(grid.screen.styles.row(uniform, 8), RowStyle::Span { start: 0, end: 3, .. }));
+        assert!(matches!(grid.screen.styles.row(mixed, 8), RowStyle::Dense(_)));
+        assert_eq!([grid.history_rendition(0, 0), grid.history_rendition(0, 2)], [Some(red), Some(red)]);
+        assert_eq!([grid.history_rendition(1, 0), grid.history_rendition(1, 1)], [Some(red), Some(green)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retained_color_span_can_preserve_a_default_gap() -> Result<(), GridError> {
+        let mut grid = Grid::new(8, 2, 1)?;
+        let red = Rendition { foreground: RenditionColor::Indexed(1), ..Rendition::default() };
+        grid.set_rendition(red);
+        grid.print('R');
+        grid.set_cursor(0, 3);
+        grid.print('R');
+        grid.set_cursor(1, 0);
+        grid.line_feed();
+
+        let slot = grid.history_row(0).ok_or(GridError::Empty)?;
+        let style = CellStyle::from_rendition(red);
+        let row = grid.screen.styles.row(slot, 8);
+        assert!(matches!(row, RowStyle::Separated { start: 0, gap_start: 1, gap_end: 3, end: 4, .. }));
+        assert!(row.runs().eq([(0..1, style), (3..4, style)]));
+        assert_eq!(grid.history_rendition(0, 2), Some(Rendition::default()));
+
+        let restored = grid.resized(8, 3)?;
+        assert_eq!(
+            [restored.cell_rendition(0, 0), restored.cell_rendition(0, 2), restored.cell_rendition(0, 3)],
+            [Some(red), Some(Rendition::default()), Some(red)]
+        );
+        Ok(())
+    }
 }
