@@ -24,25 +24,35 @@ fn stopped() -> std::io::Error {
 #[cfg(unix)]
 mod imp {
     use std::fs::File;
-    use std::io::{self, PipeReader, PipeWriter, Read};
+    use std::io::{self, Read};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
 
     use rustix::event::{PollFd, PollFlags, poll};
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use rustix::io::Errno;
 
     pub(crate) type Pipe = File;
-    /// Dropping the writer wakes the pending read without polling on a timer.
-    pub(crate) type Stop = PipeWriter;
+
+    /// Dropping the stop handle wakes the pending read, even if a fork still holds a duplicate.
+    pub(crate) struct Stop(UnixStream);
+
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            // A socket shutdown signals the peer before every descriptor for this end is closed.
+            let _ = self.0.shutdown(Shutdown::Write);
+        }
+    }
 
     pub(crate) fn prepare(pipe: Pipe) -> io::Result<(Prepared, Stop)> {
         fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
-        let (wake, stop) = io::pipe()?;
-        Ok((Prepared { pipe, wake }, stop))
+        let (wake, stop) = UnixStream::pair()?;
+        Ok((Prepared { pipe, wake }, Stop(stop)))
     }
 
     pub(crate) struct Prepared {
         pipe: Pipe,
-        wake: PipeReader,
+        wake: UnixStream,
     }
 
     impl Prepared {
@@ -71,6 +81,29 @@ mod imp {
                     result => return result,
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+
+        use super::*;
+        use crate::output_pipe::ReadOutput;
+
+        #[test]
+        fn stopping_before_open_wins_over_output_with_a_duplicate_wake_writer() -> io::Result<()> {
+            let (reader, mut writer) = io::pipe()?;
+            let (prepared, stop) = prepare(File::from(OwnedFd::from(reader)))?;
+            let fork_copy = stop.0.try_clone()?;
+            writer.write_all(b"buffered child output")?;
+            drop(stop);
+
+            let mut reader = prepared.open()?;
+            assert_eq!(reader.read_output(&mut vec![0; 32]).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+            drop(fork_copy);
+            Ok(())
         }
     }
 }
@@ -247,7 +280,7 @@ mod tests {
     use super::{Pipe, ReadOutput, prepare};
 
     #[cfg(unix)]
-    fn local_pipe() -> io::Result<(Pipe, impl Write)> {
+    fn local_pipe() -> io::Result<(Pipe, io::PipeWriter)> {
         use std::fs::File;
         use std::os::fd::OwnedFd;
 
@@ -291,6 +324,14 @@ mod tests {
         drop(stop);
         assert_eq!(reader.read_output(&mut buffer).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
         drop(reader);
+        #[cfg(unix)]
+        {
+            use rustix::event::{PollFd, PollFlags, poll};
+
+            // A fork can briefly retain the output descriptor. Wait on the pipe's disconnect event.
+            let mut output = [PollFd::new(&writer, PollFlags::empty())];
+            assert_eq!(poll(&mut output, None).unwrap(), 1);
+        }
         assert_eq!(writer.write_all(b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 }
