@@ -5,7 +5,7 @@ use crate::damage::RowDamage;
 use crate::reflow::{BufferView, CursorAffinity};
 use crate::screen_buffer::{RetainedCursor, RetainedRows, SavedCursor, ScreenBuffer};
 use crate::scroll_region::ScrollRegion;
-use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, ReflowCursor, ReflowedLine, RowId, next_row_id};
+use crate::{Cell, Cursor, GridError, MAX_CELLS, ReflowCursor, ReflowedLine, RowId, TerminalGrid, next_row_id};
 
 struct ViewportLine {
     first_row: usize,
@@ -122,7 +122,7 @@ impl ReflowedViewport {
         self.lines.get(line)
     }
 
-    fn materialize(&self, primary_history: Option<usize>, serial: &mut u64) -> Result<ScreenBuffer, GridError> {
+    fn materialize<const RENDITION: bool>(&self, primary_history: Option<usize>, serial: &mut u64) -> Result<ScreenBuffer, GridError> {
         let visible = self.visible_rows();
         let (history, actual_history, above) =
             primary_history.map_or((0, 0, visible.start), |capacity| (capacity.max(visible.start), visible.start, 0));
@@ -131,11 +131,11 @@ impl ReflowedViewport {
         if rows > MAX_CELLS / self.columns {
             return Err(GridError::TooLarge);
         }
-        let mut screen = ScreenBuffer::new(self.columns, self.height, history, serial)?;
+        let mut screen = ScreenBuffer::new(self.columns, self.height, history, serial, RENDITION)?;
         screen.top = actual_history;
         screen.history_len = actual_history;
-        screen.above = RetainedRows::new(above, self.columns)?;
-        screen.below = RetainedRows::new(below, self.columns)?;
+        screen.above = RetainedRows::new(above, self.columns, RENDITION)?;
+        screen.below = RetainedRows::new(below, self.columns, RENDITION)?;
         for entry in &self.lines {
             for offset in 0..entry.line.row_count() {
                 let row = entry.first_row + offset;
@@ -145,7 +145,9 @@ impl ReflowedViewport {
                     let slot = row - above;
                     let start = slot * self.columns;
                     entry.line.copy_row(offset, &mut screen.cells[start..start + self.columns]);
-                    entry.line.paint_row(offset, slot, &mut screen.styles);
+                    if RENDITION {
+                        entry.line.paint_row(offset, slot, &mut screen.styles);
+                    }
                     screen.wrap_at[slot] = wrap_at;
                     if let Some(id) = id {
                         screen.row_ids[slot] = id;
@@ -154,7 +156,9 @@ impl ReflowedViewport {
                     let (retained, slot) = if row < above { (&mut screen.above, row) } else { (&mut screen.below, row - visible.end) };
                     let start = slot * self.columns;
                     entry.line.copy_row(offset, &mut retained.cells[start..start + self.columns]);
-                    entry.line.paint_row(offset, slot, &mut retained.styles);
+                    if RENDITION {
+                        entry.line.paint_row(offset, slot, &mut retained.styles);
+                    }
                     retained.wrap_at.push(wrap_at);
                     retained.row_ids.push(id.unwrap_or_else(|| next_row_id(serial)));
                 }
@@ -191,7 +195,7 @@ impl ReflowedViewport {
     }
 }
 
-impl Grid {
+impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     /// Captures the active buffer and lays it out without mutating the running terminal.
     pub fn reflow_viewport(&self, columns: usize, height: usize) -> Result<ReflowedViewport, GridError> {
         self.active_buffer_view().reflow_viewport(columns, height)
@@ -217,7 +221,7 @@ impl Grid {
         let primary_history = self.primary_history;
         let mut resize_buffer = |view: BufferView<'_>, primary: bool| -> Result<_, GridError> {
             let viewport = view.reflow_viewport(columns, rows)?;
-            let mut buffer = viewport.materialize(primary.then_some(primary_history), &mut serial)?;
+            let mut buffer = viewport.materialize::<RENDITION>(primary.then_some(primary_history), &mut serial)?;
             buffer.saved_cursor = viewport.project_saved_cursor(view, &buffer)?;
             Ok((buffer, viewport.cursor(), viewport.cursor_wide_trail, viewport.cursor_affinity))
         };

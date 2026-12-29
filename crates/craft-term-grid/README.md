@@ -55,9 +55,10 @@ clears both halves before storing the new character. A two-column character wrap
 printing when only one cell remains. A one-column screen stores it in one cell. The model
 drops zero-width characters.
 
-Text keeps its foreground, background, and attributes as rows scroll into history or reflow
-after a resize. Erasing cells fills them with the active background. Saved cursors restore
-the active rendition, and callers can read visible styles as runs of adjacent cells.
+Use `RenditionGrid` with the same `TerminalFeed` to keep foreground colors, backgrounds,
+and attributes as rows scroll into history or reflow after a resize. Erasing cells fills
+them with the active background. Saved cursors restore the active rendition, and callers
+can read visible styles as runs of adjacent cells. `Grid` is the text and geometry model.
 
 `Grid::resized` prepares a replacement without changing the live grid. Resizing recombines
 soft-wrapped rows into logical lines before laying them out at the new width. The line keeps

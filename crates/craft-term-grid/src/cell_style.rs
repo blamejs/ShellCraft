@@ -237,7 +237,7 @@ impl StylePlane {
     }
 
     pub(super) fn row(&self, slot: usize, columns: usize) -> RowStyle<'_> {
-        match self.rows[slot] {
+        match self.rows.get(slot).copied().unwrap_or_default() {
             StyleRow::Default => RowStyle::Default,
             StyleRow::Span { start, end, style } => RowStyle::Span { start: start as usize, end: end as usize, style },
             StyleRow::Separated { start, gap_start, gap_end, end, style } => {

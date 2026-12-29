@@ -1,6 +1,6 @@
 use craft_vt::rendition::{Color, Rendition, Underline};
 
-use craft_term_grid::{Cell, Cursor, Grid, GridError, ReflowCursor, TerminalFeed, TerminalModel, TerminalQuery};
+use craft_term_grid::{Cell, Cursor, Grid, GridError, ReflowCursor, RenditionGrid, TerminalFeed, TerminalModel, TerminalQuery};
 
 #[test]
 fn soft_wrap_columns_distinguish_wide_padding_from_text_in_visible_rows_and_history() -> Result<(), GridError> {
@@ -1127,8 +1127,25 @@ fn typing_below_the_bottom_margin_keeps_retained_output_separate_through_resize(
 }
 
 #[test]
+fn rendition_is_selected_at_grid_construction() -> Result<(), GridError> {
+    let mut scalar = Grid::new(5, 2, 2)?;
+    let mut styled = RenditionGrid::new(5, 2, 2)?;
+    let input = b"\x1b[31mA\x1b[mB";
+    TerminalFeed::new().advance(&mut scalar, input);
+    TerminalFeed::new().advance(&mut styled, input);
+
+    assert_eq!([scalar.cell(0, 0), scalar.cell(0, 1)], [Some(Cell::Single('A')), Some(Cell::Single('B'))]);
+    assert_eq!([scalar.cell(0, 0), scalar.cell(0, 1)], [styled.cell(0, 0), styled.cell(0, 1)]);
+    assert_eq!(scalar.cursor(), styled.cursor());
+    assert_eq!(scalar.rendition_runs(0).next(), None);
+    let red = Rendition { foreground: Color::Indexed(1), ..Rendition::default() };
+    assert!(styled.rendition_runs(0).eq([(0..1, red)]));
+    Ok(())
+}
+
+#[test]
 fn styled_wide_cells_and_scrollback_preserve_the_original_rendition() -> Result<(), GridError> {
-    let mut grid = Grid::new(5, 2, 2)?;
+    let mut grid = RenditionGrid::new(5, 2, 2)?;
     let mut feed = TerminalFeed::new();
     feed.advance(&mut grid, "\x1b[1;4:2;38:2::255:128:0;48:5:200;58;2;1;2;3m文\x1b[mX\r\nnew\r\nlast".as_bytes());
     let style = Rendition {
@@ -1151,7 +1168,7 @@ fn styled_wide_cells_and_scrollback_preserve_the_original_rendition() -> Result<
 
 #[test]
 fn resize_preserves_rendition_on_wide_glyphs_and_rows_retained_below_the_view() -> Result<(), GridError> {
-    let mut grid = Grid::new(6, 4, 2)?;
+    let mut grid = RenditionGrid::new(6, 4, 2)?;
     let mut feed = TerminalFeed::new();
     feed.advance(&mut grid, "\x1b[31mab文\x1b[mZ\x1b[3;1H\x1b[44mT\x1b[m\x1b[1;1H".as_bytes());
     let restored = grid.resized(3, 1)?.resized(6, 4)?;
@@ -1168,7 +1185,7 @@ fn resize_preserves_rendition_on_wide_glyphs_and_rows_retained_below_the_view() 
 
 #[test]
 fn resize_keeps_the_background_of_wide_wrap_padding_without_adding_a_cell() -> Result<(), GridError> {
-    let mut grid = Grid::new(5, 3, 2)?;
+    let mut grid = RenditionGrid::new(5, 3, 2)?;
     let mut feed = TerminalFeed::new();
     feed.advance(&mut grid, "\x1b[44m\x1b[2Kabcd文\x1b[m".as_bytes());
     let blue = Rendition { background: Color::Indexed(4), ..Rendition::default() };
@@ -1189,7 +1206,7 @@ fn resize_keeps_the_background_of_wide_wrap_padding_without_adding_a_cell() -> R
 
 #[test]
 fn background_erase_marks_blank_rows_and_saved_cursor_restores_style() -> Result<(), GridError> {
-    let mut grid = Grid::new(4, 3, 0)?;
+    let mut grid = RenditionGrid::new(4, 3, 0)?;
     let mut feed = TerminalFeed::new();
     grid.clear_row_damage();
     feed.advance(&mut grid, b"\x1b[44;38;5;17m\x1b7\x1b[K");
@@ -1204,7 +1221,7 @@ fn background_erase_marks_blank_rows_and_saved_cursor_restores_style() -> Result
 
 #[test]
 fn reused_style_rows_start_with_default_attributes() -> Result<(), GridError> {
-    let mut grid = Grid::new(3, 2, 0)?;
+    let mut grid = RenditionGrid::new(3, 2, 0)?;
     let mut feed = TerminalFeed::new();
     feed.advance(&mut grid, b"\x1b[31mA\x1b[m\r\n\x1b[32mB\x1b[m\r\n\x1b[34mC\x1b[m");
     assert_eq!(grid.cell_rendition(0, 0), Some(Rendition { foreground: Color::Indexed(2), ..Rendition::default() }));
@@ -1220,7 +1237,7 @@ fn reused_style_rows_start_with_default_attributes() -> Result<(), GridError> {
 
 #[test]
 fn writing_a_different_style_in_the_middle_preserves_both_sides_of_the_span() -> Result<(), GridError> {
-    let mut grid = Grid::new(5, 2, 0)?;
+    let mut grid = RenditionGrid::new(5, 2, 0)?;
     let mut feed = TerminalFeed::new();
     feed.advance(&mut grid, b"\x1b[31mabcde\x1b[m\x1b[3GZ");
     let red = Rendition { foreground: Color::Indexed(1), ..Rendition::default() };

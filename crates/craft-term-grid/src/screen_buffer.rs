@@ -6,7 +6,7 @@ use craft_vt::rendition::Rendition;
 use crate::cell_style::{CellStyle, RowStyle, StylePlane};
 
 use crate::reflow::CursorAffinity;
-use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId, next_row_id};
+use crate::{Cell, Cursor, GridError, MAX_CELLS, RowId, TerminalGrid, next_row_id};
 
 #[derive(Clone, Copy)]
 pub(super) struct SavedCursor {
@@ -42,12 +42,14 @@ pub(super) struct StoredRow<'a> {
 }
 
 impl RetainedRows {
-    pub(super) fn new(rows: usize, columns: usize) -> Result<Self, GridError> {
+    pub(super) fn new(rows: usize, columns: usize, rendition: bool) -> Result<Self, GridError> {
         let mut retained = Self::default();
         let count = rows * columns;
         retained.cells.try_reserve_exact(count).map_err(|_| GridError::OutOfMemory)?;
         retained.cells.resize(count, Cell::Blank);
-        retained.styles = StylePlane::new(columns, rows)?;
+        if rendition {
+            retained.styles = StylePlane::new(columns, rows)?;
+        }
         retained.wrap_at.try_reserve_exact(rows).map_err(|_| GridError::OutOfMemory)?;
         retained.row_ids.try_reserve_exact(rows).map_err(|_| GridError::OutOfMemory)?;
         Ok(retained)
@@ -121,7 +123,7 @@ pub(super) struct ScreenBuffer {
 }
 
 impl ScreenBuffer {
-    pub(super) fn new(columns: usize, rows: usize, history: usize, serial: &mut u64) -> Result<Self, GridError> {
+    pub(super) fn new(columns: usize, rows: usize, history: usize, serial: &mut u64, rendition: bool) -> Result<Self, GridError> {
         let total_rows = rows.checked_add(history).ok_or(GridError::TooLarge)?;
         let cell_count = columns.checked_mul(total_rows).filter(|&count| count <= MAX_CELLS).ok_or(GridError::TooLarge)?;
         let mut cells = Vec::new();
@@ -139,7 +141,7 @@ impl ScreenBuffer {
         row_order.extend((0..total_rows).map(|slot| slot as u32));
         Ok(Self {
             cells,
-            styles: StylePlane::new(columns, total_rows)?,
+            styles: if rendition { StylePlane::new(columns, total_rows)? } else { StylePlane::default() },
             wrap_at,
             row_ids,
             row_order,
@@ -236,7 +238,7 @@ pub(super) fn effective_wrap_column(cells: &[Cell], column: Option<NonZeroU32>) 
     Some(if column < cells.len() && cells.last() != Some(&Cell::Blank) { cells.len() } else { column })
 }
 
-impl Grid {
+impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     pub(super) fn save_cursor(&mut self) {
         self.screen.saved_cursor = SavedCursor {
             cursor: self.cursor,
@@ -256,7 +258,9 @@ impl Grid {
         let row = if origin_mode { cursor.row.clamp(self.scroll_region.top, self.scroll_region.bottom) } else { cursor.row };
         self.set_cursor(row, cursor.column);
         self.auto_wrap = auto_wrap;
-        self.set_rendition(rendition);
+        if RENDITION {
+            self.set_rendition(rendition);
+        }
         if retained.is_none() && row == cursor.row {
             self.pending_wrap = pending_wrap;
             self.cursor_wide_trail_hidden = wide_trail_hidden;

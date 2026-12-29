@@ -4,9 +4,9 @@ use craft_vt::{CursorMove, EraseRange, ScreenControl};
 
 use crate::cell_style::CellStyle;
 use crate::reflow::CursorAffinity;
-use crate::{Cell, Cursor, Grid};
+use crate::{Cell, Cursor, TerminalGrid};
 
-impl Grid {
+impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     pub(super) fn apply_screen_control(&mut self, control: ScreenControl) {
         match control {
             ScreenControl::Move(movement) => self.move_cursor(movement),
@@ -119,7 +119,9 @@ impl Grid {
         if changed {
             erased.fill(Cell::Blank);
         }
-        let style_changed = if columns.start == 0 && erases_wrap {
+        let style_changed = if !RENDITION {
+            false
+        } else if columns.start == 0 && erases_wrap {
             self.screen.styles.clear_row_style(slot, self.columns, self.erased_style)
         } else {
             self.screen.styles.erase_style(slot, self.columns, columns, self.erased_style)
@@ -149,7 +151,7 @@ impl Grid {
         let first = clear_split_cell(cells, column);
         let second = clear_split_cell(cells, cut);
         shift_line(cells, column..end, insert, Cell::Blank);
-        if let Some(styles) = self.screen.styles.style_for_change(slot, width, self.erased_style != CellStyle::DEFAULT) {
+        if RENDITION && let Some(styles) = self.screen.styles.style_for_change(slot, width, self.erased_style != CellStyle::DEFAULT) {
             for edge in [first, second].into_iter().flatten() {
                 styles[edge - 1..=edge].fill(self.erased_style);
             }
@@ -194,12 +196,11 @@ fn complete_wide_cells(cells: &[Cell], mut columns: Range<usize>) -> Range<usize
 mod tests {
     use craft_vt::rendition::{Color, Rendition};
 
-    use super::Grid;
-    use crate::{TerminalModel, cell_style::RowStyle};
+    use crate::{RenditionGrid, TerminalModel, cell_style::RowStyle};
 
     #[test]
     fn partial_erase_preserves_a_compact_rendition_span() -> Result<(), crate::GridError> {
-        let mut grid = Grid::new(120, 3, 8)?;
+        let mut grid = RenditionGrid::new(120, 3, 8)?;
         let color = Color::Rgb([12, 34, 56]);
         grid.set_rendition(Rendition { foreground: color, ..Rendition::default() });
         grid.set_cursor(0, 12);

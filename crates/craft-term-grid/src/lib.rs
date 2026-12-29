@@ -108,13 +108,18 @@ pub trait TerminalModel {
     fn history_row_wrapped(&self, row: usize) -> Option<bool>;
 }
 
-/// A fixed screen with a bounded ring of historical rows.
+/// A scalar grid for callers that only need cell text and geometry.
+pub type Grid = TerminalGrid<false>;
+
+/// A grid that also retains SGR colors and attributes.
+pub type RenditionGrid = TerminalGrid<true>;
+
+/// A fixed screen with bounded scrollback and a selected rendition policy.
 ///
-/// Both screen buffers are allocated at construction. The primary buffer holds
-/// scrollback, and the alternate buffer holds only the viewport.
-/// Printing copies at most two cells. A full-screen scroll rotates the row ring
-/// and clears one newly exposed row. Neither action allocates.
-pub struct Grid {
+/// The primary buffer holds scrollback, and the alternate buffer holds only the viewport.
+/// Printing and scrolling do not allocate. Use [`Grid`] for text and geometry, or
+/// [`RenditionGrid`] to retain SGR colors and attributes with each row.
+pub struct TerminalGrid<const RENDITION: bool> {
     columns: usize,
     rows: usize,
     primary_history: usize,
@@ -138,14 +143,14 @@ pub struct Grid {
     tab_stops: TabStops,
 }
 
-impl Grid {
+impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     pub fn new(columns: usize, rows: usize, history: usize) -> Result<Self, GridError> {
         if columns == 0 || rows == 0 {
             return Err(GridError::Empty);
         }
         let mut next_row_serial = 0;
-        let screen = ScreenBuffer::new(columns, rows, history, &mut next_row_serial)?;
-        let inactive_screen = ScreenBuffer::new(columns, rows, 0, &mut next_row_serial)?;
+        let screen = ScreenBuffer::new(columns, rows, history, &mut next_row_serial, RENDITION)?;
+        let inactive_screen = ScreenBuffer::new(columns, rows, 0, &mut next_row_serial, RENDITION)?;
         let damage = RowDamage::new(rows)?;
         let scroll_region = ScrollRegion::full(rows);
         let tab_stops = TabStops::new(columns)?;
@@ -307,7 +312,7 @@ impl Grid {
         }
         let slots = self.screen.wrap_at.len();
         let capacity = self.primary_history.min(slots - self.rows);
-        if capacity != 0 && self.screen.styles.has_styled_cells() {
+        if RENDITION && capacity != 0 && self.screen.styles.has_styled_cells() {
             let leaving_slot = self.screen_row(0);
             self.screen.styles.compact_retained_row(leaving_slot, self.columns);
         }
@@ -341,7 +346,9 @@ impl Grid {
 
     fn blank_slot(&mut self, slot: usize) {
         self.row_cells_mut(slot).fill(Cell::Blank);
-        self.screen.styles.clear_row_style(slot, self.columns, self.erased_style);
+        if RENDITION {
+            self.screen.styles.clear_row_style(slot, self.columns, self.erased_style);
+        }
         self.screen.wrap_at[slot] = None;
         self.screen.row_ids[slot] = next_row_id(&mut self.next_row_serial);
     }
@@ -376,7 +383,7 @@ impl Grid {
     }
 }
 
-impl TerminalModel for Grid {
+impl<const RENDITION: bool> TerminalModel for TerminalGrid<RENDITION> {
     fn print(&mut self, c: char) {
         let width = if c.is_ascii() {
             if c.is_ascii_control() {
@@ -411,7 +418,7 @@ impl TerminalModel for Grid {
             None
         };
         let after = column + width;
-        if self.style_active || self.screen.styles.has_styled_cells() && self.screen.styles.has_styled_row(slot) {
+        if RENDITION && (self.style_active || self.screen.styles.has_styled_cells() && self.screen.styles.has_styled_row(slot)) {
             for sibling in [first, second].into_iter().flatten() {
                 self.screen.styles.paint_style(slot, self.columns, sibling..sibling + 1, self.erased_style);
             }
@@ -457,9 +464,11 @@ impl TerminalModel for Grid {
     #[cold]
     #[inline(never)]
     fn graphic_rendition(&mut self, params: SgrParams<'_>) {
-        let mut rendition = self.rendition;
-        rendition.apply(params);
-        self.set_rendition(rendition);
+        if RENDITION {
+            let mut rendition = self.rendition;
+            rendition.apply(params);
+            self.set_rendition(rendition);
+        }
     }
 
     fn screen_control(&mut self, control: craft_vt::ScreenControl) {
@@ -519,7 +528,7 @@ mod rendition_tests {
 
     #[test]
     fn scrollback_keeps_compact_and_mixed_rendition_rows_exact() -> Result<(), GridError> {
-        let mut grid = Grid::new(8, 2, 4)?;
+        let mut grid = RenditionGrid::new(8, 2, 4)?;
         let red = Rendition { foreground: RenditionColor::Indexed(1), ..Rendition::default() };
         let green = Rendition { foreground: RenditionColor::Indexed(2), ..Rendition::default() };
         grid.set_rendition(red);
@@ -552,7 +561,7 @@ mod rendition_tests {
 
     #[test]
     fn a_retained_color_span_can_preserve_a_default_gap() -> Result<(), GridError> {
-        let mut grid = Grid::new(8, 2, 1)?;
+        let mut grid = RenditionGrid::new(8, 2, 1)?;
         let red = Rendition { foreground: RenditionColor::Indexed(1), ..Rendition::default() };
         grid.set_rendition(red);
         grid.print('R');

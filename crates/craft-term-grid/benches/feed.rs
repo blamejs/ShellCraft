@@ -2,7 +2,7 @@ use std::alloc::System;
 use std::hint::black_box;
 use std::time::Instant;
 
-use craft_term_grid::{Grid, GridError, TerminalFeed};
+use craft_term_grid::{GridError, TerminalFeed, TerminalGrid};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
@@ -14,18 +14,23 @@ fn main() -> Result<(), GridError> {
     let input = sample.repeat((1_usize << 20).div_ceil(sample.len()));
     let unstyled = "workspace\t café 進行\r\noutput updated\x08.\r\n";
     let unstyled = unstyled.repeat((1_usize << 20).div_ceil(unstyled.len()));
-    measure("parser to grid with unstyled output", passes, &unstyled, b"")?;
-    measure("parser to grid", passes, &input, b"")?;
-    measure("parser to grid within margins", passes, &input, b"\x1b[2;49r\x1b[49H")?;
-    measure("parser to alternate grid", passes, &input, b"\x1b[?1049h")?;
-    measure("parser and alternate-screen switches", passes, &"\x1b[?1049hpage\x1b[?1049l".repeat(512), b"")?;
-    measure("parser and terminal edits", passes, &"\x1b[3@progress\x1b[2P\x1b[7X\x1b[2L\x1b[2M\x1b[2S\x1b[2T".repeat(512), b"\x1b[2;49r\x1b[4H")?;
-    measure("parser and programmable tabs", passes, &"\r\t\t\x1b[2Zitem\r\n".repeat(1024), b"\x1b[3g\x1b[6G\x1bH\x1b[101G\x1bH\r")?;
-    measure("parser overwriting the right margin", passes, &"output ".repeat(1 << 17), b"\x1b[?7l")
+    measure::<false>("parser to grid with unstyled output", passes, &unstyled, b"")?;
+    measure::<true>("parser to grid", passes, &input, b"")?;
+    measure::<true>("parser to grid within margins", passes, &input, b"\x1b[2;49r\x1b[49H")?;
+    measure::<true>("parser to alternate grid", passes, &input, b"\x1b[?1049h")?;
+    measure::<false>("parser and alternate-screen switches", passes, &"\x1b[?1049hpage\x1b[?1049l".repeat(512), b"")?;
+    measure::<false>(
+        "parser and terminal edits",
+        passes,
+        &"\x1b[3@progress\x1b[2P\x1b[7X\x1b[2L\x1b[2M\x1b[2S\x1b[2T".repeat(512),
+        b"\x1b[2;49r\x1b[4H",
+    )?;
+    measure::<false>("parser and programmable tabs", passes, &"\r\t\t\x1b[2Zitem\r\n".repeat(1024), b"\x1b[3g\x1b[6G\x1bH\x1b[101G\x1bH\r")?;
+    measure::<false>("parser overwriting the right margin", passes, &"output ".repeat(1 << 17), b"\x1b[?7l")
 }
 
-fn measure(label: &str, passes: i32, input: &str, setup: &[u8]) -> Result<(), GridError> {
-    let mut grid = Grid::new(120, 50, 2_000)?;
+fn measure<const RENDITION: bool>(label: &str, passes: i32, input: &str, setup: &[u8]) -> Result<(), GridError> {
+    let mut grid = TerminalGrid::<RENDITION>::new(120, 50, 2_000)?;
     let mut feed = TerminalFeed::new();
     feed.advance(&mut grid, setup);
     let region = Region::new(GLOBAL);

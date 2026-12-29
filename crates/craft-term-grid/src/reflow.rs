@@ -4,7 +4,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::cell_style::{CellStyle, StylePlane};
 use crate::screen_buffer::{SavedCursor, ScreenBuffer};
-use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId};
+use crate::{Cell, Cursor, GridError, MAX_CELLS, RowId, TerminalGrid};
 
 /// The cursor position relative to a reflowed logical line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -219,7 +219,7 @@ impl ReflowedLine {
     }
 }
 
-impl Grid {
+impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     /// Captures the logical line containing a stored row and projects it at a new width.
     ///
     /// Indices start with the oldest history row, followed by the visible viewport.

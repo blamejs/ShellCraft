@@ -1,6 +1,6 @@
 use craft_vt::TabControl;
 
-use crate::{Grid, GridError};
+use crate::{GridError, TerminalGrid};
 
 const WORD_BITS: usize = u64::BITS as usize;
 const DEFAULT_STEP: usize = 8;
@@ -108,7 +108,7 @@ impl TabStops {
     }
 }
 
-impl Grid {
+impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     #[cold]
     #[inline(never)]
     pub(super) fn apply_tab_control(&mut self, control: TabControl) {
