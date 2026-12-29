@@ -6,7 +6,7 @@ use crate::device::DeviceId;
 use crate::diff3::{DiffError, Hunk, MINE_MARK, Merged, THEIRS_MARK, diff3, merge};
 use crate::fs::Expect;
 use crate::hash::ContentHash;
-use crate::layout::{ComposeError, Damaged, MAX_FILE_BYTES, Parts, Scope, compose, read_file};
+use crate::layout::{ComposeError, Damaged, FileParts, MAX_FILE_BYTES, Scope, compose, read_parts};
 use crate::marker::{BOM, Markers, strip_break};
 
 /// The state of a managed file, from [`assess`].
@@ -195,24 +195,18 @@ impl Conflict {
 
     /// What to do for `choice`, for a file of `scope` on this `device`. The texts are whole
     /// files, markers included. Every text the resolution keeps must read as a file of `scope`
-    /// for `device` ([`read_file`]), and a merged text must hold no conflict mark line. The file
+    /// for `device` ([`crate::read_file`]), and a merged text must hold no conflict mark line. The file
     /// on disk, when there is one, must read back too, whatever the choice, so nothing is written
     /// over a file whose markers are damaged ([`ResolveError::FileDamaged`]).
     pub fn resolve(&self, choice: Choice, scope: Scope, device: &DeviceId, markers: &Markers) -> Result<Resolution, ResolveError> {
-        let read = |text: &str| -> Result<Parts, ResolveError> {
-            if text.len() > MAX_FILE_BYTES {
-                return Err(ResolveError::TooLarge);
-            }
-            read_file(scope, text, device, markers).map_err(ResolveError::Damaged)
-        };
-        let mine_parts = self.mine.as_deref().map(read).transpose().map_err(|e| match e {
+        let mine_parts = self.mine.as_deref().map(|text| resolution_parts(scope, text, device, markers)).transpose().map_err(|e| match e {
             ResolveError::Damaged(d) => ResolveError::FileDamaged(d),
             other => other,
         })?;
         match choice {
             Choice::KeepMine => Ok(self.mine.clone().map_or(Resolution::Unmanage, Resolution::Adopt)),
             Choice::TakeTheirs => {
-                read(&self.theirs)?;
+                resolution_parts(scope, &self.theirs, device, markers)?;
                 Ok(Resolution::Write(self.theirs.clone()))
             }
             Choice::Merge(text) => {
@@ -221,14 +215,14 @@ impl Conflict {
                 if let Some(i) = mark {
                     return Err(ResolveError::UnresolvedConflict { line: i + 1 });
                 }
-                read(&text)?;
+                resolution_parts(scope, &text, device, markers)?;
                 Ok(Resolution::Write(text))
             }
             Choice::KeepBoth => {
                 let mine = mine_parts.ok_or(ResolveError::FileMissing)?;
                 let theirs_device = self.theirs_device.clone().filter(|d| d != device).ok_or(ResolveError::NeedsTwoDevices)?;
                 let (mine_bom, mine_body) = body(mine);
-                let (theirs_bom, theirs_body) = body(read(&self.theirs)?);
+                let (theirs_bom, theirs_body) = body(resolution_parts(scope, &self.theirs, device, markers)?);
                 let base = if mine_bom || theirs_bom { BOM.to_string() } else { String::new() };
                 let (mine, theirs) = ((device.clone(), mine_body), (theirs_device, theirs_body));
                 // Each device's file must still be composable once its markers are added.
@@ -244,16 +238,26 @@ impl Conflict {
     }
 }
 
+fn resolution_parts<'a>(scope: Scope, text: &'a str, device: &DeviceId, markers: &Markers) -> Result<FileParts<'a>, ResolveError> {
+    if text.len() > MAX_FILE_BYTES {
+        return Err(ResolveError::TooLarge);
+    }
+    read_parts(scope, text, device, markers).map_err(ResolveError::Damaged)
+}
+
 /// A file's text without its markers and without a byte order mark at its start, and whether it
 /// had one.
-fn body(parts: Parts) -> (bool, String) {
-    let mut text = parts.before;
-    text.push_str(parts.section.as_deref().unwrap_or_default());
-    text.push_str(&parts.after);
-    match text.strip_prefix(BOM) {
-        Some(rest) => (true, rest.to_owned()),
-        None => (false, text),
-    }
+fn body(parts: FileParts<'_>) -> (bool, String) {
+    let mut text = [parts.before, parts.section.unwrap_or_default(), parts.after];
+    let has_bom = if let Some(first) = text.iter_mut().find(|part| !part.is_empty())
+        && let Some(rest) = first.strip_prefix(BOM)
+    {
+        *first = rest;
+        true
+    } else {
+        false
+    };
+    (has_bom, text.concat())
 }
 
 impl fmt::Display for ResolveError {
