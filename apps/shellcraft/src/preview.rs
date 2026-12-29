@@ -282,6 +282,12 @@ fn heading(ui: &mut Ui, title: impl Into<RichText>, level: usize) {
     mark_heading(ui, &response, level);
 }
 
+fn reveal_keyboard_focus(response: &egui::Response) {
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+}
+
 fn group_heading(ui: &mut Ui, words: &Env, title: &'static str) {
     let response = ui.label(RichText::new(text(words, title)).strong().weak());
     mark_heading(ui, &response, 2);
@@ -644,6 +650,7 @@ impl Preview {
                 (3, "craft-libs", "Idle"),
             ] {
                 let session = ui.selectable_label(self.tab == index, text(words, label));
+                reveal_keyboard_focus(&session);
                 if session.clicked() {
                     // The Projects sidebar stays visible on both session screens.
                     self.select_tab(index, !session.has_focus());
@@ -654,7 +661,9 @@ impl Preview {
             group_heading(ui, words, "Hosts");
             for (name, state) in HOSTS {
                 ui.horizontal(|ui| {
-                    if ui.button(name).clicked() {
+                    let host = ui.button(name);
+                    reveal_keyboard_focus(&host);
+                    if host.clicked() {
                         self.open_host(name);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, state)));
@@ -665,7 +674,9 @@ impl Preview {
             for (name, value, label) in ACCOUNTS {
                 let quota = ui
                     .horizontal(|ui| {
-                        if ui.button(name).clicked() {
+                        let account = ui.button(name);
+                        reveal_keyboard_focus(&account);
+                        if account.clicked() {
                             self.open_screen(Screen::Accounts);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.colored_label(self.quota_color(ui, value), text(words, label)))
