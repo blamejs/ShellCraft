@@ -84,7 +84,15 @@ fn environment_overrides_reach_only_the_target_program() {
     symlink(helper(), dir.join("real")).unwrap();
     let mut script = format!("#!{FALLBACK_SHELL}\nif printenv {key} >/dev/null; then exit 17; fi\n");
     script.push_str("exec \"${0%/*}/real\" \"$@\"\n");
-    std::fs::write(&wrapper, script).unwrap();
+    // A sibling test can spawn while this file is open for writing. Keep its writer in a
+    // separate process so that a sibling cannot inherit it and leave the executable busy.
+    let written = std::process::Command::new(FALLBACK_SHELL)
+        .args(["-c", "printf '%s' \"$1\" > \"$2\"", "write-wrapper"])
+        .arg(script)
+        .arg(&wrapper)
+        .status()
+        .unwrap();
+    assert!(written.success());
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let shell = Spawn::new(FALLBACK_SHELL).arg("-c").arg(format!("printenv {key}")).env(key, "target-only");
     let (pty, mut child) = shell.spawn(&wrapper).unwrap();

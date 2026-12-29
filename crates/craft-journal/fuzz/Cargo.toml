@@ -1,0 +1,24 @@
+[package]
+name = "craft-journal-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+craft-journal = { path = ".." }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+libfuzzer-sys = "0.4"
+lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

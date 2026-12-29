@@ -182,7 +182,14 @@ fn reasoning_goes_back_byte_for_byte_only_to_its_own_provider() {
     let raw = String::from_utf8(raw).unwrap();
     assert_eq!(raw.matches(item).count(), 1, "the reasoning item is changed, lost or sent for another provider");
 
-    for bad in [r#"{"type":"message"}"#, r#"{"type":"message","role":"user"}"#, r#"{"type":"function_call"}"#] {
+    for bad in [
+        r#"{"type":"message"}"#,
+        r#"{"type":"message","role":"user"}"#,
+        r#"{"type":"function_call"}"#,
+        r#"["message","assistant"]"#,
+        r#"{"type":"message","role":"assistant"} null"#,
+        "\u{a0}{\"type\":\"message\",\"role\":\"assistant\"}",
+    ] {
         let not_kept = Opaque::new(PROVIDER, "a", bad.as_bytes().to_vec());
         assert!(matches!(encode_err(&support::request(vec![assistant(vec![Part::Opaque(not_kept)])])), CallError::Invalid { .. }), "{bad}");
     }

@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ExitStatus, Stdio};
@@ -12,8 +12,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::cancel::CancelToken;
+use crate::cancel::{CancelToken, Subscription};
 use crate::capture::{Capped, Lines, Stream};
+use crate::input_pipe;
+use crate::output_pipe::{self, Pipe, ReadOutput, Stop};
 use crate::platform::{self, Child, Group};
 
 /// Receives each line of a stream, without its line ending, with invalid UTF-8 replaced. It is
@@ -33,7 +35,7 @@ pub const DEFAULT_MAX_LINE: usize = 1024 * 1024;
 /// waiting for them.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// How long cleanup waits for a killed program before a thread of its own reaps it once it exits.
-const REAP_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const REAP_GRACE: Duration = Duration::from_secs(5);
 /// The longest wait between two checks of the exit status, the cancel token and the deadlines.
 const MAX_TICK: Duration = Duration::from_millis(25);
 /// The read buffer of each output stream.
@@ -50,8 +52,8 @@ pub enum Stdin {
     /// When the program exits before it reads them all, the write fails with a broken pipe and
     /// the thread ends. On Unix that needs `SIGPIPE` ignored in this process, which the Rust
     /// runtime sets at start; a process that restores the default `SIGPIPE` action is killed by
-    /// the signal instead. The thread also stays blocked for as long as a process outside the
-    /// group or job holds the pipe's read end without reading it.
+    /// the signal instead. On Unix and Windows the supervisor stops this writer when the run
+    /// ends, even when another process still holds the read end.
     Bytes(Vec<u8>),
     /// A pipe the caller writes to, from [`RunningProcess::take_stdin`]. It closes when the caller
     /// drops it, or when [`RunningProcess::wait`] is called while the process still holds it.
@@ -247,22 +249,28 @@ impl Command {
             Stdin::Null => Stdio::null(),
             Stdin::Bytes(_) | Stdin::Piped => Stdio::piped(),
         });
+        #[cfg(not(windows))]
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // The time it takes to start the program and group it counts against the wall-clock deadline.
         let start = Instant::now();
-        let (mut child, mut group, mut pipes) = platform::launch(cmd).map_err(|e| Error::start(&self.program, e))?;
+        #[cfg(windows)]
+        let launched = platform::launch(cmd, self.env_clear, !matches!(self.stdin, Stdin::Null));
+        #[cfg(not(windows))]
+        let launched = platform::launch(cmd);
+        let (mut child, mut group, mut pipes) = launched.map_err(|e| Error::start(&self.program, e))?;
 
         let pid = child.id();
         // The idle deadline counts from here, so a slow start does not use it up.
-        let activity = Arc::new(AtomicU64::new(nanos(start.elapsed())));
+        let activity = self.idle.map(|_| Arc::new(AtomicU64::new(nanos(start.elapsed()))));
         let finished = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel();
         let gate = Arc::new(Gate::new(events_tx.clone()));
         let out = Arc::new(Mutex::new(Capped::new(self.stdout_cap)));
         let err = Arc::new(Mutex::new(Capped::new(self.stderr_cap)));
         let stdin = std::mem::take(&mut self.stdin);
-        let threads = (|| -> io::Result<(Vec<JoinHandle<()>>, Option<ChildStdin>)> {
-            let mut readers = Vec::new();
+        let mut readers = [None, None];
+        let mut input_stop = None;
+        let user_stdin = (|| -> io::Result<Option<ChildStdin>> {
             if let Some(pipe) = pipes.stdout.take() {
                 let sink = self.on_stdout.take().map(|s| (s, self.max_line));
                 let reader = Reader {
@@ -274,7 +282,7 @@ impl Command {
                     gate: gate.clone(),
                     events: events_tx.clone(),
                 };
-                readers.push(spawn_reader("craft-process-stdout", pipe, reader)?);
+                readers[0] = Some(spawn_reader("craft-process-stdout", pipe, reader)?);
             }
             if let Some(pipe) = pipes.stderr.take() {
                 let sink = self.on_stderr.take().map(|s| (s, self.max_line));
@@ -287,26 +295,31 @@ impl Command {
                     gate: gate.clone(),
                     events: events_tx.clone(),
                 };
-                readers.push(spawn_reader("craft-process-stderr", pipe, reader)?);
+                readers[1] = Some(spawn_reader("craft-process-stderr", pipe, reader)?);
             }
             let mut user_stdin = None;
             match stdin {
+                Stdin::Bytes(bytes) if bytes.is_empty() => {
+                    // Close the input pipe directly so the child reads EOF without starting a writer.
+                    drop(pipes.stdin.take());
+                }
                 Stdin::Bytes(bytes) => {
                     if let Some(pipe) = pipes.stdin.take() {
-                        spawn_writer(pipe, bytes)?;
+                        input_stop = Some(input_pipe::spawn(pipe, bytes)?);
                     }
                 }
                 Stdin::Piped => user_stdin = pipes.stdin.take(),
                 Stdin::Null => {}
             }
-            Ok((readers, user_stdin))
+            Ok(user_stdin)
         })();
-        let (readers, user_stdin) = match threads {
+        let user_stdin = match user_stdin {
             Ok(started) => started,
             Err(e) => {
                 // A reader that did start ends with the run: it keeps and delivers nothing more.
                 gate.stop_admitting();
                 finished.store(true, Ordering::Release);
+                drop(readers);
                 group.kill(&mut child);
                 release(child);
                 return Err(Error::new(ErrorKind::Thread, &self.program, Some(e)));
@@ -320,12 +333,12 @@ impl Command {
             program: self.program.clone(),
             start,
             wall: self.wall,
-            idle: self.idle,
-            cancel: self.cancel.take(),
+            idle: self.idle.zip(activity),
+            cancel: self.cancel.take().map(|token| token.subscribe(events_tx.clone())),
+            input_stop,
             events: events_rx,
-            open: readers.len(),
+            open: readers.iter().flatten().count(),
             streams_complete: true,
-            activity,
             finished,
             gate,
             readers,
@@ -480,10 +493,11 @@ impl std::error::Error for Error {
     }
 }
 
-/// What the readers and the [`RunningProcess`] tell the supervisor.
+/// What the readers, [`RunningProcess`] and cancellation subscriptions tell the supervisor.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Event {
     Kill,
+    TokenCanceled,
     /// A reader stopped, with a flag indicating whether it reached EOF.
     Closed {
         complete: bool,
@@ -572,7 +586,8 @@ impl Drop for RunningProcess {
 }
 
 /// Sends the supervisor one [`Event::Kill`], however often it is called, so the control channel
-/// holds at most one kill, one [`Event::Closed`] for each reader and one [`Event::CallsDone`].
+/// holds at most one kill, one token cancellation, one [`Event::Closed`] for each reader and
+/// one [`Event::CallsDone`].
 fn request_kill(sent: &AtomicBool, control: &Sender<Event>) {
     if !sent.swap(true, Ordering::Relaxed) {
         let _ = control.send(Event::Kill);
@@ -586,19 +601,19 @@ struct Supervisor {
     program: OsString,
     start: Instant,
     wall: Duration,
-    idle: Option<Duration>,
-    cancel: Option<CancelToken>,
+    idle: Option<(Duration, Arc<AtomicU64>)>,
+    cancel: Option<Subscription>,
     events: Receiver<Event>,
+    input_stop: Option<Stop>,
     /// Readers that have not reported the end of their pipe.
     open: usize,
     /// Whether every reader that has stopped reached EOF.
     streams_complete: bool,
-    activity: Arc<AtomicU64>,
     /// Set once the result is made; a reader still running then discards what it reads.
     finished: Arc<AtomicBool>,
     /// Admits line callback calls until the result is made.
     gate: Arc<Gate>,
-    readers: Vec<JoinHandle<()>>,
+    readers: [Option<OutputReader>; 2],
     out: Arc<Mutex<Capped>>,
     err: Arc<Mutex<Capped>>,
 }
@@ -608,14 +623,14 @@ impl Supervisor {
         let result = self.collect();
         if result.is_err() {
             // A run that ends in an error skips the drain: its readers keep and deliver nothing more.
-            self.gate.stop_admitting();
-            self.finished.store(true, Ordering::Release);
+            self.stop_capture();
         }
         result
     }
 
     fn collect(&mut self) -> Result<Output, Error> {
         let end = self.watch();
+        self.input_stop = None;
         // However the run ended, nothing in the group may outlive it or hold its pipes.
         let status = self.child.take().and_then(|mut child| {
             self.group.kill(&mut child);
@@ -642,7 +657,7 @@ impl Supervisor {
             if killed {
                 return Ok(Some(End::Killed));
             }
-            if self.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
+            if self.cancel.as_ref().is_some_and(Subscription::is_canceled) {
                 return Ok(Some(End::Canceled));
             }
             let elapsed = self.start.elapsed();
@@ -650,10 +665,10 @@ impl Supervisor {
                 return Ok(Some(End::TimedOut));
             };
             let mut wait = tick.min(left);
-            if let Some(idle) = self.idle
+            if let Some((idle, activity)) = &self.idle
                 && !self.gate.has_active_calls()
             {
-                let Some(idle_left) = idle.checked_sub(quiet_for(&self.activity, elapsed)).filter(|d| !d.is_zero()) else {
+                let Some(idle_left) = idle.checked_sub(quiet_for(activity, elapsed)).filter(|d| !d.is_zero()) else {
                     return Ok(Some(End::Idle));
                 };
                 wait = wait.min(idle_left);
@@ -666,7 +681,7 @@ impl Supervisor {
                     // A closed pipe usually means the program is exiting: look again soon.
                     tick = Duration::from_millis(1);
                 }
-                Ok(Event::CallsDone) => {}
+                Ok(Event::CallsDone | Event::TokenCanceled) => {}
                 Err(RecvTimeoutError::Timeout) => tick = (tick * 2).min(MAX_TICK),
             }
         }
@@ -686,13 +701,12 @@ impl Supervisor {
                     self.open = self.open.saturating_sub(1);
                     self.streams_complete &= complete;
                 }
-                Ok(Event::Kill | Event::CallsDone) => {}
+                Ok(Event::Kill | Event::CallsDone | Event::TokenCanceled) => {}
                 Err(_) => break,
             }
         }
-        // Readers discard further reads. Already admitted callbacks have until the drain deadline.
-        self.gate.stop_admitting();
-        self.finished.store(true, Ordering::Release);
+        // Interrupt pending reads. Already admitted callbacks have until the drain deadline.
+        self.stop_capture();
         self.gate.close(deadline, |left| {
             let event = self.events.recv_timeout(left);
             if let Ok(Event::Closed { complete }) = &event {
@@ -701,12 +715,20 @@ impl Supervisor {
             }
             event
         });
-        for reader in std::mem::take(&mut self.readers) {
-            if reader.is_finished() {
-                let _ = reader.join();
+        for reader in std::mem::take(&mut self.readers).into_iter().flatten() {
+            if reader.thread.is_finished() {
+                let _ = reader.thread.join();
             }
         }
         self.open == 0 && self.streams_complete
+    }
+
+    fn stop_capture(&mut self) {
+        self.gate.stop_admitting();
+        self.finished.store(true, Ordering::Release);
+        for reader in self.readers.iter_mut().flatten() {
+            reader.stop = None;
+        }
     }
 }
 
@@ -714,9 +736,9 @@ impl Drop for Supervisor {
     /// Runs on the caller's thread when the supervisor thread could not start, so it does not
     /// wait out the grace: a killed program not yet gone goes to [`reap_later`].
     fn drop(&mut self) {
+        self.input_stop = None;
         if let Some(mut child) = self.child.take() {
-            self.gate.stop_admitting();
-            self.finished.store(true, Ordering::Release);
+            self.stop_capture();
             self.group.kill(&mut child);
             release(child);
         }
@@ -785,11 +807,19 @@ fn nanos(d: Duration) -> u64 {
 struct Reader {
     buf: Arc<Mutex<Capped>>,
     sink: Option<(LineSink, usize)>,
-    activity: Arc<AtomicU64>,
+    activity: Option<Arc<AtomicU64>>,
     start: Instant,
     finished: Arc<AtomicBool>,
     gate: Arc<Gate>,
     events: Sender<Event>,
+}
+
+impl Reader {
+    fn note_activity(&self) {
+        if let Some(activity) = &self.activity {
+            note_activity(activity, self.start.elapsed());
+        }
+    }
 }
 
 /// Admits line callbacks until the result is being made.
@@ -844,7 +874,7 @@ impl Gate {
             }
             match recv_event(left) {
                 Ok(Event::CallsDone) => return true,
-                Ok(Event::Closed { .. } | Event::Kill) => {}
+                Ok(Event::Closed { .. } | Event::Kill | Event::TokenCanceled) => {}
                 Err(_) => return self.state.load(Ordering::Acquire) == Self::CLOSED,
             }
         }
@@ -852,17 +882,28 @@ impl Gate {
     }
 }
 
-fn spawn_reader<R: Read + Send + 'static>(name: &str, pipe: R, reader: Reader) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new().name(name.to_owned()).spawn(move || read_stream(pipe, reader))
+struct OutputReader {
+    stop: Option<Stop>,
+    thread: JoinHandle<()>,
 }
 
-/// Reads `pipe` to its end into the stream's buffer and line callback. Once the result is made, it
-/// stops at its next read and drops the pipe without keeping or delivering anything more.
-fn read_stream<R: Read>(mut pipe: R, reader: Reader) {
+fn spawn_reader(name: &str, pipe: Pipe, reader: Reader) -> io::Result<OutputReader> {
+    let (prepared, stop) = output_pipe::prepare(pipe)?;
+    let thread = thread::Builder::new().name(name.to_owned()).spawn(move || match prepared.open() {
+        Ok(pipe) => read_stream(pipe, reader),
+        Err(_) => {
+            let _ = reader.events.send(Event::Closed { complete: false });
+        }
+    })?;
+    Ok(OutputReader { stop: Some(stop), thread })
+}
+
+/// Reads `pipe` into the stream's buffer and line callback until EOF or capture stops.
+fn read_stream<R: ReadOutput>(mut pipe: R, reader: Reader) {
     let mut chunk = vec![0u8; READ_CHUNK];
     let mut lines = reader.sink.as_ref().map(|(_, max)| Lines::new(*max));
     let complete = loop {
-        let n = match pipe.read(&mut chunk) {
+        let n = match pipe.read_output(&mut chunk) {
             Ok(0) => break true,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -872,7 +913,7 @@ fn read_stream<R: Read>(mut pipe: R, reader: Reader) {
             lines = None;
             break false;
         }
-        note_activity(&reader.activity, reader.start.elapsed());
+        reader.note_activity();
         let data = chunk.get(..n).unwrap_or_default();
         reader.buf.lock().unwrap_or_else(PoisonError::into_inner).push(data);
         if let (Some((sink, max)), Some(lines)) = (&reader.sink, &mut lines) {
@@ -906,7 +947,7 @@ fn deliver(reader: &Reader, sink: &LineSink, max: usize, line: &[u8]) {
         let (piece, rest) = remaining.split_at(remaining.floor_char_boundary(max.max(4)));
         if !reader.gate.run(|| {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| sink(piece)));
-            note_activity(&reader.activity, reader.start.elapsed());
+            reader.note_activity();
         }) || rest.is_empty()
         {
             break;
@@ -915,17 +956,10 @@ fn deliver(reader: &Reader, sink: &LineSink, max: usize, line: &[u8]) {
     }
 }
 
-fn spawn_writer(mut pipe: ChildStdin, bytes: Vec<u8>) -> io::Result<JoinHandle<()>> {
-    // A program that exits without reading all of it closes the pipe; the write then fails, and
-    // dropping the pipe ends the thread.
-    thread::Builder::new().name("craft-process-stdin".to_owned()).spawn(move || {
-        let _ = pipe.write_all(&bytes);
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     #[cfg(unix)]
@@ -950,7 +984,7 @@ mod tests {
         let reader = Reader {
             buf: buf.clone(),
             sink: Some((sink, DEFAULT_MAX_LINE)),
-            activity: Arc::new(AtomicU64::new(0)),
+            activity: None,
             start: Instant::now(),
             finished: Arc::new(AtomicBool::new(true)),
             gate: Arc::new(Gate::new(events.clone())),
@@ -975,7 +1009,7 @@ mod tests {
         let reader = Reader {
             buf: Arc::new(Mutex::new(Capped::new(1024))),
             sink: Some((sink, DEFAULT_MAX_LINE)),
-            activity: Arc::new(AtomicU64::new(0)),
+            activity: None,
             start: Instant::now(),
             finished: Arc::new(AtomicBool::new(false)),
             gate,
@@ -1001,7 +1035,7 @@ mod tests {
         let reader = Reader {
             buf: Arc::new(Mutex::new(Capped::new(1024))),
             sink: None,
-            activity: Arc::new(AtomicU64::new(0)),
+            activity: None,
             start: Instant::now(),
             finished: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(Gate::new(events.clone())),
@@ -1020,7 +1054,7 @@ mod tests {
         let reader = Reader {
             buf: Arc::new(Mutex::new(Capped::new(1024))),
             sink: Some((sink, 4)),
-            activity: Arc::new(AtomicU64::new(0)),
+            activity: None,
             start: Instant::now(),
             finished: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(Gate::new(events.clone())),

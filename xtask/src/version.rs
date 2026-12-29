@@ -4,6 +4,7 @@
 //! The version is `[workspace.package] version` in the root `Cargo.toml`. The `shellcraft-*` crates
 //! and `xtask` inherit it with `version.workspace = true`; the `craft-<name>` crates keep their own.
 
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::Path;
 
@@ -124,22 +125,28 @@ fn update_lock(root: &Path) -> Result<(), String> {
 }
 
 /// `cargo xtask version [set <version>]`; `args` are the words after `version`.
-pub fn run_command(root: &Path, args: &[String]) -> Result<(), String> {
+pub fn run_command(args: &[OsString]) -> Result<(), String> {
+    const USAGE: &str = "usage: cargo xtask version [set <version>]";
+    let args = crate::text_args(args)?;
+    let new = match args.as_slice() {
+        [] => None,
+        [verb, new] if verb == "set" => Some(new.as_str()),
+        [flag] if matches!(flag.as_str(), "-h" | "--help") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let root = crate::root()?;
     let path = root.join("Cargo.toml");
     let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args.as_slice() {
-        [] => {
-            println!("{}", read(&text)?);
-            Ok(())
-        }
-        ["set", new] => {
-            let old = set(&path, &text, new, || update_lock(root))?;
-            println!("version: {old} -> {new}");
-            Ok(())
-        }
-        _ => Err("usage: cargo xtask version [set <version>]".into()),
+    if let Some(new) = new {
+        let old = set(&path, &text, new, || update_lock(&root))?;
+        println!("version: {old} -> {new}");
+    } else {
+        println!("{}", read(&text)?);
     }
+    Ok(())
 }
 
 #[cfg(test)]

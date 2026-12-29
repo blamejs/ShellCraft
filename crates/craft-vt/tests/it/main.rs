@@ -157,6 +157,27 @@ fn other_sequences_and_controls_leave_only_the_text() {
 }
 
 #[test]
+fn next_line_and_terminal_id_arrive_in_order_across_reads() {
+    let bytes = b"a\x1bEb\x1bZc\x1bDd\x1b Ee\x1b Zf";
+    let expected = [
+        Action::Print('a'),
+        Action::CarriageReturn,
+        Action::LineFeed,
+        Action::Print('b'),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Print('c'),
+        Action::LineFeed,
+        Action::Print('d'),
+        Action::Print('e'),
+        Action::Print('f'),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split at {split}");
+    }
+}
+
+#[test]
 fn terminal_queries_arrive_in_order_at_every_read_boundary() {
     let bytes = b"a\x1b[c\x1b[0cb\x1b[5n\x1b[6n\x1b[?6n\x1b]11;?\x07c\x1b]11;?\x1b\\d";
     let expected = [
@@ -167,9 +188,9 @@ fn terminal_queries_arrive_in_order_at_every_read_boundary() {
         Action::Query(Query::DeviceStatus),
         Action::Query(Query::CursorPosition),
         Action::Query(Query::ExtendedCursorPosition),
-        Action::Query(Query::BackgroundColor),
+        Action::Query(Query::BackgroundColor(craft_vt::OscTerminator::Bell)),
         Action::Print('c'),
-        Action::Query(Query::BackgroundColor),
+        Action::Query(Query::BackgroundColor(craft_vt::OscTerminator::StringTerminator)),
         Action::Print('d'),
     ];
     for split in 0..=bytes.len() {

@@ -138,8 +138,10 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat` | L0 |
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
+| `craft-journal` | L1 |
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
+| `craft-oauth` | L2 |
 | `craft-process` | L2 |
 | `craft-pty` | L2 |
 | `craft-queue` | L0 |
@@ -150,14 +152,17 @@ check, and CI runs it on Linux, macOS and Windows.
 | `shellcraft-formats` | L0 |
 | `shellcraft-host-core` | L3 |
 | `shellcraft-model` | L0 |
+| `shellcraft-daemon-client` | L3 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
+| `shellcraftd` | L5 |
 | `shellcraft-proto` | L0 |
 | `shellcraft-vault-worker` | L3 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
 
 `craft-queue`'s `mio` feature links an OS poller. Only crates at L2 or above turn it on.
+`craft-journal`'s `fs` feature adds platform file sync and belongs to L2.
 
 The `craft-chat` row covers its L0 model. Its optional `http` transport belongs to L2.
 The Anthropic and OpenAI adapters use the model in their production dependencies.
@@ -354,11 +359,11 @@ the commit, and each benchmark's status and run time. When a benchmark fails to 
 output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. Before the first
 build, the run removes the report and the files of its benchmarks that an earlier run left in the
 folder, and stops with an error when one of them cannot be removed. The report names the host by the
-value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
-to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
-request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
-row names a bench target the workspace does not have or a set lists a row twice. The platform set
-writes an empty report until its first benchmark is added.
+value of `BENCH_HOST` when it is set. `--out <dir>` resolves relative paths from the workspace root
+and uses absolute paths as given. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`,
+and the pull request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
+row names a bench target the workspace does not have or a set lists a row twice. If no platform
+benchmark matches the host, the report contains no runs.
 
 CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
 `cargo xtask bench --platform` on each operating system it measures and list the results in its
@@ -385,7 +390,9 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 | `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
 | `crates/shellcraft-host-core/src/unix.rs` | nonblocking PTY input, output, and screen updates |
-| `crates/shellcraft-proto/src` | checking and applying screen frame sequence state |
+| `crates/shellcraft-host-core/src/reply.rs` | encoding terminal query replies on the session owner |
+| `crates/shellcraft-host-core/src/windows.rs` | bounded pseudoconsole input, output, and screen updates |
+| `crates/shellcraft-proto/src` | decoding native frames and viewport parts, checking and applying screen frame sequence state |
 
 ### Translations
 
@@ -485,8 +492,8 @@ failure:
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
 | `egui-fork` | every egui package in `Cargo.lock` comes from the egui fork at `craft::egui_fork::REV` of the pinned craft-libs rev (`craft::egui_fork::check_lockfile`), every other package from the fork's repository is at that rev too, every craft-libs package is at the rev `craft` pins, `winit` comes from the repository and rev of its `[patch.crates-io]` entry, and `Cargo.lock` holds one version of `windows` at most |
-| `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `test` | the workspace tests, then the tests of the `xtask` package |
+| `clippy` | `cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings` |
+| `test` | the workspace tests with `craft-journal/fs`, then the tests of the `xtask` package |
 | `test-lint` | tests that a wrong result can pass, in the lines changed since a base (see Tests) |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
 | `unsafe` | `unsafe` code only in the modules listed in `unsafe`, and the lints that forbid it everywhere else (see `unsafe`) |

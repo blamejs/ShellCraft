@@ -18,7 +18,8 @@ The [ShellCraft repository](https://github.com/blamejs/ShellCraft) hosts the sou
 
 ShellCraft needs Rust 1.95 or newer.
 
-Run the desktop preview with `cargo run -p shellcraft`.
+Run the desktop preview with `cargo run -p shellcraft` from a graphical session. For available
+screens and the PNG capture command, see the [preview screenshot guide](docs/README.md#preview-screenshots).
 
 ```sh
 cargo xtask ci
@@ -30,8 +31,8 @@ cargo xtask ci
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
 | `egui-fork` | checks the pinned egui fork, craft-libs, and `winit` revisions in resolved packages and unused patches, and checks that resolved packages include at most one version of `windows` |
-| `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `test` | the workspace tests, then the tests of the `xtask` package |
+| `clippy` | every workspace target with warnings as errors and the [features enabled by CI](xtask/src/main.rs), including journal filesystem support and palette import |
+| `test` | workspace tests with the same CI features, followed by the `xtask` package tests |
 | `test-lint` | tests that a wrong result can pass, in the lines changed since a base; `AGENTS.md` › Tests describes the rules and the base |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
 | `unsafe` | `unsafe` code appears only in the modules that `AGENTS.md` lists, and the crate lints forbid it everywhere else |
@@ -44,22 +45,32 @@ cargo xtask ci
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 Each step also runs on its own, for example `cargo xtask clippy`. The `licenses` step needs
-the network and cargo-deny: `cargo install cargo-deny --locked`. The `wasm` step needs the target:
+the network and the cargo-deny version listed in the [CI workflow](.github/workflows/ci.yml).
+The `wasm` step needs the target:
 `rustup target add wasm32-unknown-unknown`. The crates it checks are listed in `xtask/src/wasm.rs`.
+This WebAssembly check compiles the journal format with filesystem support disabled.
 `cargo xtask ci --report <file>` also writes the result
 of each step to `<file>` as JSON.
 
-Run `cargo run -p shellcraft-cli -- app version` to print the version as JSON. Run
-`cargo run -p shellcraft-cli -- app docs` to regenerate the command reference.
+Run `cargo run -p shellcraft-cli -- app version` to print the local ShellCraft version as JSON. To query a
+running daemon or use an isolated runtime directory, see the [local daemon guide](docs/daemon.md).
+Run `cargo run -p shellcraft-cli -- app docs` to regenerate the command reference.
+
+To read property-list color schemes in workspace code, see the
+[terminal palette import API](docs/README.md#importing-terminal-palettes-in-rust).
 
 `cargo xtask version` prints the workspace version, and `cargo xtask version set <version>` changes
 it in `Cargo.toml` and `Cargo.lock`.
 
-`cargo xtask bench` runs the end-to-end benchmarks and `cargo xtask bench --platform` the
-benchmarks for the operating system it runs on; `--quick` makes a short run. The output of each
-benchmark and a `report.json` with the host and the commit go to `bench/` in Cargo's target folder,
-or to the folder `--out <dir>` names. Neither set has a benchmark yet, so both write a report with
-no benchmarks. `AGENTS.md` describes the benchmarks.
+`cargo xtask bench` runs the end-to-end suite. It measures terminal parsing and grid updates,
+session lifecycle events, and decoding and sequencing screen updates.
+`cargo xtask bench --platform` measures native PTYs, ordinary process completion, and output capture
+throughput on macOS, Windows, and Linux. It also measures native session input-to-screen round
+trips on all three platforms. Windows reports process launch time separately from completion time.
+
+Add `--quick` to use shorter workloads. Each suite writes the benchmark output and a
+`report.json` with the host and commit to `bench/` in Cargo's target folder, or to the folder
+`--out <dir>` names. See [Benchmarks](AGENTS.md#benchmarks) for the benchmark rules.
 
 `cargo xtask` builds with `--locked`, so it stops when `Cargo.lock` does not match `Cargo.toml`.
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
@@ -67,10 +78,12 @@ If `version set` stops before it updates `Cargo.lock` and no other `version set`
 
 `cargo xtask release-ready` counts the pull requests merged into `main` since the previous alpha
 tag (`v<version>-alpha.<n>`), or since the root commit while there is no alpha tag, and lists them
-with their authors as mentions. An alpha release needs 50. The command exits 0 at 50 or more, 1
-below that and 2 on an error. Before the first alpha tag it exits 1 at any count and lists what the
-first alpha also needs. It reads the pull requests with `gh`, so `gh` must be signed in or
-`GH_TOKEN` set; each run makes one request for every 100 closed pull requests. `--ref <revision>`
+with their authors as mentions. After the first alpha tag, the command exits 0 at 50 or more and 1
+below 50. Before the first alpha tag, it exits 1 at any count. The first alpha also needs release
+signing identities, update signing keys, and the self-updater. An error returns 2.
+
+The command reads pull requests with `gh`. Sign in to `gh` or set `GH_TOKEN` before running it.
+Each run makes one request for every 100 closed pull requests. `--ref <revision>`
 counts up to a revision other than `origin/main`, and `--tag <tag>` names the alpha tag being
 released, which is not taken as the previous one. The command stops with an error when the clone
 is shallow, when its alpha tags differ from the ones on GitHub, or, without `--ref`, when

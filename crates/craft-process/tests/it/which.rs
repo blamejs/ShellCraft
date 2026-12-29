@@ -37,6 +37,20 @@ fn every_folder_with_the_program_is_listed_in_path_order() {
 
 #[cfg(windows)]
 #[test]
+fn windows_case_variants_keep_the_first_accessible_spelling() {
+    let root = crate::scratch("which-case-windows").unwrap();
+    let original = root.join("ProgramFolder");
+    let variant = root.join("PROGRAMFOLDER");
+    std::fs::create_dir(&original).unwrap();
+    program(&original, "tool").unwrap();
+    let path = std::env::join_paths([&variant, &original]).unwrap();
+    let expected = if variant.is_dir() { &variant } else { &original }.join("tool.exe");
+    assert_eq!(which_in("tool.exe", Some(path)), [expected]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(windows)]
+#[test]
 fn an_explicit_windows_path_can_name_a_file_with_an_unlisted_extension() {
     let dir = crate::scratch("which-explicit-windows").unwrap();
     let path = dir.join("tool.craft-explicit-fixture");
