@@ -1,6 +1,11 @@
+use std::num::NonZeroU32;
 use std::ops::Range;
 
-use crate::{Cell, Grid, GridError, MAX_CELLS, ReflowCursor, ReflowedLine, RowId};
+use crate::damage::RowDamage;
+use crate::reflow::BufferView;
+use crate::screen_buffer::{RetainedRows, SavedCursor, ScreenBuffer};
+use crate::scroll_region::ScrollRegion;
+use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, ReflowCursor, ReflowedLine, RowId, next_row_id};
 
 struct ViewportLine {
     first_row: usize,
@@ -96,14 +101,125 @@ impl ReflowedViewport {
         let line = self.lines.partition_point(|entry| entry.first_row <= row).checked_sub(1)?;
         self.lines.get(line)
     }
+
+    fn materialize(&self, primary_history: Option<usize>, serial: &mut u64) -> Result<ScreenBuffer, GridError> {
+        let visible = self.visible_rows();
+        let (history, actual_history, above) =
+            primary_history.map_or((0, 0, visible.start), |capacity| (capacity.max(visible.start), visible.start, 0));
+        let below = self.stored_rows - visible.end;
+        let rows = history.checked_add(self.height).and_then(|rows| rows.checked_add(above + below)).ok_or(GridError::TooLarge)?;
+        if rows > MAX_CELLS / self.columns {
+            return Err(GridError::TooLarge);
+        }
+        let mut screen = ScreenBuffer::new(self.columns, self.height, history, serial)?;
+        screen.top = actual_history;
+        screen.history_len = actual_history;
+        screen.above = RetainedRows::new(above, self.columns)?;
+        screen.below = RetainedRows::new(below, self.columns)?;
+        for row in 0..self.stored_rows {
+            let entry = self.line_at(row).ok_or(GridError::Empty)?;
+            let offset = row - entry.first_row;
+            let wrap_at = entry.line.wrap_column(offset).and_then(|column| NonZeroU32::new(column as u32));
+            let id = (offset == 0).then(|| entry.line.id());
+            if (above..visible.end).contains(&row) {
+                let slot = row - above;
+                let start = slot * self.columns;
+                entry.line.copy_row(offset, &mut screen.cells[start..start + self.columns]);
+                screen.wrap_at[slot] = wrap_at;
+                if let Some(id) = id {
+                    screen.row_ids[slot] = id;
+                }
+            } else {
+                let (retained, slot) = if row < above { (&mut screen.above, row) } else { (&mut screen.below, row - visible.end) };
+                let start = slot * self.columns;
+                entry.line.copy_row(offset, &mut retained.cells[start..start + self.columns]);
+                retained.wrap_at.push(wrap_at);
+                retained.row_ids.push(id.unwrap_or_else(|| next_row_id(serial)));
+            }
+        }
+        Ok(screen)
+    }
+
+    fn project_saved_cursor(&self, view: BufferView<'_>) -> Result<SavedCursor, GridError> {
+        let saved = view.screen.saved_cursor;
+        let row = view.screen.above.row_ids.len() + view.screen.history_len + saved.cursor.row;
+        let saved_view = BufferView { cursor: ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap }, ..view };
+        let Some((mut line, _)) = saved_view.capture_line(row)? else { return Ok(SavedCursor::default()) };
+        line.set_columns(self.columns)?;
+        let Some(cursor) = line.cursor() else { return Ok(SavedCursor::default()) };
+        let first = self.lines.iter().find(|entry| entry.line.id() == line.id()).ok_or(GridError::Empty)?.first_row;
+        let absolute = first + cursor.position.row;
+        let visible = self.visible_rows();
+        Ok(SavedCursor {
+            cursor: Cursor { row: absolute.saturating_sub(visible.start).min(self.height - 1), column: cursor.position.column },
+            pending_wrap: self.visible_rows().contains(&absolute) && cursor.pending_wrap,
+            origin_mode: saved.origin_mode,
+        })
+    }
 }
 
 impl Grid {
     /// Captures the active buffer and lays it out without mutating the running terminal.
     pub fn reflow_viewport(&self, columns: usize, height: usize) -> Result<ReflowedViewport, GridError> {
+        self.active_buffer_view().reflow_viewport(columns, height)
+    }
+
+    /// Prepares both terminal buffers at new dimensions without mutating this grid.
+    ///
+    /// The host can apply the PTY size before replacing the old grid, and can discard this
+    /// replacement if the PTY rejects it.
+    pub fn resized(&self, columns: usize, rows: usize) -> Result<Self, GridError> {
+        let active = self.active_buffer_view();
+        let saved = self.inactive_screen.saved_cursor;
+        let inactive = BufferView {
+            screen: &self.inactive_screen,
+            columns: self.columns,
+            rows: self.rows,
+            cursor: ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap },
+        };
+        let mut serial = self.next_row_serial;
+        let primary_history = self.primary_history;
+        let mut resize_buffer = |view: BufferView<'_>, primary: bool| -> Result<_, GridError> {
+            let viewport = view.reflow_viewport(columns, rows)?;
+            let mut buffer = viewport.materialize(primary.then_some(primary_history), &mut serial)?;
+            buffer.saved_cursor = viewport.project_saved_cursor(view)?;
+            Ok((buffer, viewport.cursor()))
+        };
+        let (screen, cursor) = resize_buffer(active, !self.alternate_active)?;
+        let (inactive_screen, _) = resize_buffer(inactive, self.alternate_active)?;
+        let ReflowCursor { position, pending_wrap } = cursor.ok_or(GridError::Empty)?;
+        let old_region = &self.scroll_region;
+        let mut scroll_region = ScrollRegion::full(rows);
+        if old_region.top != 0 || old_region.bottom != self.rows - 1 {
+            let bottom = old_region.bottom.min(rows - 1);
+            if old_region.top < bottom {
+                scroll_region.top = old_region.top;
+                scroll_region.bottom = bottom;
+            }
+        }
+        scroll_region.origin_mode = old_region.origin_mode;
+        Ok(Self {
+            columns,
+            rows,
+            primary_history,
+            next_row_serial: serial,
+            screen,
+            inactive_screen,
+            alternate_active: self.alternate_active,
+            cursor: position,
+            pending_wrap,
+            damage: RowDamage::new(rows)?,
+            scroll_region,
+            tab_stops: self.tab_stops.resized(columns)?,
+        })
+    }
+}
+
+impl BufferView<'_> {
+    pub(super) fn reflow_viewport(&self, columns: usize, height: usize) -> Result<ReflowedViewport, GridError> {
         layout_limit(columns, height)?;
         let mut viewport =
-            ReflowedViewport { lines: Vec::new(), anchor_row: self.cursor.row, columns: 0, height: 0, top: 0, stored_rows: 0, cursor: None };
+            ReflowedViewport { lines: Vec::new(), anchor_row: self.cursor.position.row, columns: 0, height: 0, top: 0, stored_rows: 0, cursor: None };
         let mut row = 0;
         while let Some((line, next)) = self.capture_line(row)? {
             viewport.lines.try_reserve(1).map_err(|_| GridError::OutOfMemory)?;

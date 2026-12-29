@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use unicode_width::UnicodeWidthChar;
 
+use crate::screen_buffer::ScreenBuffer;
 use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId};
 
 /// The cursor position relative to a reflowed logical line.
@@ -28,6 +29,13 @@ struct Caret {
     cell: usize,
     within_wide: bool,
     after_edge: bool,
+}
+
+pub(super) struct BufferView<'a> {
+    pub(super) screen: &'a ScreenBuffer,
+    pub(super) columns: usize,
+    pub(super) rows: usize,
+    pub(super) cursor: ReflowCursor,
 }
 
 pub(super) struct LineRow {
@@ -124,29 +132,50 @@ impl Grid {
     ///
     /// Stored rows start with the oldest history row, followed by the visible viewport.
     pub fn reflow_line(&self, row: usize, columns: usize) -> Result<Option<ReflowedLine>, GridError> {
-        let Some((mut line, _)) = self.capture_line(row)? else { return Ok(None) };
+        let Some((mut line, _)) = self.active_buffer_view().capture_line(row)? else { return Ok(None) };
         line.set_columns(columns)?;
         Ok(Some(line))
     }
 
+    pub(super) fn active_buffer_view(&self) -> BufferView<'_> {
+        BufferView {
+            screen: &self.screen,
+            columns: self.columns,
+            rows: self.rows,
+            cursor: ReflowCursor { position: self.cursor, pending_wrap: self.pending_wrap },
+        }
+    }
+}
+
+impl BufferView<'_> {
     pub(super) fn capture_line(&self, row: usize) -> Result<Option<(ReflowedLine, usize)>, GridError> {
-        let end = self.screen.history_len + self.rows;
+        let visible_start = self.screen.above.row_ids.len() + self.screen.history_len;
+        let end = visible_start + self.rows + self.screen.below.row_ids.len();
         if row >= end {
             return Ok(None);
         }
-        let start = self.logical_line_start(row);
-        let id = self.screen.row_ids[self.stored_row_slot(start)];
-        let cursor_row = self.screen.history_len + self.cursor.row;
+        let mut start = row;
+        while let Some(previous) = start.checked_sub(1) {
+            if self.screen.stored_row(previous, self.columns, self.rows).is_none_or(|row| row.wrap_at.is_none()) {
+                break;
+            }
+            start = previous;
+        }
+        let id = self.screen.stored_row(start, self.columns, self.rows).ok_or(GridError::Empty)?.id;
+        let cursor_row = visible_start + self.cursor.position.row;
+        let saved = self.screen.saved_cursor;
+        let saved_row = visible_start + saved.cursor.row;
         let mut cells = Vec::new();
         let mut caret = None;
         let mut next = start;
         for row in start..end {
-            let slot = self.stored_row_slot(row);
-            let physical = &self.screen.cells[slot * self.columns..(slot + 1) * self.columns];
-            let wraps = self.wrap_column_at_slot(slot);
-            let cursor = (row == cursor_row).then_some(self.cursor.column + usize::from(self.pending_wrap));
-            let used = wraps
-                .unwrap_or_else(|| physical.iter().rposition(|&cell| cell != Cell::Blank).map_or(0, |column| column + 1).max(cursor.unwrap_or(0)));
+            let stored = self.screen.stored_row(row, self.columns, self.rows).ok_or(GridError::Empty)?;
+            let physical = stored.cells;
+            let cursor = (row == cursor_row).then_some(self.cursor.position.column + usize::from(self.cursor.pending_wrap));
+            let saved_column = if row == saved_row { saved.cursor.column + usize::from(saved.pending_wrap) } else { 0 };
+            let used = stored.wrap_at.unwrap_or_else(|| {
+                physical.iter().rposition(|&cell| cell != Cell::Blank).map_or(0, |column| column + 1).max(cursor.unwrap_or(0)).max(saved_column)
+            });
             cells.try_reserve(used).map_err(|_| GridError::OutOfMemory)?;
             if let Some(column) = cursor {
                 let column = column.min(used);
@@ -155,12 +184,12 @@ impl Grid {
                 caret = Some(Caret {
                     cell: cells.len() + previous_cells.saturating_sub(usize::from(within_wide)),
                     within_wide,
-                    after_edge: self.pending_wrap,
+                    after_edge: self.cursor.pending_wrap,
                 });
             }
             cells.extend(physical[..used].iter().copied().filter_map(logical_cell));
             next = row + 1;
-            if wraps.is_none() {
+            if stored.wrap_at.is_none() {
                 break;
             }
         }

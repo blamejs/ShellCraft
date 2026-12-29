@@ -138,6 +138,47 @@ fn reflowed_viewport_retains_rows_below_the_cursor_when_the_view_shrinks() -> Re
 }
 
 #[test]
+fn resizing_a_grid_restores_rows_below_the_cursor_and_keeps_history_identity() -> Result<(), GridError> {
+    let mut grid = Grid::new(5, 4, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"one\r\ntwo\r\nthree\r\nfour\x1b[2;2H");
+    let above = grid.row_id(0).ok_or(GridError::Empty)?;
+    let below = grid.row_id(2).ok_or(GridError::Empty)?;
+    assert!(matches!(grid.resized(0, 4), Err(GridError::Empty)));
+    let narrow = grid.resized(3, 1)?;
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 1 });
+    assert_eq!(narrow.cursor(), Cursor { row: 0, column: 1 });
+    assert_eq!(narrow.history_row_id(0), Some(above));
+    assert_eq!(row_cells(&narrow, 0), [Cell::Single('t'), Cell::Single('w'), Cell::Single('o')]);
+
+    let restored = narrow.resized(5, 4)?;
+    assert_eq!(restored.cursor(), grid.cursor());
+    assert_eq!(restored.row_id(2), Some(below));
+    for row in 0..grid.rows() {
+        assert_eq!(row_cells(&restored, row), row_cells(&grid, row));
+    }
+    assert_eq!(restored.changed_rows().count(), 4);
+    Ok(())
+}
+
+#[test]
+fn resizing_preserves_both_screen_buffers_and_the_saved_primary_cursor() -> Result<(), GridError> {
+    let mut grid = Grid::new(5, 3, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "abc文\r\nnext\x1b[?1049h\x1b[Halt文Z".as_bytes());
+    let narrow = grid.resized(1, 2)?;
+    assert_eq!(narrow.history_len(), 0);
+    let mut grid = narrow.resized(5, 3)?;
+    assert_eq!(row_cells(&grid, 0), [Cell::Single('a'), Cell::Single('l'), Cell::Single('t'), Cell::Wide('文'), Cell::Continuation]);
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('Z')));
+    feed.advance(&mut grid, b"\x1b[?1049l");
+    assert_eq!(row_cells(&grid, 0), [Cell::Single('a'), Cell::Single('b'), Cell::Single('c'), Cell::Wide('文'), Cell::Continuation]);
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('n')));
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 4 });
+    Ok(())
+}
+
+#[test]
 fn programmable_tab_stops_move_across_words_in_both_directions() -> Result<(), GridError> {
     let mut grid = Grid::new(140, 2, 0)?;
     let mut feed = TerminalFeed::new();

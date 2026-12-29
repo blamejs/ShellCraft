@@ -19,7 +19,7 @@ mod scroll_region;
 mod tab_stops;
 mod viewport;
 
-use screen_buffer::ScreenBuffer;
+use screen_buffer::{ScreenBuffer, effective_wrap_column};
 use scroll_region::ScrollRegion;
 use tab_stops::TabStops;
 
@@ -110,6 +110,7 @@ pub trait TerminalModel {
 pub struct Grid {
     columns: usize,
     rows: usize,
+    primary_history: usize,
     next_row_serial: u64,
     screen: ScreenBuffer,
     inactive_screen: ScreenBuffer,
@@ -135,6 +136,7 @@ impl Grid {
         Ok(Self {
             columns,
             rows,
+            primary_history: history,
             next_row_serial,
             screen,
             inactive_screen,
@@ -176,11 +178,7 @@ impl Grid {
     }
 
     fn wrap_column_at_slot(&self, slot: usize) -> Option<usize> {
-        let column = self.screen.wrap_at[slot]?.get() as usize;
-        // A width-two glyph may leave padding at the margin. Keep any text already there
-        // or written into that column later. This check is separate from output rendering.
-        let last = (slot + 1) * self.columns - 1;
-        Some(if column < self.columns && self.screen.cells[last] != Cell::Blank { self.columns } else { column })
+        effective_wrap_column(&self.screen.cells[slot * self.columns..(slot + 1) * self.columns], self.screen.wrap_at[slot])
     }
 
     /// The logical-line identity for a visible row.
@@ -208,9 +206,7 @@ impl Grid {
     }
 
     fn stored_row_slot(&self, row: usize) -> usize {
-        let slots = self.screen.wrap_at.len();
-        let position = self.ring_slot(self.screen.top + slots - self.screen.history_len);
-        self.physical_slot(self.ring_slot(position + row))
+        self.screen.stored_row_slot(row)
     }
 
     fn screen_row(&self, row: usize) -> usize {
@@ -238,6 +234,9 @@ impl Grid {
     }
 
     fn scroll(&mut self) {
+        if !self.screen.above.row_ids.is_empty() || !self.screen.below.row_ids.is_empty() {
+            self.screen.clear_resize_context();
+        }
         let capacity = self.screen.wrap_at.len() - self.rows;
         let evicts = self.screen.history_len == capacity;
         self.screen.top = self.ring_slot(self.screen.top + 1);

@@ -64,6 +64,9 @@ impl Grid {
 
     fn erase_display(&mut self, range: EraseRange) {
         self.pending_wrap = false;
+        if range == EraseRange::All {
+            self.screen.clear_resize_context();
+        }
         let cursor = self.cursor.row;
         let full_rows = match range {
             EraseRange::FromStart => 0..cursor,

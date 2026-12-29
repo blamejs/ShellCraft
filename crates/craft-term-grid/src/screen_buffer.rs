@@ -6,9 +6,46 @@ use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId, next_row_id};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct SavedCursor {
-    cursor: Cursor,
-    pending_wrap: bool,
-    origin_mode: bool,
+    pub(super) cursor: Cursor,
+    pub(super) pending_wrap: bool,
+    pub(super) origin_mode: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RetainedRows {
+    pub(super) cells: Vec<Cell>,
+    pub(super) wrap_at: Vec<Option<NonZeroU32>>,
+    pub(super) row_ids: Vec<RowId>,
+}
+
+pub(super) struct StoredRow<'a> {
+    pub(super) cells: &'a [Cell],
+    pub(super) wrap_at: Option<usize>,
+    pub(super) id: RowId,
+}
+
+impl RetainedRows {
+    pub(super) fn new(rows: usize, columns: usize) -> Result<Self, GridError> {
+        let mut retained = Self::default();
+        let count = rows * columns;
+        retained.cells.try_reserve_exact(count).map_err(|_| GridError::OutOfMemory)?;
+        retained.cells.resize(count, Cell::Blank);
+        retained.wrap_at.try_reserve_exact(rows).map_err(|_| GridError::OutOfMemory)?;
+        retained.row_ids.try_reserve_exact(rows).map_err(|_| GridError::OutOfMemory)?;
+        Ok(retained)
+    }
+
+    fn row(&self, slot: usize, columns: usize) -> Option<StoredRow<'_>> {
+        let id = *self.row_ids.get(slot)?;
+        let cells = &self.cells[slot * columns..(slot + 1) * columns];
+        Some(StoredRow { cells, wrap_at: effective_wrap_column(cells, self.wrap_at[slot]), id })
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.cells.clear();
+        self.wrap_at.clear();
+        self.row_ids.clear();
+    }
 }
 
 pub(super) struct ScreenBuffer {
@@ -19,7 +56,9 @@ pub(super) struct ScreenBuffer {
     pub(super) reordered_rows: bool,
     pub(super) top: usize,
     pub(super) history_len: usize,
-    saved_cursor: SavedCursor,
+    pub(super) above: RetainedRows,
+    pub(super) below: RetainedRows,
+    pub(super) saved_cursor: SavedCursor,
 }
 
 impl ScreenBuffer {
@@ -39,7 +78,40 @@ impl ScreenBuffer {
         row_ids.resize_with(total_rows, || next_row_id(serial));
         // The cell cap also bounds the number of rows, even at one column.
         row_order.extend((0..total_rows).map(|slot| slot as u32));
-        Ok(Self { cells, wrap_at, row_ids, row_order, reordered_rows: false, top: 0, history_len: 0, saved_cursor: SavedCursor::default() })
+        Ok(Self {
+            cells,
+            wrap_at,
+            row_ids,
+            row_order,
+            reordered_rows: false,
+            top: 0,
+            history_len: 0,
+            above: RetainedRows::default(),
+            below: RetainedRows::default(),
+            saved_cursor: SavedCursor::default(),
+        })
+    }
+
+    pub(super) fn stored_row_slot(&self, row: usize) -> usize {
+        let slots = self.wrap_at.len();
+        let slot = (self.top + slots - self.history_len + row) % slots;
+        if self.reordered_rows { self.row_order[slot] as usize } else { slot }
+    }
+
+    pub(super) fn stored_row(&self, row: usize, columns: usize, rows: usize) -> Option<StoredRow<'_>> {
+        let Some(row) = row.checked_sub(self.above.row_ids.len()) else { return self.above.row(row, columns) };
+        let ring_rows = self.history_len + rows;
+        if row >= ring_rows {
+            return self.below.row(row - ring_rows, columns);
+        }
+        let slot = self.stored_row_slot(row);
+        let cells = &self.cells[slot * columns..(slot + 1) * columns];
+        Some(StoredRow { cells, wrap_at: effective_wrap_column(cells, self.wrap_at[slot]), id: self.row_ids[slot] })
+    }
+
+    pub(super) fn clear_resize_context(&mut self) {
+        self.above.clear();
+        self.below.clear();
     }
 
     fn clear(&mut self, serial: &mut u64) {
@@ -48,7 +120,15 @@ impl ScreenBuffer {
         for id in &mut self.row_ids {
             *id = next_row_id(serial);
         }
+        self.clear_resize_context();
     }
+}
+
+pub(super) fn effective_wrap_column(cells: &[Cell], column: Option<NonZeroU32>) -> Option<usize> {
+    let column = column?.get() as usize;
+    // A width-two glyph may leave padding at the margin. Text already there or written into
+    // that column later remains part of the line.
+    Some(if column < cells.len() && cells.last() != Some(&Cell::Blank) { cells.len() } else { column })
 }
 
 impl Grid {
