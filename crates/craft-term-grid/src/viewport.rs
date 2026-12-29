@@ -212,7 +212,7 @@ impl Grid {
         let mut scroll_region = ScrollRegion::full(rows);
         if old_region.top != 0 || old_region.bottom != self.rows - 1 {
             let bottom = old_region.bottom.min(rows - 1);
-            if old_region.top < bottom {
+            if old_region.top < bottom && (!old_region.origin_mode || (old_region.top..=bottom).contains(&position.row)) {
                 scroll_region.top = old_region.top;
                 scroll_region.bottom = bottom;
             }

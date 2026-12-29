@@ -99,13 +99,25 @@ impl Grid {
         let mut surviving_line = None;
         let mut keeps_predecessor = false;
         let last_removed = top + count - 1;
-        if up && count < len && self.screen.wrap_at[self.screen_row(last_removed)].is_some() {
+        let continuation = if count < len {
+            Some(top)
+        } else if !continued_at_bottom && (bottom + 1 < self.rows || !self.screen.below.row_ids.is_empty()) {
+            Some(bottom + 1)
+        } else {
+            None
+        };
+        if up
+            && let Some(first) = continuation
+            && self.screen.wrap_at[self.screen_row(last_removed)].is_some()
+        {
             // A deleted head must start inside the removed range. A line connected through
             // its predecessor keeps that head without scanning any earlier rows.
             let head = (top..last_removed).rev().find(|&row| self.screen.wrap_at[self.screen_row(row)].is_none()).map(|row| row + 1);
-            keeps_predecessor = head.is_none() && self.wrap_before(top).is_some();
-            if !keeps_predecessor {
-                surviving_line = Some(self.screen.row_ids[self.screen_row(head.unwrap_or(top))]);
+            let head_above = head.is_none() && self.wrap_before(top).is_some();
+            // Only a continuation moved up to the start can still connect to the predecessor.
+            keeps_predecessor = first == top && head_above;
+            if !head_above {
+                surviving_line = Some((first, self.screen.row_ids[self.screen_row(head.unwrap_or(top))]));
             }
         }
         if !keeps_predecessor {
@@ -125,9 +137,12 @@ impl Grid {
         for row in first_blank..first_blank + count {
             self.blank_screen_row(row);
         }
-        if let Some(id) = surviving_line {
-            let first = self.screen_row(top);
-            self.screen.inherit_row_id(first, id);
+        if let Some((row, id)) = surviving_line {
+            if row < self.rows {
+                self.screen.inherit_row_id(self.screen_row(row), id);
+            } else {
+                self.screen.inherit_first_below_row_id(id);
+            }
         }
         for row in top..=bottom {
             self.damage.mark_row(row);

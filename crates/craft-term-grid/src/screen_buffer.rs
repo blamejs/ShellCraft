@@ -80,6 +80,21 @@ impl SavedCursor {
         self.affinity = CursorAffinity::Natural;
         self.wide_trail_hidden = false;
     }
+
+    fn inherit_row_id(&mut self, row_id: &mut RowId, id: RowId) {
+        let previous = std::mem::replace(row_id, id);
+        if previous == id {
+            return;
+        }
+        if let Some(anchor) = &mut self.retained {
+            if anchor.id == previous {
+                anchor.id = id;
+            } else if anchor.id == id {
+                // The old line head was removed. Its physical position cannot follow its ID.
+                self.forget_retained_position();
+            }
+        }
+    }
 }
 
 pub(super) struct ScreenBuffer {
@@ -180,18 +195,11 @@ impl ScreenBuffer {
     }
 
     pub(super) fn inherit_row_id(&mut self, slot: usize, id: RowId) {
-        let previous = std::mem::replace(&mut self.row_ids[slot], id);
-        if previous == id {
-            return;
-        }
-        if let Some(anchor) = &mut self.saved_cursor.retained {
-            if anchor.id == previous {
-                anchor.id = id;
-            } else if anchor.id == id {
-                // The old line head was removed. Its physical position cannot follow its ID.
-                self.saved_cursor.forget_retained_position();
-            }
-        }
+        self.saved_cursor.inherit_row_id(&mut self.row_ids[slot], id);
+    }
+
+    pub(super) fn inherit_first_below_row_id(&mut self, id: RowId) {
+        self.saved_cursor.inherit_row_id(&mut self.below.row_ids[0], id);
     }
 
     fn clear(&mut self, serial: &mut u64) {
