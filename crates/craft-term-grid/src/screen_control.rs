@@ -60,6 +60,7 @@ impl Grid {
         }
         self.cursor = Cursor { row, column };
         self.pending_wrap = false;
+        self.cursor_wide_trail_hidden = false;
     }
 
     fn erase_display(&mut self, range: EraseRange) {

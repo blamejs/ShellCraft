@@ -24,6 +24,7 @@ pub struct ReflowedViewport {
     top: usize,
     stored_rows: usize,
     cursor: Option<ReflowCursor>,
+    cursor_wide_trail: bool,
 }
 
 impl ReflowedViewport {
@@ -39,6 +40,7 @@ impl ReflowedViewport {
         pending.try_reserve_exact(self.lines.len()).map_err(|_| GridError::OutOfMemory)?;
         let mut stored_rows = 0;
         let mut cursor = None;
+        let mut cursor_wide_trail = false;
         for entry in &self.lines {
             let rows = entry.line.layout_rows(columns)?;
             let first_row = stored_rows;
@@ -49,6 +51,7 @@ impl ReflowedViewport {
             if let Some(mut position) = entry.line.cursor_at_width(columns, &rows) {
                 position.position.row += first_row;
                 cursor = Some(position);
+                cursor_wide_trail = entry.line.cursor_wide_trail();
             }
             pending.push((first_row, rows));
         }
@@ -63,6 +66,7 @@ impl ReflowedViewport {
         self.height = height;
         self.top = top;
         self.stored_rows = stored_rows;
+        self.cursor_wide_trail = cursor_wide_trail;
         self.cursor = cursor.map(|mut cursor| {
             cursor.position.row -= top;
             cursor
@@ -143,7 +147,11 @@ impl ReflowedViewport {
     fn project_saved_cursor(&self, view: BufferView<'_>) -> Result<SavedCursor, GridError> {
         let saved = view.screen.saved_cursor;
         let row = view.screen.above.row_ids.len() + view.screen.history_len + saved.cursor.row;
-        let saved_view = BufferView { cursor: ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap }, ..view };
+        let saved_view = BufferView {
+            cursor: ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap },
+            cursor_wide_trail_hidden: saved.wide_trail_hidden,
+            ..view
+        };
         let Some((mut line, _)) = saved_view.capture_line(row)? else { return Ok(SavedCursor::default()) };
         line.set_columns(self.columns)?;
         let Some(cursor) = line.cursor() else { return Ok(SavedCursor::default()) };
@@ -153,6 +161,7 @@ impl ReflowedViewport {
         Ok(SavedCursor {
             cursor: Cursor { row: absolute.saturating_sub(visible.start).min(self.height - 1), column: cursor.position.column },
             pending_wrap: self.visible_rows().contains(&absolute) && cursor.pending_wrap,
+            wide_trail_hidden: self.visible_rows().contains(&absolute) && self.columns == 1 && line.cursor_wide_trail(),
             origin_mode: saved.origin_mode,
         })
     }
@@ -176,6 +185,7 @@ impl Grid {
             columns: self.columns,
             rows: self.rows,
             cursor: ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap },
+            cursor_wide_trail_hidden: saved.wide_trail_hidden,
         };
         let mut serial = self.next_row_serial;
         let primary_history = self.primary_history;
@@ -183,10 +193,10 @@ impl Grid {
             let viewport = view.reflow_viewport(columns, rows)?;
             let mut buffer = viewport.materialize(primary.then_some(primary_history), &mut serial)?;
             buffer.saved_cursor = viewport.project_saved_cursor(view)?;
-            Ok((buffer, viewport.cursor()))
+            Ok((buffer, viewport.cursor(), viewport.cursor_wide_trail))
         };
-        let (screen, cursor) = resize_buffer(active, !self.alternate_active)?;
-        let (inactive_screen, _) = resize_buffer(inactive, self.alternate_active)?;
+        let (screen, cursor, cursor_wide_trail) = resize_buffer(active, !self.alternate_active)?;
+        let (inactive_screen, _, _) = resize_buffer(inactive, self.alternate_active)?;
         let ReflowCursor { position, pending_wrap } = cursor.ok_or(GridError::Empty)?;
         let old_region = &self.scroll_region;
         let mut scroll_region = ScrollRegion::full(rows);
@@ -208,6 +218,7 @@ impl Grid {
             alternate_active: self.alternate_active,
             cursor: position,
             pending_wrap,
+            cursor_wide_trail_hidden: columns == 1 && cursor_wide_trail,
             damage: RowDamage::new(rows)?,
             scroll_region,
             tab_stops: self.tab_stops.resized(columns)?,
@@ -218,8 +229,16 @@ impl Grid {
 impl BufferView<'_> {
     pub(super) fn reflow_viewport(&self, columns: usize, height: usize) -> Result<ReflowedViewport, GridError> {
         layout_limit(columns, height)?;
-        let mut viewport =
-            ReflowedViewport { lines: Vec::new(), anchor_row: self.cursor.position.row, columns: 0, height: 0, top: 0, stored_rows: 0, cursor: None };
+        let mut viewport = ReflowedViewport {
+            lines: Vec::new(),
+            anchor_row: self.cursor.position.row,
+            columns: 0,
+            height: 0,
+            top: 0,
+            stored_rows: 0,
+            cursor: None,
+            cursor_wide_trail: false,
+        };
         let mut row = 0;
         while let Some((line, next)) = self.capture_line(row)? {
             viewport.lines.try_reserve(1).map_err(|_| GridError::OutOfMemory)?;

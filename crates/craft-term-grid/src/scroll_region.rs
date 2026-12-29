@@ -93,6 +93,7 @@ impl Grid {
     }
 
     fn shift_rows(&mut self, top: usize, bottom: usize, count: usize, up: bool) {
+        self.cursor_wide_trail_hidden = false;
         let len = bottom - top + 1;
         let count = count.min(len);
         if count < len {

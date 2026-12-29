@@ -8,6 +8,7 @@ use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId, next_row_id};
 pub(super) struct SavedCursor {
     pub(super) cursor: Cursor,
     pub(super) pending_wrap: bool,
+    pub(super) wide_trail_hidden: bool,
     pub(super) origin_mode: bool,
 }
 
@@ -133,15 +134,21 @@ pub(super) fn effective_wrap_column(cells: &[Cell], column: Option<NonZeroU32>) 
 
 impl Grid {
     pub(super) fn save_cursor(&mut self) {
-        self.screen.saved_cursor = SavedCursor { cursor: self.cursor, pending_wrap: self.pending_wrap, origin_mode: self.scroll_region.origin_mode };
+        self.screen.saved_cursor = SavedCursor {
+            cursor: self.cursor,
+            pending_wrap: self.pending_wrap,
+            wide_trail_hidden: self.cursor_wide_trail_hidden,
+            origin_mode: self.scroll_region.origin_mode,
+        };
     }
 
     pub(super) fn restore_cursor(&mut self) {
-        let SavedCursor { cursor, pending_wrap, origin_mode } = self.screen.saved_cursor;
+        let SavedCursor { cursor, pending_wrap, wide_trail_hidden, origin_mode } = self.screen.saved_cursor;
         self.scroll_region.origin_mode = origin_mode;
         let row = if origin_mode { cursor.row.clamp(self.scroll_region.top, self.scroll_region.bottom) } else { cursor.row };
         self.set_cursor(row, cursor.column);
         self.pending_wrap = pending_wrap;
+        self.cursor_wide_trail_hidden = wide_trail_hidden && row == cursor.row;
     }
 
     pub(super) fn switch_screen(&mut self, alternate: bool, mode: ScreenSwitch) {
@@ -154,12 +161,14 @@ impl Grid {
             std::mem::swap(&mut self.screen, &mut self.inactive_screen);
             self.alternate_active = alternate;
             self.pending_wrap = false;
+            self.cursor_wide_trail_hidden = false;
             self.damage.mark_all();
         }
         if mode == ScreenSwitch::SaveCursorAndClear {
             if alternate {
                 self.screen.clear(&mut self.next_row_serial);
                 self.pending_wrap = false;
+                self.cursor_wide_trail_hidden = false;
                 self.damage.mark_all();
             } else {
                 self.restore_cursor();

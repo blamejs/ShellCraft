@@ -36,6 +36,7 @@ pub(super) struct BufferView<'a> {
     pub(super) columns: usize,
     pub(super) rows: usize,
     pub(super) cursor: ReflowCursor,
+    pub(super) cursor_wide_trail_hidden: bool,
 }
 
 pub(super) struct LineRow {
@@ -115,6 +116,10 @@ impl ReflowedLine {
         self.cursor_at_width(self.columns, &self.rows)
     }
 
+    pub(super) fn cursor_wide_trail(&self) -> bool {
+        self.caret.is_some_and(|caret| caret.within_wide)
+    }
+
     pub(super) fn cursor_at_width(&self, columns: usize, rows: &[LineRow]) -> Option<ReflowCursor> {
         let caret = self.caret?;
         let (row, cells) = rows
@@ -143,6 +148,7 @@ impl Grid {
             columns: self.columns,
             rows: self.rows,
             cursor: ReflowCursor { position: self.cursor, pending_wrap: self.pending_wrap },
+            cursor_wide_trail_hidden: self.cursor_wide_trail_hidden,
         }
     }
 }
@@ -179,11 +185,15 @@ impl BufferView<'_> {
             cells.try_reserve(used).map_err(|_| GridError::OutOfMemory)?;
             if let Some(column) = cursor {
                 let column = column.min(used);
-                let within_wide = column < used && physical[column] == Cell::Continuation;
+                let continuation = column < used && physical[column] == Cell::Continuation;
+                let hidden_trail = self.cursor_wide_trail_hidden
+                    && !self.cursor.pending_wrap
+                    && column < used
+                    && matches!(logical_cell(physical[column]), Some(Cell::Wide(_)));
                 let previous_cells = physical[..column].iter().filter(|&&cell| cell != Cell::Continuation).count();
                 caret = Some(Caret {
-                    cell: cells.len() + previous_cells.saturating_sub(usize::from(within_wide)),
-                    within_wide,
+                    cell: cells.len() + previous_cells.saturating_sub(usize::from(continuation)),
+                    within_wide: continuation || hidden_trail,
                     after_edge: self.cursor.pending_wrap,
                 });
             }

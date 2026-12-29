@@ -179,6 +179,25 @@ fn resizing_preserves_both_screen_buffers_and_the_saved_primary_cursor() -> Resu
 }
 
 #[test]
+fn resizing_through_one_column_restores_a_cursor_on_a_wide_trail() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "文x\x1b[2G\x1b7".as_bytes());
+    let mut narrow = grid.resized(1, 2)?;
+    assert_eq!(narrow.cursor(), Cursor::default());
+    let restored = narrow.resized(4, 2)?;
+    assert_eq!(restored.cursor(), Cursor { row: 0, column: 1 });
+    assert_eq!(restored.cell(0, 1), Some(Cell::Continuation));
+
+    feed.advance(&mut narrow, b"\r");
+    let mut restored = narrow.resized(4, 2)?;
+    assert_eq!(restored.cursor(), Cursor::default());
+    feed.advance(&mut restored, b"\x1b8");
+    assert_eq!(restored.cursor(), Cursor { row: 0, column: 1 });
+    Ok(())
+}
+
+#[test]
 fn programmable_tab_stops_move_across_words_in_both_directions() -> Result<(), GridError> {
     let mut grid = Grid::new(140, 2, 0)?;
     let mut feed = TerminalFeed::new();

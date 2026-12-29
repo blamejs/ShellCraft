@@ -117,6 +117,7 @@ pub struct Grid {
     alternate_active: bool,
     cursor: Cursor,
     pending_wrap: bool,
+    cursor_wide_trail_hidden: bool,
     damage: RowDamage,
     scroll_region: ScrollRegion,
     tab_stops: TabStops,
@@ -143,6 +144,7 @@ impl Grid {
             alternate_active: false,
             cursor: Cursor::default(),
             pending_wrap: false,
+            cursor_wide_trail_hidden: false,
             damage,
             scroll_region,
             tab_stops,
@@ -234,6 +236,7 @@ impl Grid {
     }
 
     fn scroll(&mut self) {
+        self.cursor_wide_trail_hidden = false;
         if !self.screen.above.row_ids.is_empty() || !self.screen.below.row_ids.is_empty() {
             self.screen.clear_resize_context();
         }
@@ -317,6 +320,7 @@ impl TerminalModel for Grid {
     fn carriage_return(&mut self) {
         self.cursor.column = 0;
         self.pending_wrap = false;
+        self.cursor_wide_trail_hidden = false;
     }
 
     fn line_feed(&mut self) {
@@ -326,10 +330,12 @@ impl TerminalModel for Grid {
     fn backspace(&mut self) {
         self.cursor.column = self.cursor.column.saturating_sub(1);
         self.pending_wrap = false;
+        self.cursor_wide_trail_hidden = false;
     }
 
     fn tab(&mut self) {
         self.cursor.column = self.tab_stops.next(self.cursor.column, self.columns - 1);
+        self.cursor_wide_trail_hidden = false;
     }
 
     fn screen_control(&mut self, control: craft_vt::ScreenControl) {
