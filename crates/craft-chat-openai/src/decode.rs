@@ -128,9 +128,10 @@ impl OpenAiDecoder {
             (Item::Call { streamed }, "function_call") => {
                 // An item that arrives with its arguments and no nonempty deltas keeps those arguments.
                 if let (false, Some(arguments)) = (streamed, wire.arguments) {
-                    let arguments = trim_json(&arguments);
-                    if !arguments.is_empty() {
-                        out.push(Event::ToolArguments { index, delta: arguments.to_owned() });
+                    let trimmed = trim_json(&arguments);
+                    if !trimmed.is_empty() {
+                        let delta = if trimmed.len() == arguments.len() { arguments.into_owned() } else { trimmed.to_owned() };
+                        out.push(Event::ToolArguments { index, delta });
                     }
                 }
                 out.push(Event::ToolCallEnd { index });
