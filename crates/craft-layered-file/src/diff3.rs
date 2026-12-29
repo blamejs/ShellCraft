@@ -294,8 +294,18 @@ pub fn diff3<'a>(ancestor: &'a str, mine: &'a str, theirs: &'a str) -> Result<Ve
 /// `mine`'s lines, a [`SPLIT_MARK`] line, `theirs`' lines and a [`THEIRS_MARK`] line.
 pub fn merge(ancestor: &str, mine: &str, theirs: &str) -> Result<Merged, DiffError> {
     let hunks = diff3(ancestor, mine, theirs)?;
+    // A conflict can emit both sides. Reserve for those bytes, three marker lines and up to
+    // three extra line breaks, using the larger newline size for the capacity estimate.
+    const CONFLICT_MARKS_AND_BREAKS: usize = MINE_MARK.len() + SPLIT_MARK.len() + THEIRS_MARK.len() + 6 * "\r\n".len();
+    let capacity = hunks
+        .iter()
+        .map(|hunk| match hunk {
+            Hunk::Same(text) | Hunk::Mine { mine: text, .. } | Hunk::Theirs { theirs: text, .. } | Hunk::Both { text, .. } => text.len(),
+            Hunk::Conflict { mine, theirs, .. } => mine.len().saturating_add(theirs.len()).saturating_add(CONFLICT_MARKS_AND_BREAKS),
+        })
+        .fold(0, usize::saturating_add);
     let mut newline = None;
-    let mut text = String::with_capacity(mine.len().max(theirs.len()));
+    let mut text = String::with_capacity(capacity);
     let mut conflicts = 0;
     for hunk in hunks {
         match hunk {
