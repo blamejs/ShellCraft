@@ -67,10 +67,11 @@ the failure maps `Error::kind` to its own translated text.
 gets a handle once startup succeeds and can continue while the supervisor tracks the run.
 Startup counts toward the wall-clock deadline, which the supervisor begins checking after startup.
 
-Each run has one supervisor thread, one reader thread per output stream, and, for `Stdin::Bytes`,
-one writer thread that ends when the bytes are written. The supervisor waits on a channel that
-the readers and `RunningProcess::kill` write to. Its waits last at most 25 ms between checks of the
-exit status, the cancel token and the deadlines. After the run ends, the supervisor waits
+Each run has one supervisor thread and one reader thread per output stream. Nonempty
+`Stdin::Bytes` starts a writer thread that ends when the bytes are written. Empty input closes
+the pipe directly. The supervisor waits on a channel that the readers and `RunningProcess::kill`
+write to. Its waits last at most 25 ms between checks of the exit status, the cancel token and the
+deadlines. After the run ends, the supervisor waits
 at most 5 s for a killed program to be gone and at most 2 s for the output pipes to close. A
 program still running after the 5 s grace is reaped on a thread of its own once it exits, and the
 result does not wait for it; when no thread can be started, the supervisor waits for the killed

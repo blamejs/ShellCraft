@@ -299,6 +299,10 @@ impl Command {
             }
             let mut user_stdin = None;
             match stdin {
+                Stdin::Bytes(bytes) if bytes.is_empty() => {
+                    // Close the input pipe directly so the child reads EOF without starting a writer.
+                    drop(pipes.stdin.take());
+                }
                 Stdin::Bytes(bytes) => {
                     if let Some(pipe) = pipes.stdin.take() {
                         input_stop = Some(input_pipe::spawn(pipe, bytes)?);
