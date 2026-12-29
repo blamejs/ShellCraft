@@ -173,6 +173,20 @@ fn consume_palette_shortcut(input: &mut egui::InputState) -> bool {
     pressed
 }
 
+fn consume_settings_shortcut(input: &mut egui::InputState) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key { key: Key::Comma, modifiers, pressed: true, repeat, .. } = event
+            && modifiers.matches_exact(egui::Modifiers::COMMAND)
+        {
+            pressed |= !*repeat;
+            return false;
+        }
+        true
+    });
+    pressed
+}
+
 #[cfg(test)]
 mod palette_shortcut_tests {
     use super::*;
@@ -500,7 +514,7 @@ impl Preview {
         }
     }
 
-    fn chrome(&mut self, ui: &mut Ui) {
+    fn chrome(&mut self, ui: &mut Ui, open_settings: bool) {
         let words = &Env::of(ui);
         let Metrics { size, space, title, .. } = Metrics::of(ui.ctx());
         ui.horizontal_wrapped(|ui| {
@@ -591,7 +605,16 @@ impl Preview {
                     self.notifications = true;
                     self.focus_notifications = true;
                 }
-                if action(ui, words, "Settings", true) {
+                let shortcut = if cfg!(target_os = "macos") { "⌘ ," } else { "Ctrl+," };
+                let settings = ui.button(text(words, "Settings")).on_hover_text(shortcut);
+                ui.ctx().accesskit_node_builder(settings.id, |node| {
+                    node.set_keyboard_shortcut(shortcut);
+                    node.set_description(shortcut);
+                });
+                if open_settings && self.screen != Screen::Settings {
+                    settings.request_focus();
+                }
+                if open_settings || settings.clicked() {
                     self.change_screen(Screen::Settings, false);
                 }
             });
@@ -1410,6 +1433,7 @@ impl eframe::App for Preview {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let open_settings = !self.palette && !egui::Popup::is_any_open(&ctx) && ctx.input_mut(consume_settings_shortcut);
         if ctx.input_mut(consume_palette_shortcut) {
             if self.palette {
                 self.close_palette(&ctx);
@@ -1420,7 +1444,7 @@ impl eframe::App for Preview {
 
         let Metrics { size, space, .. } = Metrics::of(&ctx);
         let chrome_frame = Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(space.pad.control).stroke(ui.visuals().window_stroke);
-        egui::Panel::top("chrome").frame(chrome_frame).show(ui, |ui| self.chrome(ui));
+        egui::Panel::top("chrome").frame(chrome_frame).show(ui, |ui| self.chrome(ui, open_settings && !self.palette));
         egui::Panel::bottom("status").frame(chrome_frame).show(ui, |ui| {
             let words = &Env::of(ui);
             ui.horizontal_wrapped(|ui| {
@@ -1887,6 +1911,41 @@ mod tests {
 
         let released = stage.frame_with_events(width, vec![event(Key::Escape, false)]);
         assert_eq!(released.tree.focus, entry.accesskit_id());
+    }
+
+    #[test]
+    fn settings_shortcut_respects_the_modal_and_uses_toolbar_focus() {
+        let width = 900.0;
+        let shortcut =
+            |pressed| egui::Event::Key { key: Key::Comma, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        let activate = || vec![shortcut(true), shortcut(false)];
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
+        let _ = stage.settled(width);
+        let _ = stage.frame_with_events(width, vec![shortcut(true)]);
+        let modal = stage.settled(width);
+        assert_eq!(modal.node(modal.tree.focus).label(), Some("Search commands"));
+        assert_eq!(stage.preview.screen.label(), Screen::Terminal.label());
+
+        let _ = stage.frame_with_events(width, tap(Key::Escape));
+        let _ = stage.settled(width);
+        let _ = stage.frame_with_events(width, vec![shortcut(true), shortcut(false)]);
+        assert_eq!(stage.preview.screen.label(), Screen::Terminal.label());
+
+        let _ = stage.frame_with_events(width, activate());
+        let settings = stage.settled(width);
+        assert_eq!(settings.node(settings.tree.focus).label(), Some("Settings"));
+        let next = stage.frame_with_events(width, tap(Key::Tab));
+        assert_eq!(next.node(next.tree.focus).label(), Some("General"));
+
+        let _ = stage.frame_with_events(width, activate());
+        let repeated = stage.settled(width);
+        assert_eq!(repeated.node(repeated.tree.focus).label(), Some("General"));
     }
 
     #[test]
