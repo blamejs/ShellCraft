@@ -43,7 +43,7 @@ fn reads_records_in_increasing_order_with_both_clocks_and_original_bytes() -> io
 #[test]
 fn reads_the_frozen_version_one_fixture() -> io::Result<()> {
     // The first 32 bytes are a public test key. The remaining bytes are synthetic records
-    // generated for this test with ShellCraft's journal v1 writer at f3825ff2.
+    // generated for this test with the journal v1 writer in commit f3825ff2.
     let fixture = include_str!("../fixtures/journal/v1/records.hex");
     let bytes = fixture
         .split_ascii_whitespace()
