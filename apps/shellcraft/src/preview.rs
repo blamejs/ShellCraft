@@ -715,12 +715,21 @@ impl Preview {
     fn session_tabs(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         ui.horizontal_wrapped(|ui| {
-            for (index, label) in TABS.iter().enumerate() {
-                let tab = ui.selectable_label(self.tab == index, text(words, label));
-                if tab.clicked() {
-                    self.select_tab(index, !tab.has_focus());
+            ui.scope_builder(egui::UiBuilder::new().accessibility_role(egui::accesskit::Role::TabList), |ui| {
+                ui.ctx().accesskit_node_builder(ui.unique_id(), |node| node.set_label(text(words, "Session tabs")));
+                for (index, label) in TABS.iter().enumerate() {
+                    let selected = self.tab == index;
+                    let tab = ui.selectable_label(selected, text(words, label));
+                    ui.ctx().accesskit_node_builder(tab.id, |node| {
+                        node.set_role(egui::accesskit::Role::Tab);
+                        node.clear_toggled();
+                        node.set_selected(selected);
+                    });
+                    if tab.clicked() {
+                        self.select_tab(index, !tab.has_focus());
+                    }
                 }
-            }
+            });
             actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
         });
         ui.separator();
@@ -2000,11 +2009,18 @@ mod tests {
         }
         let agent_tab = picture.tree.focus;
         assert_eq!(picture.node(agent_tab).label(), Some("Agent session"));
+        let tab_list = picture.read().into_iter().map(|id| picture.node(id)).find(|node| node.label() == Some("Session tabs")).unwrap();
+        assert_eq!(tab_list.role(), egui::accesskit::Role::TabList);
+        assert_eq!(tab_list.children().len(), TABS.len());
+        assert!(tab_list.children().contains(&agent_tab));
+        assert_eq!(picture.node(agent_tab).role(), egui::accesskit::Role::Tab);
+        assert_eq!(picture.node(agent_tab).is_selected(), Some(false));
 
         let _ = stage.frame_with_events(width, tap(Key::Enter));
         let agent = stage.settled(width);
         assert!(agent.reads("Conversation"));
         assert_eq!(agent.tree.focus, agent_tab);
+        assert_eq!(agent.node(agent_tab).is_selected(), Some(true));
         let next = stage.frame_with_events(width, tap(Key::Tab));
         let terminal_tab = next.tree.focus;
         assert_eq!(next.node(terminal_tab).label(), Some("craft-libs"));
@@ -2013,6 +2029,8 @@ mod tests {
         let terminal = stage.settled(width);
         assert!(stage.preview.screen == Screen::Terminal && stage.preview.tab == 3);
         assert_eq!(terminal.tree.focus, terminal_tab);
+        assert_eq!(terminal.node(terminal_tab).is_selected(), Some(true));
+        assert_eq!(terminal.node(agent_tab).is_selected(), Some(false));
     }
 
     #[test]
