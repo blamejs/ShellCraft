@@ -6,7 +6,7 @@ use crate::device::DeviceId;
 use crate::diff3::{DiffError, Hunk, MINE_MARK, Merged, THEIRS_MARK, diff3, merge};
 use crate::fs::Expect;
 use crate::hash::ContentHash;
-use crate::layout::{ComposeError, Damaged, FileParts, MAX_FILE_BYTES, Scope, compose, read_parts};
+use crate::layout::{ComposeError, Damaged, FileParts, MAX_FILE_BYTES, Scope, read_parts, validate_shared_composition};
 use crate::marker::{BOM, Markers, strip_break};
 
 /// The state of a managed file, from [`assess`].
@@ -227,7 +227,7 @@ impl Conflict {
                 let (mine, theirs) = ((device.clone(), mine_body), (theirs_device, theirs_body));
                 // Each device's file must still be composable once its markers are added.
                 for (d, section) in [&mine, &theirs] {
-                    compose(Scope::SharedBase, &base, section, d, markers).map_err(|e| match e {
+                    validate_shared_composition(&base, section, d, markers).map_err(|e| match e {
                         ComposeError::TooLarge => ResolveError::TooLarge,
                         other => ResolveError::Compose(other),
                     })?;

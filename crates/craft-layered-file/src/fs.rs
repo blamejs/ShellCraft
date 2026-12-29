@@ -86,10 +86,14 @@ pub fn write_checked(fs: &dyn ManagedFileFs, path: &Path, expect: Expect, bytes:
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(WriteOutcome::Changed(fs.read(path, MAX_FILE_BYTES as u64)?)),
             Err(e) => Err(e),
         },
-        (Found::Bytes(b), Expect::Hash(h)) if ContentHash::of(b) == h => match fs.replace(path, bytes, h)? {
-            None => Ok(WriteOutcome::Written(ContentHash::of(bytes))),
-            Some(now) => Ok(WriteOutcome::Changed(now)),
-        },
+        (Found::Bytes(b), Expect::Hash(h)) if ContentHash::of(b) == h => {
+            // The replacement checks the file again and may need another full copy of its bytes.
+            drop(found);
+            match fs.replace(path, bytes, h)? {
+                None => Ok(WriteOutcome::Written(ContentHash::of(bytes))),
+                Some(now) => Ok(WriteOutcome::Changed(now)),
+            }
+        }
         _ => Ok(WriteOutcome::Changed(found)),
     }
 }

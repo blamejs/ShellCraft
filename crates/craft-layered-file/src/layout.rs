@@ -43,45 +43,65 @@ pub enum ComposeError {
 /// The markers use `\r\n` when the base or the section does. An empty section still
 /// writes both markers, so the device's place in the file stays marked.
 pub fn compose(scope: Scope, base: &str, section: &str, device: &DeviceId, markers: &Markers) -> Result<String, ComposeError> {
-    if scope != Scope::SharedBase && !section.is_empty() {
+    if scope == Scope::SharedBase {
+        return Ok(shared_composition(base, section, device, markers)?.parts().concat());
+    }
+    if !section.is_empty() {
         return Err(ComposeError::SectionOutsideSharedBase);
     }
-    // Before anything is copied. The check at the end counts the markers and added line breaks.
+    validate_base(base, section, markers)?;
+    Ok(base.to_owned())
+}
+
+pub(crate) fn validate_shared_composition(base: &str, section: &str, device: &DeviceId, markers: &Markers) -> Result<(), ComposeError> {
+    shared_composition(base, section, device, markers).map(|_| ())
+}
+
+fn validate_base(base: &str, section: &str, markers: &Markers) -> Result<(), ComposeError> {
     if base.len().saturating_add(section.len()) > MAX_FILE_BYTES {
         return Err(ComposeError::TooLarge);
     }
-    markers.check_text(base).map_err(ComposeError::MarkerInBase)?;
-    let text = match scope {
-        Scope::MachineSpecific | Scope::Synced => base.to_owned(),
-        Scope::SharedBase => {
-            markers.check_text(section).map_err(ComposeError::MarkerInSection)?;
-            let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
-            let (begin, end) = (markers.begin(device), markers.end(device));
-            let mut out = String::with_capacity(base.len() + section.len() + begin.len() + end.len() + 4 * nl.len());
-            out.push_str(base);
-            out.push_str(base_final_break(base, nl));
-            out.push_str(&begin);
-            out.push_str(nl);
-            push_lines(&mut out, section, nl);
-            out.push_str(&end);
-            out.push_str(nl);
-            out
-        }
+    markers.check_text(base).map_err(ComposeError::MarkerInBase)
+}
+
+fn shared_composition<'a>(base: &'a str, section: &'a str, device: &DeviceId, markers: &Markers) -> Result<SharedComposition<'a>, ComposeError> {
+    validate_base(base, section, markers)?;
+    markers.check_text(section).map_err(ComposeError::MarkerInSection)?;
+    let newline = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
+    let composition = SharedComposition {
+        base,
+        section,
+        begin: markers.begin(device),
+        end: markers.end(device),
+        newline,
+        base_break: base_final_break(base, newline),
+        section_break: final_break(section, newline),
     };
-    if text.len() > MAX_FILE_BYTES {
+    if composition.parts().iter().map(|part| part.len()).sum::<usize>() > MAX_FILE_BYTES {
         return Err(ComposeError::TooLarge);
     }
-    Ok(text)
+    Ok(composition)
+}
+
+struct SharedComposition<'a> {
+    base: &'a str,
+    section: &'a str,
+    begin: String,
+    end: String,
+    newline: &'static str,
+    base_break: &'static str,
+    section_break: &'static str,
+}
+
+impl SharedComposition<'_> {
+    fn parts(&self) -> [&str; 8] {
+        [self.base, self.base_break, &self.begin, self.newline, self.section, self.section_break, &self.end, self.newline]
+    }
 }
 
 /// The break before the begin marker. A base of only byte order marks stays on its line.
 fn base_final_break<'a>(base: &str, nl: &'a str) -> &'a str {
     if base.trim_start_matches(BOM).is_empty() { "" } else { final_break(base, nl) }
-}
-
-fn push_lines(out: &mut String, text: &str, nl: &str) {
-    out.push_str(text);
-    out.push_str(final_break(text, nl));
 }
 
 fn final_break<'a>(text: &str, nl: &'a str) -> &'a str {
