@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 /// The first match for `name` on the `PATH` of this process. See [`which_in`].
 pub fn which(name: impl AsRef<OsStr>) -> Option<PathBuf> {
-    which_in(name, std::env::var_os("PATH")).into_iter().next()
+    let path = std::env::var_os("PATH");
+    executable_paths(name.as_ref(), path.as_deref()).next()
 }
 
 /// The match for `name` in each folder of `path` (a `PATH`-style list), in their order, each path
@@ -20,54 +21,62 @@ pub fn which(name: impl AsRef<OsStr>) -> Option<PathBuf> {
 /// execute (`access` with `X_OK`); on Windows it is a file, and a `name` without one of the extensions in `PATHEXT` (by default
 /// `.COM`, `.EXE`, `.BAT` and `.CMD`) is tried with each of them in turn.
 pub fn which_in(name: impl AsRef<OsStr>, path: Option<impl AsRef<OsStr>>) -> Vec<PathBuf> {
-    let name = Path::new(name.as_ref());
     let mut found = Vec::new();
-    if name.as_os_str().is_empty() {
-        return found;
-    }
-    if name.is_absolute() || name.components().count() > 1 {
-        #[cfg(windows)]
-        if name.extension().is_some() && is_executable(name) {
-            found.push(name.to_path_buf());
-            return found;
-        }
-        found.extend(candidates(name).into_iter().find(|c| is_executable(c)));
-        return found;
-    }
-    let Some(path) = path else { return found };
-    for dir in std::env::split_paths(path.as_ref()) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        if let Some(hit) = candidates(&dir.join(name)).into_iter().find(|c| is_executable(c))
-            && !found.contains(&hit)
-        {
+    for hit in executable_paths(name.as_ref(), path.as_ref().map(AsRef::as_ref)) {
+        if !found.contains(&hit) {
             found.push(hit);
         }
     }
     found
 }
 
+fn executable_paths<'a>(name: &'a OsStr, path: Option<&'a OsStr>) -> impl Iterator<Item = PathBuf> + 'a {
+    let name = Path::new(name);
+    let explicit = name.is_absolute() || name.components().count() > 1;
+    #[cfg(windows)]
+    let choose = {
+        let pathext = std::env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+        move |base, explicit| first_candidate(base, explicit, &pathext)
+    };
+    #[cfg(not(windows))]
+    let choose = first_candidate;
+
+    let direct = explicit.then(|| choose(name.to_path_buf(), true)).flatten();
+    let search = path.filter(|_| !explicit && !name.as_os_str().is_empty());
+    direct.into_iter().chain(
+        search
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .filter_map(move |dir| choose(dir.join(name), false)),
+    )
+}
+
 #[cfg(windows)]
-fn candidates(base: &Path) -> Vec<PathBuf> {
-    let pathext = std::env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
-    let exts: Vec<String> = pathext.to_string_lossy().split(';').filter(|e| !e.is_empty()).map(str::to_owned).collect();
-    let has_ext = base.extension().and_then(OsStr::to_str).is_some_and(|e| exts.iter().any(|x| x.trim_start_matches('.').eq_ignore_ascii_case(e)));
-    if has_ext {
-        return vec![base.to_path_buf()];
+fn first_candidate(base: PathBuf, explicit: bool, pathext: &OsStr) -> Option<PathBuf> {
+    if explicit && base.extension().is_some() && is_executable(&base) {
+        return Some(base);
     }
-    exts.iter()
-        .map(|ext| {
-            let mut with: OsString = base.as_os_str().to_owned();
-            with.push(ext);
-            PathBuf::from(with)
-        })
-        .collect()
+    let pathext = pathext.to_string_lossy();
+    let exts = pathext.split(';').filter(|ext| !ext.is_empty());
+    let has_ext = base
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| exts.clone().any(|candidate| candidate.trim_start_matches('.').eq_ignore_ascii_case(ext)));
+    if has_ext {
+        return is_executable(&base).then_some(base);
+    }
+    exts.map(|ext| {
+        let mut with: OsString = base.as_os_str().to_owned();
+        with.push(ext);
+        PathBuf::from(with)
+    })
+    .find(|candidate| is_executable(candidate))
 }
 
 #[cfg(not(windows))]
-fn candidates(base: &Path) -> Vec<PathBuf> {
-    vec![base.to_path_buf()]
+fn first_candidate(base: PathBuf, _explicit: bool) -> Option<PathBuf> {
+    is_executable(&base).then_some(base)
 }
 
 /// A regular file that this process may execute, as `access(X_OK)` tells: the execute bit that
