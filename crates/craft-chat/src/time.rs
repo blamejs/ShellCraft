@@ -1,5 +1,6 @@
 //! [`ServerTime`]: a point in time on the provider's clock.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use jiff::fmt::rfc2822::DateTimeParser;
@@ -46,9 +47,10 @@ impl ServerTime {
             return None;
         }
         let text = without_comments(text)?;
-        let text = obsolete_http_date(&text).unwrap_or(text);
-        let date = MAIL_DATE.parse_zoned_datetime(&text).ok()?;
-        (known_zone(&text) && date.offset().seconds().abs() < 24 * 60 * 60).then(|| Self(date.timestamp().as_millisecond()))
+        let normalized = obsolete_http_date(&text);
+        let text = normalized.as_deref().unwrap_or(&text);
+        let date = MAIL_DATE.parse_zoned_datetime(text).ok()?;
+        (known_zone(text) && date.offset().seconds().abs() < 24 * 60 * 60).then(|| Self(date.timestamp().as_millisecond()))
     }
 
     /// Milliseconds since the Unix epoch.
@@ -72,7 +74,10 @@ impl ServerTime {
 
 /// `text` with a space in place of each comment, or `None` when a parenthesis has no partner. A
 /// comment may hold other comments, and a backslash in it quotes the next character.
-fn without_comments(text: &str) -> Option<String> {
+fn without_comments(text: &str) -> Option<Cow<'_, str>> {
+    if memchr::memchr2(b'(', b')', text.as_bytes()).is_none() {
+        return Some(Cow::Borrowed(text));
+    }
     let mut out = String::with_capacity(text.len());
     let mut depth = 0_usize;
     let mut chars = text.chars();
@@ -92,16 +97,16 @@ fn without_comments(text: &str) -> Option<String> {
             _ => {}
         }
     }
-    (depth == 0).then_some(out)
+    (depth == 0).then_some(Cow::Owned(out))
 }
 
 /// The Internet Message Format date for `text` in one of HTTP's two obsolete forms,
 /// `Sunday, 06-Nov-94 08:49:37 GMT` or `Sun Nov  6 08:49:37 1994`, or `None` when it has the
 /// layout of neither. The numbers and the month are not checked here.
 fn obsolete_http_date(text: &str) -> Option<String> {
-    let words: Vec<&str> = text.split_ascii_whitespace().collect();
-    match *words {
-        [day, date, time, zone] if time.len() == 8 && zone.eq_ignore_ascii_case("GMT") => {
+    let mut words = text.split_ascii_whitespace();
+    match (words.next()?, words.next()?, words.next()?, words.next()?, words.next(), words.next()) {
+        (day, date, time, zone, None, None) if time.len() == 8 && zone.eq_ignore_ascii_case("GMT") => {
             let day = day.strip_suffix(',')?;
             let full = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
             let day = full.iter().find(|name| name.eq_ignore_ascii_case(day))?.get(..3)?;
@@ -109,7 +114,7 @@ fn obsolete_http_date(text: &str) -> Option<String> {
             let (month, year) = rest.split_once('-')?;
             (number.len() == 2 && year.len() == 2).then(|| format!("{day}, {number} {month} {year} {time} GMT"))
         }
-        [day, month, number, time, year] if day.len() == 3 && time.len() == 8 && year.len() == 4 => {
+        (day, month, number, time, Some(year), None) if day.len() == 3 && time.len() == 8 && year.len() == 4 => {
             Some(format!("{day}, {number} {month} {year} {time} GMT"))
         }
         _ => None,

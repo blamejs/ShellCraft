@@ -70,6 +70,12 @@ impl Capped {
         self.total = self.total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         let room = self.cap.saturating_sub(self.head.len());
         let (into_head, rest) = bytes.split_at(room.min(bytes.len()));
+        let needed = self.head.len() + into_head.len();
+        if needed > self.head.capacity() {
+            // Keep geometric growth while preventing a final read from reserving beyond the head cap.
+            let capacity = self.head.capacity().saturating_mul(2).max(needed).max(8).min(self.cap);
+            self.head.reserve_exact(capacity - self.head.len());
+        }
         self.head.extend_from_slice(into_head);
         if rest.is_empty() || self.tail_cap == 0 {
             return;

@@ -1888,6 +1888,7 @@ dependencies = [
  "child-tree-windows",
  "conpty-oxide",
  "craft-testkit",
+ "memchr",
  "mio",
  "rustix 1.1.6",
  "stats_alloc",
