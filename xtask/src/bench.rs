@@ -26,6 +26,8 @@ use std::time::Instant;
 use craft_xtask::runner;
 use serde_json::{Value, json};
 
+use crate::workspace;
+
 /// A bench target of a workspace crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bench {
@@ -73,7 +75,7 @@ usage: cargo xtask bench [--quick] [--platform] [--out <dir>]
   --quick      a short run: every benchmark gets `--quick` after `--`
   --platform   the benchmarks for this operating system's own measurements instead of the
                end-to-end set
-  --out <dir>  where the report and the output of each benchmark go, relative to the workspace
+  --out <dir>  where the report and benchmark output go, relative to the workspace or absolute
                (default: bench/ in Cargo's target folder)
 
 The report names the host by the value of BENCH_HOST when it is set.
@@ -117,7 +119,7 @@ fn run_sets(root: &Path, args: &[OsString], end_to_end: &[Bench], platform: &[Pl
     if !duplicates.is_empty() {
         return Err(format!("bench: these benchmarks are listed more than once in xtask/src/bench.rs: {}", duplicates.join(", ")));
     }
-    let metadata = no_deps_metadata(root)?;
+    let metadata = serde_json::from_slice(&workspace::metadata(root)?).map_err(|e| format!("cargo metadata: {e}"))?;
     let targets = bench_targets(&metadata)?;
     let missing = missing_targets(end_to_end, platform, &targets);
     if !missing.is_empty() {
@@ -131,6 +133,7 @@ fn run_sets(root: &Path, args: &[OsString], end_to_end: &[Bench], platform: &[Pl
         Some(dir) => out_dir(root, dir)?,
         None => target_directory(&metadata)?.join("bench"),
     };
+    drop(metadata);
     run_set(root, &options, &set, &out, &mut io::stdout(), || runner::cargo(root))
 }
 
@@ -275,18 +278,17 @@ fn duplicate_rows(end_to_end: &[Bench], platform: &[PlatformBench]) -> Vec<Strin
 
 /// The listed benchmarks, of either set and for every operating system, that are not bench targets
 /// in the workspace, as `package/target`.
-fn missing_targets(end_to_end: &[Bench], platform: &[PlatformBench], targets: &[(String, String)]) -> Vec<String> {
+fn missing_targets(end_to_end: &[Bench], platform: &[PlatformBench], targets: &[(&str, &str)]) -> Vec<String> {
     end_to_end
         .iter()
         .chain(platform.iter().map(|p| &p.bench))
-        .filter(|b| !targets.iter().any(|(package, target)| package == b.package && target == b.target))
+        .filter(|b| !targets.iter().any(|(package, target)| *package == b.package && *target == b.target))
         .map(|b| format!("{}/{}", b.package, b.target))
         .collect()
 }
 
 /// The `(package, target)` of every bench target in `cargo metadata --no-deps` output.
-fn bench_targets(metadata: &[u8]) -> Result<Vec<(String, String)>, String> {
-    let value: Value = serde_json::from_slice(metadata).map_err(|e| format!("cargo metadata: {e}"))?;
+fn bench_targets(value: &Value) -> Result<Vec<(&str, &str)>, String> {
     let packages = value.get("packages").and_then(Value::as_array).ok_or("cargo metadata: no `packages` list")?;
     let mut found = Vec::new();
     for package in packages {
@@ -296,7 +298,7 @@ fn bench_targets(metadata: &[u8]) -> Result<Vec<(String, String)>, String> {
             let is_bench = target.get("kind").and_then(Value::as_array).is_some_and(|kinds| kinds.iter().any(|k| k == "bench"));
             if is_bench {
                 let target = target.get("name").and_then(Value::as_str).ok_or_else(|| format!("cargo metadata: a target of `{name}` has no name"))?;
-                found.push((name.to_owned(), target.to_owned()));
+                found.push((name, target));
             }
         }
     }
@@ -305,19 +307,8 @@ fn bench_targets(metadata: &[u8]) -> Result<Vec<(String, String)>, String> {
 
 /// Cargo's target folder, from `cargo metadata` output: `target/` in the workspace unless
 /// `CARGO_TARGET_DIR` or the Cargo configuration names another.
-fn target_directory(metadata: &[u8]) -> Result<PathBuf, String> {
-    let value: Value = serde_json::from_slice(metadata).map_err(|e| format!("cargo metadata: {e}"))?;
+fn target_directory(value: &Value) -> Result<PathBuf, String> {
     value.get("target_directory").and_then(Value::as_str).map(PathBuf::from).ok_or_else(|| "cargo metadata: no `target_directory`".to_owned())
-}
-
-fn no_deps_metadata(root: &Path) -> Result<Vec<u8>, String> {
-    let mut c = runner::cargo(root);
-    c.args(["metadata", "--no-deps", "--format-version", "1"]);
-    let out = c.output().map_err(|e| format!("cargo metadata: failed to spawn: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("cargo metadata: exited with {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(out.stdout)
 }
 
 /// Which `cargo bench` command a benchmark's arguments are for.
@@ -683,7 +674,7 @@ mod tests {
 
     #[test]
     fn a_listed_benchmark_that_is_not_a_bench_target_is_reported() {
-        let targets = vec![("craft-a".to_owned(), "throughput".to_owned()), ("craft-b".to_owned(), "fsync".to_owned())];
+        let targets = [("craft-a", "throughput"), ("craft-b", "fsync")];
         let platform = [PlatformBench { bench: B, os: &["macos"] }, PlatformBench { bench: C, os: &["windows"] }];
         assert_eq!(missing_targets(&[A], &platform, &targets), ["craft-b/conpty"]);
         assert!(missing_targets(&[A], &platform[..1], &targets).is_empty());
@@ -701,11 +692,12 @@ mod tests {
         let metadata = br#"{"packages":[
             {"name":"craft-a","targets":[{"name":"craft_a","kind":["lib"]},{"name":"throughput","kind":["bench"]}]},
             {"name":"xtask","targets":[{"name":"xtask","kind":["bin"]}]}]}"#;
-        assert_eq!(bench_targets(metadata).unwrap(), [("craft-a".to_owned(), "throughput".to_owned())]);
-        assert!(bench_targets(br#"{"packages":[{"name":"x"}]}"#).is_err());
-        assert!(bench_targets(b"[]").is_err());
-        assert_eq!(target_directory(br#"{"packages":[],"target_directory":"/w/out"}"#).unwrap(), PathBuf::from("/w/out"));
-        assert!(target_directory(br#"{"packages":[]}"#).is_err());
+        let metadata = serde_json::from_slice(metadata).unwrap();
+        assert_eq!(bench_targets(&metadata).unwrap(), [("craft-a", "throughput")]);
+        assert!(bench_targets(&json!({"packages": [{"name": "x"}]})).is_err());
+        assert!(bench_targets(&json!([])).is_err());
+        assert_eq!(target_directory(&json!({"packages": [], "target_directory": "/w/out"})).unwrap(), PathBuf::from("/w/out"));
+        assert!(target_directory(&json!({"packages": []})).is_err());
     }
 
     #[test]
