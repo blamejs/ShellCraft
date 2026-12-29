@@ -1148,10 +1148,34 @@ impl Preview {
                 ui.horizontal_wrapped(|ui| {
                     let filter = egui::TextEdit::singleline(&mut self.vault_filter).desired_width(size.length.field.sm);
                     field(ui, filter.hint_text(text(words, "Filter items"))).accessible_name(text(words, "Filter items"));
-                    for (label, kind) in VAULT_FILTERS {
-                        if ui.selectable_label(self.vault_kind == kind, text(words, label)).clicked() {
+                    let group = ui.make_persistent_id("vault-item-type");
+                    let parent = ui.unique_id();
+                    let accessible = ui.ctx().has_accesskit_node(parent);
+                    if accessible {
+                        ui.ctx().register_accesskit_parent(group, parent);
+                        ui.ctx().accesskit_node_builder(group, |node| {
+                            node.set_role(egui::accesskit::Role::RadioGroup);
+                            node.set_label(text(words, "Item type"));
+                        });
+                    }
+                    let category_nodes = VAULT_FILTERS.map(|(label, kind)| {
+                        let choice = ui.selectable_label(self.vault_kind == kind, text(words, label));
+                        if accessible {
+                            ui.ctx().accesskit_node_builder(choice.id, |node| node.set_role(egui::accesskit::Role::RadioButton));
+                            ui.ctx().register_accesskit_parent(choice.id, group);
+                        }
+                        if choice.clicked() {
                             self.vault_kind = kind;
                         }
+                        choice.id.accesskit_id()
+                    });
+                    if accessible {
+                        // Move just the accessibility nodes. The choices still wrap alongside the text filter and Add item.
+                        ui.ctx().accesskit_node_builder(group, |node| node.set_children(category_nodes.to_vec()));
+                        ui.ctx().accesskit_node_builder(parent, |node| {
+                            let children: Vec<_> = node.children().iter().copied().filter(|child| !category_nodes.contains(child)).collect();
+                            node.set_children(children);
+                        });
                     }
                     let _ = action(ui, words, "Add item", false);
                 });
