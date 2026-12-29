@@ -155,6 +155,7 @@ impl SseDecoder {
                 if data.len().saturating_add(value.len()) > limit {
                     return Err(SseError::TooLarge);
                 }
+                data.reserve(value.len().saturating_add(1));
                 data.push_str(value);
                 data.push('\n');
             }
