@@ -318,9 +318,13 @@ impl TerminalModel for Grid {
         self.damage.mark_current();
 
         let after = column + width;
-        self.pending_wrap = after == self.columns && self.auto_wrap;
+        // A previous wrap was consumed above. A hidden wide trail only exists in one column,
+        // so each successful write that can replace it also reaches the right edge.
+        if after == self.columns {
+            self.pending_wrap = self.auto_wrap;
+            self.cursor_wide_trail_hidden = false;
+        }
         self.cursor.column = after.min(self.columns - 1);
-        self.cursor_wide_trail_hidden = false;
     }
 
     fn carriage_return(&mut self) {
