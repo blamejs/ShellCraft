@@ -63,6 +63,8 @@ pub struct Preview {
     host: &'static str,
     focus_screen: bool,
     tools_id: Option<egui::Id>,
+    header_focus_after_release: Option<HeaderMenuFocus>,
+    header_menu_keys_down: [bool; HEADER_MENU_KEYS.len()],
     root: RootEnv,
     theme: Arc<ThemeDef>,
     applied_mode: Option<ModeChoice>,
@@ -268,6 +270,19 @@ fn group_heading(ui: &mut Ui, words: &Env, title: &'static str) {
     mark_heading(ui, &response, 2);
 }
 
+const HEADER_MENU_KEYS: [Key; 3] = [Key::Enter, Key::Space, Key::Escape];
+
+struct HeaderMenuFocus {
+    opener: egui::Id,
+    keys_to_release: [bool; HEADER_MENU_KEYS.len()],
+}
+
+fn menu_closed_with_escape(opener: &egui::Response, was_shown: bool) -> bool {
+    was_shown
+        && opener.ctx.input(|input| input.key_pressed(Key::Escape))
+        && !egui::Popup::is_id_open(&opener.ctx, egui::Popup::default_response_id(opener))
+}
+
 /// Adds a text field with an outline in the control edge color, or the wider focus outline while it has the keyboard.
 /// egui draws no outline at rest, and outlines a focused field in the color of selected text.
 fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> egui::Response {
@@ -341,6 +356,8 @@ impl Preview {
             host: "cargo-build",
             focus_screen: false,
             tools_id: None,
+            header_focus_after_release: None,
+            header_menu_keys_down: [false; HEADER_MENU_KEYS.len()],
             root,
             theme,
             applied_mode: None,
@@ -366,19 +383,19 @@ impl Preview {
 
     fn select_tab(&mut self, index: usize) {
         self.tab = index;
-        self.change_screen(if index == 2 { Screen::Agent } else { Screen::Terminal });
+        self.change_screen(if index == 2 { Screen::Agent } else { Screen::Terminal }, true);
     }
 
     fn open_screen(&mut self, screen: Screen) {
         match screen {
             Screen::Agent => self.select_tab(2),
             Screen::Terminal if self.tab == 2 => self.select_tab(0),
-            screen => self.change_screen(screen),
+            screen => self.change_screen(screen, true),
         }
     }
 
-    fn change_screen(&mut self, screen: Screen) {
-        self.focus_screen |= self.screen != screen;
+    fn change_screen(&mut self, screen: Screen, focus_tools: bool) {
+        self.focus_screen |= focus_tools && self.screen != screen;
         self.screen = screen;
     }
 
@@ -419,6 +436,65 @@ impl Preview {
         }
     }
 
+    fn return_header_menu_focus(&mut self, opener: &egui::Response) {
+        // Return focus after the closing key is up so its repeat cannot reopen the menu or clear focus again.
+        if self.header_menu_keys_down.contains(&true) {
+            self.header_focus_after_release = Some(HeaderMenuFocus { opener: opener.id, keys_to_release: self.header_menu_keys_down });
+        } else {
+            self.header_focus_after_release = None;
+            opener.request_focus();
+        }
+    }
+
+    fn track_header_menu_keys(&mut self, input: &mut egui::RawInput) {
+        if !input.focused {
+            self.header_menu_keys_down.fill(false);
+            self.header_focus_after_release = None;
+            return;
+        }
+
+        // Keep releases and fresh presses, including those in the same batch as an old repeat.
+        input.events.retain(|event| {
+            let egui::Event::Key { key, pressed, .. } = event else {
+                return true;
+            };
+            let Some(index) = HEADER_MENU_KEYS.iter().position(|menu_key| menu_key == key) else {
+                return true;
+            };
+            self.header_menu_keys_down[index] = *pressed;
+            if let Some(pending) = &mut self.header_focus_after_release {
+                if pending.keys_to_release[index] && *pressed {
+                    return false;
+                }
+                pending.keys_to_release[index] = false;
+            }
+            true
+        });
+    }
+
+    fn restore_header_focus_after_release(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.header_focus_after_release else {
+            return;
+        };
+        if pending.keys_to_release.contains(&true) {
+            return;
+        }
+        let opener = pending.opener;
+        self.header_focus_after_release = None;
+        if self.palette || self.focus_screen {
+            return;
+        }
+        let popup_id = ctx.read_response(opener).map(|button| egui::Popup::default_response_id(&button));
+        if popup_id.is_some_and(|id| egui::Popup::is_id_open(ctx, id)) {
+            return;
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let focused_closed_menu = focused.and_then(|id| ctx.read_response(id)).is_some_and(|focused| Some(focused.layer_id.id) == popup_id);
+        if focused.is_none_or(|id| id == opener) || focused_closed_menu {
+            ctx.memory_mut(|memory| memory.request_focus(opener));
+        }
+    }
+
     fn chrome(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         let Metrics { size, space, title, .. } = Metrics::of(ui.ctx());
@@ -426,18 +502,23 @@ impl Preview {
             ui.image((self.logo.id(), egui::Vec2::splat(size.control.md)));
             ui.label(RichText::new(text(words, "ShellCraft")).size(title).strong());
             ui.add_space(space.gap.section);
-            ui.menu_button(PROJECT, |ui| {
-                if ui.selectable_label(true, PROJECT).clicked() {
+            let project = ui.menu_button(PROJECT, |ui| {
+                let selected = ui.selectable_label(true, PROJECT).clicked();
+                if selected {
                     ui.close();
                 }
                 actions(ui, words, &OTHER_PROJECTS);
                 let _ = action(ui, words, "Add project", false);
+                selected
             });
+            if project.inner == Some(true) || menu_closed_with_escape(&project.response, project.inner.is_some()) {
+                self.return_header_menu_focus(&project.response);
+            }
             let tools = ui.button(text(words, "Tools"));
             self.tools_id = Some(tools.id);
             let menu = egui::Popup::menu(&tools);
             let menu = if self.show_tools_in_capture { menu.open(true) } else { menu };
-            menu.show(|ui| {
+            let shown = menu.show(|ui| {
                 for screen in Screen::NAVIGATION {
                     if action(ui, words, screen.label(), true) {
                         self.open_screen(screen);
@@ -472,6 +553,9 @@ impl Preview {
                     let _ = action(ui, words, label, false);
                 }
             });
+            if !self.palette && menu_closed_with_escape(&tools, shown.is_some()) {
+                self.return_header_menu_focus(&tools);
+            }
             ui.add_space((ui.available_width() - 900.0).min(150.0).max(space.gap.item));
             let search = ui.add_sized(
                 [(ui.available_width() * 0.36).clamp(155.0, 360.0), size.button],
@@ -488,11 +572,13 @@ impl Preview {
                 node.set_description(palette_shortcut);
             });
             ui.horizontal_wrapped(|ui| {
+                // These buttons remain in the toolbar after navigation, so focus can stay on the active control.
                 if action(ui, words, "Claude 2 · 62% left", true) {
-                    self.open_screen(Screen::Accounts);
+                    self.change_screen(Screen::Accounts, false);
                 }
                 if action(ui, words, "Build host · Swap rising", true) {
-                    self.open_host("cargo-build");
+                    self.host = "cargo-build";
+                    self.change_screen(Screen::Hosts, false);
                 }
                 let notifications = ui.button(text(words, "Notifications"));
                 self.notifications_opener = Some(notifications.id);
@@ -501,7 +587,7 @@ impl Preview {
                     self.focus_notifications = true;
                 }
                 if action(ui, words, "Settings", true) {
-                    self.open_screen(Screen::Settings);
+                    self.change_screen(Screen::Settings, false);
                 }
             });
         });
@@ -1165,6 +1251,8 @@ fn project_profile(ui: &mut Ui, words: &Env) {
 
 impl eframe::App for Preview {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.track_header_menu_keys(input);
+        self.restore_header_focus_after_release(ctx);
         self.palette_submit_held &= input.focused;
         let mut query_has_traversal =
             self.palette && input.focused && input.events.iter().any(is_traversal_tab) && ctx.memory(|memory| memory.has_focus(palette_search_id()));
@@ -1646,6 +1734,125 @@ mod tests {
             let cards = stage.frame(1440.0).cards();
             let beside = |a: &egui::Rect| cards.iter().any(|b| a.right() <= b.left() && a.y_range().contains(b.center().y));
             assert!(cards.iter().any(beside), "{name}: no cards side by side in a wide window");
+        }
+    }
+
+    #[test]
+    fn header_menus_restore_focus_when_cancelled_or_selecting_the_current_project() {
+        let mut stage = Stage::new(Screen::Terminal);
+        let width = 900.0;
+        let event = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let tap = |key| vec![event(key, true), event(key, false)];
+
+        let _ = stage.settled(width);
+        let project_focused = stage.frame_with_events(width, tap(Key::Tab));
+        assert_eq!(project_focused.node(project_focused.tree.focus).label(), Some(PROJECT));
+        let project = stage.ctx.memory(|memory| memory.focused()).unwrap();
+        let tools = stage.preview.tools_id.unwrap();
+
+        for (opener, entry, next) in [(project, PROJECT, "Tools"), (tools, "Terminal", "Search commands, sessions, hosts")] {
+            stage.ctx.memory_mut(|memory| memory.request_focus(opener));
+            let _ = stage.frame_with_events(width, tap(Key::Enter));
+            let _ = stage.settled(width);
+            let _ = stage.frame_with_events(width, tap(Key::ArrowDown));
+            let menu = stage.settled(width);
+            assert_ne!(menu.tree.focus, opener.accesskit_id());
+            assert_eq!(menu.node(menu.tree.focus).label(), Some(entry));
+
+            let _ = stage.frame_with_events(width, vec![event(Key::Escape, true)]);
+            let _ = stage.frame_with_events(width, vec![event(Key::Escape, true), event(Key::Escape, false)]);
+            assert_eq!(stage.settled(width).tree.focus, opener.accesskit_id());
+            let after_tab = stage.frame_with_events(width, tap(Key::Tab));
+            assert_eq!(after_tab.node(after_tab.tree.focus).label(), Some(next));
+        }
+
+        for reopen in [false, true] {
+            stage.ctx.memory_mut(|memory| memory.request_focus(project));
+            let _ = stage.frame_with_events(width, tap(Key::Enter));
+            let _ = stage.settled(width);
+            let _ = stage.frame_with_events(width, tap(Key::ArrowDown));
+            let menu = stage.settled(width);
+            assert_ne!(menu.tree.focus, project.accesskit_id());
+            assert_eq!(menu.node(menu.tree.focus).label(), Some(PROJECT));
+            let _ = stage.frame_with_events(width, vec![event(Key::Enter, true)]);
+
+            let mut release = vec![event(Key::Enter, true), event(Key::Enter, false)];
+            if reopen {
+                release.extend(tap(Key::Enter));
+            }
+            let _ = stage.frame_with_events(width, release);
+            let project_button = stage.ctx.read_response(project).unwrap();
+            assert_eq!(egui::Popup::is_id_open(&stage.ctx, egui::Popup::default_response_id(&project_button)), reopen);
+            assert_eq!(stage.settled(width).tree.focus, project.accesskit_id());
+        }
+    }
+
+    #[test]
+    fn releasing_escape_keeps_focus_inside_a_project_menu_reopened_by_pointer() {
+        let mut stage = Stage::new(Screen::Terminal);
+        let width = 900.0;
+        let event = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let tap = |key| vec![event(key, true), event(key, false)];
+
+        let _ = stage.settled(width);
+        let _ = stage.frame_with_events(width, tap(Key::Tab));
+        let opener = stage.ctx.memory(|memory| memory.focused()).unwrap();
+        let button = stage.ctx.read_response(opener).unwrap();
+        let popup_id = egui::Popup::default_response_id(&button);
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        let _ = stage.settled(width);
+        assert!(egui::Popup::is_id_open(&stage.ctx, popup_id));
+        let _ = stage.frame_with_events(width, tap(Key::ArrowDown));
+        let _ = stage.frame_with_events(width, vec![event(Key::Escape, true)]);
+        assert!(!egui::Popup::is_id_open(&stage.ctx, popup_id));
+
+        let _ = stage.frame_with_events(width, tap(Key::Tab));
+        let pos = stage.ctx.read_response(opener).unwrap().rect.center();
+        let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let _ = stage.frame_with_events(width, vec![egui::Event::PointerMoved(pos), click(true)]);
+        let _ = stage.frame_with_events(width, vec![click(false)]);
+        let _ = stage.settled(width);
+        assert!(egui::Popup::is_id_open(&stage.ctx, popup_id));
+        let _ = stage.frame_with_events(width, tap(Key::ArrowDown));
+        let menu = stage.settled(width);
+        let entry = stage.ctx.memory(|memory| memory.focused()).unwrap();
+        assert_eq!(stage.ctx.read_response(entry).unwrap().layer_id.id, popup_id);
+        assert_eq!(menu.node(entry.accesskit_id()).label(), Some(PROJECT));
+
+        let released = stage.frame_with_events(width, vec![event(Key::Escape, false)]);
+        assert_eq!(released.tree.focus, entry.accesskit_id());
+    }
+
+    #[test]
+    fn direct_toolbar_navigation_keeps_focus_and_tab_order() {
+        let width = 900.0;
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        for (button, screen, next) in [
+            ("Claude 2 · 62% left", Screen::Accounts, "Build host · Swap rising"),
+            ("Build host · Swap rising", Screen::Hosts, "Notifications"),
+            ("Settings", Screen::Settings, "General"),
+        ] {
+            let mut stage = Stage::new(Screen::Terminal);
+            let mut picture = stage.settled(width);
+            for _ in 0..7 {
+                if picture.node(picture.tree.focus).label() == Some(button) {
+                    break;
+                }
+                picture = stage.frame_with_events(width, tap(Key::Tab));
+            }
+            assert_eq!(picture.node(picture.tree.focus).label(), Some(button));
+            let opener = picture.tree.focus;
+
+            let _ = stage.frame_with_events(width, tap(Key::Enter));
+            let opened = stage.settled(width);
+            assert!(stage.preview.screen == screen, "{button} did not open the expected screen");
+            assert_eq!(opened.tree.focus, opener, "{button} lost focus after navigation");
+            let after_tab = stage.frame_with_events(width, tap(Key::Tab));
+            assert_eq!(after_tab.node(after_tab.tree.focus).label(), Some(next));
         }
     }
 
