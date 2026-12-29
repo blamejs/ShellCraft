@@ -66,7 +66,21 @@ pub const BRIEF_LIMIT: Duration = Duration::from_secs(60);
 pub const MAX_MESSAGE: usize = 1024;
 
 /// The meters read from the `anthropic-ratelimit-<name>-*` headers.
-pub const METERS: [&str; 4] = ["requests", "tokens", "input-tokens", "output-tokens"];
+pub const METERS: [&str; 4] = [METER_HEADERS[0].0, METER_HEADERS[1].0, METER_HEADERS[2].0, METER_HEADERS[3].0];
+
+/// The meter name and its limit, remaining, and reset headers, in that order.
+const METER_HEADERS: [(&str, [&str; 3]); 4] = [
+    ("requests", ["anthropic-ratelimit-requests-limit", "anthropic-ratelimit-requests-remaining", "anthropic-ratelimit-requests-reset"]),
+    ("tokens", ["anthropic-ratelimit-tokens-limit", "anthropic-ratelimit-tokens-remaining", "anthropic-ratelimit-tokens-reset"]),
+    (
+        "input-tokens",
+        ["anthropic-ratelimit-input-tokens-limit", "anthropic-ratelimit-input-tokens-remaining", "anthropic-ratelimit-input-tokens-reset"],
+    ),
+    (
+        "output-tokens",
+        ["anthropic-ratelimit-output-tokens-limit", "anthropic-ratelimit-output-tokens-remaining", "anthropic-ratelimit-output-tokens-reset"],
+    ),
+];
 
 /// The error codes of a 429 that marks a spend limit rather than a rate limit.
 pub const SPEND_LIMIT_CODES: [&str; 2] = ["enforced_spend_limit_reached", "contract_spend_limit_reached"];
@@ -131,17 +145,14 @@ pub fn readings(response: &Response<'_>) -> Vec<Reading> {
     };
     let source = if (200..300).contains(&response.status) { ReadingSource::CallResponse } else { ReadingSource::LimitError };
     let number = |name: &str| response.header(name).and_then(|v| v.trim().parse::<u64>().ok());
-    METERS
+    METER_HEADERS
         .iter()
-        .filter_map(|meter| {
-            let limit = number(&format!("anthropic-ratelimit-{meter}-limit"))?;
-            let remaining = number(&format!("anthropic-ratelimit-{meter}-remaining"))?;
-            let full_in = response
-                .header(&format!("anthropic-ratelimit-{meter}-reset"))
-                .and_then(|v| rfc3339(v.trim()))
-                .and_then(server_time)
-                .map(|at| read_at.until(at).unwrap_or(Duration::ZERO));
-            let meter = MeterId::new(*meter).ok()?;
+        .filter_map(|&(meter, [limit, remaining, reset])| {
+            let limit = number(limit)?;
+            let remaining = number(remaining)?;
+            let full_in =
+                response.header(reset).and_then(|v| rfc3339(v.trim())).and_then(server_time).map(|at| read_at.until(at).unwrap_or(Duration::ZERO));
+            let meter = MeterId::new(meter).ok()?;
             Reading::new(meter, Reported::Remaining { remaining, limit }, Refill::Continuous { full_in }, read_at, source).ok()
         })
         .collect()
