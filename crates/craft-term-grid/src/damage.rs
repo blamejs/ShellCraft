@@ -22,6 +22,12 @@ impl RowDamage {
         self.current = true;
     }
 
+    pub(crate) fn mark_row(&mut self, row: usize) {
+        if !self.all {
+            self.words[row / ROWS_PER_WORD] |= 1 << (row % ROWS_PER_WORD);
+        }
+    }
+
     /// Flushes the current row's mark before the cursor moves to another row.
     pub(crate) fn leave_row(&mut self, row: usize) {
         if self.current && !self.all {

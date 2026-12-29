@@ -21,9 +21,9 @@ pub mod windows;
 
 pub use input::{Full, InputBuffer};
 #[cfg(unix)]
-pub use unix::io_loop::{LoopWaker, Output, PtyLoop, Turn};
+pub use unix::io_loop::{LoopWaker, Output, PtyLoop, ReplyWrite, TerminalReply, Turn};
 #[cfg(unix)]
-pub use unix::pty::{Pty, ReadResult, TermMode, WriteResult};
+pub use unix::pty::{ForegroundGroup, Pty, ReadResult, TermMode, WriteResult};
 #[cfg(unix)]
 pub use unix::spawn::{Child, FALLBACK_SHELL, ObservedExit, Spawn, login_shell, shell_from};
 

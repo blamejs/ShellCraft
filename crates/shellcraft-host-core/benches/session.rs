@@ -42,6 +42,9 @@ mod unix {
         round_trips(id, &helper, samples)?;
         late_output(id, &helper)?;
         close_output_before_exit(id, &helper)?;
+        terminal_query_round_trip(id, &helper)?;
+        query_flood_does_not_stop_output(id, &helper)?;
+        canonical_input_keeps_its_line(id, &helper)?;
         Ok(())
     }
 
@@ -89,7 +92,24 @@ mod unix {
         let release = signal_dir.path().join("release");
         let spawn = Spawn::new(FALLBACK_SHELL)
             .arg("-c")
-            .arg("[ \"$TERM/$COLORTERM\" = custom/marked ] || exit 1; trap '' HUP; (attempts=200; while [ ! -e \"$1\" ]; do attempts=$((attempts-1)); [ \"$attempts\" -gt 0 ] || exit 1; sleep 0.025; done; printf 'late\none\ntwo\nthree\nfour\n') & exit 9")
+            .arg(
+                r#"
+                [ "$TERM/$COLORTERM" = custom/marked ] || exit 1
+                stty raw -echo
+                trap '' HUP
+                (
+                    attempts=200
+                    while [ ! -e "$1" ]; do
+                        attempts=$((attempts-1))
+                        [ "$attempts" -gt 0 ] || exit 1
+                        sleep 0.025
+                    done
+                    printf '\033[5n'
+
+                    printf 'late\r\none\r\ntwo\r\nthree\r\nfour\r\n'
+                ) & exit 9
+            "#,
+            )
             .arg("late-output")
             .arg(&release)
             .env("TERM", "custom")
@@ -103,7 +123,7 @@ mod unix {
         {
             return Err(io::Error::other("late output did not survive in scrollback"));
         }
-        println!("late output: painted after the child exited");
+        println!("late output: painted output from a descendant after the shell exited");
         Ok(())
     }
 
@@ -139,6 +159,75 @@ mod unix {
         let expected = SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(8) });
         poll_until(&mut session, Duration::from_millis(10), |session, progress| progress.output_closed && session.phase() == expected)?;
         println!("closed output: waited without spinning and preserved the child's exit code");
+        Ok(())
+    }
+
+    fn terminal_query_round_trip(id: SessionId, helper: &Path) -> io::Result<()> {
+        let script = r#"
+            stty raw -echo
+            printf 'ready\r\n'
+            [ "$(dd bs=1 count=1 2>/dev/null)" = g ] || exit 1
+            printf 'abc\033[c\033[5n\033[6n\033[?6n\033]11;?\033\\\033]11;?\007'
+            expected=$(printf '\033[0n\033[2;4R\033[?2;4R\033]11;rgb:1212/3434/5656\033\\\033]11;rgb:1212/3434/5656\007')
+            actual=$(dd bs=1 count="${#expected}" 2>/dev/null)
+            [ "$actual" = "$expected" ] || exit 2
+            stty min 0 time 1
+            [ -z "$(dd bs=1 count=1 2>/dev/null)" ] || exit 3
+            printf '\rqueries ok\r\n'
+        "#;
+        let spawn = Spawn::new(FALLBACK_SHELL).arg("-c").arg(script);
+        let mut session = launch(id, spawn, helper)?;
+        poll_until(&mut session, Duration::from_millis(10), |session, _| shows(session, 0, "ready"))?;
+        session.set_background_color([0x12, 0x34, 0x56]);
+        session.queue_input(b"g").map_err(|_| io::Error::other("terminal did not accept the query test trigger"))?;
+        poll_until(&mut session, Duration::from_millis(10), |session, progress| progress.output_closed && session.phase() != SessionPhase::Live)?;
+        if session.phase() != SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(0) }) || !shows(&session, 1, "queries ok") {
+            return Err(io::Error::other("terminal queries did not return exactly one ordered reply each"));
+        }
+        println!("terminal queries: status, cursor and configured background matched; device identity omitted");
+        Ok(())
+    }
+
+    fn query_flood_does_not_stop_output(id: SessionId, helper: &Path) -> io::Result<()> {
+        let script = r#"
+            stty raw -echo
+            awk 'BEGIN { for (i = 0; i < 30000; i++) printf "\033[5n" }'
+            printf 'flood survived\r\n'
+            IFS= read -r line || exit 1
+            case "$line" in *g) ;; *) exit 1 ;; esac
+            printf 'keyboard works\r\n'
+        "#;
+        let spawn = Spawn::new(FALLBACK_SHELL).arg("-c").arg(script);
+        let mut session = launch(id, spawn, helper)?;
+        poll_until(&mut session, Duration::from_millis(10), |session, _| shows(session, 0, "flood survived"))?;
+        if session.dropped_query_replies() == 0 {
+            return Err(io::Error::other("terminal query flood did not reach the reply queue limit"));
+        }
+        session.queue_input(b"g\n").map_err(|_| io::Error::other("a full reply queue refused keyboard input"))?;
+        poll_until(&mut session, Duration::from_millis(10), |session, _| shows(session, 1, "keyboard works"))?;
+        println!("terminal query flood: ordinary output and keyboard input kept working with a full reply queue");
+        Ok(())
+    }
+
+    fn canonical_input_keeps_its_line(id: SessionId, helper: &Path) -> io::Result<()> {
+        let script = r#"
+            stty icanon echo
+            printf '\033[5nready\n'
+            IFS= read -r line
+            [ "$line" = hello ] || exit 8
+            printf 'canonical input matched\n'
+        "#;
+        let spawn = Spawn::new(FALLBACK_SHELL).arg("-c").arg(script);
+        let mut session = launch(id, spawn, helper)?;
+        poll_until(&mut session, Duration::from_millis(10), |session, _| shows(session, 0, "ready"))?;
+        // A turn with no keystrokes pending would otherwise send the reply into the next line.
+        session.poll()?;
+        session.queue_input(b"hello\n").map_err(|_| io::Error::other("terminal did not accept a canonical input line"))?;
+        poll_until(&mut session, Duration::from_millis(10), |session, progress| progress.output_closed && session.phase() != SessionPhase::Live)?;
+        if session.phase() != SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(0) }) {
+            return Err(io::Error::other("a terminal reply corrupted the user's canonical input line"));
+        }
+        println!("canonical input: a terminal query left the next typed line intact");
         Ok(())
     }
 
