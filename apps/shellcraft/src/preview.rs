@@ -462,7 +462,17 @@ impl Preview {
 
     fn theme_button(&mut self, ui: &mut Ui, words: &Env) {
         let light = self.root.mode == ModeChoice::Light;
-        if action(ui, words, if light { "Dark theme" } else { "Light theme" }, true) {
+        let theme = action_button(ui, words, text(words, if light { "Dark theme" } else { "Light theme" }), true);
+        if theme.clicked()
+            && (theme.clicked_by(egui::PointerButton::Primary)
+                || ui.input(|input| {
+                    input.has_accesskit_action_request(theme.id, egui::accesskit::Action::Click)
+                        || input
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, egui::Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: false, .. }))
+                }))
+        {
             self.root.mode = if light { ModeChoice::Dark } else { ModeChoice::Light };
             ui.ctx().request_repaint();
         }
