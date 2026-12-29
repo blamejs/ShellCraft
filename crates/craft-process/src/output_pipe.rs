@@ -280,22 +280,23 @@ mod tests {
     use super::{Pipe, ReadOutput, prepare};
 
     #[cfg(unix)]
-    fn local_pipe() -> io::Result<(Pipe, io::PipeWriter)> {
+    fn local_output() -> io::Result<(Pipe, std::os::unix::net::UnixStream)> {
         use std::fs::File;
         use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
 
-        let (reader, writer) = io::pipe()?;
+        let (reader, writer) = UnixStream::pair()?;
         Ok((File::from(OwnedFd::from(reader)), writer))
     }
 
     #[cfg(windows)]
-    fn local_pipe() -> io::Result<(Pipe, impl Write)> {
+    fn local_output() -> io::Result<(Pipe, impl Write)> {
         super::pair()
     }
 
     #[test]
     fn closing_the_writer_produces_eof_without_stopping_capture() {
-        let (pipe, writer) = local_pipe().unwrap();
+        let (pipe, writer) = local_output().unwrap();
         let (prepared, stop) = prepare(pipe).unwrap();
         let mut reader = prepared.open().unwrap();
 
@@ -306,7 +307,7 @@ mod tests {
 
     #[test]
     fn stopping_an_output_reader_closes_it_while_the_writer_is_live() {
-        let (pipe, mut writer) = local_pipe().unwrap();
+        let (pipe, mut writer) = local_output().unwrap();
         let (prepared, stop) = prepare(pipe).unwrap();
         let mut reader = prepared.open().unwrap();
         writer.write_all(b"first").unwrap();
@@ -328,9 +329,11 @@ mod tests {
         {
             use rustix::event::{PollFd, PollFlags, poll};
 
-            // A fork can briefly retain the output descriptor. Wait on the pipe's disconnect event.
-            let mut output = [PollFd::new(&writer, PollFlags::empty())];
+            // A fork can briefly retain the output descriptor. Request the socket hangup
+            // explicitly so Darwin registers a read watch for the peer closing.
+            let mut output = [PollFd::new(&writer, PollFlags::HUP)];
             assert_eq!(poll(&mut output, None).unwrap(), 1);
+            assert!(output[0].revents().contains(PollFlags::HUP));
         }
         assert_eq!(writer.write_all(b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
