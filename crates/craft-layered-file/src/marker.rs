@@ -199,8 +199,32 @@ impl Markers {
 
     /// Checks that `text` holds no marker-shaped line, as a base or a section body must not.
     pub fn check_text(&self, text: &str) -> Result<(), MarkerInText> {
-        match lines(text).find(|(_, line)| self.classify(line).is_some()) {
-            Some((n, line)) => Err(MarkerInText { line: n, text: line.to_owned() }),
+        const SCAN_BYTES: usize = 8 * 1024;
+        let opener_start = match self.syntax {
+            CommentSyntax::Html => '<',
+            CommentSyntax::Hash => '#',
+        };
+        let mut remaining = text;
+        loop {
+            let limit = remaining.floor_char_boundary(remaining.len().min(SCAN_BYTES));
+            let prefix = remaining.get(..limit).unwrap_or_default();
+            if prefix.contains(opener_start) {
+                break;
+            }
+            if limit == remaining.len() {
+                return Ok(());
+            }
+            // Skip complete lines only. A line longer than the scan keeps the regular parser.
+            let Some(last_break) = prefix.rfind('\n') else { break };
+            remaining = remaining.get(last_break + 1..).unwrap_or_default();
+        }
+
+        match lines(remaining).find(|(_, line)| self.classify(line).is_some()) {
+            Some((n, line)) => {
+                let skipped = text.get(..text.len() - remaining.len()).unwrap_or_default();
+                let earlier = skipped.bytes().filter(|byte| *byte == b'\n').count();
+                Err(MarkerInText { line: earlier + n, text: line.to_owned() })
+            }
             None => Ok(()),
         }
     }
