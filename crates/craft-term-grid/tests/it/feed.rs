@@ -619,11 +619,11 @@ fn fullscreen_program_returns_to_the_shell_cursor_and_output() -> Result<(), Gri
 
 #[test]
 fn a_primary_hard_reset_saves_displayed_rows_with_the_normal_history_limit() -> Result<(), GridError> {
-    for capacity in [2, 4] {
+    for capacity in [0, 2, 4] {
         let mut grid = RenditionGrid::new(4, 3, capacity)?;
         let mut feed = TerminalFeed::new();
         feed.advance(&mut grid, b"\x1b[31maaaa\r\n\x1b[42mbbbbccccdddd");
-        assert_eq!(grid.history_len(), 1);
+        assert_eq!(grid.history_len(), capacity.min(1));
         let ids = [grid.history_row_id(0), grid.row_id(0), grid.row_id(1), grid.row_id(2)];
 
         feed.advance(&mut grid, b"\x1bc");
@@ -649,6 +649,27 @@ fn a_primary_hard_reset_saves_displayed_rows_with_the_normal_history_limit() -> 
             assert_eq!(grid.cell_rendition(row, 0), Some(Rendition::default()));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn hard_reset_separates_the_last_saved_row_from_the_clean_viewport() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 4, 4)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"abcdefghijkl\x1b[H");
+    let mut narrowed = grid.resized(4, 1)?;
+    let old_line = narrowed.row_id(0);
+    assert_eq!(narrowed.history_len(), 0);
+    assert_eq!(narrowed.row_wrapped(0), Some(true));
+
+    feed.advance(&mut narrowed, b"\x1bcZ");
+
+    assert_eq!(narrowed.history_len(), 1);
+    assert_eq!(narrowed.history_row_id(0), old_line);
+    assert_eq!(narrowed.history_cell(0, 3), Some(Cell::Single('d')));
+    assert_eq!(narrowed.history_row_wrapped(0), Some(false));
+    assert_eq!(narrowed.cell(0, 0), Some(Cell::Single('Z')));
+    assert_ne!(narrowed.row_id(0), old_line);
     Ok(())
 }
 
