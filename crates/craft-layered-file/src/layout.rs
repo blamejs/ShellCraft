@@ -145,6 +145,22 @@ pub struct Damaged {
 /// order mark (U+FEFF) in front of a marker does not stop the line from being read as one; at the
 /// start of the file it stays in [`Parts::before`].
 pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers) -> Result<Parts, Damaged> {
+    read_parts(scope, file, device, markers).map(FileParts::into_owned)
+}
+
+struct FileParts<'a> {
+    before: &'a str,
+    section: Option<&'a str>,
+    after: &'a str,
+}
+
+impl FileParts<'_> {
+    fn into_owned(self) -> Parts {
+        Parts { before: self.before.to_owned(), section: self.section.map(str::to_owned), after: self.after.to_owned() }
+    }
+}
+
+fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, markers: &Markers) -> Result<FileParts<'a>, Damaged> {
     enum At<'a> {
         Before,
         /// Inside the section, which starts at this byte offset after the begin marker on this
@@ -175,7 +191,7 @@ pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers)
                     at = At::Inside(next, n, line);
                 }
                 (MarkerLine::End(_), At::Inside(start, _, _)) => {
-                    section = Some(file.get(*start..offset).unwrap_or_default().to_owned());
+                    section = Some(file.get(*start..offset).unwrap_or_default());
                     after_start = next;
                     at = At::After;
                 }
@@ -196,11 +212,7 @@ pub fn read_file(scope: Scope, file: &str, device: &DeviceId, markers: &Markers)
             return Err(Damaged { kind: DamageKind::Indented, line: i + 1, text: line.to_owned() });
         }
     }
-    Ok(Parts {
-        before: file.get(..before_end).unwrap_or_default().to_owned(),
-        section,
-        after: file.get(after_start..).unwrap_or_default().to_owned(),
-    })
+    Ok(FileParts { before: file.get(..before_end).unwrap_or_default(), section, after: file.get(after_start..).unwrap_or_default() })
 }
 
 /// What changed in a managed file since its last write, from [`local_edit`].
@@ -222,18 +234,18 @@ pub enum LocalEdit {
 ///
 /// `base` and `section` are the parts [`compose`] was given for the last write.
 pub fn local_edit(scope: Scope, base: &str, section: &str, file: &str, device: &DeviceId, markers: &Markers) -> Result<LocalEdit, Damaged> {
-    let parts = read_file(scope, file, device, markers)?;
+    let parts = read_parts(scope, file, device, markers)?;
     if scope != Scope::SharedBase {
-        return Ok(if file == base { LocalEdit::None } else { LocalEdit::Whole(parts.before) });
+        return Ok(if file == base { LocalEdit::None } else { LocalEdit::Whole(parts.before.to_owned()) });
     }
     let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
     if parts.before.strip_prefix(base) != Some(base_final_break(base, nl)) || !parts.after.is_empty() {
-        return Ok(LocalEdit::Outside(parts));
+        return Ok(LocalEdit::Outside(parts.into_owned()));
     }
     match parts.section {
         Some(s) if s.strip_prefix(section) == Some(final_break(section, nl)) => Ok(LocalEdit::None),
-        Some(s) => Ok(LocalEdit::Section(s)),
-        None => Ok(LocalEdit::Outside(Parts { before: parts.before, section: None, after: parts.after })),
+        Some(s) => Ok(LocalEdit::Section(s.to_owned())),
+        None => Ok(LocalEdit::Outside(parts.into_owned())),
     }
 }
 
