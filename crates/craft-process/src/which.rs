@@ -68,14 +68,16 @@ fn executable_paths<'a>(name: &'a OsStr, path: Option<&'a OsStr>) -> impl Iterat
     let choose = first_candidate;
 
     let direct = explicit.then(|| choose(name.to_path_buf(), true)).flatten();
-    let search = path.filter(|_| !explicit && !name.as_os_str().is_empty());
-    direct.into_iter().chain(
-        search
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .filter_map(move |dir| choose(dir.join(name), false)),
-    )
+    let on_path = path
+        .filter(|_| !explicit && !name.as_os_str().is_empty())
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter_map(move |mut dir| {
+            dir.push(name);
+            choose(dir, false)
+        });
+    direct.into_iter().chain(on_path)
 }
 
 #[cfg(windows)]
