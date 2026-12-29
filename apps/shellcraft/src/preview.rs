@@ -12,6 +12,8 @@ use craft::ui::style::rgba_color;
 
 const MIN_CONTROL_TARGET: f32 = 24.0;
 const COMMAND_PALETTE_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::K);
+const SETTINGS_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Comma);
+const SETTINGS_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") { "⌘ ," } else { "Ctrl+," };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Screen {
@@ -179,8 +181,9 @@ fn consume_palette_shortcut(input: &mut egui::InputState) -> bool {
 fn consume_settings_shortcut(input: &mut egui::InputState) -> bool {
     let mut pressed = false;
     input.events.retain(|event| {
-        if let egui::Event::Key { key: Key::Comma, modifiers, pressed: true, repeat, .. } = event
-            && modifiers.matches_exact(egui::Modifiers::COMMAND)
+        if let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event
+            && *key == SETTINGS_SHORTCUT.logical_key
+            && modifiers.matches_exact(SETTINGS_SHORTCUT.modifiers)
         {
             pressed |= !*repeat;
             return false;
@@ -615,11 +618,10 @@ impl Preview {
                     self.notifications = true;
                     self.focus_notifications = true;
                 }
-                let shortcut = if cfg!(target_os = "macos") { "⌘ ," } else { "Ctrl+," };
-                let settings = ui.button(text(words, "Settings")).on_hover_text(shortcut);
+                let settings = ui.button(text(words, "Settings")).on_hover_text(SETTINGS_SHORTCUT_LABEL);
                 ui.ctx().accesskit_node_builder(settings.id, |node| {
-                    node.set_keyboard_shortcut(shortcut);
-                    node.set_description(shortcut);
+                    node.set_keyboard_shortcut(SETTINGS_SHORTCUT_LABEL);
+                    node.set_description(SETTINGS_SHORTCUT_LABEL);
                 });
                 if open_settings && self.screen != Screen::Settings {
                     settings.request_focus();
@@ -1064,6 +1066,7 @@ impl Preview {
         let palette_shortcut = ui.ctx().format_shortcut(&COMMAND_PALETTE_SHORTCUT);
         let shortcuts = [
             (text(words, "Open or close the command palette"), Cow::Owned(palette_shortcut)),
+            (text(words, "Open settings"), Cow::Borrowed(SETTINGS_SHORTCUT_LABEL)),
             (text(words, "Move through command palette results"), text(words, "Up / Down")),
             (text(words, "Run a command palette result"), text(words, "Enter")),
             (text(words, "Close the command palette"), text(words, "Escape")),
