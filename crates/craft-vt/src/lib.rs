@@ -329,6 +329,8 @@ impl<S: Sink> Perform for Actions<'_, S> {
                 b'Z' => self.sink.query(Query::PrimaryDeviceAttributes),
                 _ => {}
             }
+        } else if !ignore && intermediates == b"#" && byte == b'8' {
+            self.sink.screen_control(ScreenControl::ScreenAlignment);
         }
     }
 
