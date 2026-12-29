@@ -110,7 +110,8 @@ pub enum Error {
     Connect,
     /// The TLS handshake failed, for example because the server's certificate is not trusted.
     Tls,
-    /// The deadline passed before the token endpoint's answer was read in full.
+    /// The deadline passed before the token endpoint's answer was read in full, or the TCP dial
+    /// to the token endpoint or proxy timed out during a device-token poll.
     Timeout,
     /// The token endpoint answered with a redirect, with this HTTP status. Redirects are not
     /// followed.

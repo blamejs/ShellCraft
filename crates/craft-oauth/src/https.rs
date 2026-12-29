@@ -118,6 +118,7 @@ impl TokenClient {
     /// endpoint's certificate as without a proxy. When the proxy cannot be reached or refuses
     /// the tunnel, [`TokenClient::send`] fails with [`Error::ProxyConnect`],
     /// [`Error::ProxyRefused`] or [`Error::ProxyHttp`], and the token request is not sent.
+    /// A TCP dial timeout during a device-token poll returns [`Error::Timeout`] for backoff.
     pub fn with_proxy(mut self, proxy: Proxy) -> Self {
         self.proxy = Some(Arc::new(proxy));
         self
@@ -142,8 +143,9 @@ impl TokenClient {
     /// ([RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2)), so start a
     /// new [`crate::AuthorizationFlow`] rather than sending `request` again.
     /// For a device grant, give the result to [`DeviceFlow::complete_poll`] to determine the next
-    /// action. Device polls check the grant's absolute expiration immediately before forwarding
-    /// each transport write or flush. Still supply a deadline future to end waits for I/O.
+    /// action. A TCP dial timeout during a device poll returns [`Error::Timeout`] for backoff.
+    /// Device polls check the grant's absolute expiration immediately before forwarding each
+    /// transport write or flush. Still supply a deadline future to end waits for I/O.
     ///
     /// A DNS name is looked up by the system resolver on the runtime's blocking threads. A lookup
     /// that has started runs to its end there after the deadline, and dropping the runtime waits
@@ -226,10 +228,12 @@ impl TokenClient {
     /// certificate.
     async fn connect(&self, target: &Target<'_>, expires_at: Option<Instant>) -> Result<EndpointTls, Error> {
         let name = ServerName::try_from(target.name.to_owned()).map_err(|_| Error::Invalid(target.field))?;
+        let device_poll = expires_at.is_some();
         let tcp = match &self.proxy {
-            Some(proxy) => proxy.connect().await?,
+            Some(proxy) => proxy.connect().await.map_err(|error| dial_error(error.kind(), device_poll, Error::ProxyConnect))?,
             None => {
-                let tcp = TcpStream::connect((target.name, target.port)).await.map_err(|_| Error::Connect)?;
+                let tcp =
+                    TcpStream::connect((target.name, target.port)).await.map_err(|error| dial_error(error.kind(), device_poll, Error::Connect))?;
                 // The request goes out in one write. A failure here only costs latency.
                 let _ = tcp.set_nodelay(true);
                 tcp
@@ -244,6 +248,10 @@ impl TokenClient {
             .await
             .map_err(|_| if has_expired(expires_at) { Error::Timeout } else { Error::Tls })
     }
+}
+
+fn dial_error(kind: io::ErrorKind, device_poll: bool, connection_error: Error) -> Error {
+    if device_poll && kind == io::ErrorKind::TimedOut { Error::Timeout } else { connection_error }
 }
 
 fn has_expired(expires_at: Option<Instant>) -> bool {
@@ -409,7 +417,19 @@ mod tests {
 
     use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-    use super::WriteDeadline;
+    use super::{WriteDeadline, dial_error};
+    use crate::error::Error;
+
+    #[test]
+    fn only_a_device_poll_backs_off_for_a_tcp_dial_timeout() {
+        for failure in [Error::Connect, Error::ProxyConnect] {
+            assert_eq!(dial_error(io::ErrorKind::TimedOut, true, failure.clone()), Error::Timeout);
+            assert_eq!(dial_error(io::ErrorKind::TimedOut, false, failure.clone()), failure);
+            for kind in [io::ErrorKind::ConnectionRefused, io::ErrorKind::PermissionDenied, io::ErrorKind::NotFound] {
+                assert_eq!(dial_error(kind, true, failure.clone()), failure);
+            }
+        }
+    }
 
     #[derive(Debug, Default, PartialEq, Eq)]
     struct CountingWriter {

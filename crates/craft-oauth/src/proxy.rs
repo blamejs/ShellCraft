@@ -106,6 +106,7 @@ fn status(line: &[u8]) -> Option<u16> {
 
 #[cfg(feature = "https")]
 mod client {
+    use std::io;
     use std::net::IpAddr;
 
     use base64::Engine;
@@ -191,9 +192,9 @@ mod client {
             Ok(self)
         }
 
-        /// Opens a TCP connection to the proxy, returning [`Error::ProxyConnect`] on failure.
-        pub(crate) async fn connect(&self) -> Result<TcpStream, Error> {
-            let tcp = TcpStream::connect((self.host.as_str(), self.port)).await.map_err(|_| Error::ProxyConnect)?;
+        /// Opens a TCP connection to the proxy and preserves the dial error for the caller.
+        pub(crate) async fn connect(&self) -> io::Result<TcpStream> {
+            let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
             // The request and the TLS handshake each go out in one write. A failure here only
             // costs latency.
             let _ = tcp.set_nodelay(true);
