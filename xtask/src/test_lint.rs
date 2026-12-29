@@ -2062,13 +2062,19 @@ fn macro_calls(m: &[u8], from: usize, to: usize) -> Vec<MacroCall> {
     let mut i = from;
     while let Some(bang) = find(&m[..to], b"!", i) {
         i = bang + 1;
-        let start = (from..bang).rev().take_while(|&j| is_ident(m[j])).last().unwrap_or(bang);
+        let end = from + m[from..bang].trim_ascii_end().len();
+        let start = (from..end).rev().take_while(|&j| is_ident(m[j])).last().unwrap_or(end);
         let open = skip_ws(m, bang + 1);
-        if start == bang || start.checked_sub(1).is_some_and(|j| is_ident(m[j])) || !matches!(m.get(open), Some(b'(' | b'[' | b'{')) {
+        if start == end || start.checked_sub(1).is_some_and(|j| is_ident(m[j])) || !matches!(m.get(open), Some(b'(' | b'[' | b'{')) {
+            continue;
+        }
+        let name = &m[start..end];
+        // These keywords can be followed by a unary `!` expression.
+        if matches!(name, b"if" | b"while" | b"match" | b"in" | b"return" | b"break" | b"yield" | b"become") {
             continue;
         }
         let Some(close) = matching(m, open).filter(|&c| c < to) else { continue };
-        out.push(MacroCall { name: String::from_utf8_lossy(&m[start..bang]).into_owned(), at: start, args: split_args(m, open + 1, close) });
+        out.push(MacroCall { name: String::from_utf8_lossy(name).into_owned(), at: start, args: split_args(m, open + 1, close) });
     }
     out
 }
@@ -8306,16 +8312,199 @@ fn block_close(body: &[u8], at: usize) -> usize {
     body.len()
 }
 
+/// Recognizes a direct constructor for a boxed array alias declared in the same block.
+/// Qualified uses, aliases from other blocks, and aliases with ambiguous imports stay opaque.
+fn boxed_array_alias(source: &[u8], op: &str, pos: usize, assertion_at: usize) -> Option<String> {
+    let op = without_grouping(op);
+    let (name, rest) = op.split_once("::new(")?;
+    let open = op.find('(')?;
+    if !plain_local(name) || name == "Box" || !rest.starts_with('[') || matching(op.as_bytes(), open) != Some(op.len() - 1) {
+        return None;
+    }
+    let arg = rest.strip_suffix(')')?;
+    if !primitive_array_element(arg.strip_suffix(',').unwrap_or(arg), 8) {
+        return None;
+    }
+    let mut block = enclosing_open(source, pos)?;
+    while source[block] != b'{' {
+        block = enclosing_open(source, block)?;
+    }
+    let close = matching(source, block)?;
+    let mut declarations =
+        words(source, b"type", block + 1, close).into_iter().filter(|&at| enclosing_open(source, at) == Some(block)).filter_map(|at| {
+            let start = skip_ws(source, at + "type".len());
+            let tail = source[start..close].strip_prefix(name.as_bytes())?;
+            let tail = tail.trim_ascii_start().strip_prefix(b"=")?;
+            let end = statement_end(tail, 0);
+            (end < tail.len()).then_some((at, &tail[..end]))
+        });
+    let (at, declaration) = declarations.next()?;
+    // Conditional or macro attributes can change the declaration or remove it.
+    if source[..at].trim_ascii_end().ends_with(b"]") || declarations.next().is_some() {
+        return None;
+    }
+    let declaration = norm(declaration);
+    let (boxed, array) = declaration.split_once('<')?;
+    let array = array.strip_suffix('>')?;
+    if !array.starts_with('[') || matching(array.as_bytes(), 0) != Some(array.len() - 1) {
+        return None;
+    }
+    let contents = &array[1..array.len() - 1];
+    let separators = top_level_at(contents, ";");
+    let &[separator] = separators.as_slice() else { return None };
+    if separator == 0 || separator + 1 == contents.len() {
+        return None;
+    }
+    match boxed {
+        "::std::boxed::Box" if !std_path_may_be_shadowed(source) => {}
+        "Box" if !prelude_box_may_be_shadowed(source, block, assertion_at) => {}
+        _ => return None,
+    }
+    Some(format!("::std::boxed::Box::new({rest}"))
+}
+
+fn primitive_array_element(expr: &str, depth: usize) -> bool {
+    let expr = without_grouping(expr);
+    if matches!(expr, "true" | "false") || numeric_literal(expr.strip_prefix('-').unwrap_or(expr)) {
+        return true;
+    }
+    if depth == 0 || !expr.starts_with('[') || matching(expr.as_bytes(), 0) != Some(expr.len() - 1) {
+        return false;
+    }
+    let items = &expr[1..expr.len() - 1];
+    if let &[semi] = top_level_at(items, ";").as_slice() {
+        return int_literal(&items[semi + 1..]).is_some() && primitive_array_element(&items[..semi], depth - 1);
+    }
+    let args = split_args(items.as_bytes(), 0, items.len());
+    !args.is_empty() && args.into_iter().all(|(from, to)| primitive_array_element(&items[from..to], depth - 1))
+}
+
+fn std_path_may_be_shadowed(source: &[u8]) -> bool {
+    // A conditional attribute may disable the automatic extern prelude binding.
+    let disables_std = source.iter().enumerate().any(|(at, &byte)| {
+        if byte != b'#' {
+            return false;
+        }
+        let after_hash = skip_ws(source, at + 1);
+        let open = if source.get(after_hash) == Some(&b'!') { skip_ws(source, after_hash + 1) } else { after_hash };
+        source.get(open) == Some(&b'[')
+            && matching(source, open).is_some_and(|close| {
+                !words(source, b"no_std", open + 1, close).is_empty() || !words(source, b"no_implicit_prelude", open + 1, close).is_empty()
+            })
+    });
+    disables_std
+        || words(source, b"extern", 0, source.len()).into_iter().any(|at| {
+            let end = statement_end(source, at);
+            let declaration = String::from_utf8_lossy(&source[at..end]);
+            let tokens: Vec<_> = declaration.split_ascii_whitespace().collect();
+            matches!(tokens.as_slice(), ["extern", "crate", _, "as", "std" | "r#std"])
+        })
+}
+
+fn prelude_box_may_be_shadowed(source: &[u8], block: usize, assertion_at: usize) -> bool {
+    let mut scopes = Vec::new();
+    let mut enclosing = Some(block);
+    while let Some(open) = enclosing {
+        if source[open] == b'{' {
+            scopes.push(Some(open));
+            // Names in a parent module enter a child module only through an import.
+            if opens_module(source, open) {
+                break;
+            }
+        }
+        enclosing = enclosing_open(source, open);
+    }
+    if enclosing.is_none() {
+        scopes.push(None);
+    }
+    let visible = |at| scopes.contains(&enclosing_open(source, at));
+    // A macro invoked as an item can introduce a binding in the invocation's scope.
+    if macro_calls(source, 0, source.len()).into_iter().any(|call| {
+        let prefix = &source[..call.at];
+        let prefix = prefix.strip_suffix(b"r#").unwrap_or(prefix).trim_ascii_end();
+        let scope = enclosing_open(source, call.at);
+        let local_assertion = call.at == assertion_at && scope.is_some_and(|open| !opens_module(source, open));
+        scopes.contains(&scope)
+            && !local_assertion
+            && (prefix.last().is_none_or(|&byte| matches!(byte, b'{' | b'}' | b';' | b']')) || prefix.ends_with(b"::"))
+    }) {
+        return true;
+    }
+    let declarations: &[&[u8]] = &[b"type", b"struct", b"enum", b"union", b"trait", b"mod"];
+    declarations.iter().any(|keyword| {
+        words(source, keyword, 0, source.len()).into_iter().filter(|&at| visible(at)).any(|at| {
+            let start = skip_ws(source, at + keyword.len());
+            let name = source[start..].strip_prefix(b"r#").unwrap_or(&source[start..]);
+            name.starts_with(b"Box") && !name.get(3).copied().is_some_and(is_ident)
+        })
+    }) || words(source, b"use", 0, source.len()).into_iter().filter(|&at| visible(at)).any(|at| {
+        let end = statement_end(source, at);
+        source[at..end].contains(&b'*') || !words(source, b"Box", at, end).is_empty()
+    })
+}
+
+fn opens_module(source: &[u8], open: usize) -> bool {
+    let prefix = source[..open].trim_ascii_end();
+    let name_len = prefix.iter().rev().take_while(|&&byte| is_ident(byte) || byte >= 0x80).count();
+    if name_len == 0 {
+        return false;
+    }
+    let before_name = &prefix[..prefix.len() - name_len];
+    before_name
+        .strip_suffix(b"r#")
+        .unwrap_or(before_name)
+        .trim_ascii_end()
+        .strip_suffix(b"mod")
+        .is_some_and(|prefix| prefix.last().is_none_or(|&byte| !is_ident(byte) && byte < 0x80))
+}
+
 /// `inert` for an operand of the test at `pos`, resolving locals through their initializers.
-fn inert_at(body: &[u8], op: &str, pos: usize, depth: usize) -> Option<(bool, bool)> {
+fn inert_at(v: &View, body: &[u8], op: &str, pos: usize, scope_at: usize, assertion_at: usize, depth: usize) -> Option<(bool, bool)> {
+    // A member can resolve through a trait even when its receiver is an indexed element.
+    let has_member = op.match_indices('.').any(|(at, _)| {
+        !op[..at].ends_with('.') && op.as_bytes().get(at + 1).is_some_and(|&byte| byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80)
+    });
+    let normalize = |expr: &str, at| (!has_member).then(|| boxed_array_alias(&v.file.m, expr, v.t.open + at, assertion_at)).flatten();
+    let mut indexed_locals = Vec::new();
+    let mut paths = Vec::new();
+    for (open, _) in op.match_indices('[') {
+        let start = receiver_start(op.as_bytes(), open);
+        let grouped = &op[start..open];
+        let receiver = without_grouping(grouped);
+        // Each stripped pair contributes one byte before the receiver and one after it.
+        let start = start + (grouped.len() - receiver.len()) / 2;
+        if plain_local(receiver) {
+            indexed_locals.push(start);
+        } else if let Some((name, _)) = receiver.split_once("::new(")
+            && plain_local(name)
+            && normalize(receiver, scope_at).is_some()
+        {
+            paths.push(start..start + name.len());
+        }
+    }
+    // An alias identifies the constructor for indexing, but a trait can still supply a method
+    // on that value. Leave a binding opaque if the operand uses it outside an index.
+    let only_indexed = |name: &str| {
+        let uses = words(op.as_bytes(), name.as_bytes(), 0, op.len());
+        !uses.is_empty() && uses.iter().all(|at| indexed_locals.contains(at))
+    };
     let local = |name: &str, before: usize| -> Option<(bool, String, usize)> {
         if depth > 8 {
             return None;
         }
         let (init, at) = reaching_init(body, name, before)??;
-        inert_at(body, &init, at, depth + 1).map(|(_, user)| (user, init, at))
+        let init = if only_indexed(name) { normalize(&init, at).unwrap_or(init) } else { init };
+        inert_at(v, body, &init, at, at, assertion_at, depth + 1).map(|(_, user)| (user, init, at))
     };
-    inert(op, pos, &local)
+    let normalized = (!paths.is_empty()).then(|| {
+        let mut normalized = op.to_owned();
+        paths.sort_unstable_by_key(|path| path.start);
+        for path in paths.into_iter().rev() {
+            normalized.replace_range(path, "::std::boxed::Box");
+        }
+        normalized
+    });
+    inert(normalized.as_deref().unwrap_or(op), pos, &local)
 }
 
 /// `constant-echo` and `fixture-only`: every assertion of the test reads only constants and
@@ -8336,7 +8525,7 @@ fn echoes(v: &View) -> Option<Hit> {
         }
         for &(from, to) in a.args.iter().take(n) {
             let op = norm(&body[from - v.t.open..to - v.t.open]);
-            reads_local |= inert_at(&body, &op, from - v.t.open, 0)?.0;
+            reads_local |= inert_at(v, &body, &op, from - v.t.open, a.at - v.t.open, a.at, 0)?.0;
         }
     }
     Some(if reads_local {
@@ -14816,6 +15005,108 @@ mod tests {
         assert_eq!(only("fixture-only", &named), [(2, "fixture-only")], "the literal gives second and its n");
         let borrowed = src.replace("let input = Selected", "let input = &Selected");
         assert_eq!(only("fixture-only", &borrowed), [], "auto-deref through a borrow still runs Deref on the value");
+    }
+
+    #[test]
+    fn a_boxed_array_type_alias_preserves_fixture_indexing() {
+        let direct = "#[test]\nfn t() {\n    type ArrayBox = Box<[u8; 2]>;\n    assert_eq!(ArrayBox::new([5, 6])[0], 5);\n}\n";
+        assert_eq!(only("constant-echo", direct), [(2, "constant-echo")]);
+        let binding =
+            direct.replace("    assert_eq!(ArrayBox::new([5, 6])[0], 5);", "    let items = ArrayBox::new([5, 6]);\n    assert_eq!(items[0], 5);");
+        assert_eq!(only("fixture-only", &binding), [(2, "fixture-only")]);
+        let custom = direct.replace("Box<[u8; 2]>", "crate::Array<[u8; 2]>");
+        assert_eq!(only("constant-echo", &custom), []);
+        let slice = direct.replace("Box<[u8; 2]>", "Box<[u8]>");
+        assert_eq!(only("constant-echo", &slice), []);
+        let shadowed = direct.replace(
+            "    assert_eq!(ArrayBox::new([5, 6])[0], 5);",
+            "    {\n        assert_eq!(ArrayBox::new([5, 6])[0], 5);\n        type ArrayBox = crate::Array<[u8; 2]>;\n    }",
+        );
+        assert_eq!(only("constant-echo", &shadowed), []);
+        let imported = format!("use crate::CustomBox as Box;\n{direct}");
+        assert_eq!(only("constant-echo", &imported), []);
+        let explicit = imported.replace("= Box<", "= ::std::boxed::Box<");
+        assert_eq!(only("constant-echo", &explicit), [(3, "constant-echo")]);
+        let aliased_alloc = format!("extern crate self as alloc;\n{}", direct.replace("= Box<", "= ::alloc::boxed::Box<"));
+        assert_eq!(only("constant-echo", &aliased_alloc), []);
+    }
+
+    #[test]
+    fn a_boxed_array_type_alias_respects_method_resolution_and_lexical_scope() {
+        let direct = "#[test]\nfn t() {\n    type ArrayBox = Box<[u8; 2]>;\n    assert_eq!(ArrayBox::new([5, 6])[0], 5);\n}\n";
+        let method = direct.replace("[0], 5", ".len(), 17");
+        let bound_method = direct
+            .replace("    assert_eq!(ArrayBox::new([5, 6])[0], 5);", "    let items = ArrayBox::new([5, 6]);\n    assert_eq!(items.len(), 17);");
+        let indexed_method = direct.replace("[0], 5", "[0].len(), 17");
+        let bound_indexed_method = bound_method.replace("items.len()", "items[0].len()");
+        let sibling_import = format!("mod sibling {{ use super::*; }}\n{direct}");
+        let parent_import = format!("use crate::CustomBox as Box;\nmod suite {{\n{direct}}}\n");
+        let macro_import = format!("macro_rules! import_box {{ () => {{ use crate::CustomBox as Box; }} }}\nimport_box!();\n{direct}");
+        let spaced_macro_import = macro_import.replace("import_box!();", "import_box !();");
+        let assert_macro_import = macro_import.replace("import_box", "assert_import_box");
+        let local_assert_macro_import = direct
+            .replace(
+                "    type ArrayBox",
+                "    macro_rules! assert_eq { () => { use crate::CustomBox as Box; }; }\n    assert_eq!();\n    type ArrayBox",
+            )
+            .replace("assert_eq!(ArrayBox", "::std::assert_eq!(ArrayBox");
+        assert_eq!(only("constant-echo", &local_assert_macro_import), []);
+        let qualified = macro_import.replace("assert_eq!", "::std::assert_eq!").replace("import_box", "assert_eq");
+        assert_eq!(only("constant-echo", &format!("mod suite {{\n{qualified}}}\n")), []);
+        let braced = direct.replace("assert_eq!(ArrayBox::new([5, 6])[0], 5);", "assert_eq! { ArrayBox::new([5, 6])[0], 5 }");
+        let computed = direct.replace("[0], 5", "[0] + 1, 6");
+        let overloaded =
+            computed.replace("Box<[u8; 2]>", "Box<[Amount; 2]>").replace("[5, 6])[0] + 1, 6", "[Amount(2), Amount(3)])[0] + 1, Amount(3)");
+        assert_eq!(only("constant-echo", &overloaded), []);
+        let bound_computed = bound_method.replace("items.len(), 17", "items[0] + 1, 6");
+        let mixed_method = bound_method.replace("items.len(), 17", "items[0] + items.len(), 22");
+        let grouped_direct = direct.replace("ArrayBox::new([5, 6])[0]", "(ArrayBox::new([5, 6]))[0]");
+        let grouped_local = bound_method.replace("items.len(), 17", "(items)[0], 5");
+        let grouped_mixed = mixed_method.replace("items[0]", "(items)[0]");
+        let nested_index = bound_computed
+            .replace("Box<[u8; 2]>", "Box<[[u8; 2]; 2]>")
+            .replace("ArrayBox::new([5, 6])", "ArrayBox::new([[5, 6], [7, 8]])")
+            .replace("items[0] + 1, 6", "items[0][0], 5");
+        assert_eq!(
+            [
+                only("constant-echo", &method),
+                only("fixture-only", &bound_method),
+                only("constant-echo", &indexed_method),
+                only("fixture-only", &bound_indexed_method),
+                only("constant-echo", &sibling_import),
+                only("constant-echo", &parent_import),
+                only("constant-echo", &macro_import),
+                only("constant-echo", &spaced_macro_import),
+                only("constant-echo", &assert_macro_import),
+                only("constant-echo", &braced),
+                only("constant-echo", &computed),
+                only("fixture-only", &bound_computed),
+                only("fixture-only", &mixed_method),
+                only("constant-echo", &grouped_direct),
+                only("fixture-only", &grouped_local),
+                only("fixture-only", &grouped_mixed),
+                only("fixture-only", &nested_index),
+            ],
+            [
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![(3, "constant-echo")],
+                vec![(4, "constant-echo")],
+                vec![],
+                vec![],
+                vec![],
+                vec![(2, "constant-echo")],
+                vec![(2, "constant-echo")],
+                vec![(2, "fixture-only")],
+                vec![],
+                vec![(2, "constant-echo")],
+                vec![(2, "fixture-only")],
+                vec![],
+                vec![(2, "fixture-only")],
+            ],
+        );
     }
 
     #[test]
