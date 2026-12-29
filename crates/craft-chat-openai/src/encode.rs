@@ -471,7 +471,11 @@ enum Kept {
 fn kept(opaque: &Opaque) -> Result<(&str, Kept), CallError> {
     let fault = || invalid("a kept output item is not one this API sent");
     let text = std::str::from_utf8(opaque.data()).map_err(|_| fault())?;
-    let text = object(text).ok_or_else(fault)?;
+    let text = trim_json(text);
+    // Serde also accepts a sequence for a struct. Retained items must be objects.
+    if !text.starts_with('{') {
+        return Err(fault());
+    }
     let item: Kind<'_> = serde_json::from_str(text).map_err(|_| fault())?;
     match (item.kind.as_ref(), item.role.as_deref()) {
         ("reasoning", _) => Ok((text, Kept::Reasoning)),
@@ -558,9 +562,13 @@ struct SaidPart<'a> {
 
 /// The text of a message item: its `output_text` and `refusal` parts, in order, as the decoder
 /// passed them on.
-fn said(item: &str) -> Option<String> {
-    let said: Said<'_> = serde_json::from_str(item).ok()?;
-    Some(said.content.iter().filter_map(|part| part.text.as_deref().or(part.refusal.as_deref())).collect())
+fn said(item: &str) -> Option<Cow<'_, str>> {
+    let mut said: Said<'_> = serde_json::from_str(item).ok()?;
+    let text = match said.content.as_mut_slice() {
+        [part] => part.text.take().or_else(|| part.refusal.take()).unwrap_or_default(),
+        parts => Cow::Owned(parts.iter().filter_map(|part| part.text.as_deref().or(part.refusal.as_deref())).collect()),
+    };
+    Some(text)
 }
 
 /// `text` without surrounding whitespace, when it is exactly one JSON object.
