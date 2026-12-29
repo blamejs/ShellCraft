@@ -150,8 +150,10 @@ check, and CI runs it on Linux, macOS and Windows.
 | `shellcraft-formats` | L0 |
 | `shellcraft-host-core` | L3 |
 | `shellcraft-model` | L0 |
+| `shellcraft-daemon-client` | L3 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
+| `shellcraftd` | L5 |
 | `shellcraft-proto` | L0 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
@@ -384,6 +386,8 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 | `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
 | `crates/shellcraft-host-core/src/unix.rs` | nonblocking PTY input, output, and screen updates |
+| `crates/shellcraft-host-core/src/reply.rs` | encoding terminal query replies on the session owner |
+| `crates/shellcraft-host-core/src/windows.rs` | bounded pseudoconsole input, output, and screen updates |
 | `crates/shellcraft-proto/src` | decoding native frames and viewport parts, checking and applying screen frame sequence state |
 
 ### Translations

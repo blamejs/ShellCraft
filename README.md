@@ -58,8 +58,8 @@ it in `Cargo.toml` and `Cargo.lock`.
 `cargo xtask bench` runs the end-to-end suite. It measures terminal parsing and grid updates,
 session lifecycle events, and decoding and sequencing screen updates.
 `cargo xtask bench --platform` runs the native PTY benchmarks on macOS, Windows, and Linux.
-On Linux it also measures the session input-to-screen round trip. On Windows it also measures
-process launch and completion times and ordinary process output capture throughput.
+On Linux and Windows it also measures session input-to-screen round trips. On Windows it measures
+process launch and completion times and ordinary process output capture throughput as well.
 
 Add `--quick` to use shorter workloads. Each suite writes the benchmark output and a
 `report.json` with the host and commit to `bench/` in Cargo's target folder, or to the folder

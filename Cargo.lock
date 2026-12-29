@@ -805,6 +805,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "child-tree-windows"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71a716d2e801d9b518d21f9d8f559a0a37c3075c59fe182e814b92875ce09cbd"
+dependencies = [
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1665,6 +1674,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-ipc"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
+dependencies = [
+ "chrono",
+ "getrandom 0.2.17",
+ "interprocess",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "widestring",
+]
+
+[[package]]
 name = "craft-jsonrpc"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=e57908187028b89948a889f0e5946cb567c2ecd6#e57908187028b89948a889f0e5946cb567c2ecd6"
@@ -1831,6 +1855,7 @@ dependencies = [
 name = "craft-pty"
 version = "0.1.0"
 dependencies = [
+ "child-tree-windows",
  "conpty-oxide",
  "craft-testkit",
  "mio",
@@ -4134,8 +4159,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6cb02ffbf25e8ef0f4a95bff054eef75f6d1bf16919474cf2caa63b21997478a"
 dependencies = [
  "doctest-file",
+ "futures-core",
  "libc",
  "recvmsg",
+ "tokio",
  "widestring",
  "windows-sys 0.61.2",
 ]
@@ -6596,7 +6623,19 @@ dependencies = [
  "craft-mcp-server",
  "craft-testkit",
  "serde_json",
+ "shellcraft-daemon-client",
  "shellcraft-engine",
+]
+
+[[package]]
+name = "shellcraft-daemon-client"
+version = "0.1.0"
+dependencies = [
+ "craft-control-protocol",
+ "craft-ipc",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -6615,6 +6654,7 @@ name = "shellcraft-host-core"
 version = "0.1.0"
 dependencies = [
  "craft-pty",
+ "craft-queue",
  "craft-term-grid",
  "mio",
  "serde_json",
@@ -6638,6 +6678,22 @@ version = "0.1.0"
 dependencies = [
  "shellcraft-model",
  "stats_alloc",
+]
+
+[[package]]
+name = "shellcraftd"
+version = "0.1.0"
+dependencies = [
+ "craft-control-protocol",
+ "craft-i18n",
+ "craft-ipc",
+ "interprocess",
+ "rustix 1.1.6",
+ "serde_json",
+ "shellcraft-daemon-client",
+ "shellcraft-engine",
+ "tokio",
+ "widestring",
 ]
 
 [[package]]
@@ -7385,6 +7441,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
