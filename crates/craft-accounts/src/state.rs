@@ -135,6 +135,15 @@ fn merge_record(slot: &mut Option<LimitRecord>, incoming: LimitRecord) -> bool {
     }
 }
 
+/// Merges a meter record whose slot already exists.
+fn merge_meter_record(current: &mut LimitRecord, incoming: LimitRecord) -> bool {
+    if current.merge_cmp(&incoming) != Ordering::Less {
+        return false;
+    }
+    *current = incoming;
+    true
+}
+
 /// The later of two limits; with equal end times, [`BlockKind::Usage`].
 fn later(a: Option<Limit>, b: Option<Limit>) -> Option<Limit> {
     match (a, b) {
@@ -194,12 +203,7 @@ impl SyncedState {
     /// Records a mark or end for one meter. Returns whether the state changed.
     pub fn record_meter(&mut self, meter: &MeterId, record: LimitRecord) -> bool {
         if let Some(current) = self.meters.get_mut(meter.as_str()) {
-            let mut slot = Some(*current);
-            let changed = merge_record(&mut slot, record);
-            if let Some(winner) = slot {
-                *current = winner;
-            }
-            return changed;
+            return merge_meter_record(current, record);
         }
         self.meters.insert(meter.clone(), record);
         true
@@ -251,7 +255,17 @@ impl SyncedState {
         if let Some(record) = other.account {
             changed |= self.record_account(record);
         }
-        for (meter, record) in &other.meters {
+        // Walk the shared sorted prefix directly, then look up or insert the remaining meters.
+        let mut meters = other.meters.iter().peekable();
+        for (meter, current) in &mut self.meters {
+            let Some(&(incoming, record)) = meters.peek() else { break };
+            if meter != incoming {
+                break;
+            }
+            let _ = meters.next();
+            changed |= merge_meter_record(current, *record);
+        }
+        for (meter, record) in meters {
             changed |= self.record_meter(meter, *record);
         }
         changed |= self.set_toggle(other.enabled);
