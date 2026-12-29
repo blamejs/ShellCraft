@@ -34,14 +34,14 @@ impl PendingWindowsSession {
             Err(LaunchError::Empty) => Ok(None),
             Err(LaunchError::Disconnected) => {
                 self.0 = None;
-                Err(io::Error::other("Windows terminal startup worker stopped"))
+                Err(io::Error::other("Terminal startup worker stopped"))
             }
         }
     }
 
     /// Waits for startup on a dedicated native host, where no UI or active I/O is blocked.
     pub fn wait(self) -> io::Result<WindowsSession> {
-        self.0.ok_or_else(|| io::Error::other("Windows terminal launch already taken"))?.recv().map_err(io::Error::other)?
+        self.0.ok_or_else(|| io::Error::other("Terminal launch result was already taken"))?.recv().map_err(io::Error::other)?
     }
 }
 
@@ -72,7 +72,7 @@ impl WindowsSession {
         wake_owner: Arc<dyn Wake>,
     ) -> io::Result<PendingWindowsSession> {
         if size.rows == 0 || size.columns == 0 || i16::try_from(size.rows).is_err() || i16::try_from(size.columns).is_err() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Windows terminal dimensions are out of range"));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Terminal dimensions are out of range"));
         }
         let (result, pending) = mpsc::sync_channel(1);
         thread::Builder::new().name("shellcraft-conpty-start".into()).spawn(move || {
