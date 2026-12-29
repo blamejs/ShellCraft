@@ -74,6 +74,7 @@ pub struct Preview {
     palette: bool,
     focus_palette: bool,
     palette_submit_held: bool,
+    palette_result_focus: Option<egui::Id>,
     palette_return_focus: Option<egui::Id>,
     filter: String,
     vault_filter: String,
@@ -154,6 +155,10 @@ fn is_traversal_tab(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if !modifiers.any() || modifiers.shift_only())
 }
 
+fn is_palette_arrow(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. } if !modifiers.any())
+}
+
 fn consume_palette_shortcut(input: &mut egui::InputState) -> bool {
     let mut pressed = false;
     input.events.retain(|event| {
@@ -205,16 +210,12 @@ impl Metrics {
 }
 
 fn action(ui: &mut Ui, words: &Env, label: &'static str, enabled: bool) -> bool {
-    action_button(ui, words, text(words, label), enabled)
+    action_button(ui, words, text(words, label), enabled).clicked()
 }
 
-fn action_button(ui: &mut Ui, words: &Env, label: Cow<'static, str>, enabled: bool) -> bool {
+fn action_button(ui: &mut Ui, words: &Env, label: Cow<'static, str>, enabled: bool) -> egui::Response {
     let response = ui.add_enabled(enabled, egui::Button::new(label));
-    if !enabled {
-        response.on_disabled_hover_text(text(words, "Unavailable in this preview"));
-        return false;
-    }
-    response.clicked()
+    if enabled { response } else { response.on_disabled_hover_text(text(words, "Unavailable in this preview")) }
 }
 
 // Focus moves between the opener and Close, so one held key must not activate both.
@@ -367,6 +368,7 @@ impl Preview {
             palette: screen == Screen::Palette,
             focus_palette: screen == Screen::Palette,
             palette_submit_held: false,
+            palette_result_focus: None,
             palette_return_focus: None,
             filter: if screen == Screen::Palette { "run".into() } else { String::new() },
             vault_filter: String::new(),
@@ -411,6 +413,7 @@ impl Preview {
         self.palette = true;
         self.focus_palette = true;
         self.palette_return_focus = return_focus;
+        self.palette_result_focus = None;
     }
 
     fn close_palette(&mut self, ctx: &egui::Context) {
@@ -1116,6 +1119,7 @@ impl Preview {
     fn command_palette(&mut self, ctx: &egui::Context) {
         let words = &Env::of_root(ctx);
         let mut selection = None;
+        let mut result_focus = None;
         let screen = ctx.content_rect().size();
         let Metrics { size, space, .. } = Metrics::of(ctx);
         let id = egui::Id::unique("command-palette");
@@ -1196,7 +1200,14 @@ impl Preview {
                     let agent_alias_matches = matches!(command, Some(PaletteAction::Tab(2))) && agent_session_alias.contains(&query);
                     if label.to_lowercase().contains(&query) || agent_alias_matches {
                         has_match = true;
-                        if action_button(ui, words, label, command.is_some()) {
+                        let result = action_button(ui, words, label, command.is_some());
+                        if result.has_focus() {
+                            result_focus = Some(result.id);
+                            if self.palette_result_focus != result_focus {
+                                result.scroll_to_me(None);
+                            }
+                        }
+                        if result.clicked() {
                             selection = command;
                         } else if submit && let Some(command) = command {
                             multiple_enabled_matches |= submitted_match.replace(command).is_some();
@@ -1212,6 +1223,7 @@ impl Preview {
                 }
             });
         });
+        self.palette_result_focus = result_focus;
         ctx.accesskit_node_builder(id, |node| node.set_modal());
         if dialog.should_close() || selection.is_some() {
             self.close_palette(ctx);
@@ -1268,16 +1280,43 @@ impl eframe::App for Preview {
         self.track_header_menu_keys(input);
         self.restore_header_focus_after_release(ctx);
         self.palette_submit_held &= input.focused;
-        let mut query_has_traversal =
-            self.palette && input.focused && input.events.iter().any(is_traversal_tab) && ctx.memory(|memory| memory.has_focus(palette_search_id()));
-        if self.palette_submit_held || query_has_traversal {
+        let query_id = palette_search_id();
+        let palette_focused = self.palette && input.focused;
+        let query_focused = palette_focused && ctx.memory(|memory| memory.has_focus(query_id));
+        let composing = query_focused
+            && (egui::TextEdit::load_state(ctx, query_id).is_some_and(|state| state.preedit().is_some())
+                || input.events.iter().any(|event| matches!(event, egui::Event::Ime(_))));
+        let arrow_navigation = palette_focused
+            && !composing
+            && input
+                .events
+                .iter()
+                .rfind(|event| is_palette_arrow(event))
+                .is_some_and(|event| !query_focused || matches!(event, egui::Event::Key { key: Key::ArrowDown, .. }));
+        if arrow_navigation {
+            // Cardinal focus is finalized after this pass. Repaint to reveal the focused result.
+            ctx.request_repaint();
+        }
+        if query_focused && arrow_navigation {
+            // Let egui move from the search field into the result list. During composition the text field keeps its arrows.
+            ctx.memory_mut(|memory| {
+                if let Some(mut filter) = memory.focus_lock_filter() {
+                    filter.vertical_arrows = false;
+                    memory.set_focus_lock_filter(query_id, filter);
+                }
+            });
+        }
+        let mut query_has_traversal = query_focused && input.events.iter().any(is_traversal_tab);
+        if self.palette_submit_held || query_has_traversal || arrow_navigation {
             let mut before_tab = true;
             let mut after_backward_tab = false;
             // Read traversal order before egui consumes Tab. Backward focus can be deferred.
             input.events.retain(|event| match event {
                 egui::Event::Key { key: Key::Enter, pressed, modifiers, .. }
                     if self.palette_submit_held
-                        || (query_has_traversal && (before_tab || after_backward_tab) && *pressed && *modifiers == egui::Modifiers::NONE) =>
+                        || ((arrow_navigation || (query_has_traversal && (before_tab || after_backward_tab)))
+                            && *pressed
+                            && *modifiers == egui::Modifiers::NONE) =>
                 {
                     self.palette_submit_held = *pressed;
                     !*pressed
@@ -2060,6 +2099,40 @@ mod tests {
         assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
         let after = stage.frame(width);
         assert_eq!(after.node(after.tree.focus).label(), Some("Close"));
+    }
+
+    #[test]
+    fn palette_arrows_move_focus_without_running_another_result() {
+        let width = 900.0;
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.filter = "open".to_owned();
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
+        let open = stage.settled(width);
+        assert_eq!(open.node(open.tree.focus).label(), Some("Search commands"));
+
+        for (key, next) in
+            [(Key::ArrowDown, "Open settings"), (Key::ArrowDown, "Open accounts"), (Key::ArrowUp, "Open settings"), (Key::ArrowUp, "Search commands")]
+        {
+            let _ = stage.frame_with_events(width, tap(key));
+            let moved = stage.settled(width);
+            assert_eq!(moved.node(moved.tree.focus).label(), Some(next));
+        }
+
+        let mut navigation = tap(Key::ArrowDown);
+        navigation.extend(tap(Key::Enter));
+        let _ = stage.frame_with_events(width, navigation);
+        let moved = stage.settled(width);
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+        assert_eq!(moved.node(moved.tree.focus).label(), Some("Open settings"));
+
+        let _ = stage.frame_with_events(width, tap(Key::ArrowDown));
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        assert!(!stage.preview.palette && stage.preview.screen == Screen::Accounts);
     }
 
     #[test]
