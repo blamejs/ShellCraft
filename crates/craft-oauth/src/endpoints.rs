@@ -47,12 +47,8 @@ impl Endpoints {
             return Err(Error::Invalid(Field::AuthorizeUrl));
         }
         check_token_url(token_url)?;
-        if !all_in(client_id, MAX_VALUE, is_vschar) {
-            return Err(Error::Invalid(Field::ClientId));
-        }
-        if scopes.len() > MAX_ITEMS || !scopes.iter().all(|scope| all_in(scope, MAX_VALUE, is_nqchar)) {
-            return Err(Error::Invalid(Field::Scope));
-        }
+        check_client_id(client_id)?;
+        check_scopes(scopes)?;
         let usable = |(name, value): &&(&str, &str)| {
             all_in(name, MAX_VALUE, is_vschar) && value.len() <= MAX_VALUE && value.bytes().all(is_vschar) && !RESERVED.contains(name)
         };
@@ -106,11 +102,27 @@ fn query_names(url: &str) -> Vec<String> {
 /// A token endpoint: a URL [`check_url`] accepts whose query holds no field the token request sends
 /// in its body.
 pub(crate) fn check_token_url(url: &str) -> Result<(), Error> {
-    check_url(url, Field::TokenUrl)?;
-    if query_names(url).iter().any(|name| TOKEN_FIELDS.contains(&name.as_str())) {
-        return Err(Error::Invalid(Field::TokenUrl));
+    check_form_url(url, Field::TokenUrl, &TOKEN_FIELDS)
+}
+
+pub(crate) fn check_form_url(url: &str, field: Field, reserved: &[&str]) -> Result<(), Error> {
+    check_url(url, field)?;
+    if query_names(url).iter().any(|name| reserved.contains(&name.as_str())) {
+        return Err(Error::Invalid(field));
     }
     Ok(())
+}
+
+pub(crate) fn check_client_id(client_id: &str) -> Result<(), Error> {
+    if all_in(client_id, MAX_VALUE, is_vschar) { Ok(()) } else { Err(Error::Invalid(Field::ClientId)) }
+}
+
+pub(crate) fn check_scopes(scopes: &[&str]) -> Result<(), Error> {
+    if scopes.len() <= MAX_ITEMS && scopes.iter().all(|scope| all_in(scope, MAX_VALUE, is_nqchar)) {
+        Ok(())
+    } else {
+        Err(Error::Invalid(Field::Scope))
+    }
 }
 
 /// An `https` URL with a usable host and optional port, no fragment, no user information, and

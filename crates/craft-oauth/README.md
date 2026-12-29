@@ -6,6 +6,23 @@ opens the authorization request in the system browser, and the code comes back t
 redirect or is pasted into the app by the user. The provider's endpoints, client id and scopes are
 data the caller supplies; the crate holds no provider data.
 
+## Device sign-in
+
+The [OAuth 2.0 device authorization grant](https://www.rfc-editor.org/rfc/rfc8628) lets a user
+open a verification page and type a short code. Configure `DeviceEndpoints` with the provider's
+device endpoint, token endpoint, verification origin, public client id and scopes. Use
+`TokenClient::start_device` with the `https` feature. With another HTTPS client, send
+`DeviceEndpoints::authorization_request` and pass its response to `accept_authorization`.
+
+Show `DeviceFlow::verification_uri` and `user_code` together. The verification page must have
+the configured HTTPS origin. The device code remains in the flow and its token requests.
+Call `poll` with the current monotonic time and wait when it returns `DevicePoll::WaitUntil`.
+Send each `DevicePoll::Send` once, with a deadline no later than `expires_at`, and pass the
+result to `complete_poll`. Polling starts at the provider interval or five seconds by default.
+A slowdown adds five seconds to future intervals and a timeout doubles the interval. Approval
+returns tokens. Refusal or expiration ends the flow. To cancel, call `stop` and drop any
+outstanding request and transport future.
+
 ## The flow
 
 1. `Endpoints::new` checks the provider data: `https` endpoints without a fragment or user

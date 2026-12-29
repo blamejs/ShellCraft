@@ -1,6 +1,6 @@
 //! The token request and its response (RFC 6749 sections 4.1.3, 4.1.4, 5.1 and 5.2).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -15,22 +15,42 @@ pub const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
 /// The longest access or refresh token accepted, in bytes.
 const MAX_TOKEN: usize = 16 * 1024;
 
-/// The request that redeems an authorization code: a `POST` of a form body to the token endpoint.
+/// An OAuth form `POST`, usually to the token endpoint.
 ///
-/// The body holds the code and the code verifier, so it is cleared when the request is dropped.
+/// The body may hold an authorization code, code verifier or device code, so it is cleared when the request is dropped.
 /// Send it over HTTPS only, with `Content-Type` set to [`TokenRequest::content_type`] and
 /// `Accept: application/json`.
 pub struct TokenRequest {
     url: String,
     body: Zeroizing<String>,
+    expires_at: Option<Instant>,
 }
 
 impl TokenRequest {
-    pub(crate) fn new(url: String, body: Zeroizing<String>) -> Self {
-        Self { url, body }
+    pub(crate) fn form(url: &str, fields: &[(&str, &str)]) -> Self {
+        // Each value byte encodes to at most three bytes. Avoid growing the string after
+        // copying codes into it, which could leave a copy in the old allocation.
+        let capacity = fields.iter().map(|(name, value)| name.len() + 2 + 3 * value.len()).sum();
+        let mut body = Zeroizing::new(String::with_capacity(capacity));
+        let mut form = form_urlencoded::Serializer::new(&mut *body);
+        for (name, value) in fields {
+            form.append_pair(name, value);
+        }
+        form.finish();
+        Self { url: url.to_owned(), body, expires_at: None }
     }
 
-    /// The token endpoint.
+    pub(crate) fn expiring_at(mut self, expires_at: Instant) -> Self {
+        self.expires_at = Some(expires_at);
+        self
+    }
+
+    /// A device grant's absolute deadline. Other token requests have no grant deadline.
+    pub fn expires_at(&self) -> Option<Instant> {
+        self.expires_at
+    }
+
+    /// The endpoint that receives this request.
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -40,7 +60,7 @@ impl TokenRequest {
         "application/x-www-form-urlencoded"
     }
 
-    /// The form body, which holds the code and the code verifier.
+    /// The form body, which may include secret codes.
     pub fn expose_body(&self) -> &str {
         &self.body
     }

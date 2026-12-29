@@ -38,6 +38,10 @@ pub enum Field {
     AuthorizeUrl,
     /// The token endpoint URL.
     TokenUrl,
+    /// The endpoint that starts a device authorization grant.
+    DeviceAuthorizationUrl,
+    /// The configured or returned browser verification URL.
+    VerificationUrl,
     /// The client id.
     ClientId,
     /// A scope.
@@ -92,6 +96,14 @@ pub enum Error {
     Status(u16),
     /// The token response is not a usable token response.
     BadTokenResponse,
+    /// A device authorization response is missing required or usable fields.
+    BadDeviceResponse,
+    /// The user refused the device grant.
+    DeviceDenied,
+    /// The authorization server or the local deadline ended the device grant.
+    DeviceExpired,
+    /// The device flow is finished or a poll result was supplied without an outstanding poll.
+    DevicePollState,
     /// The token endpoint's host is not on the HTTPS client's allowlist. No connection was made.
     HostNotAllowed,
     /// The connection to the token endpoint could not be made.
@@ -135,6 +147,10 @@ impl fmt::Display for Error {
             Self::Refused { status, code } => write!(f, "the token endpoint refused the code ({status}): {code}"),
             Self::Status(status) => write!(f, "the token endpoint answered {status}"),
             Self::BadTokenResponse => f.write_str("the token endpoint's answer is not a token response"),
+            Self::BadDeviceResponse => f.write_str("the device authorization response is not usable"),
+            Self::DeviceDenied => f.write_str("the device authorization was denied"),
+            Self::DeviceExpired => f.write_str("the device authorization has expired"),
+            Self::DevicePollState => f.write_str("the device authorization cannot accept this polling operation"),
             Self::HostNotAllowed => f.write_str("the token endpoint's host is not on the provider's allowlist"),
             Self::Connect => f.write_str("the connection to the token endpoint failed"),
             Self::Tls => f.write_str("the TLS handshake with the token endpoint failed"),

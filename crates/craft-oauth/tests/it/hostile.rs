@@ -3,10 +3,11 @@
 //! RFC 6749 and RFC 9110 and the checks the crate documents.
 
 use std::net::{IpAddr, Ipv6Addr};
+use std::time::Instant;
 
 use craft_oauth::{
-    AuthorizationFlow, Endpoints, Error, Field, LoopbackListener, MAX_PROXY_HEAD, Proxy, TokenClient, parse_callback, parse_connect_reply,
-    parse_token_response,
+    AuthorizationFlow, DeviceEndpoints, Endpoints, Error, Field, LoopbackListener, MAX_PROXY_HEAD, Proxy, TokenClient, parse_callback,
+    parse_connect_reply, parse_token_response,
 };
 use craft_testkit::hostile::{HammerConfig, hammer};
 
@@ -61,6 +62,23 @@ fn mutated_listener_paths_are_refused_or_preserved_in_the_redirect() {
 
 fn printable(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| (0x20..0x7f).contains(&byte))
+}
+
+#[test]
+fn damaged_device_responses_fail_cleanly() {
+    let endpoints = DeviceEndpoints::new(AUTHORIZE, TOKEN, "https://login.example", CLIENT, &[]).unwrap();
+    let seed = br#"{"device_code":"d-\u0031","user_code":"ABCD","verification_uri":"https://login.example/verify","expires_in":90}"#;
+    let now = Instant::now();
+    hammer(&HammerConfig::new("craft-oauth device response", 4_000), seed, move |data| {
+        if let Ok(flow) = endpoints.accept_authorization(200, data, now) {
+            let url = flow.verification_uri().strip_prefix("https://").unwrap();
+            let authority = url.split(['/', '?']).next().unwrap();
+            let (host, port) = authority.split_once(':').unwrap_or((authority, "443"));
+            assert!(host.eq_ignore_ascii_case("login.example") && port.parse() == Ok(443_u16));
+            assert!(printable(flow.user_code()) && flow.user_code().len() <= 128);
+            assert!(flow.expires_at() > now);
+        }
+    });
 }
 
 #[test]

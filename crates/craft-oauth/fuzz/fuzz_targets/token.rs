@@ -1,7 +1,12 @@
 #![no_main]
 
-use craft_oauth::{Error, parse_token_response};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use craft_oauth::{DeviceEndpoints, Error, parse_token_response};
 use libfuzzer_sys::fuzz_target;
+
+static DEVICE_ENDPOINTS: OnceLock<DeviceEndpoints> = OnceLock::new();
 
 fn printable(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| (0x20..0x7f).contains(&byte))
@@ -18,5 +23,17 @@ fuzz_target!(|data: &[u8]| {
         Ok(_) => panic!("a refusal was read as tokens"),
         Err(Error::Refused { code, .. }) => assert!(printable(code.as_str())),
         Err(_) => {}
+    }
+    let endpoints = DEVICE_ENDPOINTS.get_or_init(|| {
+        DeviceEndpoints::new("https://auth.example/device", "https://auth.example/token", "https://login.example", "fixture", &[]).unwrap()
+    });
+    let now = Instant::now();
+    if let Ok(flow) = endpoints.accept_authorization(200, data, now) {
+        let url = flow.verification_uri().strip_prefix("https://").unwrap();
+        let authority = url.split(['/', '?']).next().unwrap();
+        let (host, port) = authority.split_once(':').unwrap_or((authority, "443"));
+        assert!(host.eq_ignore_ascii_case("login.example") && port.parse() == Ok(443_u16));
+        assert!(printable(flow.user_code()) && flow.user_code().len() <= 128);
+        assert!(flow.expires_at() > now);
     }
 });
