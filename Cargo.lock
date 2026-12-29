@@ -1378,6 +1378,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "memchr",
  "rustls",
  "serde",
  "serde_json",
