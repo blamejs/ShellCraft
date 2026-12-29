@@ -27,9 +27,14 @@ const CATALOGS: &Embedded = &[];
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (catalog, _) = I18n::new(CATALOGS, &[]);
-    let language = catalog.system_lang();
-    let words = Words::from_i18n(Arc::new(catalog), language);
+    let words = match CATALOGS {
+        [] => Words::english(),
+        catalogs => {
+            let (catalog, _) = I18n::new(catalogs, &[]);
+            let language = catalog.system_lang();
+            Words::from_i18n(Arc::new(catalog), language)
+        }
+    };
     match run(&args, &mut io::stdout().lock(), &words) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
