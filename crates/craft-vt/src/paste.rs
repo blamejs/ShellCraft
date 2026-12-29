@@ -105,7 +105,7 @@ impl<'a> PasteEncoder<'a> {
 
             let limit = self.text.len().min(budget).min(output.len() - written);
             let span = &self.text[..limit];
-            let count = span.iter().position(|&byte| !copy_as_is(byte)).unwrap_or(limit);
+            let count = copy_prefix(span);
             output[written..written + count].copy_from_slice(&span[..count]);
             self.text = &self.text[count..];
             written += count;
@@ -118,6 +118,22 @@ impl<'a> PasteEncoder<'a> {
 
 fn discard(byte: u8) -> bool {
     byte < b' ' && !matches!(byte, b'\t' | b'\n' | 0x0C | b'\r')
+}
+
+fn copy_prefix(bytes: &[u8]) -> usize {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (index, word) in words.iter().enumerate() {
+        // A byte is below 0x20 only if its three high bits are all clear. Fold those bits
+        // into each byte's top bit to let ordinary text skip the per-byte normalization check.
+        let bits = u64::from_ne_bytes(*word);
+        if (bits | (bits << 1) | (bits << 2)) & HIGH_BITS != HIGH_BITS
+            && let Some(offset) = word.iter().position(|&byte| !copy_as_is(byte))
+        {
+            return index * word.len() + offset;
+        }
+    }
+    bytes.len() - tail.len() + tail.iter().position(|&byte| !copy_as_is(byte)).unwrap_or(tail.len())
 }
 
 fn copy_as_is(byte: u8) -> bool {
