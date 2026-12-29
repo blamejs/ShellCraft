@@ -123,6 +123,14 @@ fn reflowed_viewport_retains_rows_below_the_cursor_when_the_view_shrinks() -> Re
     assert!(viewport.copy_stored_row(2, &mut narrow));
     assert_eq!(narrow, [Cell::Single('t'), Cell::Single('h'), Cell::Single('r')]);
 
+    viewport.set_size(3, 3)?;
+    assert_eq!(viewport.visible_rows(), 0..3);
+    assert_eq!(viewport.cursor(), Some(ReflowCursor { position: Cursor { row: 1, column: 1 }, pending_wrap: false }));
+    viewport.set_size(3, 1)?;
+    assert_eq!(viewport.visible_rows(), 1..2);
+    assert_eq!(viewport.stored_row_id(1), Some(cursor_line));
+    assert_eq!(viewport.cursor(), Some(ReflowCursor { position: Cursor { row: 0, column: 1 }, pending_wrap: false }));
+
     viewport.set_size(1, 2)?;
     viewport.set_size(5, 4)?;
     assert_eq!(viewport.visible_rows(), 0..4);
