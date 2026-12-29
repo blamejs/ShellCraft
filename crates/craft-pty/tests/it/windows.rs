@@ -16,7 +16,15 @@ fn invalid_dimensions_and_working_directories_are_refused() {
     let mut command = CommandBuilder::new("cmd.exe");
     command.args(["/d", "/c", "exit", "0"]).current_dir(missing);
     let error = ConPty::spawn(command, PtySize::default()).err().unwrap();
-    assert_eq!(error.to_string(), "could not start the program in the Windows pseudoconsole");
+    assert!(error.raw_os_error().is_some(), "{error}");
+}
+
+#[test]
+fn a_bad_executable_reports_the_windows_startup_error() {
+    let source_file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let error = ConPty::spawn(CommandBuilder::new(source_file), PtySize::default()).err().unwrap();
+    // ERROR_BAD_EXE_FORMAT: Windows found the file, but could not run it.
+    assert_eq!(error.raw_os_error(), Some(193), "{error}");
 }
 
 #[test]

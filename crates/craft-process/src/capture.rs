@@ -86,7 +86,9 @@ impl Capped {
     }
 
     pub(crate) fn take(&mut self) -> Stream {
-        Stream { head: std::mem::take(&mut self.head), tail: self.tail.drain(..).collect(), total: self.total }
+        // Reuse a full ring without giving the returned stream spare capacity.
+        let tail = if self.tail.len() == self.tail.capacity() { std::mem::take(&mut self.tail).into() } else { self.tail.drain(..).collect() };
+        Stream { head: std::mem::take(&mut self.head), tail, total: self.total }
     }
 }
 

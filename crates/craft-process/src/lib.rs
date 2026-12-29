@@ -25,32 +25,30 @@
 //!   bytes (at most 16 KiB).
 //! - The program starts in a new process group on Unix and in a Job Object on Windows. When the
 //!   run ends, for any reason, the whole group or job is killed, along with every background
-//!   process the program started in it. Two kinds of process are outside it and can outlive the
-//!   run and hold its pipes open: on Unix, one that leaves the group (with `setsid` or `setpgid`);
-//!   on Windows, one the program starts in the moment before it is added to the job, and any
-//!   process started by a program that exits before it can be added (the run then has no job).
-//!   [`Output::streams_closed`] says whether the pipes closed; output that arrives after the
-//!   result is discarded. The reader thread of such a pipe stays blocked until data arrives or the
-//!   last process holding the pipe closes it.
+//!   process the program started in it. Windows assigns the program to the job before it runs.
+//!   An output pipe can remain open after the program exits if a process outside the group or job
+//!   holds its writer. The supervisor allows two seconds to drain it, then stops pending output
+//!   reads on Unix and Windows and returns with [`Output::streams_closed`] false. A callback
+//!   already running may continue until it returns. No further output is captured.
 //!
 //! On Unix nothing else in the app may reap the programs this crate starts: no `SIGCHLD` set to
 //! `SIG_IGN` or with `SA_NOCLDWAIT`, and no `waitpid(-1)` loop. The process id of the program, which
 //! is also the id of its group, stays reserved only until the program is reaped. If something else
-//! reaps it first, the run can end in [`ErrorKind::Wait`], and when the group is empty and the system
-//! has given its id to a new group, the kill at the end of the run signals that group.
+//! reaps it first, the run can end in [`ErrorKind::Wait`].
 //!
 //! [`read_capped`] reads a whole regular file with a size limit, and [`which`] finds a program on
 //! `PATH` without running anything.
 //!
 //! # Thread model and costs
 //!
-//! [`Command::spawn`] returns at once. Each run then has one supervisor thread, one reader thread
-//! per output stream, and, for [`Stdin::Bytes`], one writer thread that ends when the bytes are
-//! written. A reader blocks only on its own pipe. The supervisor waits on a channel that the
+//! [`Command::spawn`] starts the program synchronously. Each run then has one supervisor thread,
+//! one reader thread per output stream, and, for [`Stdin::Bytes`], one writer thread. A reader waits
+//! for its own pipe or for capture to stop. The supervisor waits on a channel that the
 //! readers and [`RunningProcess::kill`] write to, with a timeout of at most 25 ms between checks
 //! of the exit status, the cancel token and the deadlines. [`Command::run`] and
-//! [`RunningProcess::wait`] block the calling thread until the run ends: never call them on a UI
-//! thread; poll [`RunningProcess::try_result`] there instead.
+//! [`RunningProcess::wait`] keep the caller waiting until the result is ready. To keep a UI
+//! responsive, call [`Command::spawn`] on a worker and poll [`RunningProcess::try_result`] on the
+//! UI thread after receiving the handle.
 //!
 //! A run costs one process start, three or four thread starts and one 64 KiB read buffer per
 //! stream. Each read appends to its stream's buffer under an uncontended lock, and a line callback
@@ -61,6 +59,7 @@ mod capture;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+mod output_pipe;
 mod platform;
 pub mod process;
 pub mod read;
