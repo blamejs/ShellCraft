@@ -72,6 +72,7 @@ type Key = (u8, Option<i64>, usize);
 const STICKY: u8 = 0;
 const AVAILABLE: u8 = 1;
 const LIMITED: u8 = 2;
+const SMALL_BINDING_LIMIT: usize = 8;
 
 /// The accounts of a binding in the order a call tries them.
 ///
@@ -79,9 +80,21 @@ const LIMITED: u8 = 2;
 /// call now come first; accounts with a limit in effect follow, soonest reset first. A
 /// [`Binding::Single`] or [`Binding::Pinned`] order holds its one account, with its limit if it
 /// has one, so the caller can wait out a brief limit or report a lasting one with its reset time.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Order<'a> {
-    entries: Vec<Entry<'a>>,
+    entries: OrderEntries<'a>,
+}
+
+#[derive(Clone)]
+enum OrderEntries<'a> {
+    Single(Entry<'a>),
+    Many(Vec<Entry<'a>>),
+}
+
+impl fmt::Debug for Order<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Order").field("entries", &self.entries()).finish()
+    }
 }
 
 /// One account of an [`Order`] with its sort key.
@@ -100,14 +113,21 @@ impl PartialEq for Order<'_> {
 impl Eq for Order<'_> {}
 
 impl<'a> Order<'a> {
+    fn entries(&self) -> &[Entry<'a>] {
+        match &self.entries {
+            OrderEntries::Single(entry) => std::slice::from_ref(entry),
+            OrderEntries::Many(entries) => entries,
+        }
+    }
+
     /// The accounts in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Pick<'a>> + '_ {
-        self.entries.iter().map(|entry| entry.pick)
+        self.entries().iter().map(|entry| entry.pick)
     }
 
     /// The account a call tries first.
     pub fn first(&self) -> Option<Pick<'a>> {
-        self.entries.first().map(|entry| entry.pick)
+        self.entries().first().map(|entry| entry.pick)
     }
 
     /// The first account that can take the call now.
@@ -117,12 +137,12 @@ impl<'a> Order<'a> {
 
     /// The number of accounts.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries().len()
     }
 
     /// Whether the order holds no account. [`order`] never returns an empty order.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries().is_empty()
     }
 }
 
@@ -144,9 +164,10 @@ impl<'a> Order<'a> {
 /// gives [`Unavailable::NoAccount`].
 ///
 /// Ties keep list order, so the result is the same for the same input. For a list of n accounts,
-/// an ordered or balanced call allocates the result and a hash set of the ids seen, hashes each
-/// id once, calls `state` once per distinct id, checks the call's meters once per account that
-/// is on and usable here, and sorts those accounts once: O(n log n) in all.
+/// an ordered or balanced call allocates the result and, for a larger list, a set of the ids
+/// already seen. Smaller lists check duplicates against their preceding entries. The call looks
+/// up `state` once per distinct id, checks the meters once per usable account, and sorts those
+/// accounts once: O(n log n) in all.
 pub fn order<'a, 's>(
     binding: Binding<'a>,
     sticky: Option<&AccountId>,
@@ -161,9 +182,13 @@ pub fn order<'a, 's>(
         Binding::Pinned(id) => return one(id, meters, now, &state),
     };
     let mut entries: Vec<Entry<'a>> = Vec::with_capacity(list.len());
-    let mut seen: HashSet<&AccountId> = HashSet::with_capacity(list.len());
+    let mut seen = (list.len() > SMALL_BINDING_LIMIT).then(|| HashSet::with_capacity(list.len()));
     for (index, account) in list.iter().enumerate() {
-        if !seen.insert(account) {
+        let first = match &mut seen {
+            Some(seen) => seen.insert(account),
+            None => !list[..index].contains(account),
+        };
+        if !first {
             continue;
         }
         let Some(account_state) = state(account) else { continue };
@@ -185,7 +210,7 @@ pub fn order<'a, 's>(
     // The index makes every key distinct, so the unstable sort gives the same result as a stable
     // one without its buffer.
     entries.sort_unstable_by_key(|entry| entry.key);
-    Ok(Order { entries })
+    Ok(Order { entries: OrderEntries::Many(entries) })
 }
 
 /// The order of a binding with one account, or why that account cannot be used here.
@@ -207,5 +232,6 @@ fn one<'a, 's>(
     }
     let limit = account_state.synced.limit(meters, now);
     let group = if limit.is_some() { LIMITED } else { AVAILABLE };
-    Ok(Order { entries: vec![Entry { key: (group, None, 0), pick: Pick { account, limit } }] })
+    let entry = Entry { key: (group, None, 0), pick: Pick { account, limit } };
+    Ok(Order { entries: OrderEntries::Single(entry) })
 }
