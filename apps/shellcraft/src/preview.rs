@@ -74,6 +74,7 @@ pub struct Preview {
     palette: bool,
     focus_palette: bool,
     palette_submit_held: bool,
+    palette_result_focus: Option<egui::Id>,
     palette_return_focus: Option<egui::Id>,
     filter: String,
     vault_filter: String,
@@ -209,16 +210,12 @@ impl Metrics {
 }
 
 fn action(ui: &mut Ui, words: &Env, label: &'static str, enabled: bool) -> bool {
-    action_button(ui, words, text(words, label), enabled)
+    action_button(ui, words, text(words, label), enabled).clicked()
 }
 
-fn action_button(ui: &mut Ui, words: &Env, label: Cow<'static, str>, enabled: bool) -> bool {
+fn action_button(ui: &mut Ui, words: &Env, label: Cow<'static, str>, enabled: bool) -> egui::Response {
     let response = ui.add_enabled(enabled, egui::Button::new(label));
-    if !enabled {
-        response.on_disabled_hover_text(text(words, "Unavailable in this preview"));
-        return false;
-    }
-    response.clicked()
+    if enabled { response } else { response.on_disabled_hover_text(text(words, "Unavailable in this preview")) }
 }
 
 // Focus moves between the opener and Close, so one held key must not activate both.
@@ -371,6 +368,7 @@ impl Preview {
             palette: screen == Screen::Palette,
             focus_palette: screen == Screen::Palette,
             palette_submit_held: false,
+            palette_result_focus: None,
             palette_return_focus: None,
             filter: if screen == Screen::Palette { "run".into() } else { String::new() },
             vault_filter: String::new(),
@@ -415,6 +413,7 @@ impl Preview {
         self.palette = true;
         self.focus_palette = true;
         self.palette_return_focus = return_focus;
+        self.palette_result_focus = None;
     }
 
     fn close_palette(&mut self, ctx: &egui::Context) {
@@ -1114,6 +1113,7 @@ impl Preview {
     fn command_palette(&mut self, ctx: &egui::Context) {
         let words = &Env::of_root(ctx);
         let mut selection = None;
+        let mut result_focus = None;
         let screen = ctx.content_rect().size();
         let Metrics { size, space, .. } = Metrics::of(ctx);
         let id = egui::Id::unique("command-palette");
@@ -1194,7 +1194,14 @@ impl Preview {
                     let agent_alias_matches = matches!(command, Some(PaletteAction::Tab(2))) && agent_session_alias.contains(&query);
                     if label.to_lowercase().contains(&query) || agent_alias_matches {
                         has_match = true;
-                        if action_button(ui, words, label, command.is_some()) {
+                        let result = action_button(ui, words, label, command.is_some());
+                        if result.has_focus() {
+                            result_focus = Some(result.id);
+                            if self.palette_result_focus != result_focus {
+                                result.scroll_to_me(None);
+                            }
+                        }
+                        if result.clicked() {
                             selection = command;
                         } else if submit && let Some(command) = command {
                             multiple_enabled_matches |= submitted_match.replace(command).is_some();
@@ -1210,6 +1217,7 @@ impl Preview {
                 }
             });
         });
+        self.palette_result_focus = result_focus;
         ctx.accesskit_node_builder(id, |node| node.set_modal());
         if dialog.should_close() || selection.is_some() {
             self.close_palette(ctx);
@@ -1274,9 +1282,15 @@ impl eframe::App for Preview {
                 || input.events.iter().any(|event| matches!(event, egui::Event::Ime(_))));
         let arrow_navigation = palette_focused
             && !composing
-            && input.events.iter().rfind(|event| is_palette_arrow(event)).is_some_and(|event| {
-                !query_focused || matches!(event, egui::Event::Key { key: Key::ArrowDown, .. })
-            });
+            && input
+                .events
+                .iter()
+                .rfind(|event| is_palette_arrow(event))
+                .is_some_and(|event| !query_focused || matches!(event, egui::Event::Key { key: Key::ArrowDown, .. }));
+        if arrow_navigation {
+            // Cardinal focus is finalized after this pass. Repaint to reveal the focused result.
+            ctx.request_repaint();
+        }
         if query_focused && arrow_navigation {
             // Let egui move from the search field into the result list. During composition the text field keeps its arrows.
             ctx.memory_mut(|memory| {
@@ -2089,12 +2103,9 @@ mod tests {
         let open = stage.settled(width);
         assert_eq!(open.node(open.tree.focus).label(), Some("Search commands"));
 
-        for (key, next) in [
-            (Key::ArrowDown, "Open settings"),
-            (Key::ArrowDown, "Open accounts"),
-            (Key::ArrowUp, "Open settings"),
-            (Key::ArrowUp, "Search commands"),
-        ] {
+        for (key, next) in
+            [(Key::ArrowDown, "Open settings"), (Key::ArrowDown, "Open accounts"), (Key::ArrowUp, "Open settings"), (Key::ArrowUp, "Search commands")]
+        {
             let _ = stage.frame_with_events(width, tap(key));
             let moved = stage.settled(width);
             assert_eq!(moved.node(moved.tree.focus).label(), Some(next));
