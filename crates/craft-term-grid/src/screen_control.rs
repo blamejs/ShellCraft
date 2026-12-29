@@ -48,6 +48,7 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
                 self.scroll_margin(count, matches!(control, ScreenControl::ScrollUp(_)));
             }
             ScreenControl::Tabs(tab) => self.apply_tab_control(tab),
+            ScreenControl::HardReset => self.hard_reset(),
         }
     }
 

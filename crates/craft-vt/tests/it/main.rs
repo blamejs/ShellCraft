@@ -5,7 +5,7 @@ mod rendition;
 
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vt::rendition::Rendition;
-use craft_vt::{Parser, Query, SgrParams, Sink};
+use craft_vt::{Parser, Query, ScreenControl, SgrParams, Sink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -15,6 +15,7 @@ enum Action {
     Backspace,
     Tab,
     Query(Query),
+    HardReset,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -46,6 +47,11 @@ impl Sink for Record {
     }
     fn query(&mut self, query: Query) {
         self.actions.push(Action::Query(query));
+    }
+    fn screen_control(&mut self, control: ScreenControl) {
+        if control == ScreenControl::HardReset {
+            self.actions.push(Action::HardReset);
+        }
     }
 }
 
@@ -282,6 +288,25 @@ mod key_encoding {
             assert_eq!(encode_legacy_key(LegacyKey::Insert, modifiers).as_bytes(), &[0x1B, b'[', b'2', b';', parameter, b'~']);
             assert_eq!(encode_legacy_key(LegacyKey::F12, modifiers).as_bytes(), &[0x1B, b'[', b'2', b'4', b';', parameter, b'~']);
         }
+    }
+}
+
+#[test]
+fn hard_reset_is_dispatched_in_order_at_each_read_boundary() {
+    let bytes = b"a\x1bcB\x1b cC\x1b[!pD\x1b(cE\x1bcF";
+    let expected = [
+        Action::Print('a'),
+        Action::HardReset,
+        Action::Print('B'),
+        Action::Print('C'),
+        Action::Print('D'),
+        Action::Print('E'),
+        Action::HardReset,
+        Action::Print('F'),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split at {split}");
     }
 }
 

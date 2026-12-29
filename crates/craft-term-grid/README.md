@@ -46,7 +46,8 @@ margins. A full-screen upward scroll can preserve rows in primary scrollback.
 
 Fullscreen applications can switch to an alternate screen without discarding the primary
 screen's contents or scrollback. The alternate buffer is the size of the viewport and has
-no scrollback. Cursor saves are independent for each buffer and restore the position,
+no scrollback. A hard reset returns to a clear primary screen, restores the initial modes,
+and keeps saved scrollback. Cursor saves are independent for each buffer and restore the position,
 origin mode, autowrap mode, and pending wrap. Entering mode 1049 clears the alternate screen while keeping
 the cursor in place. A screen switch damages the entire viewport.
 

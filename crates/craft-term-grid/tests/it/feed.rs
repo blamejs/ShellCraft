@@ -618,6 +618,55 @@ fn fullscreen_program_returns_to_the_shell_cursor_and_output() -> Result<(), Gri
 }
 
 #[test]
+fn hard_reset_clears_both_displays_and_restores_startup_state_without_losing_scrollback() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(12, 4, 4)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[31mabcdefghijklmnopqrstuvwxYZ\r\nline2\r\nline3\r\n");
+    assert_eq!(grid.history_len(), 2);
+    assert_eq!(grid.history_row_wrapped(1), Some(true));
+    let saved_line = grid.history_row_id(0);
+    let saved_rendition = grid.history_rendition(1, 0);
+    assert_eq!(saved_rendition.map(|style| style.foreground), Some(Color::Indexed(1)));
+
+    feed.advance(&mut grid, b"\x1b[?1049h\x1b[2;3r\x1b[?6h\x1b[?7l\x1b[3g\x1b[44malt\x1b7");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('a')));
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('a')));
+    feed.advance(&mut grid, b"c");
+
+    assert_eq!(grid.cursor(), Cursor::default());
+    assert!(grid.changed_rows().eq(0..grid.rows()));
+    for row in 0..4 {
+        for column in 0..12 {
+            assert_eq!(grid.cell(row, column), Some(Cell::Blank), "row {row}, column {column}");
+        }
+    }
+    assert_eq!(grid.cell_rendition(1, 0), Some(Rendition::default()));
+    assert_eq!(grid.history_len(), 2);
+    assert_eq!(grid.history_row_id(0), saved_line);
+    assert_eq!(grid.history_cell(0, 0), Some(Cell::Single('a')));
+    assert_eq!(grid.history_cell(1, 0), Some(Cell::Single('m')));
+    assert_eq!(grid.history_rendition(1, 0), saved_rendition);
+    assert_eq!(grid.history_row_wrapped(0), Some(true));
+    assert_eq!(grid.history_row_wrapped(1), Some(false));
+
+    feed.advance(&mut grid, b"\x1b8\tN\x1b[1;12HXY");
+    assert_eq!(grid.cell(0, 8), Some(Cell::Single('N')));
+    assert_eq!(grid.cell(0, 11), Some(Cell::Single('X')));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('Y')));
+    assert_eq!(grid.cell_rendition(0, 8), Some(Rendition::default()));
+
+    feed.advance(&mut grid, b"\x1b[?47h\x1b8");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell_rendition(1, 0), Some(Rendition::default()));
+    assert_eq!(grid.cursor(), Cursor::default());
+    feed.advance(&mut grid, b"\x1b[?47l");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('Y')));
+    Ok(())
+}
+
+#[test]
 fn entering_1049_clears_the_alternate_cells_and_keeps_the_cursor_position() -> Result<(), GridError> {
     let mut grid = Grid::new(5, 3, 0)?;
     let mut feed = TerminalFeed::new();

@@ -1,11 +1,12 @@
 use std::num::NonZeroU32;
 
-use craft_vt::ScreenSwitch;
 use craft_vt::rendition::Rendition;
+use craft_vt::{ScreenSwitch, TabControl};
 
 use crate::cell_style::{CellStyle, RowStyle, StylePlane, WrapAnchor};
 
 use crate::reflow::CursorAffinity;
+use crate::scroll_region::ScrollRegion;
 use crate::{Cell, Cursor, GridError, MAX_CELLS, RowId, TerminalGrid, next_row_id};
 
 #[derive(Clone, Copy)]
@@ -274,6 +275,31 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
             self.cursor_wide_trail_hidden = wide_trail_hidden;
             self.cursor_affinity = (affinity != CursorAffinity::Natural).then_some((self.cursor, affinity));
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn hard_reset(&mut self) {
+        self.switch_screen(false, ScreenSwitch::Preserve);
+        if RENDITION {
+            self.set_rendition(Rendition::default());
+        }
+        self.screen.saved_cursor = SavedCursor::default();
+        self.inactive_screen.saved_cursor = SavedCursor::default();
+        self.screen.clear_resize_context();
+        if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|row| self.history_row(row)) {
+            // Keep saved cells but disconnect any continuation into the erased viewport.
+            self.screen.wrap_at[slot] = None;
+        }
+        for row in 0..self.rows {
+            self.blank_slot(self.screen_row(row));
+        }
+        self.inactive_screen.clear(&mut self.next_row_serial, self.columns, CellStyle::DEFAULT);
+        self.scroll_region = ScrollRegion::full(self.rows);
+        self.auto_wrap = true;
+        self.apply_tab_control(TabControl::Reset);
+        self.set_cursor(0, 0);
+        self.damage.mark_all();
     }
 
     pub(super) fn switch_screen(&mut self, alternate: bool, mode: ScreenSwitch) {

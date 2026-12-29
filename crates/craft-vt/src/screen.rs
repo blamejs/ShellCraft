@@ -70,6 +70,8 @@ pub enum ScreenControl {
     ScrollUp(u16),
     ScrollDown(u16),
     Tabs(TabControl),
+    /// Start with a clean display and restore the terminal's initial screen state.
+    HardReset,
 }
 
 pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl> {
