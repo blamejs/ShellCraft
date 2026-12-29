@@ -173,6 +173,20 @@ fn consume_palette_shortcut(input: &mut egui::InputState) -> bool {
     pressed
 }
 
+fn consume_settings_shortcut(input: &mut egui::InputState) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key { key: Key::Comma, modifiers, pressed: true, repeat, .. } = event
+            && modifiers.matches_exact(egui::Modifiers::COMMAND)
+        {
+            pressed |= !*repeat;
+            return false;
+        }
+        true
+    });
+    pressed
+}
+
 #[cfg(test)]
 mod palette_shortcut_tests {
     use super::*;
@@ -266,6 +280,12 @@ fn mark_heading(ui: &Ui, response: &egui::Response, level: usize) {
 fn heading(ui: &mut Ui, title: impl Into<RichText>, level: usize) {
     let response = ui.heading(title);
     mark_heading(ui, &response, level);
+}
+
+fn reveal_keyboard_focus(response: &egui::Response) {
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
 }
 
 fn group_heading(ui: &mut Ui, words: &Env, title: &'static str) {
@@ -500,7 +520,7 @@ impl Preview {
         }
     }
 
-    fn chrome(&mut self, ui: &mut Ui) {
+    fn chrome(&mut self, ui: &mut Ui, open_settings: bool) {
         let words = &Env::of(ui);
         let Metrics { size, space, title, .. } = Metrics::of(ui.ctx());
         ui.horizontal_wrapped(|ui| {
@@ -591,7 +611,16 @@ impl Preview {
                     self.notifications = true;
                     self.focus_notifications = true;
                 }
-                if action(ui, words, "Settings", true) {
+                let shortcut = if cfg!(target_os = "macos") { "⌘ ," } else { "Ctrl+," };
+                let settings = ui.button(text(words, "Settings")).on_hover_text(shortcut);
+                ui.ctx().accesskit_node_builder(settings.id, |node| {
+                    node.set_keyboard_shortcut(shortcut);
+                    node.set_description(shortcut);
+                });
+                if open_settings && self.screen != Screen::Settings {
+                    settings.request_focus();
+                }
+                if open_settings || settings.clicked() {
                     self.change_screen(Screen::Settings, false);
                 }
             });
@@ -621,6 +650,7 @@ impl Preview {
                 (3, "craft-libs", "Idle"),
             ] {
                 let session = ui.selectable_label(self.tab == index, text(words, label));
+                reveal_keyboard_focus(&session);
                 if session.clicked() {
                     // The Projects sidebar stays visible on both session screens.
                     self.select_tab(index, !session.has_focus());
@@ -631,7 +661,9 @@ impl Preview {
             group_heading(ui, words, "Hosts");
             for (name, state) in HOSTS {
                 ui.horizontal(|ui| {
-                    if ui.button(name).clicked() {
+                    let host = ui.button(name);
+                    reveal_keyboard_focus(&host);
+                    if host.clicked() {
                         self.open_host(name);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, state)));
@@ -642,7 +674,9 @@ impl Preview {
             for (name, value, label) in ACCOUNTS {
                 let quota = ui
                     .horizontal(|ui| {
-                        if ui.button(name).clicked() {
+                        let account = ui.button(name);
+                        reveal_keyboard_focus(&account);
+                        if account.clicked() {
                             self.open_screen(Screen::Accounts);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.colored_label(self.quota_color(ui, value), text(words, label)))
@@ -672,17 +706,22 @@ impl Preview {
         )
     }
 
-    fn terminal(&mut self, ui: &mut Ui) {
+    fn session_tabs(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         ui.horizontal_wrapped(|ui| {
             for (index, label) in TABS.iter().enumerate() {
-                if ui.selectable_label(self.tab == index, text(words, label)).clicked() {
-                    self.select_tab(index, true);
+                let tab = ui.selectable_label(self.tab == index, text(words, label));
+                if tab.clicked() {
+                    self.select_tab(index, !tab.has_focus());
                 }
             }
             actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
         });
         ui.separator();
+    }
+
+    fn terminal(&mut self, ui: &mut Ui) {
+        let words = &Env::of(ui);
         let size = ui.available_size();
         let width = (size.x - ui.spacing().item_spacing.x).max(0.0);
         ui.horizontal_top(|ui| {
@@ -1410,6 +1449,7 @@ impl eframe::App for Preview {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let open_settings = !self.palette && !egui::Popup::is_any_open(&ctx) && ctx.input_mut(consume_settings_shortcut);
         if ctx.input_mut(consume_palette_shortcut) {
             if self.palette {
                 self.close_palette(&ctx);
@@ -1420,7 +1460,7 @@ impl eframe::App for Preview {
 
         let Metrics { size, space, .. } = Metrics::of(&ctx);
         let chrome_frame = Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(space.pad.control).stroke(ui.visuals().window_stroke);
-        egui::Panel::top("chrome").frame(chrome_frame).show(ui, |ui| self.chrome(ui));
+        egui::Panel::top("chrome").frame(chrome_frame).show(ui, |ui| self.chrome(ui, open_settings && !self.palette));
         egui::Panel::bottom("status").frame(chrome_frame).show(ui, |ui| {
             let words = &Env::of(ui);
             ui.horizontal_wrapped(|ui| {
@@ -1463,25 +1503,30 @@ impl eframe::App for Preview {
                 }
             });
         }
-        egui::CentralPanel::default().show(ui, |ui| match self.screen {
-            Screen::Terminal => self.terminal(ui),
-            screen => {
-                let scrollbar = match screen {
-                    Screen::Accounts => "Accounts and usage",
-                    Screen::Settings => self.settings,
-                    _ => screen.label(),
-                };
-                ScrollArea::vertical()
-                    .id_salt(screen.label())
-                    .vertical_scroll_bar_label(text(&Env::of(ui), scrollbar))
-                    .show(ui, |ui| match screen {
-                        Screen::Accounts => self.accounts(ui),
-                        Screen::Hosts => self.hosts(ui),
-                        Screen::Agent => self.agent(ui),
-                        Screen::Settings => self.settings(ui),
-                        Screen::Terminal | Screen::Palette | Screen::Tools => {}
-                    })
-                    .inner
+        egui::CentralPanel::default().show(ui, |ui| {
+            if matches!(self.screen, Screen::Terminal | Screen::Agent) {
+                self.session_tabs(ui);
+            }
+            match self.screen {
+                Screen::Terminal => self.terminal(ui),
+                screen => {
+                    let scrollbar = match screen {
+                        Screen::Accounts => "Accounts and usage",
+                        Screen::Settings => self.settings,
+                        _ => screen.label(),
+                    };
+                    ScrollArea::vertical()
+                        .id_salt(screen.label())
+                        .vertical_scroll_bar_label(text(&Env::of(ui), scrollbar))
+                        .show(ui, |ui| match screen {
+                            Screen::Accounts => self.accounts(ui),
+                            Screen::Hosts => self.hosts(ui),
+                            Screen::Agent => self.agent(ui),
+                            Screen::Settings => self.settings(ui),
+                            Screen::Terminal | Screen::Palette | Screen::Tools => {}
+                        })
+                        .inner
+                }
             }
         });
 
@@ -1894,6 +1939,74 @@ mod tests {
 
         let released = stage.frame_with_events(width, vec![event(Key::Escape, false)]);
         assert_eq!(released.tree.focus, entry.accesskit_id());
+    }
+
+    #[test]
+    fn session_tab_focus_stays_with_the_tab_across_agent_and_terminal() {
+        let width = 900.0;
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        let mut stage = Stage::new(Screen::Terminal);
+        let mut picture = stage.settled(width);
+        for _ in 0..40 {
+            if picture.node(picture.tree.focus).label() == Some("Agent session") {
+                break;
+            }
+            picture = stage.frame_with_events(width, tap(Key::Tab));
+        }
+        let agent_tab = picture.tree.focus;
+        assert_eq!(picture.node(agent_tab).label(), Some("Agent session"));
+
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        let agent = stage.settled(width);
+        assert!(agent.reads("Conversation"));
+        assert_eq!(agent.tree.focus, agent_tab);
+        let next = stage.frame_with_events(width, tap(Key::Tab));
+        let terminal_tab = next.tree.focus;
+        assert_eq!(next.node(terminal_tab).label(), Some("craft-libs"));
+
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        let terminal = stage.settled(width);
+        assert!(stage.preview.screen == Screen::Terminal && stage.preview.tab == 3);
+        assert_eq!(terminal.tree.focus, terminal_tab);
+    }
+
+    #[test]
+    fn settings_shortcut_respects_the_modal_and_uses_toolbar_focus() {
+        let width = 900.0;
+        let shortcut =
+            |pressed| egui::Event::Key { key: Key::Comma, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        let activate = || vec![shortcut(true), shortcut(false)];
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
+        let _ = stage.settled(width);
+        let _ = stage.frame_with_events(width, vec![shortcut(true)]);
+        let modal = stage.settled(width);
+        assert_eq!(modal.node(modal.tree.focus).label(), Some("Search commands"));
+        assert_eq!(stage.preview.screen.label(), Screen::Terminal.label());
+
+        let _ = stage.frame_with_events(width, tap(Key::Escape));
+        let _ = stage.settled(width);
+        let _ = stage.frame_with_events(width, vec![shortcut(true), shortcut(false)]);
+        assert_eq!(stage.preview.screen.label(), Screen::Terminal.label());
+
+        let _ = stage.frame_with_events(width, activate());
+        let settings = stage.settled(width);
+        assert_eq!(settings.node(settings.tree.focus).label(), Some("Settings"));
+        let next = stage.frame_with_events(width, tap(Key::Tab));
+        assert_eq!(next.node(next.tree.focus).label(), Some("General"));
+
+        let _ = stage.frame_with_events(width, activate());
+        let repeated = stage.settled(width);
+        assert_eq!(repeated.node(repeated.tree.focus).label(), Some("General"));
     }
 
     #[test]
