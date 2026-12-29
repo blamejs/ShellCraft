@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::cancel::CancelToken;
+use crate::cancel::{CancelToken, Subscription};
 use crate::capture::{Capped, Lines, Stream};
 use crate::input_pipe;
 use crate::output_pipe::{self, Pipe, ReadOutput, Stop};
@@ -330,7 +330,7 @@ impl Command {
             start,
             wall: self.wall,
             idle: self.idle.zip(activity),
-            cancel: self.cancel.take(),
+            cancel: self.cancel.take().map(|token| token.subscribe(events_tx.clone())),
             input_stop,
             events: events_rx,
             open: readers.len(),
@@ -489,10 +489,11 @@ impl std::error::Error for Error {
     }
 }
 
-/// What the readers and the [`RunningProcess`] tell the supervisor.
+/// What the readers, [`RunningProcess`] and cancellation subscriptions tell the supervisor.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Event {
     Kill,
+    TokenCanceled,
     /// A reader stopped, with a flag indicating whether it reached EOF.
     Closed {
         complete: bool,
@@ -581,7 +582,8 @@ impl Drop for RunningProcess {
 }
 
 /// Sends the supervisor one [`Event::Kill`], however often it is called, so the control channel
-/// holds at most one kill, one [`Event::Closed`] for each reader and one [`Event::CallsDone`].
+/// holds at most one kill, one token cancellation, one [`Event::Closed`] for each reader and
+/// one [`Event::CallsDone`].
 fn request_kill(sent: &AtomicBool, control: &Sender<Event>) {
     if !sent.swap(true, Ordering::Relaxed) {
         let _ = control.send(Event::Kill);
@@ -596,7 +598,7 @@ struct Supervisor {
     start: Instant,
     wall: Duration,
     idle: Option<(Duration, Arc<AtomicU64>)>,
-    cancel: Option<CancelToken>,
+    cancel: Option<Subscription>,
     events: Receiver<Event>,
     input_stop: Option<Stop>,
     /// Readers that have not reported the end of their pipe.
@@ -651,7 +653,7 @@ impl Supervisor {
             if killed {
                 return Ok(Some(End::Killed));
             }
-            if self.cancel.as_ref().is_some_and(CancelToken::is_canceled) {
+            if self.cancel.as_ref().is_some_and(Subscription::is_canceled) {
                 return Ok(Some(End::Canceled));
             }
             let elapsed = self.start.elapsed();
@@ -675,7 +677,7 @@ impl Supervisor {
                     // A closed pipe usually means the program is exiting: look again soon.
                     tick = Duration::from_millis(1);
                 }
-                Ok(Event::CallsDone) => {}
+                Ok(Event::CallsDone | Event::TokenCanceled) => {}
                 Err(RecvTimeoutError::Timeout) => tick = (tick * 2).min(MAX_TICK),
             }
         }
@@ -695,7 +697,7 @@ impl Supervisor {
                     self.open = self.open.saturating_sub(1);
                     self.streams_complete &= complete;
                 }
-                Ok(Event::Kill | Event::CallsDone) => {}
+                Ok(Event::Kill | Event::CallsDone | Event::TokenCanceled) => {}
                 Err(_) => break,
             }
         }
@@ -868,7 +870,7 @@ impl Gate {
             }
             match recv_event(left) {
                 Ok(Event::CallsDone) => return true,
-                Ok(Event::Closed { .. } | Event::Kill) => {}
+                Ok(Event::Closed { .. } | Event::Kill | Event::TokenCanceled) => {}
                 Err(_) => return self.state.load(Ordering::Acquire) == Self::CLOSED,
             }
         }
