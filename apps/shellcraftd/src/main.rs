@@ -55,6 +55,10 @@ fn startup_error(words: &Words, error: &(dyn Error + 'static)) -> String {
 }
 
 fn error_detail(words: &Words, error: &(dyn Error + 'static)) -> String {
+    #[cfg(unix)]
+    if let Some(error) = error.downcast_ref::<terminal::HostStartupFailure>() {
+        return WordTemplate::new(words.get(Word::plain("Could not start the terminal: {error}"))).fill(&[("error", &error.0)]);
+    }
     match error.downcast_ref::<DaemonError>() {
         Some(DaemonError::Message(key)) => words.get(Word::plain(key)).into_owned(),
         _ => error.to_string(),
@@ -156,7 +160,7 @@ async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, token: &str, #[cfg(u
             let result = hosts.open(params).await;
             let mut response = Some(match result {
                 Ok(value) => json!({"ok": true, "result": value}),
-                Err(error) => json!({"ok": false, "error": error_detail(&words(), &error)}),
+                Err(error) => json!({"ok": false, "error": error_detail(&words(), error.as_ref())}),
             });
             reply.clear();
             // Reuse the control envelope after completing the authenticated request off-thread.

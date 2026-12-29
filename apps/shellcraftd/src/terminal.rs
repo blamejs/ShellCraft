@@ -4,6 +4,7 @@ mod attachment;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
@@ -25,6 +26,8 @@ use tokio::process::{Child, Command};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout_at};
+
+use crate::StartupError;
 
 pub(crate) const OPEN_METHOD: &str = "terminal_open";
 pub(crate) const HOST_ARGUMENT: &str = "--native-terminal-host";
@@ -53,7 +56,7 @@ impl Hosts {
         }
     }
 
-    pub(crate) async fn open(&self, params: Value) -> Result<Value, DaemonError> {
+    pub(crate) async fn open(&self, params: Value) -> Result<Value, StartupError> {
         let deadline = Instant::now() + HOST_START_TIMEOUT;
         let start = Arc::clone(&self.starting).try_acquire_owned().map_err(|_| DaemonError::Message("Terminal startup is busy. Try again."))?;
         let (reply, opened) = oneshot::channel();
@@ -119,17 +122,27 @@ struct Launch {
     start: Option<OwnedSemaphorePermit>,
 }
 
+/// Diagnostic received from the child, before the daemon adds a localized message.
+#[derive(Debug)]
+pub(super) struct HostStartupFailure(pub(super) String);
+
+impl fmt::Display for HostStartupFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HostStartupFailure {}
+
 impl Launch {
-    async fn wait_ready(&mut self, deadline: Instant) -> Result<(), DaemonError> {
+    async fn wait_ready(&mut self, deadline: Instant) -> Result<(), StartupError> {
         let mut report = Vec::with_capacity(MAX_START_ERROR_BYTES + 1);
         let mut startup = (&mut self.startup).take((MAX_START_ERROR_BYTES + 1) as u64);
         timeout_at(deadline, startup.read_to_end(&mut report)).await.map_err(|_| HOST_START_TIMED_OUT)??;
         match report.as_slice() {
             [START_READY] => Ok(()),
-            [START_ERROR, message @ ..] if !message.is_empty() => {
-                Err(DaemonError::Detail(format!("Could not start the terminal: {}", String::from_utf8_lossy(message))))
-            }
-            _ => Err(DaemonError::Message("The terminal host exited before reporting its startup result.")),
+            [START_ERROR, message @ ..] if !message.is_empty() => Err(HostStartupFailure(String::from_utf8_lossy(message).into_owned()).into()),
+            _ => Err(DaemonError::Message("The terminal host exited before reporting its startup result.").into()),
         }
     }
 
@@ -311,5 +324,30 @@ impl SocketIdentity {
         if fs::symlink_metadata(&self.path).is_ok_and(|entry| entry.dev() == self.device && entry.ino() == self.inode) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_i18n::{I18n, Words};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn translates_the_terminal_start_failure_and_preserves_the_system_detail() {
+        let (startup, mut reporter) = tokio::net::UnixStream::pair().unwrap();
+        let detail = "No such file or directory (os error 2)";
+        reporter.write_all(&[START_ERROR]).await.unwrap();
+        reporter.write_all(detail.as_bytes()).await.unwrap();
+        drop(reporter);
+        let mut launch = Launch { response: Value::Null, process: None, startup, start: None };
+        let error = launch.wait_ready(Instant::now() + Duration::from_secs(2)).await.unwrap_err();
+
+        let text = "\tCould not start the terminal: {error}\tTerminal konnte nicht starten: {error}";
+        let (catalog, problems) = I18n::from_owned([("de".into(), String::new(), text.to_owned())], &["de"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let language = catalog.languages()[1];
+        let words = Words::from_i18n(Arc::new(catalog), language);
+        assert_eq!(crate::error_detail(&words, error.as_ref()), "Terminal konnte nicht starten: No such file or directory (os error 2)");
     }
 }
