@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, Write};
+use std::io;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ExitStatus, Stdio};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::cancel::CancelToken;
 use crate::capture::{Capped, Lines, Stream};
+use crate::input_pipe;
 use crate::output_pipe::{self, Pipe, ReadOutput, Stop};
 use crate::platform::{self, Child, Group};
 
@@ -51,8 +52,8 @@ pub enum Stdin {
     /// When the program exits before it reads them all, the write fails with a broken pipe and
     /// the thread ends. On Unix that needs `SIGPIPE` ignored in this process, which the Rust
     /// runtime sets at start; a process that restores the default `SIGPIPE` action is killed by
-    /// the signal instead. The thread also stays blocked for as long as a process outside the
-    /// group or job holds the pipe's read end without reading it.
+    /// the signal instead. On Unix and Windows the supervisor stops this writer when the run
+    /// ends, even when another process still holds the read end.
     Bytes(Vec<u8>),
     /// A pipe the caller writes to, from [`RunningProcess::take_stdin`]. It closes when the caller
     /// drops it, or when [`RunningProcess::wait`] is called while the process still holds it.
@@ -268,6 +269,7 @@ impl Command {
         let err = Arc::new(Mutex::new(Capped::new(self.stderr_cap)));
         let stdin = std::mem::take(&mut self.stdin);
         let mut readers = Vec::new();
+        let mut input_stop = None;
         let user_stdin = (|| -> io::Result<Option<ChildStdin>> {
             if let Some(pipe) = pipes.stdout.take() {
                 let sink = self.on_stdout.take().map(|s| (s, self.max_line));
@@ -299,7 +301,7 @@ impl Command {
             match stdin {
                 Stdin::Bytes(bytes) => {
                     if let Some(pipe) = pipes.stdin.take() {
-                        spawn_writer(pipe, bytes)?;
+                        input_stop = Some(input_pipe::spawn(pipe, bytes)?);
                     }
                 }
                 Stdin::Piped => user_stdin = pipes.stdin.take(),
@@ -329,6 +331,7 @@ impl Command {
             wall: self.wall,
             idle: self.idle.zip(activity),
             cancel: self.cancel.take(),
+            input_stop,
             events: events_rx,
             open: readers.len(),
             streams_complete: true,
@@ -595,6 +598,7 @@ struct Supervisor {
     idle: Option<(Duration, Arc<AtomicU64>)>,
     cancel: Option<CancelToken>,
     events: Receiver<Event>,
+    input_stop: Option<Stop>,
     /// Readers that have not reported the end of their pipe.
     open: usize,
     /// Whether every reader that has stopped reached EOF.
@@ -620,6 +624,7 @@ impl Supervisor {
 
     fn collect(&mut self) -> Result<Output, Error> {
         let end = self.watch();
+        self.input_stop = None;
         // However the run ended, nothing in the group may outlive it or hold its pipes.
         let status = self.child.take().and_then(|mut child| {
             self.group.kill(&mut child);
@@ -725,6 +730,7 @@ impl Drop for Supervisor {
     /// Runs on the caller's thread when the supervisor thread could not start, so it does not
     /// wait out the grace: a killed program not yet gone goes to [`reap_later`].
     fn drop(&mut self) {
+        self.input_stop = None;
         if let Some(mut child) = self.child.take() {
             self.stop_capture();
             self.group.kill(&mut child);
@@ -942,14 +948,6 @@ fn deliver(reader: &Reader, sink: &LineSink, max: usize, line: &[u8]) {
         }
         remaining = rest;
     }
-}
-
-fn spawn_writer(mut pipe: ChildStdin, bytes: Vec<u8>) -> io::Result<JoinHandle<()>> {
-    // A program that exits without reading all of it closes the pipe; the write then fails, and
-    // dropping the pipe ends the thread.
-    thread::Builder::new().name("craft-process-stdin".to_owned()).spawn(move || {
-        let _ = pipe.write_all(&bytes);
-    })
 }
 
 #[cfg(test)]
