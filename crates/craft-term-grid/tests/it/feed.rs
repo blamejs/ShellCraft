@@ -587,6 +587,50 @@ fn explicit_full_screen_scroll_up_retains_primary_history() -> Result<(), GridEr
     Ok(())
 }
 
+#[test]
+fn counted_full_screen_scroll_matches_repeated_single_scrolls() -> Result<(), GridError> {
+    for history in [0, 3, 20] {
+        for text in [b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng".as_slice(), b"aaaaabbbbbcccccdddddeeeeefffff"] {
+            for resized in [false, true] {
+                let mut counted = Grid::new(5, 4, history)?;
+                let mut single = Grid::new(5, 4, history)?;
+                let mut counted_feed = TerminalFeed::new();
+                let mut single_feed = TerminalFeed::new();
+                for (grid, feed) in [(&mut counted, &mut counted_feed), (&mut single, &mut single_feed)] {
+                    feed.advance(grid, text);
+                    feed.advance(grid, b"\x1b7");
+                    if resized {
+                        *grid = grid.resized(4, 3)?;
+                    }
+                    grid.clear_row_damage();
+                }
+                counted_feed.advance(&mut counted, b"\x1b[3S");
+                single_feed.advance(&mut single, b"\x1b[S\x1b[S\x1b[S");
+
+                assert_eq!(counted.cursor(), single.cursor());
+                assert_eq!(counted.changed_rows().collect::<Vec<_>>(), (0..counted.rows()).collect::<Vec<_>>());
+                assert_eq!(counted.history_len(), single.history_len());
+                for row in 0..counted.history_len() {
+                    assert_eq!(counted.history_row_id(row), single.history_row_id(row));
+                    assert_eq!(counted.history_row_wrapped(row), single.history_row_wrapped(row));
+                    for column in 0..counted.columns() {
+                        assert_eq!(counted.history_cell(row, column), single.history_cell(row, column));
+                    }
+                }
+                for row in 0..counted.rows() {
+                    assert_eq!(counted.row_id(row), single.row_id(row));
+                    assert_eq!(counted.row_wrapped(row), single.row_wrapped(row));
+                    assert_eq!(row_cells(&counted, row), row_cells(&single, row));
+                }
+                counted_feed.advance(&mut counted, b"\x1b8");
+                single_feed.advance(&mut single, b"\x1b8");
+                assert_eq!(counted.cursor(), single.cursor());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn row_cells(grid: &Grid, row: usize) -> Vec<Cell> {
     (0..grid.columns()).filter_map(|column| grid.cell(row, column)).collect()
 }
