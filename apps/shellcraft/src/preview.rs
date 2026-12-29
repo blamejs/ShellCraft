@@ -598,7 +598,7 @@ impl Preview {
     fn sidebar(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         let Metrics { size, space, .. } = Metrics::of(ui.ctx());
-        ScrollArea::vertical().show(ui, |ui| {
+        ScrollArea::vertical().vertical_scroll_bar_label(text(words, "Projects sidebar")).show(ui, |ui| {
             group_heading(ui, words, "Projects");
             ui.horizontal(|ui| {
                 ui.strong(PROJECT);
@@ -768,22 +768,28 @@ impl Preview {
             let footer_top = available.bottom() - footer_height;
             let transcript = footer_top - space.gap.row - available.top();
             if transcript > 0.0 {
-                ScrollArea::vertical().id_salt((self.tab, index)).min_scrolled_height(0.0).max_height(transcript).show(ui, |ui| {
-                    ui.colored_label(ui.visuals().hyperlink_color, RichText::new(format!("{host} {path} ({branch})")).monospace());
-                    let success = self.quota_color(ui, Some(1.0));
-                    for line in sample.split('\n') {
-                        let color = if line.contains(" ... ok") || line.trim_start().starts_with("Compiling") {
-                            success
-                        } else if line.trim_start().starts_with("modified:") {
-                            ui.visuals().error_fg_color
-                        } else if line.trim_start().starts_with("Building") {
-                            ui.visuals().hyperlink_color
-                        } else {
-                            ui.visuals().text_color()
-                        };
-                        ui.colored_label(color, RichText::new(line).monospace());
-                    }
-                });
+                let scrollbar = text(words, if index == 0 { "First terminal transcript" } else { "Second terminal transcript" });
+                ScrollArea::vertical()
+                    .id_salt((self.tab, index))
+                    .min_scrolled_height(0.0)
+                    .max_height(transcript)
+                    .vertical_scroll_bar_label(scrollbar)
+                    .show(ui, |ui| {
+                        ui.colored_label(ui.visuals().hyperlink_color, RichText::new(format!("{host} {path} ({branch})")).monospace());
+                        let success = self.quota_color(ui, Some(1.0));
+                        for line in sample.split('\n') {
+                            let color = if line.contains(" ... ok") || line.trim_start().starts_with("Compiling") {
+                                success
+                            } else if line.trim_start().starts_with("modified:") {
+                                ui.visuals().error_fg_color
+                            } else if line.trim_start().starts_with("Building") {
+                                ui.visuals().hyperlink_color
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            ui.colored_label(color, RichText::new(line).monospace());
+                        }
+                    });
             }
             let footer_rect = egui::Rect::from_min_max(egui::pos2(available.left(), footer_top), available.max);
             let mut footer = ui.new_child(
@@ -1160,7 +1166,7 @@ impl Preview {
             };
             input.accessible_name(text(words, "Search commands"));
             ui.separator();
-            ScrollArea::vertical().max_height(screen.y * 0.65).show(ui, |ui| {
+            ScrollArea::vertical().max_height(screen.y * 0.65).vertical_scroll_bar_label(text(words, "Command palette results")).show(ui, |ui| {
                 let query = self.filter.trim().to_lowercase();
                 let commands = [
                     ("Run on build host: tests of changed crates", None),
@@ -1421,8 +1427,14 @@ impl eframe::App for Preview {
         egui::CentralPanel::default().show(ui, |ui| match self.screen {
             Screen::Terminal => self.terminal(ui),
             screen => {
+                let scrollbar = match screen {
+                    Screen::Accounts => "Accounts and usage",
+                    Screen::Settings => self.settings,
+                    _ => screen.label(),
+                };
                 ScrollArea::vertical()
                     .id_salt(screen.label())
+                    .vertical_scroll_bar_label(text(&Env::of(ui), scrollbar))
                     .show(ui, |ui| match screen {
                         Screen::Accounts => self.accounts(ui),
                         Screen::Hosts => self.hosts(ui),
@@ -2370,6 +2382,24 @@ mod tests {
         frame(vec![button(end, false)]);
         let scrolled = frame(Vec::new());
         scrolled.assert_named_button_target("Claude 1");
+    }
+
+    #[test]
+    fn preview_scrollbars_identify_the_area_they_scroll() {
+        let size = vec2(900.0, 600.0);
+        for (screen, filter, expected) in [
+            (Screen::Terminal, None, &["First terminal transcript", "Projects sidebar", "Second terminal transcript"][..]),
+            (Screen::Settings, None, &["Vault"][..]),
+            (Screen::Palette, Some(""), &["Command palette results"][..]),
+        ] {
+            let drawn = Drawn::draw(screen, ModeChoice::Dark, size, filter);
+            let mut visible = Vec::new();
+            drawn.visible_order(drawn.root, &mut visible);
+            let mut labels: Vec<_> =
+                visible.into_iter().filter(|(_, node)| node.role() == Role::ScrollBar).map(|(_, node)| drawn.name(node)).collect();
+            labels.sort_unstable();
+            assert_eq!(labels, expected, "Unexpected scrollbar names on {}", screen.label());
+        }
     }
 
     #[test]
