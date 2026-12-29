@@ -1456,8 +1456,15 @@ impl eframe::App for Preview {
                         if action(ui, words, "Account details", true) {
                             self.open_screen(Screen::Accounts);
                         }
-                        if action(ui, words, "Dismiss", true) {
+                        let dismiss = ui.button(text(words, "Dismiss"));
+                        if notifications_activated(&dismiss) {
                             self.sample_notice = false;
+                            if dismiss.has_focus()
+                                && let Some(opener) = self.notifications_opener
+                            {
+                                ctx.memory_mut(|memory| memory.request_focus(opener));
+                            }
+                            ctx.request_repaint();
                         }
                     });
                 });
@@ -2123,6 +2130,33 @@ mod tests {
         assert!(!stage.preview.notifications);
         assert_eq!(held_closing_key.tree.focus, opener.accesskit_id());
         let _ = stage.frame_with_events(width, vec![enter(false)]);
+    }
+
+    #[test]
+    fn dismissing_the_startup_notice_moves_focus_without_reusing_held_enter() {
+        let mut stage = Stage::new(Screen::Terminal);
+        let width = 900.0;
+        let open = stage.settled(width);
+        let opener = stage.preview.notifications_opener.unwrap().accesskit_id();
+        let dismiss = open.read().into_iter().find(|id| open.node(*id).label() == Some("Dismiss")).unwrap();
+        let focus = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: dismiss,
+            data: None,
+        });
+        let focused = stage.frame_with_events(width, vec![focus]);
+        assert_eq!(focused.tree.focus, dismiss);
+
+        let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let _ = stage.frame_with_events(width, vec![enter(true)]);
+        let held = stage.frame_with_events(width, vec![enter(true)]);
+        assert!(!held.reads("Dismiss"));
+        assert!(!stage.preview.notifications);
+        assert_eq!(held.tree.focus, opener);
+
+        let _ = stage.frame_with_events(width, vec![enter(false), enter(true)]);
+        assert!(stage.preview.notifications);
     }
 
     #[test]
