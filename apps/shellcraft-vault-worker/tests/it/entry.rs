@@ -89,7 +89,10 @@ fn an_entry_of_another_version_or_kind_is_unreadable() {
 #[test]
 fn a_device_add_whose_body_is_not_a_device_and_key_is_unreadable() {
     let device = Device::new(1);
-    for len in [0, 48, craft_vault::DEVICE_ADD_BODY_LEN - 1, craft_vault::DEVICE_ADD_BODY_LEN + 1] {
+    let len = craft_vault::DEVICE_ADD_BODY_LEN;
+    let valid = entry(VAULT, EMPTY, device.id, &device.key, KIND_DEVICE_ADD, &vec![7; len]);
+    assert!(VaultEntries.read(&valid).is_some(), "a device-add body of exactly {len} bytes");
+    for len in [0, 48, len - 1, len + 1] {
         let malformed = entry(VAULT, EMPTY, device.id, &device.key, KIND_DEVICE_ADD, &vec![7; len]);
         assert_eq!(VaultEntries.read(&malformed), None, "{len}-byte device-add body");
     }
@@ -99,9 +102,12 @@ fn a_device_add_whose_body_is_not_a_device_and_key_is_unreadable() {
 fn a_recovery_entry_with_the_wrong_length_is_unreadable() {
     let device = Device::new(1);
     let first = device.enroll(VAULT, EMPTY, &device);
+    let head = after(EMPTY, &first);
     let len = craft_vault::RECOVERY_KEY_BODY_LEN;
+    let valid = entry(VAULT, head, device.id, &device.key, KIND_RECOVERY_KEY, &vec![7; len]);
+    assert_eq!(VaultEntries.read(&valid).unwrap().position, 1, "a recovery key body of exactly {len} bytes");
     for len in [0, len - 1, len + 1] {
-        let malformed = entry(VAULT, after(EMPTY, &first), device.id, &device.key, KIND_RECOVERY_KEY, &vec![7; len]);
+        let malformed = entry(VAULT, head, device.id, &device.key, KIND_RECOVERY_KEY, &vec![7; len]);
         assert_eq!(VaultEntries.read(&malformed), None, "{len}-byte recovery key body");
     }
 }

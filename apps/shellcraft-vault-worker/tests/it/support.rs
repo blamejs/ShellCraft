@@ -14,7 +14,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use rusqlite::Connection;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use shellcraft_vault_worker::db::{Database, MAX_INTEGER, Param, Value};
-use shellcraft_vault_worker::entry::{BODY_HASH_CONTEXT, ENTRY_HASH_CONTEXT, FORMAT_VERSION, KIND_ITEM, SIGNATURE_CONTEXT};
+use shellcraft_vault_worker::entry::{
+    BODY_HASH_CONTEXT, ENTRY_HASH_CONTEXT, FORMAT_VERSION, KIND_DEVICE_ADD, KIND_ITEM, KIND_RECOVERY_KEY, SIGNATURE_CONTEXT,
+};
 use shellcraft_vault_worker::schema;
 use shellcraft_vault_worker::store::SqlStore;
 
@@ -119,9 +121,13 @@ pub fn entry(vault: VaultId, head: LogHead, device: DeviceId, key: &SigningKey, 
     out.extend_from_slice(&head.hash);
     out.extend_from_slice(device.as_bytes());
     out.extend_from_slice(&1_000u64.to_be_bytes());
-    out.extend_from_slice(&[0x42; 16]);
-    out.extend_from_slice(&3u64.to_be_bytes());
-    out.extend_from_slice(&[0x24; 32]);
+    if matches!(kind, KIND_DEVICE_ADD | KIND_RECOVERY_KEY) {
+        out.extend_from_slice(&[0; 56]);
+    } else {
+        out.extend_from_slice(&[0x42; 16]);
+        out.extend_from_slice(&3u64.to_be_bytes());
+        out.extend_from_slice(&[0x24; 32]);
+    }
     out.extend_from_slice(&blake3::derive_key(BODY_HASH_CONTEXT, body));
     out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
     assert_eq!(out.len(), 176);
