@@ -1,0 +1,230 @@
+use std::ops::Range;
+
+use unicode_width::UnicodeWidthChar;
+
+use crate::screen_buffer::ScreenBuffer;
+use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId};
+
+/// The cursor position relative to a reflowed logical line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReflowCursor {
+    pub position: Cursor,
+    pub pending_wrap: bool,
+}
+
+/// A logical line and its projection at a given terminal width.
+///
+/// Repeated layout uses the logical glyphs and the same cursor anchor, never the previous
+/// projection. The right edge can therefore omit padding without losing text or a wide glyph.
+pub struct ReflowedLine {
+    id: RowId,
+    cells: Vec<Cell>,
+    caret: Option<Caret>,
+    pub(super) columns: usize,
+    pub(super) rows: Vec<LineRow>,
+}
+
+#[derive(Clone, Copy)]
+struct Caret {
+    cell: usize,
+    within_wide: bool,
+    after_edge: bool,
+}
+
+pub(super) struct BufferView<'a> {
+    pub(super) screen: &'a ScreenBuffer,
+    pub(super) columns: usize,
+    pub(super) rows: usize,
+    pub(super) cursor: ReflowCursor,
+    pub(super) cursor_wide_trail_hidden: bool,
+}
+
+pub(super) struct LineRow {
+    cells: Range<usize>,
+    used: usize,
+}
+
+impl ReflowedLine {
+    /// The logical line's identity, shared by all rows of this projection.
+    pub fn id(&self) -> RowId {
+        self.id
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The used columns when this row continues on the following row.
+    pub fn wrap_column(&self, row: usize) -> Option<usize> {
+        (row < self.rows.len() - 1).then(|| self.rows[row].used)
+    }
+
+    /// Recomputes the projection. An error leaves the previous projection intact.
+    pub fn set_columns(&mut self, columns: usize) -> Result<(), GridError> {
+        self.rows = self.layout_rows(columns)?;
+        self.columns = columns;
+        Ok(())
+    }
+
+    pub(super) fn layout_rows(&self, columns: usize) -> Result<Vec<LineRow>, GridError> {
+        if columns == 0 {
+            return Err(GridError::Empty);
+        }
+        let mut rows = Vec::new();
+        let mut start = 0;
+        let mut used = 0;
+        for (index, &cell) in self.cells.iter().enumerate() {
+            let width = width_at(cell, columns);
+            if used + width > columns {
+                push_row(&mut rows, start..index, used, columns)?;
+                start = index;
+                used = 0;
+            }
+            used += width;
+        }
+        let end = self.cells.len();
+        push_row(&mut rows, start..end, used, columns)?;
+        if used == columns && self.caret.is_some_and(|caret| caret.cell == end && !caret.after_edge) {
+            push_row(&mut rows, end..end, 0, columns)?;
+        }
+        Ok(rows)
+    }
+
+    /// Copies one projected row to a viewport-width buffer.
+    ///
+    /// Returns `false` for a missing row or the wrong buffer width without modifying the buffer.
+    pub fn copy_row(&self, row: usize, output: &mut [Cell]) -> bool {
+        let Some(row) = self.rows.get(row).filter(|_| output.len() == self.columns) else { return false };
+        output.fill(Cell::Blank);
+        let mut column = 0;
+        for &cell in &self.cells[row.cells.clone()] {
+            let width = width_at(cell, self.columns);
+            output[column] = match (cell, width) {
+                (Cell::Wide(glyph), 1) => Cell::Single(glyph),
+                _ => cell,
+            };
+            if width == 2 {
+                output[column + 1] = Cell::Continuation;
+            }
+            column += width;
+        }
+        true
+    }
+
+    /// The current projection of the original cursor, if it was on this logical line.
+    pub fn cursor(&self) -> Option<ReflowCursor> {
+        self.cursor_at_width(self.columns, &self.rows)
+    }
+
+    pub(super) fn cursor_wide_trail(&self) -> bool {
+        self.caret.is_some_and(|caret| caret.within_wide)
+    }
+
+    pub(super) fn cursor_at_width(&self, columns: usize, rows: &[LineRow]) -> Option<ReflowCursor> {
+        let caret = self.caret?;
+        let (row, cells) = rows
+            .iter()
+            .enumerate()
+            .find(|(index, row)| caret.cell < row.cells.end || (caret.cell == row.cells.end && (caret.after_edge || *index == rows.len() - 1)))?;
+        let column = self.cells[cells.cells.start..caret.cell].iter().map(|&cell| width_at(cell, columns)).sum::<usize>()
+            + usize::from(caret.within_wide && columns > 1);
+        Some(ReflowCursor { position: Cursor { row, column: column.min(columns - 1) }, pending_wrap: caret.after_edge && column == columns })
+    }
+}
+
+impl Grid {
+    /// Captures the logical line containing a stored row and projects it at a new width.
+    ///
+    /// Stored rows start with the oldest history row, followed by the visible viewport.
+    pub fn reflow_line(&self, row: usize, columns: usize) -> Result<Option<ReflowedLine>, GridError> {
+        let Some((mut line, _)) = self.active_buffer_view().capture_line(row)? else { return Ok(None) };
+        line.set_columns(columns)?;
+        Ok(Some(line))
+    }
+
+    pub(super) fn active_buffer_view(&self) -> BufferView<'_> {
+        BufferView {
+            screen: &self.screen,
+            columns: self.columns,
+            rows: self.rows,
+            cursor: ReflowCursor { position: self.cursor, pending_wrap: self.pending_wrap },
+            cursor_wide_trail_hidden: self.cursor_wide_trail_hidden,
+        }
+    }
+}
+
+impl BufferView<'_> {
+    pub(super) fn capture_line(&self, row: usize) -> Result<Option<(ReflowedLine, usize)>, GridError> {
+        let visible_start = self.screen.above.row_ids.len() + self.screen.history_len;
+        let end = visible_start + self.rows + self.screen.below.row_ids.len();
+        if row >= end {
+            return Ok(None);
+        }
+        let mut start = row;
+        while let Some(previous) = start.checked_sub(1) {
+            if self.screen.stored_row(previous, self.columns, self.rows).is_none_or(|row| row.wrap_at.is_none()) {
+                break;
+            }
+            start = previous;
+        }
+        let id = self.screen.stored_row(start, self.columns, self.rows).ok_or(GridError::Empty)?.id;
+        let cursor_row = visible_start + self.cursor.position.row;
+        let saved = self.screen.saved_cursor;
+        let saved_row = visible_start + saved.cursor.row;
+        let mut cells = Vec::new();
+        let mut caret = None;
+        let mut next = start;
+        for row in start..end {
+            let stored = self.screen.stored_row(row, self.columns, self.rows).ok_or(GridError::Empty)?;
+            let physical = stored.cells;
+            let cursor = (row == cursor_row).then_some(self.cursor.position.column + usize::from(self.cursor.pending_wrap));
+            let saved_column = if row == saved_row { saved.cursor.column + usize::from(saved.pending_wrap) } else { 0 };
+            let used = stored.wrap_at.unwrap_or_else(|| {
+                physical.iter().rposition(|&cell| cell != Cell::Blank).map_or(0, |column| column + 1).max(cursor.unwrap_or(0)).max(saved_column)
+            });
+            cells.try_reserve(used).map_err(|_| GridError::OutOfMemory)?;
+            if let Some(column) = cursor {
+                let column = column.min(used);
+                let continuation = column < used && physical[column] == Cell::Continuation;
+                let hidden_trail = self.cursor_wide_trail_hidden
+                    && !self.cursor.pending_wrap
+                    && column < used
+                    && matches!(logical_cell(physical[column]), Some(Cell::Wide(_)));
+                let previous_cells = physical[..column].iter().filter(|&&cell| cell != Cell::Continuation).count();
+                caret = Some(Caret {
+                    cell: cells.len() + previous_cells.saturating_sub(usize::from(continuation)),
+                    within_wide: continuation || hidden_trail,
+                    after_edge: self.cursor.pending_wrap,
+                });
+            }
+            cells.extend(physical[..used].iter().copied().filter_map(logical_cell));
+            next = row + 1;
+            if stored.wrap_at.is_none() {
+                break;
+            }
+        }
+        let layout = ReflowedLine { id, cells, caret, columns: 0, rows: Vec::new() };
+        Ok(Some((layout, next)))
+    }
+}
+
+fn logical_cell(cell: Cell) -> Option<Cell> {
+    match cell {
+        Cell::Continuation => None,
+        Cell::Single(glyph) if !glyph.is_ascii() && glyph.width().is_some_and(|width| width > 1) => Some(Cell::Wide(glyph)),
+        _ => Some(cell),
+    }
+}
+
+fn width_at(cell: Cell, columns: usize) -> usize {
+    if matches!(cell, Cell::Wide(_)) { 2.min(columns) } else { 1 }
+}
+
+fn push_row(rows: &mut Vec<LineRow>, cells: Range<usize>, used: usize, columns: usize) -> Result<(), GridError> {
+    if rows.len() >= MAX_CELLS / columns {
+        return Err(GridError::TooLarge);
+    }
+    rows.try_reserve(1).map_err(|_| GridError::OutOfMemory)?;
+    rows.push(LineRow { cells, used });
+    Ok(())
+}

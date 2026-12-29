@@ -1,6 +1,6 @@
 # craft-term-grid
 
-A fixed-size terminal screen and bounded scrollback behind the `TerminalModel` trait.
+A resizable terminal screen and bounded scrollback behind the `TerminalModel` trait.
 The caller decodes terminal output and sends printable characters, carriage returns, line
 feeds, backspaces, tabs, and screen controls to the model. Screen coordinates are zero-based. History is
 read oldest first, and each row says whether printing automatically wrapped to the next.
@@ -53,8 +53,13 @@ the cursor in place. A screen switch damages the entire viewport.
 Two-column characters have a leading cell and a trailing spacer. Writing over either half
 clears both halves before storing the new character. A two-column character wraps before
 printing when only one cell remains. A one-column screen stores it in one cell. The model
-drops zero-width characters. Resize, grapheme clusters, and styles are
-outside this first fixed-size model.
+drops zero-width characters. The model does not yet represent grapheme clusters or styles.
+
+`Grid::resized` prepares a replacement without changing the live grid. Resizing recombines
+soft-wrapped rows into logical lines before laying them out at the new width. The line keeps
+its identity while any of its rows remain. Both screen buffers retain their contents, and the
+new viewport follows the active cursor. The replacement keeps saved cursor positions and the
+autowrap mode. A caller can commit it after the terminal accepts the new dimensions.
 
 ## Changed screen rows
 
@@ -65,11 +70,12 @@ can read the changed rows again until it consumes them and calls `Grid::clear_ro
 
 ## Threads and cost
 
-The caller owns the model on one thread. The constructor allocates both fixed row rings and
+The caller owns the model on one thread. The constructor allocates both row rings and
 rejects dimensions exceeding the cell limit. Printing changes at most a fixed number of
 cells, and scrolling clears one row. The row damage set uses one preallocated bit per visible
 row. Writes to the current row share one flag until the cursor changes rows. Marking a row or a
-full screen takes constant time. Updates and iteration do not allocate, acquire locks, or perform I/O.
+full screen takes constant time. Normal updates and iteration do not allocate, acquire locks,
+or perform I/O. Resize allocates replacement buffers before the caller commits the new size.
 
 `cargo bench -p craft-term-grid --bench grid -- --quick` measures throughput for short
 lines, wrapping text, wide characters, and editing controls on a 120 by 50 grid with 2,000

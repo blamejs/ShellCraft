@@ -1,52 +1,142 @@
+use std::num::NonZeroU32;
+
 use craft_vt::ScreenSwitch;
 
-use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS};
+use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId, next_row_id};
 
 #[derive(Clone, Copy)]
-struct SavedCursor {
-    cursor: Cursor,
-    auto_wrap: bool,
-    pending_wrap: bool,
-    origin_mode: bool,
+pub(super) struct SavedCursor {
+    pub(super) cursor: Cursor,
+    pub(super) auto_wrap: bool,
+    pub(super) pending_wrap: bool,
+    pub(super) wide_trail_hidden: bool,
+    pub(super) origin_mode: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RetainedRows {
+    pub(super) cells: Vec<Cell>,
+    pub(super) wrap_at: Vec<Option<NonZeroU32>>,
+    pub(super) row_ids: Vec<RowId>,
+}
+
+pub(super) struct StoredRow<'a> {
+    pub(super) cells: &'a [Cell],
+    pub(super) wrap_at: Option<usize>,
+    pub(super) id: RowId,
+}
+
+impl RetainedRows {
+    pub(super) fn new(rows: usize, columns: usize) -> Result<Self, GridError> {
+        let mut retained = Self::default();
+        let count = rows * columns;
+        retained.cells.try_reserve_exact(count).map_err(|_| GridError::OutOfMemory)?;
+        retained.cells.resize(count, Cell::Blank);
+        retained.wrap_at.try_reserve_exact(rows).map_err(|_| GridError::OutOfMemory)?;
+        retained.row_ids.try_reserve_exact(rows).map_err(|_| GridError::OutOfMemory)?;
+        Ok(retained)
+    }
+
+    fn row(&self, slot: usize, columns: usize) -> Option<StoredRow<'_>> {
+        let id = *self.row_ids.get(slot)?;
+        let cells = &self.cells[slot * columns..(slot + 1) * columns];
+        Some(StoredRow { cells, wrap_at: effective_wrap_column(cells, self.wrap_at[slot]), id })
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.cells.clear();
+        self.wrap_at.clear();
+        self.row_ids.clear();
+    }
 }
 
 impl Default for SavedCursor {
     fn default() -> Self {
-        Self { cursor: Cursor::default(), auto_wrap: true, pending_wrap: false, origin_mode: false }
+        Self { cursor: Cursor::default(), auto_wrap: true, pending_wrap: false, wide_trail_hidden: false, origin_mode: false }
     }
 }
 
 pub(super) struct ScreenBuffer {
     pub(super) cells: Vec<Cell>,
-    pub(super) wrapped: Vec<bool>,
+    pub(super) wrap_at: Vec<Option<NonZeroU32>>,
+    pub(super) row_ids: Vec<RowId>,
     pub(super) row_order: Vec<u32>,
     pub(super) reordered_rows: bool,
     pub(super) top: usize,
     pub(super) history_len: usize,
-    saved_cursor: SavedCursor,
+    pub(super) above: RetainedRows,
+    pub(super) below: RetainedRows,
+    pub(super) saved_cursor: SavedCursor,
 }
 
 impl ScreenBuffer {
-    pub(super) fn new(columns: usize, rows: usize, history: usize) -> Result<Self, GridError> {
+    pub(super) fn new(columns: usize, rows: usize, history: usize, serial: &mut u64) -> Result<Self, GridError> {
         let total_rows = rows.checked_add(history).ok_or(GridError::TooLarge)?;
         let cell_count = columns.checked_mul(total_rows).filter(|&count| count <= MAX_CELLS).ok_or(GridError::TooLarge)?;
         let mut cells = Vec::new();
         cells.try_reserve_exact(cell_count).map_err(|_| GridError::OutOfMemory)?;
-        let mut wrapped = Vec::new();
-        wrapped.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
+        let mut wrap_at = Vec::new();
+        wrap_at.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
         let mut row_order = Vec::new();
         row_order.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
+        let mut row_ids = Vec::new();
+        row_ids.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
         cells.resize(cell_count, Cell::Blank);
-        wrapped.resize(total_rows, false);
+        wrap_at.resize(total_rows, None);
+        row_ids.resize_with(total_rows, || next_row_id(serial));
         // The cell cap also bounds the number of rows, even at one column.
         row_order.extend((0..total_rows).map(|slot| slot as u32));
-        Ok(Self { cells, wrapped, row_order, reordered_rows: false, top: 0, history_len: 0, saved_cursor: SavedCursor::default() })
+        Ok(Self {
+            cells,
+            wrap_at,
+            row_ids,
+            row_order,
+            reordered_rows: false,
+            top: 0,
+            history_len: 0,
+            above: RetainedRows::default(),
+            below: RetainedRows::default(),
+            saved_cursor: SavedCursor::default(),
+        })
     }
 
-    fn clear(&mut self) {
-        self.cells.fill(Cell::Blank);
-        self.wrapped.fill(false);
+    pub(super) fn stored_row_slot(&self, row: usize) -> usize {
+        let slots = self.wrap_at.len();
+        let slot = (self.top + slots - self.history_len + row) % slots;
+        if self.reordered_rows { self.row_order[slot] as usize } else { slot }
     }
+
+    pub(super) fn stored_row(&self, row: usize, columns: usize, rows: usize) -> Option<StoredRow<'_>> {
+        let Some(row) = row.checked_sub(self.above.row_ids.len()) else { return self.above.row(row, columns) };
+        let ring_rows = self.history_len + rows;
+        if row >= ring_rows {
+            return self.below.row(row - ring_rows, columns);
+        }
+        let slot = self.stored_row_slot(row);
+        let cells = &self.cells[slot * columns..(slot + 1) * columns];
+        Some(StoredRow { cells, wrap_at: effective_wrap_column(cells, self.wrap_at[slot]), id: self.row_ids[slot] })
+    }
+
+    pub(super) fn clear_resize_context(&mut self) {
+        self.above.clear();
+        self.below.clear();
+    }
+
+    fn clear(&mut self, serial: &mut u64) {
+        self.cells.fill(Cell::Blank);
+        self.wrap_at.fill(None);
+        for id in &mut self.row_ids {
+            *id = next_row_id(serial);
+        }
+        self.clear_resize_context();
+    }
+}
+
+pub(super) fn effective_wrap_column(cells: &[Cell], column: Option<NonZeroU32>) -> Option<usize> {
+    let column = column?.get() as usize;
+    // A width-two glyph may leave padding at the margin. Text already there or written into
+    // that column later remains part of the line.
+    Some(if column < cells.len() && cells.last() != Some(&Cell::Blank) { cells.len() } else { column })
 }
 
 impl Grid {
@@ -55,35 +145,39 @@ impl Grid {
             cursor: self.cursor,
             auto_wrap: self.auto_wrap,
             pending_wrap: self.pending_wrap,
+            wide_trail_hidden: self.cursor_wide_trail_hidden,
             origin_mode: self.scroll_region.origin_mode,
         };
     }
 
     pub(super) fn restore_cursor(&mut self) {
-        let SavedCursor { cursor, auto_wrap, pending_wrap, origin_mode } = self.screen.saved_cursor;
+        let SavedCursor { cursor, auto_wrap, pending_wrap, wide_trail_hidden, origin_mode } = self.screen.saved_cursor;
         self.scroll_region.origin_mode = origin_mode;
         let row = if origin_mode { cursor.row.clamp(self.scroll_region.top, self.scroll_region.bottom) } else { cursor.row };
         self.set_cursor(row, cursor.column);
         self.auto_wrap = auto_wrap;
         self.pending_wrap = pending_wrap;
+        self.cursor_wide_trail_hidden = wide_trail_hidden && row == cursor.row;
     }
 
     pub(super) fn switch_screen(&mut self, alternate: bool, mode: ScreenSwitch) {
         if alternate && mode == ScreenSwitch::SaveCursorAndClear {
             self.save_cursor();
         } else if !alternate && self.alternate_active && mode == ScreenSwitch::ClearOnLeave {
-            self.screen.clear();
+            self.screen.clear(&mut self.next_row_serial);
         }
         if alternate != self.alternate_active {
             std::mem::swap(&mut self.screen, &mut self.inactive_screen);
             self.alternate_active = alternate;
             self.pending_wrap = false;
+            self.cursor_wide_trail_hidden = false;
             self.damage.mark_all();
         }
         if mode == ScreenSwitch::SaveCursorAndClear {
             if alternate {
-                self.screen.clear();
+                self.screen.clear(&mut self.next_row_serial);
                 self.pending_wrap = false;
+                self.cursor_wide_trail_hidden = false;
                 self.damage.mark_all();
             } else {
                 self.restore_cursor();

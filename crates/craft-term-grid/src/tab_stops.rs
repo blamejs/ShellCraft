@@ -20,6 +20,15 @@ impl TabStops {
         Ok(Self { words, defaults: true })
     }
 
+    pub(super) fn resized(&self, columns: usize) -> Result<Self, GridError> {
+        let count = columns.div_ceil(WORD_BITS).max(self.words.len());
+        let mut words = Vec::new();
+        words.try_reserve_exact(count).map_err(|_| GridError::OutOfMemory)?;
+        words.extend_from_slice(&self.words);
+        words.resize(count, DEFAULT_STOPS);
+        Ok(Self { words, defaults: self.defaults })
+    }
+
     fn set(&mut self, column: usize, enabled: bool) {
         let word = &mut self.words[column / WORD_BITS];
         let bit = 1 << (column % WORD_BITS);

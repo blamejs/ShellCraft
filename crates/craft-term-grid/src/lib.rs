@@ -6,21 +6,26 @@
 mod damage;
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use damage::RowDamage;
 use unicode_width::UnicodeWidthChar;
 
 mod feed;
+mod reflow;
 mod screen_buffer;
 mod screen_control;
 mod scroll_region;
 mod tab_stops;
+mod viewport;
 
-use screen_buffer::ScreenBuffer;
+use screen_buffer::{ScreenBuffer, effective_wrap_column};
 use scroll_region::ScrollRegion;
 use tab_stops::TabStops;
 
 pub use feed::{OscTerminator, TerminalFeed, TerminalQuery};
+pub use reflow::{ReflowCursor, ReflowedLine};
+pub use viewport::ReflowedViewport;
 
 const MAX_CELLS: usize = 1 << 26;
 
@@ -42,6 +47,16 @@ pub enum Cell {
 pub struct Cursor {
     pub row: usize,
     pub column: usize,
+}
+
+/// Session-local identity of a logical line, shared by its soft-wrapped rows.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RowId(u64);
+
+fn next_row_id(serial: &mut u64) -> RowId {
+    let id = RowId(*serial);
+    *serial = serial.wrapping_add(1);
+    id
 }
 
 /// Why a screen and its scrollback could not be allocated.
@@ -95,12 +110,15 @@ pub trait TerminalModel {
 pub struct Grid {
     columns: usize,
     rows: usize,
+    primary_history: usize,
+    next_row_serial: u64,
     screen: ScreenBuffer,
     inactive_screen: ScreenBuffer,
     alternate_active: bool,
     cursor: Cursor,
     auto_wrap: bool,
     pending_wrap: bool,
+    cursor_wide_trail_hidden: bool,
     damage: RowDamage,
     scroll_region: ScrollRegion,
     tab_stops: TabStops,
@@ -111,20 +129,24 @@ impl Grid {
         if columns == 0 || rows == 0 {
             return Err(GridError::Empty);
         }
-        let screen = ScreenBuffer::new(columns, rows, history)?;
-        let inactive_screen = ScreenBuffer::new(columns, rows, 0)?;
+        let mut next_row_serial = 0;
+        let screen = ScreenBuffer::new(columns, rows, history, &mut next_row_serial)?;
+        let inactive_screen = ScreenBuffer::new(columns, rows, 0, &mut next_row_serial)?;
         let damage = RowDamage::new(rows)?;
         let scroll_region = ScrollRegion::full(rows);
         let tab_stops = TabStops::new(columns)?;
         Ok(Self {
             columns,
             rows,
+            primary_history: history,
+            next_row_serial,
             screen,
             inactive_screen,
             alternate_active: false,
             cursor: Cursor::default(),
             auto_wrap: true,
             pending_wrap: false,
+            cursor_wide_trail_hidden: false,
             damage,
             scroll_region,
             tab_stops,
@@ -147,13 +169,57 @@ impl Grid {
         self.damage.clear();
     }
 
+    /// The number of columns before a soft wrap on a visible row, excluding unused padding.
+    pub fn row_wrap_column(&self, row: usize) -> Option<usize> {
+        let slot = (row < self.rows).then(|| self.screen_row(row))?;
+        self.wrap_column_at_slot(slot)
+    }
+
+    /// The corresponding wrap column of a history row, with the oldest row first.
+    pub fn history_wrap_column(&self, row: usize) -> Option<usize> {
+        let slot = self.history_row(row)?;
+        self.wrap_column_at_slot(slot)
+    }
+
+    fn wrap_column_at_slot(&self, slot: usize) -> Option<usize> {
+        effective_wrap_column(&self.screen.cells[slot * self.columns..(slot + 1) * self.columns], self.screen.wrap_at[slot])
+    }
+
+    /// The logical-line identity for a visible row.
+    pub fn row_id(&self, row: usize) -> Option<RowId> {
+        (row < self.rows).then(|| self.logical_row_id(self.screen.history_len + row))
+    }
+
+    /// The logical-line identity for a history row, with the oldest row first.
+    pub fn history_row_id(&self, row: usize) -> Option<RowId> {
+        (row < self.screen.history_len).then(|| self.logical_row_id(row))
+    }
+
+    fn logical_line_start(&self, mut row: usize) -> usize {
+        while let Some(previous) = row.checked_sub(1) {
+            if self.screen.wrap_at[self.stored_row_slot(previous)].is_none() {
+                break;
+            }
+            row = previous;
+        }
+        row
+    }
+
+    fn logical_row_id(&self, row: usize) -> RowId {
+        self.screen.row_ids[self.stored_row_slot(self.logical_line_start(row))]
+    }
+
+    fn stored_row_slot(&self, row: usize) -> usize {
+        self.screen.stored_row_slot(row)
+    }
+
     fn screen_row(&self, row: usize) -> usize {
         self.physical_slot(self.ring_slot(self.screen.top + row))
     }
 
     fn history_row(&self, row: usize) -> Option<usize> {
         (row < self.screen.history_len)
-            .then(|| self.physical_slot(self.ring_slot(self.screen.top + self.screen.wrapped.len() - self.screen.history_len + row)))
+            .then(|| self.physical_slot(self.ring_slot(self.screen.top + self.screen.wrap_at.len() - self.screen.history_len + row)))
     }
 
     fn physical_slot(&self, logical_slot: usize) -> usize {
@@ -162,7 +228,7 @@ impl Grid {
 
     /// A slot computed from two in-range row indices crosses the ring boundary at most once.
     fn ring_slot(&self, index: usize) -> usize {
-        let slots = self.screen.wrapped.len();
+        let slots = self.screen.wrap_at.len();
         if index < slots { index } else { index - slots }
     }
 
@@ -172,17 +238,45 @@ impl Grid {
     }
 
     fn scroll(&mut self) {
+        self.cursor_wide_trail_hidden = false;
+        if !self.screen.above.row_ids.is_empty() || !self.screen.below.row_ids.is_empty() {
+            self.screen.clear_resize_context();
+        }
+        let capacity = self.screen.wrap_at.len() - self.rows;
+        let evicts = self.screen.history_len == capacity;
         self.screen.top = self.ring_slot(self.screen.top + 1);
-        self.screen.history_len = (self.screen.history_len + 1).min(self.screen.wrapped.len() - self.rows);
+        self.screen.history_len = (self.screen.history_len + 1).min(capacity);
         let bottom = self.screen_row(self.rows - 1);
-        self.row_cells_mut(bottom).fill(Cell::Blank);
-        self.screen.wrapped[bottom] = false;
+        let inherit = (evicts && self.screen.wrap_at[bottom].is_some()).then(|| self.screen.row_ids[bottom]);
+        self.blank_slot(bottom);
+        if let Some(id) = inherit {
+            // When the first row of a logical line leaves the ring, the remaining rows still
+            // refer to that line rather than taking on the next physical row's identity.
+            let oldest = self.stored_row_slot(0);
+            self.screen.row_ids[oldest] = id;
+        }
         self.damage.mark_all();
+    }
+
+    fn blank_slot(&mut self, slot: usize) {
+        self.row_cells_mut(slot).fill(Cell::Blank);
+        self.screen.wrap_at[slot] = None;
+        self.screen.row_ids[slot] = next_row_id(&mut self.next_row_serial);
+    }
+
+    fn erase_history(&mut self) {
+        if self.screen.history_len != 0 {
+            let id = self.logical_row_id(self.screen.history_len);
+            self.screen.history_len = 0;
+            let oldest = self.screen_row(0);
+            self.screen.row_ids[oldest] = id;
+        }
     }
 
     fn wrap(&mut self) {
         let slot = self.screen_row(self.cursor.row);
-        self.screen.wrapped[slot] = true;
+        let column = if self.pending_wrap { self.columns } else { self.cursor.column };
+        self.screen.wrap_at[slot] = NonZeroU32::new(column as u32);
         self.damage.mark_current();
         self.line_feed();
         self.carriage_return();
@@ -226,11 +320,13 @@ impl TerminalModel for Grid {
         let after = column + width;
         self.pending_wrap = after == self.columns && self.auto_wrap;
         self.cursor.column = after.min(self.columns - 1);
+        self.cursor_wide_trail_hidden = false;
     }
 
     fn carriage_return(&mut self) {
         self.cursor.column = 0;
         self.pending_wrap = false;
+        self.cursor_wide_trail_hidden = false;
     }
 
     fn line_feed(&mut self) {
@@ -240,10 +336,12 @@ impl TerminalModel for Grid {
     fn backspace(&mut self) {
         self.cursor.column = self.cursor.column.saturating_sub(1);
         self.pending_wrap = false;
+        self.cursor_wide_trail_hidden = false;
     }
 
     fn tab(&mut self) {
         self.cursor.column = self.tab_stops.next(self.cursor.column, self.columns - 1);
+        self.cursor_wide_trail_hidden = false;
     }
 
     fn screen_control(&mut self, control: craft_vt::ScreenControl) {
@@ -267,7 +365,7 @@ impl TerminalModel for Grid {
     }
 
     fn row_wrapped(&self, row: usize) -> Option<bool> {
-        (row < self.rows).then(|| self.screen.wrapped[self.screen_row(row)])
+        (row < self.rows).then(|| self.screen.wrap_at[self.screen_row(row)].is_some())
     }
 
     fn history_len(&self) -> usize {
@@ -282,7 +380,7 @@ impl TerminalModel for Grid {
     }
 
     fn history_row_wrapped(&self, row: usize) -> Option<bool> {
-        self.history_row(row).map(|slot| self.screen.wrapped[slot])
+        self.history_row(row).map(|slot| self.screen.wrap_at[slot].is_some())
     }
 }
 

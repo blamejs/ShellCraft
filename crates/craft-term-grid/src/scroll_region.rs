@@ -1,4 +1,4 @@
-use crate::{Cell, Cursor, Grid};
+use crate::{Cursor, Grid};
 
 pub(super) struct ScrollRegion {
     pub(super) top: usize,
@@ -93,6 +93,7 @@ impl Grid {
     }
 
     fn shift_rows(&mut self, top: usize, bottom: usize, count: usize, up: bool) {
+        self.cursor_wide_trail_hidden = false;
         let len = bottom - top + 1;
         let count = count.min(len);
         if count < len {
@@ -143,7 +144,6 @@ impl Grid {
 
     fn blank_screen_row(&mut self, row: usize) {
         let slot = self.screen_row(row);
-        self.row_cells_mut(slot).fill(Cell::Blank);
-        self.screen.wrapped[slot] = false;
+        self.blank_slot(slot);
     }
 }

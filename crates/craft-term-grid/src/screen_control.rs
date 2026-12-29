@@ -13,7 +13,7 @@ impl Grid {
                 self.erase_line(self.cursor.row, range);
             }
             ScreenControl::EraseDisplay(range) => self.erase_display(range),
-            ScreenControl::EraseHistory => self.screen.history_len = 0,
+            ScreenControl::EraseHistory => self.erase_history(),
             ScreenControl::SetMargins { top, bottom } => self.set_margins(top, bottom),
             ScreenControl::SetOriginMode(origin_mode) => self.set_origin_mode(origin_mode),
             ScreenControl::SetAutoWrap(enabled) => {
@@ -64,10 +64,14 @@ impl Grid {
         }
         self.cursor = Cursor { row, column };
         self.pending_wrap = false;
+        self.cursor_wide_trail_hidden = false;
     }
 
     fn erase_display(&mut self, range: EraseRange) {
         self.pending_wrap = false;
+        if range == EraseRange::All {
+            self.screen.clear_resize_context();
+        }
         let cursor = self.cursor.row;
         let full_rows = match range {
             EraseRange::FromStart => 0..cursor,
@@ -101,9 +105,9 @@ impl Grid {
         if changed {
             erased.fill(Cell::Blank);
         }
-        let unwrapped = erases_wrap && self.screen.wrapped[slot];
+        let unwrapped = erases_wrap && self.screen.wrap_at[slot].is_some();
         if unwrapped {
-            self.screen.wrapped[slot] = false;
+            self.screen.wrap_at[slot] = None;
         }
         if changed || unwrapped {
             self.damage.mark_row(row);
@@ -132,7 +136,7 @@ impl Grid {
             cells.copy_within(end.., column);
             cells[width - (end - column)..].fill(Cell::Blank);
         }
-        self.screen.wrapped[slot] = false;
+        self.screen.wrap_at[slot] = None;
         self.damage.mark_current();
     }
 }
