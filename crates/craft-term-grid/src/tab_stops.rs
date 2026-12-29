@@ -9,6 +9,7 @@ const DEFAULT_STOPS: u64 = 0x0101_0101_0101_0101;
 pub(super) struct TabStops {
     words: Vec<u64>,
     defaults: bool,
+    new_word: u64,
 }
 
 impl TabStops {
@@ -17,7 +18,16 @@ impl TabStops {
         let mut words = Vec::new();
         words.try_reserve_exact(count).map_err(|_| GridError::OutOfMemory)?;
         words.resize(count, DEFAULT_STOPS);
-        Ok(Self { words, defaults: true })
+        Ok(Self { words, defaults: true, new_word: DEFAULT_STOPS })
+    }
+
+    pub(super) fn resized(&self, columns: usize) -> Result<Self, GridError> {
+        let count = columns.div_ceil(WORD_BITS).max(self.words.len());
+        let mut words = Vec::new();
+        words.try_reserve_exact(count).map_err(|_| GridError::OutOfMemory)?;
+        words.extend_from_slice(&self.words);
+        words.resize(count, self.new_word);
+        Ok(Self { words, defaults: self.defaults, new_word: self.new_word })
     }
 
     fn set(&mut self, column: usize, enabled: bool) {
@@ -31,11 +41,13 @@ impl TabStops {
     fn clear_all(&mut self) {
         self.words.fill(0);
         self.defaults = false;
+        self.new_word = 0;
     }
 
     fn reset(&mut self) {
         self.words.fill(DEFAULT_STOPS);
         self.defaults = true;
+        self.new_word = DEFAULT_STOPS;
     }
 
     #[inline]
