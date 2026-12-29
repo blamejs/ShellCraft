@@ -260,12 +260,16 @@ pub fn local_edit(scope: Scope, base: &str, section: &str, file: &str, device: &
     if scope != Scope::SharedBase {
         return Ok(if file == base { LocalEdit::None } else { LocalEdit::Whole(parts.before.to_owned()) });
     }
-    let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
-    if parts.before.strip_prefix(base) != Some(base_final_break(base, nl)) || !parts.after.is_empty() {
+    let base_needs_break = !base_final_break(base, "\n").is_empty();
+    let section_needs_break = !final_break(section, "\n").is_empty();
+    let nl = if (base_needs_break || section_needs_break) && (base.contains("\r\n") || section.contains("\r\n")) { "\r\n" } else { "\n" };
+    let base_break = if base_needs_break { nl } else { "" };
+    let section_break = if section_needs_break { nl } else { "" };
+    if parts.before.strip_prefix(base) != Some(base_break) || !parts.after.is_empty() {
         return Ok(LocalEdit::Outside(parts.into_owned()));
     }
     match parts.section {
-        Some(s) if s.strip_prefix(section) == Some(final_break(section, nl)) => Ok(LocalEdit::None),
+        Some(s) if s.strip_prefix(section) == Some(section_break) => Ok(LocalEdit::None),
         Some(s) => Ok(LocalEdit::Section(s.to_owned())),
         None => Ok(LocalEdit::Outside(parts.into_owned())),
     }
