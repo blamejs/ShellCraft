@@ -1299,3 +1299,30 @@ fn writing_a_different_style_in_the_middle_preserves_both_sides_of_the_span() ->
     assert_eq!(grid.rendition_runs(1).next(), None);
     Ok(())
 }
+
+#[test]
+fn terminal_tabs_preserve_an_already_pending_wrap() -> Result<(), GridError> {
+    let mut outcomes = Vec::new();
+    for tab in [b"\t".as_slice(), b"\x1b[I", b"\x1b[Z"] {
+        let mut grid = Grid::new(12, 2, 0)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, b"abcdefghijkl");
+        feed.advance(&mut grid, tab);
+        let tabbed = grid.cursor();
+        feed.advance(&mut grid, b"X");
+        outcomes.push((tabbed, grid.cursor(), grid.cell(1, 0), grid.cell(0, 11)));
+    }
+
+    let wrapped_cursor = Cursor { row: 1, column: 1 };
+    let cell = Some(Cell::Single('X'));
+    let previous = Some(Cell::Single('l'));
+    assert_eq!(
+        outcomes,
+        [
+            (Cursor { row: 0, column: 11 }, wrapped_cursor, cell, previous),
+            (Cursor { row: 0, column: 11 }, wrapped_cursor, cell, previous),
+            (Cursor { row: 0, column: 8 }, wrapped_cursor, cell, previous),
+        ]
+    );
+    Ok(())
+}
