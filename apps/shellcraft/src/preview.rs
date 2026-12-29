@@ -383,19 +383,19 @@ impl Preview {
 
     fn select_tab(&mut self, index: usize) {
         self.tab = index;
-        self.change_screen(if index == 2 { Screen::Agent } else { Screen::Terminal });
+        self.change_screen(if index == 2 { Screen::Agent } else { Screen::Terminal }, true);
     }
 
     fn open_screen(&mut self, screen: Screen) {
         match screen {
             Screen::Agent => self.select_tab(2),
             Screen::Terminal if self.tab == 2 => self.select_tab(0),
-            screen => self.change_screen(screen),
+            screen => self.change_screen(screen, true),
         }
     }
 
-    fn change_screen(&mut self, screen: Screen) {
-        self.focus_screen |= self.screen != screen;
+    fn change_screen(&mut self, screen: Screen, focus_tools: bool) {
+        self.focus_screen |= focus_tools && self.screen != screen;
         self.screen = screen;
     }
 
@@ -571,11 +571,13 @@ impl Preview {
                 node.set_description(palette_shortcut);
             });
             ui.horizontal_wrapped(|ui| {
+                // These buttons remain in the toolbar after navigation, so focus can stay on the active control.
                 if action(ui, words, "Claude 2 · 62% left", true) {
-                    self.open_screen(Screen::Accounts);
+                    self.change_screen(Screen::Accounts, false);
                 }
                 if action(ui, words, "Build host · Swap rising", true) {
-                    self.open_host("cargo-build");
+                    self.host = "cargo-build";
+                    self.change_screen(Screen::Hosts, false);
                 }
                 let notifications = ui.button(text(words, "Notifications"));
                 self.notifications_opener = Some(notifications.id);
@@ -584,7 +586,7 @@ impl Preview {
                     self.focus_notifications = true;
                 }
                 if action(ui, words, "Settings", true) {
-                    self.open_screen(Screen::Settings);
+                    self.change_screen(Screen::Settings, false);
                 }
             });
         });
@@ -1781,6 +1783,39 @@ mod tests {
             let project_button = stage.ctx.read_response(project).unwrap();
             assert_eq!(egui::Popup::is_id_open(&stage.ctx, egui::Popup::default_response_id(&project_button)), reopen);
             assert_eq!(stage.settled(width).tree.focus, project.accesskit_id());
+        }
+    }
+
+    #[test]
+    fn direct_toolbar_navigation_keeps_focus_and_tab_order() {
+        let width = 900.0;
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        for (button, screen, next) in [
+            ("Claude 2 · 62% left", Screen::Accounts, "Build host · Swap rising"),
+            ("Build host · Swap rising", Screen::Hosts, "Notifications"),
+            ("Settings", Screen::Settings, "General"),
+        ] {
+            let mut stage = Stage::new(Screen::Terminal);
+            let mut picture = stage.settled(width);
+            for _ in 0..7 {
+                if picture.node(picture.tree.focus).label() == Some(button) {
+                    break;
+                }
+                picture = stage.frame_with_events(width, tap(Key::Tab));
+            }
+            assert_eq!(picture.node(picture.tree.focus).label(), Some(button));
+            let opener = picture.tree.focus;
+
+            let _ = stage.frame_with_events(width, tap(Key::Enter));
+            let opened = stage.settled(width);
+            assert!(stage.preview.screen == screen, "{button} did not open the expected screen");
+            assert_eq!(opened.tree.focus, opener, "{button} lost focus after navigation");
+            let after_tab = stage.frame_with_events(width, tap(Key::Tab));
+            assert_eq!(after_tab.node(after_tab.tree.focus).label(), Some(next));
         }
     }
 
