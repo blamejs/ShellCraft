@@ -138,6 +138,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat` | L0 |
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
+| `craft-journal` | L1 |
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
 | `craft-process` | L2 |
@@ -159,6 +160,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `xtask` | tooling, outside the layers |
 
 `craft-queue`'s `mio` feature links an OS poller. Only crates at L2 or above turn it on.
+`craft-journal`'s `fs` feature adds platform file sync and belongs to L2.
 
 The `craft-chat` row covers its L0 model. Its optional `http` transport belongs to L2.
 The Anthropic and OpenAI adapters use the model in their production dependencies.
@@ -486,8 +488,8 @@ failure:
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
 | `egui-fork` | every egui package in `Cargo.lock` comes from the egui fork at `craft::egui_fork::REV` of the pinned craft-libs rev (`craft::egui_fork::check_lockfile`), every other package from the fork's repository is at that rev too, every craft-libs package is at the rev `craft` pins, `winit` comes from the repository and rev of its `[patch.crates-io]` entry, and `Cargo.lock` holds one version of `windows` at most |
-| `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `test` | the workspace tests, then the tests of the `xtask` package |
+| `clippy` | `cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings` |
+| `test` | the workspace tests with `craft-journal/fs`, then the tests of the `xtask` package |
 | `test-lint` | tests that a wrong result can pass, in the lines changed since a base (see Tests) |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
 | `unsafe` | `unsafe` code only in the modules listed in `unsafe`, and the lints that forbid it everywhere else (see `unsafe`) |

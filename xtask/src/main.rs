@@ -38,7 +38,7 @@ commands:
   egui-fork  every egui package in Cargo.lock comes from the egui fork that the pinned craft-libs rev
              is built with (craft::egui_fork), craft-libs and winit packages come from their pinned
              revs, and Cargo.lock holds one version of the windows crate at most
-  clippy     cargo clippy --workspace --all-targets -- -D warnings
+  clippy     cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings
   test       the workspace tests, then the tests of this xtask package
   test-lint  tests that a wrong result can pass, in the lines changed since a base (xtask/src/test_lint.rs);
              `test-lint --base <rev>` sets the base, `test-lint --all` lists every hit and does not fail
@@ -196,8 +196,8 @@ fn fmt(root: &Path, log: &mut StepLog) -> Result<(), String> {
 
 fn clippy(root: &Path, log: &mut StepLog) -> Result<(), String> {
     let mut c = runner::cargo(root);
-    c.args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]);
-    runner::run(c, log.command("cargo clippy --workspace --all-targets -- -D warnings"))
+    c.args(["clippy", "--workspace", "--all-targets", "--features", "craft-journal/fs", "--", "-D", "warnings"]);
+    runner::run(c, log.command("cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings"))
 }
 
 /// The workspace tests without this package, then this package's own unit tests.
@@ -208,7 +208,8 @@ fn clippy(root: &Path, log: &mut StepLog) -> Result<(), String> {
 /// tests build into a test executable of their own, so the second command does not replace the
 /// running one either.
 fn test(root: &Path, log: &mut StepLog) -> Result<(), String> {
-    let (workspace, label) = runner::nextest_or_test(root, XTASK_PACKAGE, TestMode::CargoTest, &[] as &[&str]).map_err(String::from)?;
+    let (workspace, label) =
+        runner::nextest_or_test(root, XTASK_PACKAGE, TestMode::CargoTest, &["--features", "craft-journal/fs"]).map_err(String::from)?;
     let own_label = format!("cargo test --package {XTASK_PACKAGE} --bins");
     if workspace::members(root)?.iter().any(|name| name != XTASK_PACKAGE) {
         log.command(&format!("{label} && {own_label}"));
