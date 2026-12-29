@@ -1410,8 +1410,12 @@ mod tests {
 
         /// One frame in a window `width` wide and tall enough that no screen scrolls.
         fn frame(&mut self, width: f32) -> Picture {
+            self.frame_with_events(width, Vec::new())
+        }
+
+        fn frame_with_events(&mut self, width: f32, events: Vec<egui::Event>) -> Picture {
             let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 4000.0));
-            let mut input = egui::RawInput { screen_rect: Some(window), ..Default::default() };
+            let mut input = egui::RawInput { screen_rect: Some(window), events, ..Default::default() };
             eframe::App::raw_input_hook(&mut self.preview, &self.ctx, &mut input);
             let mut output = self.ctx.run_ui(input, |ui| eframe::App::ui(&mut self.preview, ui, &mut eframe::Frame::_new_kittest()));
             output.textures_delta.clear();
@@ -1519,8 +1523,10 @@ mod tests {
         let closed = stage.settled(1440.0);
         assert!(closed.reads("Settings") && closed.reads("No live notifications in this preview."));
 
-        stage.preview.palette = true;
-        stage.preview.focus_palette = true;
+        let opener = stage.preview.tools_id.unwrap();
+        stage.ctx.memory_mut(|memory| memory.request_focus(opener));
+        assert_eq!(stage.settled(1440.0).tree.focus, opener.accesskit_id());
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
         let open = stage.settled(1440.0);
         let palette = open.read().into_iter().find(|id| open.node(*id).role() == egui::accesskit::Role::Dialog).unwrap();
         assert_eq!(open.node(palette).label(), Some("Command palette"));
@@ -1533,8 +1539,11 @@ mod tests {
             assert!(text.is_empty() || inside.contains(&id), "{node:?}");
         }
 
-        stage.preview.palette = false;
-        assert!(stage.settled(1440.0).reads("Settings"));
+        let escape = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let _ = stage.frame_with_events(1440.0, vec![escape(true), escape(false)]);
+        let closed = stage.settled(1440.0);
+        assert!(closed.reads("Settings"));
+        assert_eq!(closed.tree.focus, opener.accesskit_id());
     }
 
     #[test]
