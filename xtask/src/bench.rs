@@ -48,6 +48,7 @@ pub struct PlatformBench {
 /// CPU with many sessions, damage-frame encoding and journal sealing. The pull request that
 /// adds one adds its row here, in order by package and target.
 const END_TO_END: &[Bench] = &[
+    Bench { package: "craft-journal", target: "frames" },
     Bench { package: "craft-term-grid", target: "feed" },
     Bench { package: "craft-term-grid", target: "grid" },
     Bench { package: "shellcraft-model", target: "lifecycle" },

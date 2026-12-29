@@ -1699,6 +1699,7 @@ dependencies = [
  "lz4_flex",
  "rand_core 0.10.1",
  "rustix 1.1.6",
+ "stats_alloc",
  "tempfile",
  "zeroize",
 ]

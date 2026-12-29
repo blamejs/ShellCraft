@@ -24,7 +24,12 @@ craft-testkit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 getrandom = { version = "0.4", features = ["sys_rng"] }
+stats_alloc.workspace = true
 tempfile = "3"
+
+[[bench]]
+name = "frames"
+harness = false
 
 [lints]
 workspace = true
