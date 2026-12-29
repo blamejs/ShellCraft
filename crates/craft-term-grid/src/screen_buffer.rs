@@ -1,13 +1,17 @@
 use std::num::NonZeroU32;
 
 use craft_vt::ScreenSwitch;
+use craft_vt::rendition::Rendition;
+
+use crate::cell_style::{CellStyle, RowStyle, StylePlane, WrapAnchor};
 
 use crate::reflow::CursorAffinity;
-use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId, next_row_id};
+use crate::{Cell, Cursor, GridError, MAX_CELLS, RowId, TerminalGrid, next_row_id};
 
 #[derive(Clone, Copy)]
 pub(super) struct SavedCursor {
     pub(super) cursor: Cursor,
+    pub(super) rendition: Rendition,
     pub(super) retained: Option<RetainedCursor>,
     pub(super) auto_wrap: bool,
     pub(super) pending_wrap: bool,
@@ -25,22 +29,28 @@ pub(super) struct RetainedCursor {
 #[derive(Default)]
 pub(super) struct RetainedRows {
     pub(super) cells: Vec<Cell>,
+    pub(super) styles: StylePlane,
     pub(super) wrap_at: Vec<Option<NonZeroU32>>,
     pub(super) row_ids: Vec<RowId>,
 }
 
 pub(super) struct StoredRow<'a> {
     pub(super) cells: &'a [Cell],
+    pub(super) style: RowStyle<'a>,
+    pub(super) wrap_anchors: &'a [WrapAnchor],
     pub(super) wrap_at: Option<usize>,
     pub(super) id: RowId,
 }
 
 impl RetainedRows {
-    pub(super) fn new(rows: usize, columns: usize) -> Result<Self, GridError> {
+    pub(super) fn new(rows: usize, columns: usize, rendition: bool) -> Result<Self, GridError> {
         let mut retained = Self::default();
         let count = rows * columns;
         retained.cells.try_reserve_exact(count).map_err(|_| GridError::OutOfMemory)?;
         retained.cells.resize(count, Cell::Blank);
+        if rendition {
+            retained.styles = StylePlane::new(columns, rows)?;
+        }
         retained.wrap_at.try_reserve_exact(rows).map_err(|_| GridError::OutOfMemory)?;
         retained.row_ids.try_reserve_exact(rows).map_err(|_| GridError::OutOfMemory)?;
         Ok(retained)
@@ -49,11 +59,18 @@ impl RetainedRows {
     fn row(&self, slot: usize, columns: usize) -> Option<StoredRow<'_>> {
         let id = *self.row_ids.get(slot)?;
         let cells = &self.cells[slot * columns..(slot + 1) * columns];
-        Some(StoredRow { cells, wrap_at: effective_wrap_column(cells, self.wrap_at[slot]), id })
+        Some(StoredRow {
+            cells,
+            style: self.styles.row(slot, columns),
+            wrap_anchors: self.styles.wrap_anchors(slot),
+            wrap_at: effective_wrap_column(cells, self.wrap_at[slot]),
+            id,
+        })
     }
 
     pub(super) fn clear(&mut self) {
         self.cells.clear();
+        self.styles.clear_rows();
         self.wrap_at.clear();
         self.row_ids.clear();
     }
@@ -63,6 +80,7 @@ impl Default for SavedCursor {
     fn default() -> Self {
         Self {
             cursor: Cursor::default(),
+            rendition: Rendition::default(),
             retained: None,
             auto_wrap: true,
             pending_wrap: false,
@@ -99,6 +117,7 @@ impl SavedCursor {
 
 pub(super) struct ScreenBuffer {
     pub(super) cells: Vec<Cell>,
+    pub(super) styles: StylePlane,
     pub(super) wrap_at: Vec<Option<NonZeroU32>>,
     pub(super) row_ids: Vec<RowId>,
     pub(super) row_order: Vec<u32>,
@@ -111,7 +130,7 @@ pub(super) struct ScreenBuffer {
 }
 
 impl ScreenBuffer {
-    pub(super) fn new(columns: usize, rows: usize, history: usize, serial: &mut u64) -> Result<Self, GridError> {
+    pub(super) fn new(columns: usize, rows: usize, history: usize, serial: &mut u64, rendition: bool) -> Result<Self, GridError> {
         let total_rows = rows.checked_add(history).ok_or(GridError::TooLarge)?;
         let cell_count = columns.checked_mul(total_rows).filter(|&count| count <= MAX_CELLS).ok_or(GridError::TooLarge)?;
         let mut cells = Vec::new();
@@ -129,6 +148,7 @@ impl ScreenBuffer {
         row_order.extend((0..total_rows).map(|slot| slot as u32));
         Ok(Self {
             cells,
+            styles: if rendition { StylePlane::new(columns, total_rows)? } else { StylePlane::default() },
             wrap_at,
             row_ids,
             row_order,
@@ -155,7 +175,13 @@ impl ScreenBuffer {
         }
         let slot = self.stored_row_slot(row);
         let cells = &self.cells[slot * columns..(slot + 1) * columns];
-        Some(StoredRow { cells, wrap_at: effective_wrap_column(cells, self.wrap_at[slot]), id: self.row_ids[slot] })
+        Some(StoredRow {
+            cells,
+            style: self.styles.row(slot, columns),
+            wrap_anchors: self.styles.wrap_anchors(slot),
+            wrap_at: effective_wrap_column(cells, self.wrap_at[slot]),
+            id: self.row_ids[slot],
+        })
     }
 
     pub(super) fn visible_start(&self) -> usize {
@@ -202,8 +228,9 @@ impl ScreenBuffer {
         self.saved_cursor.inherit_row_id(&mut self.below.row_ids[0], id);
     }
 
-    fn clear(&mut self, serial: &mut u64) {
+    fn clear(&mut self, serial: &mut u64, columns: usize, fill: CellStyle) {
         self.cells.fill(Cell::Blank);
+        self.styles.clear(columns, fill);
         self.wrap_at.fill(None);
         for id in &mut self.row_ids {
             *id = next_row_id(serial);
@@ -219,10 +246,11 @@ pub(super) fn effective_wrap_column(cells: &[Cell], column: Option<NonZeroU32>) 
     Some(if column < cells.len() && cells.last() != Some(&Cell::Blank) { cells.len() } else { column })
 }
 
-impl Grid {
+impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     pub(super) fn save_cursor(&mut self) {
         self.screen.saved_cursor = SavedCursor {
             cursor: self.cursor,
+            rendition: self.rendition,
             retained: None,
             auto_wrap: self.auto_wrap,
             pending_wrap: self.pending_wrap,
@@ -233,11 +261,14 @@ impl Grid {
     }
 
     pub(super) fn restore_cursor(&mut self) {
-        let SavedCursor { cursor, retained, auto_wrap, pending_wrap, affinity, wide_trail_hidden, origin_mode } = self.screen.saved_cursor;
+        let SavedCursor { cursor, rendition, retained, auto_wrap, pending_wrap, affinity, wide_trail_hidden, origin_mode } = self.screen.saved_cursor;
         self.scroll_region.origin_mode = origin_mode;
         let row = if origin_mode { cursor.row.clamp(self.scroll_region.top, self.scroll_region.bottom) } else { cursor.row };
         self.set_cursor(row, cursor.column);
         self.auto_wrap = auto_wrap;
+        if RENDITION {
+            self.set_rendition(rendition);
+        }
         if retained.is_none() && row == cursor.row {
             self.pending_wrap = pending_wrap;
             self.cursor_wide_trail_hidden = wide_trail_hidden;
@@ -249,7 +280,7 @@ impl Grid {
         if alternate && mode == ScreenSwitch::SaveCursorAndClear {
             self.save_cursor();
         } else if !alternate && self.alternate_active && mode == ScreenSwitch::ClearOnLeave {
-            self.screen.clear(&mut self.next_row_serial);
+            self.screen.clear(&mut self.next_row_serial, self.columns, self.erased_style);
         }
         if alternate != self.alternate_active {
             std::mem::swap(&mut self.screen, &mut self.inactive_screen);
@@ -261,7 +292,7 @@ impl Grid {
         }
         if mode == ScreenSwitch::SaveCursorAndClear {
             if alternate {
-                self.screen.clear(&mut self.next_row_serial);
+                self.screen.clear(&mut self.next_row_serial, self.columns, self.erased_style);
                 self.pending_wrap = false;
                 self.cursor_affinity = None;
                 self.cursor_wide_trail_hidden = false;

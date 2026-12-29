@@ -1,4 +1,4 @@
-use crate::{Cursor, Grid};
+use crate::{Cursor, TerminalGrid};
 
 pub(super) struct ScrollRegion {
     pub(super) top: usize,
@@ -22,7 +22,7 @@ impl ScrollRegion {
     }
 }
 
-impl Grid {
+impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     /// The cursor coordinates used in a terminal position report.
     pub fn reported_cursor(&self) -> Cursor {
         let mut cursor = self.cursor;

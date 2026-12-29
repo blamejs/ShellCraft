@@ -2,10 +2,11 @@ use std::ops::Range;
 
 use craft_vt::{CursorMove, EraseRange, ScreenControl};
 
+use crate::cell_style::CellStyle;
 use crate::reflow::CursorAffinity;
-use crate::{Cell, Cursor, Grid};
+use crate::{Cell, Cursor, TerminalGrid};
 
-impl Grid {
+impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     pub(super) fn apply_screen_control(&mut self, control: ScreenControl) {
         match control {
             ScreenControl::Move(movement) => self.move_cursor(movement),
@@ -113,16 +114,23 @@ impl Grid {
         let cells = self.row_cells_mut(slot);
         let columns = complete_wide_cells(cells, columns);
         let erases_wrap = columns.end == cells.len();
-        let erased = &mut cells[columns];
+        let erased = &mut cells[columns.clone()];
         let changed = erased.iter().any(|&cell| cell != Cell::Blank);
         if changed {
             erased.fill(Cell::Blank);
         }
+        let style_changed = if !RENDITION {
+            false
+        } else if columns.start == 0 && erases_wrap {
+            self.screen.styles.clear_row_style(slot, self.columns, self.erased_style)
+        } else {
+            self.screen.styles.erase_style(slot, self.columns, columns, self.erased_style)
+        };
         let unwrapped = erases_wrap && self.screen.wrap_at[slot].is_some();
         if unwrapped {
             self.screen.wrap_at[slot] = None;
         }
-        if changed || unwrapped {
+        if changed || style_changed || unwrapped {
             self.damage.mark_row(row);
         }
     }
@@ -139,25 +147,43 @@ impl Grid {
         let width = self.columns;
         let slot = self.screen_row(self.cursor.row);
         let cells = self.row_cells_mut(slot);
-        clear_split_cell(cells, column);
-        if insert {
-            let retained = width - (end - column);
-            clear_split_cell(cells, retained);
-            cells.copy_within(column..retained, end);
-            cells[column..end].fill(Cell::Blank);
-        } else {
-            clear_split_cell(cells, end);
-            cells.copy_within(end.., column);
-            cells[width - (end - column)..].fill(Cell::Blank);
+        let cut = if insert { width - (end - column) } else { end };
+        let first = clear_split_cell(cells, column);
+        let second = clear_split_cell(cells, cut);
+        shift_line(cells, column..end, insert, Cell::Blank);
+        if RENDITION {
+            let edited = first.map_or(column, |edge| edge - 1)..width;
+            let (retained, destination) = if insert { (column..second.map_or(cut, |edge| edge - 1), end) } else { (end..width, column) };
+            self.screen.styles.shift_wrap_styles(slot, edited, retained, destination);
+        }
+        if RENDITION && let Some(styles) = self.screen.styles.style_for_change(slot, width, self.erased_style != CellStyle::DEFAULT) {
+            for edge in [first, second].into_iter().flatten() {
+                styles[edge - 1..=edge].fill(self.erased_style);
+            }
+            shift_line(styles, column..end, insert, self.erased_style);
         }
         self.screen.wrap_at[slot] = None;
         self.damage.mark_current();
     }
 }
 
-fn clear_split_cell(cells: &mut [Cell], boundary: usize) {
+fn clear_split_cell(cells: &mut [Cell], boundary: usize) -> Option<usize> {
     if cells.get(boundary) == Some(&Cell::Continuation) {
         cells[boundary - 1..=boundary].fill(Cell::Blank);
+        Some(boundary)
+    } else {
+        None
+    }
+}
+
+fn shift_line<T: Copy>(line: &mut [T], range: Range<usize>, insert: bool, blank: T) {
+    let retained = line.len() - range.len();
+    if insert {
+        line.copy_within(range.start..retained, range.end);
+        line[range].fill(blank);
+    } else {
+        line.copy_within(range.end.., range.start);
+        line[retained..].fill(blank);
     }
 }
 
@@ -169,4 +195,80 @@ fn complete_wide_cells(cells: &[Cell], mut columns: Range<usize>) -> Range<usize
         columns.end = (columns.end + 1).min(cells.len());
     }
     columns
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_vt::rendition::{Color, Rendition};
+
+    use crate::{
+        RenditionGrid, TerminalModel,
+        cell_style::{CellStyle, RowStyle},
+    };
+
+    #[test]
+    fn cell_edits_keep_wrap_anchors_in_order_and_drop_split_wide_cells() -> Result<(), crate::GridError> {
+        for (insert, count, expected) in
+            [(true, 1, [(3, Color::Indexed(2)), (5, Color::Indexed(4))]), (false, 2, [(2, Color::Indexed(4)), (4, Color::Indexed(6))])]
+        {
+            let mut grid = RenditionGrid::new(8, 2, 0)?;
+            for glyph in ['日', '文', '語', '月'] {
+                grid.print(glyph);
+            }
+            grid.set_cursor(1, 0);
+            grid.print('海');
+
+            let edited = grid.screen_row(0);
+            let other = grid.screen_row(1);
+            for column in [0_u8, 2, 4, 6] {
+                let style = CellStyle::from_rendition(Rendition { background: Color::Indexed(column), ..Rendition::default() });
+                grid.screen.styles.remember_wrap_style(edited, usize::from(column), style)?;
+            }
+            let style = CellStyle::from_rendition(Rendition { background: Color::Indexed(7), ..Rendition::default() });
+            grid.screen.styles.remember_wrap_style(other, 0, style)?;
+
+            grid.set_cursor(0, 1);
+            grid.shift_cells(count, insert);
+
+            let anchors = |slot| {
+                grid.screen.styles.wrap_anchors(slot).iter().map(|anchor| (anchor.column, anchor.style.rendition().background)).collect::<Vec<_>>()
+            };
+            assert_eq!(anchors(edited), expected);
+            assert_eq!(anchors(other), [(0, Color::Indexed(7))]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_erase_preserves_a_compact_rendition_span() -> Result<(), crate::GridError> {
+        let mut grid = RenditionGrid::new(120, 3, 8)?;
+        let color = Color::Rgb([12, 34, 56]);
+        grid.set_rendition(Rendition { foreground: color, ..Rendition::default() });
+        grid.set_cursor(0, 12);
+        grid.print('文');
+        grid.print('X');
+        let slot = grid.screen_row(0);
+
+        grid.clear_row_damage();
+        grid.erase_columns(0, 15..120);
+        assert_eq!(grid.changed_rows().collect::<Vec<_>>(), []);
+        assert!(matches!(grid.screen.styles.row(slot, 120), RowStyle::Span { start: 12, end: 15, .. }));
+
+        grid.erase_columns(0, 13..14);
+        assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0]);
+        assert!(matches!(grid.screen.styles.row(slot, 120), RowStyle::Span { start: 14, end: 15, .. }));
+        assert_eq!(grid.rendition_runs(0).next().map(|(range, style)| (range, style.foreground)), Some((14..15, color)));
+
+        let background = Rendition { background: Color::Indexed(4), ..Rendition::default() };
+        grid.set_rendition(background);
+        grid.erase_columns(0, 0..2);
+        assert_eq!(grid.cell_rendition(0, 0), Some(background));
+        assert_eq!(grid.cell_rendition(0, 2), Some(Rendition::default()));
+        assert_eq!(grid.cell_rendition(0, 14).map(|style| style.foreground), Some(color));
+
+        grid.clear_row_damage();
+        grid.erase_columns(0, 0..2);
+        assert_eq!(grid.changed_rows().collect::<Vec<_>>(), []);
+        Ok(())
+    }
 }
