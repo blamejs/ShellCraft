@@ -89,13 +89,13 @@ pub async fn discovery_io<T: Send + 'static>(work: impl FnOnce() -> T + Send + '
 
 /// Serialize publication, discovery scans and stale cleanup within the daemon directory.
 pub async fn lock_discovery(runtime: &RuntimeDir) -> Result<File, DaemonError> {
-    let path = runtime.path().join(".discovery");
-    let lock = discovery_io(move || open_lock(&path)).await??;
+    let runtime = runtime.clone();
+    let lock = discovery_io(move || open_lock(&runtime)).await??;
     wait_for_lock(lock).await
 }
 
-fn open_lock(path: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+fn open_lock(runtime: &RuntimeDir) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(runtime.path().join(".discovery"))
 }
 
 async fn wait_for_lock(lock: File) -> Result<File, DaemonError> {
@@ -114,23 +114,30 @@ async fn wait_for_lock(lock: File) -> Result<File, DaemonError> {
 
 /// Ask the running local daemon for its version.
 pub fn app_version() -> Result<Value, DaemonError> {
-    client_runtime()?.block_on(async {
-        let directory = discovery_io(runtime_dir).await??;
-        version_in(directory).await
-    })
+    client_runtime()?.block_on(version_in(None))
 }
 
 /// Query the daemon in a runtime directory selected by the caller.
 pub fn app_version_in(directory: &RuntimeDir) -> Result<Value, DaemonError> {
-    client_runtime()?.block_on(version_in(directory.clone()))
+    client_runtime()?.block_on(version_in(Some(directory.clone())))
 }
 
 fn client_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()
 }
 
-async fn version_in(directory: RuntimeDir) -> Result<Value, DaemonError> {
-    let lock = lock_discovery(&directory).await?;
+async fn version_in(directory: Option<RuntimeDir>) -> Result<Value, DaemonError> {
+    // Resolving the path and opening the discovery lock share one filesystem worker.
+    let (directory, lock) = discovery_io(move || {
+        let directory = match directory {
+            Some(directory) => directory,
+            None => runtime_dir()?,
+        };
+        let lock = open_lock(&directory)?;
+        Ok::<_, DaemonError>((directory, lock))
+    })
+    .await??;
+    let lock = wait_for_lock(lock).await?;
     let records = discovery_io(move || {
         let _lock = lock;
         Discovery::scan(&directory).map_err(|error| DaemonError::Detail(error.to_string()))
@@ -222,7 +229,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("single-thread executor");
         runtime.block_on(async {
             let held = lock_discovery(&discovery).await.expect("first discovery lock");
-            let next = open_lock(&discovery.path().join(".discovery")).expect("second lock handle");
+            let next = open_lock(&discovery).expect("second lock handle");
             tokio::time::pause();
             let mut waiting = pin!(wait_for_lock(next));
             poll_fn(|cx| {
