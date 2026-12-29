@@ -1228,6 +1228,28 @@ fn wrap_padding_survives_a_width_round_trip_until_its_glyph_is_overwritten() -> 
 }
 
 #[test]
+fn inserting_or_deleting_cells_preserves_padding_for_a_surviving_wide_glyph() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(5, 3, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "\x1b[44m\x1b[2K\x1b[mabcd文".as_bytes());
+    let blue = Rendition { background: Color::Indexed(4), ..Rendition::default() };
+
+    let mut deleted = grid.resized(8, 3)?;
+    feed.advance(&mut deleted, b"\x1b[1;2H\x1b[P");
+    let deleted = deleted.resized(4, 3)?;
+    assert_eq!(deleted.cell(0, 1), Some(Cell::Single('c')));
+    assert_eq!(deleted.cell(1, 0), Some(Cell::Wide('文')));
+
+    let mut inserted = grid.resized(8, 3)?;
+    feed.advance(&mut inserted, b"\x1b[1;2H\x1b[@");
+    let inserted = inserted.resized(6, 3)?;
+    assert_eq!(inserted.cell(0, 1), Some(Cell::Blank));
+    assert_eq!(inserted.cell(1, 0), Some(Cell::Wide('文')));
+    assert_eq!([deleted.cell_rendition(0, 3), inserted.cell_rendition(0, 5)], [Some(blue), Some(blue)]);
+    Ok(())
+}
+
+#[test]
 fn background_erase_marks_blank_rows_and_saved_cursor_restores_style() -> Result<(), GridError> {
     let mut grid = RenditionGrid::new(4, 3, 0)?;
     let mut feed = TerminalFeed::new();

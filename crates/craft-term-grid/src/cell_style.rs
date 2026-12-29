@@ -250,6 +250,24 @@ impl StylePlane {
         self.wrap_anchors.drain(start..end);
     }
 
+    pub(super) fn shift_wrap_styles(&mut self, slot: usize, edited: Range<usize>, retained: Range<usize>, destination: usize) {
+        if self.wrap_anchors.is_empty() {
+            return;
+        }
+        let start = self.wrap_anchors.partition_point(|anchor| (anchor.slot, anchor.column) < (slot, edited.start));
+        let end = start + self.wrap_anchors[start..].partition_point(|anchor| (anchor.slot, anchor.column) < (slot, edited.end));
+        // The retained anchors keep their order and move into the edited columns.
+        self.wrap_anchors
+            .extract_if(start..end, |anchor| {
+                if !retained.contains(&anchor.column) {
+                    return true;
+                }
+                anchor.column = destination + (anchor.column - retained.start);
+                false
+            })
+            .for_each(drop);
+    }
+
     pub(super) fn compact_retained_row(&mut self, slot: usize, columns: usize) {
         let StyleRow::Dense(row) = self.rows[slot] else { return };
         let replacement = {
