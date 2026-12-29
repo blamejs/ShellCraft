@@ -25,6 +25,7 @@
 //! once: `assets` reads the first [`BINARY_PROBE_BYTES`] bytes of each file that its extension does
 //! not make an asset, and `brands` reads each file it scans whole, up to [`MAX_TEXT_BYTES`].
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Read;
@@ -94,13 +95,19 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(BINARY_PROBE_BYTES).any(|&b| b == 0)
 }
 
-/// The first [`BINARY_PROBE_BYTES`] bytes of the file `path` below `root`.
-fn head(root: &Path, path: &str) -> Result<Vec<u8>, String> {
+/// Reads the first [`BINARY_PROBE_BYTES`] bytes into the scan's reusable buffer.
+fn read_head(file: impl Read, bytes: &mut Vec<u8>) -> std::io::Result<()> {
+    bytes.clear();
+    file.take(u64::try_from(BINARY_PROBE_BYTES).unwrap_or(u64::MAX)).read_to_end(bytes)?;
+    Ok(())
+}
+
+/// Whether the first [`BINARY_PROBE_BYTES`] bytes of `path` below `root` contain a NUL.
+fn binary_file(root: &Path, path: &str, bytes: &mut Vec<u8>) -> Result<bool, String> {
     let fail = |e: std::io::Error| format!("read {path}: {e}");
     let file = std::fs::File::open(root.join(path)).map_err(fail)?;
-    let mut bytes = Vec::with_capacity(BINARY_PROBE_BYTES);
-    file.take(u64::try_from(BINARY_PROBE_BYTES).unwrap_or(u64::MAX)).read_to_end(&mut bytes).map_err(fail)?;
-    Ok(bytes)
+    read_head(file, bytes).map_err(fail)?;
+    Ok(is_binary(bytes))
 }
 
 /// The extension of the file name in `path`, lower case, or `None` when it has none.
@@ -147,8 +154,9 @@ pub fn assets(root: &Path, log: &mut StepLog) -> Result<(), String> {
     let listed: BTreeSet<&str> = listing.files.iter().map(String::as_str).collect();
     let md = document(&listed, root, POLICY.attribution_file)?;
     let mut binary = Vec::new();
+    let mut bytes = Vec::with_capacity(BINARY_PROBE_BYTES);
     for path in listing.files.iter().filter(|p| !assets::is_asset(&POLICY, p)) {
-        if is_binary(&head(root, path)?) {
+        if binary_file(root, path, &mut bytes)? {
             binary.push(path.clone());
         }
     }
@@ -244,9 +252,10 @@ pub fn brands(root: &Path, log: &mut StepLog) -> Result<(), String> {
     let listing = list(root)?;
     let mut scanned = 0;
     let mut hits = Hits::default();
+    let mut bytes = Vec::with_capacity(BINARY_PROBE_BYTES);
     for path in &listing.files {
         let Some(kind) = kind_of(path) else { continue };
-        let Some(text) = read_text(root, path, MAX_TEXT_BYTES)? else { continue };
+        let Some(text) = read_text(root, path, MAX_TEXT_BYTES, &mut bytes)? else { continue };
         scanned += 1;
         hits.add(scan(path, kind, &text));
     }
@@ -289,24 +298,23 @@ impl Hits {
 /// The text of the file `path` below `root`, or `None` for a binary file or UTF-16 text that starts
 /// with a byte order mark, whatever its size. Bytes that are not UTF-8 read as U+FFFD. A text file
 /// larger than `max_bytes` is an error.
-fn read_text(root: &Path, path: &str, max_bytes: u64) -> Result<Option<String>, String> {
+fn read_text<'a>(root: &Path, path: &str, max_bytes: u64, bytes: &'a mut Vec<u8>) -> Result<Option<Cow<'a, str>>, String> {
     let fail = |e: std::io::Error| format!("brands: read {path}: {e}");
     let too_large = || format!("brands: {path} is larger than {max_bytes} bytes, the most the check reads");
     let mut file = std::fs::File::open(root.join(path)).map_err(fail)?;
-    let mut bytes = Vec::with_capacity(BINARY_PROBE_BYTES);
-    (&mut file).take(u64::try_from(BINARY_PROBE_BYTES).unwrap_or(u64::MAX)).read_to_end(&mut bytes).map_err(fail)?;
-    if is_binary(&bytes) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+    read_head(&mut file, bytes).map_err(fail)?;
+    if is_binary(bytes) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return Ok(None);
     }
     if file.metadata().map_err(fail)?.len() > max_bytes {
         return Err(too_large());
     }
     let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    file.take(max_bytes.saturating_add(1).saturating_sub(read)).read_to_end(&mut bytes).map_err(fail)?;
+    file.take(max_bytes.saturating_add(1).saturating_sub(read)).read_to_end(bytes).map_err(fail)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(too_large());
     }
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    Ok(Some(String::from_utf8_lossy(bytes)))
 }
 
 /// A name from [`NAMES`] found in a file.
@@ -358,8 +366,9 @@ pub fn names_in(text: &str) -> Vec<&'static str> {
         if !lower.is_empty() {
             lower.push(' ');
         }
-        lower.push_str(&word.to_ascii_lowercase());
+        lower.push_str(word);
     }
+    lower.make_ascii_lowercase();
     let part_of_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     NAMES
         .iter()
@@ -1788,14 +1797,18 @@ mod tests {
         let mut late = vec![b'x'; BINARY_PROBE_BYTES];
         late.push(0);
         std::fs::write(root.join("a/text.txt"), "plain text\n").unwrap();
+        std::fs::write(root.join("a/invalid.txt"), b"left \xff right").unwrap();
         std::fs::write(root.join("a/early.dat"), &early).unwrap();
         std::fs::write(root.join("a/late.dat"), &late).unwrap();
-        let binary = |path: &str| is_binary(&head(&root, path).unwrap());
+        let mut bytes = Vec::new();
+        let mut binary = |path: &str| binary_file(&root, path, &mut bytes).unwrap();
         let found = (binary("a/text.txt"), binary("a/early.dat"), binary("a/late.dat"));
-        let text = read_text(&root, "a/text.txt", 64);
-        let skipped = read_text(&root, "a/early.dat", MAX_TEXT_BYTES);
-        let large_binary = read_text(&root, "a/early.dat", 50);
-        let too_large = read_text(&root, "a/text.txt", 4);
+        let mut text_at = |path: &str, max| read_text(&root, path, max, &mut bytes).map(|text| text.map(Cow::into_owned));
+        let text = text_at("a/text.txt", 64);
+        let skipped = text_at("a/early.dat", MAX_TEXT_BYTES);
+        let large_binary = text_at("a/early.dat", 50);
+        let too_large = text_at("a/text.txt", 4);
+        let invalid = text_at("a/invalid.txt", 64);
         let files = (regular_file(&root, "a/text.txt"), regular_file(&root, "a"), regular_file(&root, "a/missing.txt"));
         let listed: BTreeSet<&str> = ["a/text.txt", "a/missing.txt"].into_iter().collect();
         let licenses =
@@ -1815,6 +1828,7 @@ mod tests {
         assert_eq!(skipped.unwrap(), None, "a binary file is not read as text");
         assert_eq!(large_binary.unwrap(), None, "a binary file larger than the limit is passed over, not an error");
         assert!(too_large.unwrap_err().contains("larger than 4 bytes"));
+        assert_eq!(invalid.unwrap().as_deref(), Some("left \u{fffd} right"));
         assert_eq!(files, (true, false, false), "a folder and a missing path are not license files");
         assert_eq!(documents.0.unwrap(), "plain text\n");
         assert!(documents.1.is_err(), "the attribution document must be a listed file");
@@ -1834,7 +1848,9 @@ mod tests {
         std::fs::write(root.join("le.txt"), &little).unwrap();
         std::fs::write(root.join("be.txt"), &big).unwrap();
         std::fs::write(root.join("utf8.txt"), "\u{FEFF}plain text\n").unwrap();
-        let read = (read_text(&root, "le.txt", 8), read_text(&root, "be.txt", 8), read_text(&root, "utf8.txt", 64));
+        let mut bytes = Vec::new();
+        let mut text_at = |path: &str, max| read_text(&root, path, max, &mut bytes).map(|text| text.map(Cow::into_owned));
+        let read = (text_at("le.txt", 8), text_at("be.txt", 8), text_at("utf8.txt", 64));
         drop(dir);
         assert_eq!(read.0.unwrap(), None, "UTF-16LE larger than the limit is passed over, not an error");
         assert_eq!(read.1.unwrap(), None, "and so is UTF-16BE");

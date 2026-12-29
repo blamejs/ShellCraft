@@ -90,8 +90,8 @@ struct Change {
 
 /// The changes from `ancestor` to `side`, in order, with touching changes joined.
 fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
-    if let Some(change) = replacement(&ancestor.lines, &side.lines) {
-        return vec![change];
+    if let Some(replacement) = replacement(&ancestor.lines, &side.lines) {
+        return replacement;
     }
     let mut out: Vec<Change> = Vec::new();
     for op in capture_diff_slices(Algorithm::Myers, &ancestor.lines, &side.lines) {
@@ -110,9 +110,12 @@ fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
     out
 }
 
-/// Recognize a large replacement, optionally retaining a short unchanged header or footer.
-fn replacement(ancestor: &[&str], side: &[&str]) -> Option<Change> {
+const MAX_INTERIOR_ANCHORS: usize = 4;
+
+/// Recognize a large replacement around short shared edges or a few unique interior lines.
+fn replacement(ancestor: &[&str], side: &[&str]) -> Option<Vec<Change>> {
     const MIN_LINES: usize = 256;
+    const MIN_LINES_WITH_ANCHOR: usize = 4_096;
     // Stop at a short run of shared edge lines. Most small edits are handled by the usual diff.
     const MAX_SHARED_EDGE: usize = 16;
     if ancestor.len().min(side.len()) < MIN_LINES {
@@ -135,30 +138,81 @@ fn replacement(ancestor: &[&str], side: &[&str]) -> Option<Change> {
     let new_lines = side.get(new.clone())?;
     let header = ancestor.get(..prefix)?;
     let footer = ancestor.get(old.end..)?;
+    let anchors = match first_shared(old_lines, new_lines) {
+        None => None,
+        Some(line) if old_lines.len().min(new_lines.len()) >= MIN_LINES_WITH_ANCHOR => Some(ordered_shared(old_lines, new_lines, line)?),
+        Some(_) => return None,
+    };
     // A line that also matches an edge can move a hunk boundary. Let the ordinary diff resolve that.
-    if !disjoint(old_lines, new_lines)
-        || ((!header.is_empty() || !footer.is_empty())
-            && old_lines.iter().chain(new_lines).any(|line| header.contains(line) || footer.contains(line)))
-    {
+    if (!header.is_empty() || !footer.is_empty()) && old_lines.iter().chain(new_lines).any(|line| header.contains(line) || footer.contains(line)) {
         return None;
     }
-    Some(Change { old, new })
+    let Some(anchors) = anchors else {
+        return Some(vec![Change { old, new }]);
+    };
+    let mut changes = Vec::with_capacity(anchors.iter().flatten().count() + 1);
+    let (mut old_start, mut new_start) = (old.start, new.start);
+    for (old_offset, new_offset) in anchors.into_iter().flatten().chain(std::iter::once((old.len(), new.len()))) {
+        let (old_end, new_end) = (old.start + old_offset, new.start + new_offset);
+        if old_start != old_end || new_start != new_end {
+            changes.push(Change { old: old_start..old_end, new: new_start..new_end });
+        }
+        (old_start, new_start) = (old_end + 1, new_end + 1);
+    }
+    Some(changes)
 }
 
-/// Whether the two line ranges have no lines in common.
-fn disjoint(ancestor: &[&str], side: &[&str]) -> bool {
+/// A shared line, found without indexing a whole input when the overlap is near the start.
+fn first_shared<'a>(ancestor: &[&'a str], side: &[&'a str]) -> Option<&'a str> {
     let (shorter, longer) = if ancestor.len() <= side.len() { (ancestor, side) } else { (side, ancestor) };
     // Walk both inputs together so a shared line can end the search before indexing either file.
     let mut shorter_seen = HashSet::new();
     let mut longer_seen = HashSet::new();
     for (&shorter_line, &longer_line) in shorter.iter().zip(longer) {
-        if shorter_line == longer_line || shorter_seen.contains(longer_line) || longer_seen.contains(shorter_line) {
-            return false;
+        if shorter_line == longer_line || longer_seen.contains(shorter_line) {
+            return Some(shorter_line);
+        }
+        if shorter_seen.contains(longer_line) {
+            return Some(longer_line);
         }
         shorter_seen.insert(shorter_line);
         longer_seen.insert(longer_line);
     }
-    longer.iter().skip(shorter.len()).all(|line| !shorter_seen.contains(line))
+    longer.iter().skip(shorter.len()).copied().find(|line| shorter_seen.contains(line))
+}
+
+/// Ordered positions of every shared line when each occurs once in each input.
+fn ordered_shared<'a>(ancestor: &[&'a str], side: &[&'a str], first: &'a str) -> Option<[Option<(usize, usize)>; MAX_INTERIOR_ANCHORS]> {
+    let mut positions = [None; MAX_INTERIOR_ANCHORS];
+    let mut lines = [None; MAX_INTERIOR_ANCHORS];
+    let (mut old_start, mut new_start) = (0, 0);
+    let mut next = Some(first);
+    for (position, value) in positions.iter_mut().zip(&mut lines) {
+        let Some(line) = next else { break };
+        let old = old_start + ancestor.get(old_start..)?.iter().position(|candidate| *candidate == line)?;
+        let new = new_start + side.get(new_start..)?.iter().position(|candidate| *candidate == line)?;
+        *position = Some((old, new));
+        *value = Some(line);
+        (old_start, new_start) = (old + 1, new + 1);
+        let old_tail = ancestor.get(old_start..)?;
+        let new_tail = side.get(new_start..)?;
+        if old_tail.get(..=MAX_INTERIOR_ANCHORS).is_some_and(|run| new_tail.starts_with(run)) {
+            return None;
+        }
+        next = first_shared(old_tail, new_tail);
+    }
+    // A dense set of common lines belongs on the ordinary path. Repeats can permit other alignments.
+    if next.is_some()
+        || lines.iter().flatten().any(|line| {
+            ancestor.iter().filter(|value| **value == *line).nth(1).is_some() || side.iter().filter(|value| **value == *line).nth(1).is_some()
+        })
+    {
+        return None;
+    }
+    // Matches encountered out of order were not in both suffixes. Reject any such cases.
+    let is_anchor = |value: &str| lines.contains(&Some(value));
+    let other_lines: HashSet<_> = ancestor.iter().copied().filter(|value| !is_anchor(value)).collect();
+    (!side.iter().any(|value| !is_anchor(value) && other_lines.contains(value))).then_some(positions)
 }
 
 /// The side's text for the ancestor's lines `group`, given the side's changes inside it.
@@ -239,9 +293,24 @@ pub fn diff3<'a>(ancestor: &'a str, mine: &'a str, theirs: &'a str) -> Result<Ve
 /// equal changes of both are taken once, and each conflict is written as a [`MINE_MARK`] line,
 /// `mine`'s lines, a [`SPLIT_MARK`] line, `theirs`' lines and a [`THEIRS_MARK`] line.
 pub fn merge(ancestor: &str, mine: &str, theirs: &str) -> Result<Merged, DiffError> {
+    let mine_unchanged = mine == ancestor;
+    let theirs_unchanged = theirs == ancestor;
+    if mine_unchanged || theirs_unchanged || mine == theirs {
+        return merge_agreement(ancestor, if mine_unchanged { theirs } else { mine }, mine_unchanged && theirs_unchanged);
+    }
     let hunks = diff3(ancestor, mine, theirs)?;
+    // A conflict can emit both sides. Reserve for those bytes, three marker lines and up to
+    // three extra line breaks, using the larger newline size for the capacity estimate.
+    const CONFLICT_MARKS_AND_BREAKS: usize = MINE_MARK.len() + SPLIT_MARK.len() + THEIRS_MARK.len() + 6 * "\r\n".len();
+    let capacity = hunks
+        .iter()
+        .map(|hunk| match hunk {
+            Hunk::Same(text) | Hunk::Mine { mine: text, .. } | Hunk::Theirs { theirs: text, .. } | Hunk::Both { text, .. } => text.len(),
+            Hunk::Conflict { mine, theirs, .. } => mine.len().saturating_add(theirs.len()).saturating_add(CONFLICT_MARKS_AND_BREAKS),
+        })
+        .fold(0, usize::saturating_add);
     let mut newline = None;
-    let mut text = String::with_capacity(mine.len().max(theirs.len()));
+    let mut text = String::with_capacity(capacity);
     let mut conflicts = 0;
     for hunk in hunks {
         match hunk {
@@ -268,6 +337,17 @@ pub fn merge(ancestor: &str, mine: &str, theirs: &str) -> Result<Merged, DiffErr
         }
     }
     Ok(Merged { text, conflicts })
+}
+
+fn merge_agreement(ancestor: &str, text: &str, unchanged: bool) -> Result<Merged, DiffError> {
+    let exceeds_line_limit = |input: &str| {
+        let final_line = usize::from(!input.is_empty() && !input.ends_with('\n'));
+        memchr::memchr_iter(b'\n', input.as_bytes()).nth(MAX_DIFF_LINES - final_line).is_some()
+    };
+    if exceeds_line_limit(ancestor) || (!unchanged && exceeds_line_limit(text)) {
+        return Err(DiffError::TooManyLines);
+    }
+    Ok(Merged { text: text.to_owned(), conflicts: 0 })
 }
 
 /// Ends the text's last line, so the next mark starts a line.

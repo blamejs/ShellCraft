@@ -15,8 +15,8 @@ pub const MAX_METER_ID_LEN: usize = 64;
 ///
 /// A name is 1 to [`MAX_METER_ID_LEN`] bytes of ASCII letters, digits, `_`, `-`, `.` and `:`.
 /// Letter case is kept, and two names that differ only in case are different meters.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "String")]
 pub struct MeterId(Box<str>);
 
 impl MeterId {
@@ -46,6 +46,12 @@ impl TryFrom<String> for MeterId {
 
     fn try_from(name: String) -> Result<Self, Self::Error> {
         Self::new(name)
+    }
+}
+
+impl Serialize for MeterId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 

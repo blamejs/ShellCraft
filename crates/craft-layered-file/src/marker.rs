@@ -1,6 +1,6 @@
 //! Section markers in a file's own comment syntax.
 
-use std::fmt;
+use std::fmt::{self, Write};
 
 use crate::device::DeviceId;
 
@@ -67,6 +67,14 @@ pub enum MarkerLine {
     Unreadable,
 }
 
+/// The shape of a marker before its device ID needs to be owned.
+pub(crate) enum MarkerCandidate<'a> {
+    Begin(&'a str),
+    End(&'a str),
+    UnknownVersion,
+    Unreadable,
+}
+
 /// A marker-shaped line found in text that must not hold one, from [`Markers::check_text`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerInText {
@@ -116,16 +124,42 @@ impl Markers {
     }
 
     fn render(&self, device: &DeviceId, which: &str) -> String {
+        let mut line = String::with_capacity(self.line_len(device, which));
+        self.write_line(&mut line, device, which);
+        line
+    }
+
+    pub(crate) fn line_len(&self, device: &DeviceId, which: &str) -> usize {
+        let (start, end) = self.delimiters();
+        let version_digits = MARKER_VERSION.checked_ilog10().unwrap_or(0) as usize + 1;
+        start.len() + self.tag.len() + ":v".len() + version_digits + " machine ".len() + device.as_str().len() + " ".len() + which.len() + end.len()
+    }
+
+    pub(crate) fn write_line(&self, output: &mut String, device: &DeviceId, which: &str) {
+        let (start, end) = self.delimiters();
         let tag = &self.tag;
+        let _ = write!(output, "{start}{tag}:v{MARKER_VERSION} machine {device} {which}{end}");
+    }
+
+    fn delimiters(&self) -> (&'static str, &'static str) {
         match self.syntax {
-            CommentSyntax::Html => format!("<!-- {tag}:v{MARKER_VERSION} machine {device} {which} -->"),
-            CommentSyntax::Hash => format!("# {tag}:v{MARKER_VERSION} machine {device} {which}"),
+            CommentSyntax::Html => ("<!-- ", " -->"),
+            CommentSyntax::Hash => ("# ", ""),
         }
     }
 
     /// What `line` is when it is marker-shaped, or `None` for an ordinary line. A trailing line
     /// break and leading byte order marks (U+FEFF) are ignored.
     pub fn classify(&self, line: &str) -> Option<MarkerLine> {
+        Some(match self.candidate(line)? {
+            MarkerCandidate::Begin(id) => DeviceId::parse(id).map(MarkerLine::Begin).unwrap_or(MarkerLine::Unreadable),
+            MarkerCandidate::End(id) => DeviceId::parse(id).map(MarkerLine::End).unwrap_or(MarkerLine::Unreadable),
+            MarkerCandidate::UnknownVersion => MarkerLine::UnknownVersion,
+            MarkerCandidate::Unreadable => MarkerLine::Unreadable,
+        })
+    }
+
+    pub(crate) fn candidate<'a>(&self, line: &'a str) -> Option<MarkerCandidate<'a>> {
         let line = line.trim_start_matches(BOM);
         let start = match self.syntax {
             CommentSyntax::Html => line.trim_start(),
@@ -134,17 +168,17 @@ impl Markers {
         let after_colon = self.after_tag(start)?;
         let rest = after_colon.trim_start();
         let Some(version) = rest.strip_prefix('v').or_else(|| rest.strip_prefix('V')) else {
-            return Some(MarkerLine::Unreadable);
+            return Some(MarkerCandidate::Unreadable);
         };
         let digits = version.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 {
-            return Some(MarkerLine::Unreadable);
+            return Some(MarkerCandidate::Unreadable);
         }
         let known = version.get(..digits).and_then(|d| d.parse::<u32>().ok()) == Some(MARKER_VERSION);
         if !known {
-            return Some(MarkerLine::UnknownVersion);
+            return Some(MarkerCandidate::UnknownVersion);
         }
-        Some(self.read_exact(start.trim_end(), digits).unwrap_or(MarkerLine::Unreadable))
+        Some(self.read_exact(start.trim_end(), digits).unwrap_or(MarkerCandidate::Unreadable))
     }
 
     /// The first marker-shaped line that is ordinary text because hash comments must be unindented.
@@ -176,7 +210,7 @@ impl Markers {
 
     /// The begin or end marker that `trimmed` is, written exactly as [`Markers::begin`] and
     /// [`Markers::end`] write it.
-    fn read_exact(&self, trimmed: &str, digits: usize) -> Option<MarkerLine> {
+    fn read_exact<'a>(&self, trimmed: &'a str, digits: usize) -> Option<MarkerCandidate<'a>> {
         let body = match self.syntax {
             CommentSyntax::Html => trimmed.strip_prefix("<!-- ")?.strip_suffix(" -->")?,
             CommentSyntax::Hash => trimmed.strip_prefix("# ")?,
@@ -189,21 +223,56 @@ impl Markers {
         }
         let rest = rest.strip_prefix(" machine ")?;
         let (id, which) = rest.split_once(' ')?;
-        let device = DeviceId::parse(id).ok()?;
         match which {
-            "begin" => Some(MarkerLine::Begin(device)),
-            "end" => Some(MarkerLine::End(device)),
+            "begin" => Some(MarkerCandidate::Begin(id)),
+            "end" => Some(MarkerCandidate::End(id)),
             _ => None,
         }
     }
 
     /// Checks that `text` holds no marker-shaped line, as a base or a section body must not.
     pub fn check_text(&self, text: &str) -> Result<(), MarkerInText> {
-        match lines(text).find(|(_, line)| self.classify(line).is_some()) {
-            Some((n, line)) => Err(MarkerInText { line: n, text: line.to_owned() }),
+        let remaining = self.marker_search_tail(text);
+        let skipped = text.len() - remaining.len();
+        match lines(remaining).find(|(_, line)| self.candidate(line).is_some()) {
+            Some((n, line)) => Err(MarkerInText { line: absolute_line_number(text, skipped, n), text: line.to_owned() }),
             None => Ok(()),
         }
     }
+
+    /// The suffix starting before the first possible marker-shaped line.
+    pub(crate) fn marker_search_tail<'a>(&self, text: &'a str) -> &'a str {
+        let opener_start = match self.syntax {
+            CommentSyntax::Html => '<',
+            CommentSyntax::Hash => '#',
+        };
+        marker_search_tail(text, |prefix| prefix.contains(opener_start))
+    }
+}
+
+/// Skip complete lines whose prefix contains no possible marker. Leave long lines to the parser.
+pub(crate) fn marker_search_tail(mut remaining: &str, may_contain_marker: impl Fn(&str) -> bool) -> &str {
+    const SCAN_BYTES: usize = 8 * 1024;
+    loop {
+        let limit = remaining.floor_char_boundary(remaining.len().min(SCAN_BYTES));
+        let prefix = remaining.get(..limit).unwrap_or_default();
+        if may_contain_marker(prefix) {
+            break;
+        }
+        if limit == remaining.len() {
+            return "";
+        }
+        let Some(last_break) = prefix.rfind('\n') else { break };
+        remaining = remaining.get(last_break + 1..).unwrap_or_default();
+    }
+
+    remaining
+}
+
+/// Translate the one-based line number of a suffix back to the original text.
+pub(crate) fn absolute_line_number(text: &str, skipped: usize, line: usize) -> usize {
+    let prefix = text.get(..skipped).unwrap_or_default();
+    memchr::memchr_iter(b'\n', prefix.as_bytes()).count() + line
 }
 
 /// The lines of `text` with their numbers from 1, without their line breaks (`\n` or `\r\n`).

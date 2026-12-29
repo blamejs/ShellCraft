@@ -268,7 +268,7 @@ impl Command {
         let out = Arc::new(Mutex::new(Capped::new(self.stdout_cap)));
         let err = Arc::new(Mutex::new(Capped::new(self.stderr_cap)));
         let stdin = std::mem::take(&mut self.stdin);
-        let mut readers = Vec::new();
+        let mut readers = [None, None];
         let mut input_stop = None;
         let user_stdin = (|| -> io::Result<Option<ChildStdin>> {
             if let Some(pipe) = pipes.stdout.take() {
@@ -282,7 +282,7 @@ impl Command {
                     gate: gate.clone(),
                     events: events_tx.clone(),
                 };
-                readers.push(spawn_reader("craft-process-stdout", pipe, reader)?);
+                readers[0] = Some(spawn_reader("craft-process-stdout", pipe, reader)?);
             }
             if let Some(pipe) = pipes.stderr.take() {
                 let sink = self.on_stderr.take().map(|s| (s, self.max_line));
@@ -295,10 +295,14 @@ impl Command {
                     gate: gate.clone(),
                     events: events_tx.clone(),
                 };
-                readers.push(spawn_reader("craft-process-stderr", pipe, reader)?);
+                readers[1] = Some(spawn_reader("craft-process-stderr", pipe, reader)?);
             }
             let mut user_stdin = None;
             match stdin {
+                Stdin::Bytes(bytes) if bytes.is_empty() => {
+                    // Close the input pipe directly so the child reads EOF without starting a writer.
+                    drop(pipes.stdin.take());
+                }
                 Stdin::Bytes(bytes) => {
                     if let Some(pipe) = pipes.stdin.take() {
                         input_stop = Some(input_pipe::spawn(pipe, bytes)?);
@@ -333,7 +337,7 @@ impl Command {
             cancel: self.cancel.take().map(|token| token.subscribe(events_tx.clone())),
             input_stop,
             events: events_rx,
-            open: readers.len(),
+            open: readers.iter().flatten().count(),
             streams_complete: true,
             finished,
             gate,
@@ -609,7 +613,7 @@ struct Supervisor {
     finished: Arc<AtomicBool>,
     /// Admits line callback calls until the result is made.
     gate: Arc<Gate>,
-    readers: Vec<OutputReader>,
+    readers: [Option<OutputReader>; 2],
     out: Arc<Mutex<Capped>>,
     err: Arc<Mutex<Capped>>,
 }
@@ -711,7 +715,7 @@ impl Supervisor {
             }
             event
         });
-        for reader in std::mem::take(&mut self.readers) {
+        for reader in std::mem::take(&mut self.readers).into_iter().flatten() {
             if reader.thread.is_finished() {
                 let _ = reader.thread.join();
             }
@@ -722,7 +726,7 @@ impl Supervisor {
     fn stop_capture(&mut self) {
         self.gate.stop_admitting();
         self.finished.store(true, Ordering::Release);
-        for reader in &mut self.readers {
+        for reader in self.readers.iter_mut().flatten() {
             reader.stop = None;
         }
     }

@@ -107,7 +107,7 @@ pub trait Sink {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Query {
-    /// Primary device attributes (CSI c or CSI 0 c).
+    /// Primary device attributes (CSI c, CSI 0 c, or ESC Z).
     PrimaryDeviceAttributes,
     /// Terminal status (CSI 5 n).
     DeviceStatus,
@@ -318,10 +318,15 @@ impl<S: Sink> Perform for Actions<'_, S> {
         if !ignore && intermediates.is_empty() {
             match byte {
                 b'D' => self.sink.line_feed(),
+                b'E' => {
+                    self.sink.carriage_return();
+                    self.sink.line_feed();
+                }
                 b'H' => self.sink.screen_control(ScreenControl::Tabs(TabControl::SetStop)),
                 b'M' => self.sink.screen_control(ScreenControl::ReverseIndex),
                 b'7' => self.sink.screen_control(ScreenControl::SaveCursor),
                 b'8' => self.sink.screen_control(ScreenControl::RestoreCursor),
+                b'Z' => self.sink.query(Query::PrimaryDeviceAttributes),
                 _ => {}
             }
         }

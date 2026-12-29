@@ -141,6 +141,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-journal` | L1 |
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
+| `craft-oauth` | L2 |
 | `craft-process` | L2 |
 | `craft-pty` | L2 |
 | `craft-queue` | L0 |

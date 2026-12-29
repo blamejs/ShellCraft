@@ -27,8 +27,8 @@
 //!
 //! # Limits
 //!
-//! At most [`MAX_OPEN_BLOCKS`] blocks are open at once, and a reasoning block holds at most
-//! [`MAX_REASONING`] bytes. Past either limit the reply fails with [`Fault::Malformed`]. The
+//! At most [`MAX_OPEN_BLOCKS`] blocks are open at once, and the JSON text kept for a reasoning
+//! block, escapes included, is at most [`MAX_REASONING`] bytes. Past either limit the reply fails with [`Fault::Malformed`]. The
 //! decoder keeps nothing else between events.
 
 use std::borrow::Cow;
@@ -45,6 +45,9 @@ pub const MAX_OPEN_BLOCKS: usize = 64;
 /// The largest reasoning block kept, in bytes of its JSON text.
 pub const MAX_REASONING: usize = 16 << 20;
 
+/// The JSON text of a `thinking` block with empty text and signature.
+const THINKING_FRAME: usize = r#"{"type":"thinking","thinking":"","signature":""}"#.len();
+
 /// Decodes the events of one streamed Messages API reply.
 #[derive(Debug)]
 pub struct AnthropicDecoder {
@@ -54,11 +57,14 @@ pub struct AnthropicDecoder {
     open: Vec<(u32, Block)>,
 }
 
+/// An open content block. A thinking block's `json` is the length of its JSON text as
+/// [`ThinkingOut`] writes it, at most [`MAX_REASONING`]: the block's start and each delta are
+/// refused before their text is kept when they would take it past the limit.
 #[derive(Debug)]
 enum Block {
     Text,
-    Tool { input: Option<String>, streamed: bool },
-    Thinking { thinking: String, signature: String },
+    Tool { input: Option<Cow<'static, str>>, streamed: bool },
+    Thinking { thinking: String, signature: String, json: usize },
     Redacted(Box<RawValue>),
     Skipped,
 }
@@ -89,16 +95,20 @@ impl AnthropicDecoder {
                 let (Some(id), Some(name)) = (block.id, block.name) else { return Err(MALFORMED) };
                 out.push(Event::ToolCallStart { index, id: id.into_owned(), name: name.into_owned() });
                 // The block's starting input, `{}` included, stands unless a delta carries JSON.
-                let input = block.input.map(|raw| raw.get().trim().to_owned());
+                let input = block.input.map(|raw| match raw.get().trim() {
+                    "{}" => Cow::Borrowed("{}"),
+                    input => Cow::Owned(input.to_owned()),
+                });
                 Block::Tool { input, streamed: false }
             }
             "thinking" => {
                 let thinking = block.thinking.unwrap_or_default().into_owned();
                 let signature = block.signature.unwrap_or_default().into_owned();
-                if thinking.len().saturating_add(signature.len()) > MAX_REASONING {
+                let json = THINKING_FRAME.saturating_add(json_len(&thinking)).saturating_add(json_len(&signature));
+                if json > MAX_REASONING {
                     return Err(MALFORMED);
                 }
-                Block::Thinking { thinking, signature }
+                Block::Thinking { thinking, signature, json }
             }
             "redacted_thinking" => {
                 if content.get().len() > MAX_REASONING {
@@ -122,24 +132,29 @@ impl AnthropicDecoder {
                     out.push(Event::Text(text.into_owned()));
                 }
             }
-            ("input_json_delta", Block::Tool { streamed, .. }) => {
+            ("input_json_delta", Block::Tool { input, streamed }) => {
                 let json = delta.partial_json.ok_or(MALFORMED)?;
                 // Empty and blank deltas before the first JSON are dropped and leave the starting input.
-                *streamed |= !trim_json(&json).is_empty();
+                if !*streamed && !trim_json(&json).is_empty() {
+                    *streamed = true;
+                    *input = None;
+                }
                 if *streamed && !json.is_empty() {
                     out.push(Event::ToolArguments { index, delta: json.into_owned() });
                 }
             }
-            ("thinking_delta", Block::Thinking { thinking, signature }) => {
+            ("thinking_delta", Block::Thinking { thinking, json, .. }) => {
                 let more = delta.thinking.ok_or(MALFORMED)?;
-                if thinking.len().saturating_add(signature.len()).saturating_add(more.len()) > MAX_REASONING {
+                *json = json.saturating_add(json_len(&more));
+                if *json > MAX_REASONING {
                     return Err(MALFORMED);
                 }
                 thinking.push_str(&more);
             }
-            ("signature_delta", Block::Thinking { thinking, signature }) => {
+            ("signature_delta", Block::Thinking { signature, json, .. }) => {
                 let more = delta.signature.ok_or(MALFORMED)?;
-                if thinking.len().saturating_add(signature.len()).saturating_add(more.len()) > MAX_REASONING {
+                *json = json.saturating_add(json_len(&more));
+                if *json > MAX_REASONING {
                     return Err(MALFORMED);
                 }
                 signature.push_str(&more);
@@ -159,17 +174,13 @@ impl AnthropicDecoder {
             Block::Text | Block::Skipped => {}
             Block::Tool { input, streamed } => {
                 if let (Some(input), false) = (input, streamed) {
-                    out.push(Event::ToolArguments { index, delta: input });
+                    out.push(Event::ToolArguments { index, delta: input.into_owned() });
                 }
                 out.push(Event::ToolCallEnd { index });
             }
-            Block::Thinking { thinking, signature } => {
+            Block::Thinking { thinking, signature, .. } => {
                 let data =
                     serde_json::to_vec(&ThinkingOut { kind: "thinking", thinking: &thinking, signature: &signature }).map_err(|_| MALFORMED)?;
-                // Escapes make the JSON text longer than the strings the deltas were checked by.
-                if data.len() > MAX_REASONING {
-                    return Err(MALFORMED);
-                }
                 out.push(Event::Opaque(Opaque::new(self.provider.clone(), "", data)));
             }
             Block::Redacted(raw) => {
@@ -195,6 +206,21 @@ impl AnthropicDecoder {
 }
 
 const MALFORMED: CallError = CallError::Transport(Fault::Malformed);
+
+/// The length of `text` written as the inside of a JSON string by `serde_json`: `"` and `\` and
+/// the control characters with a short escape take two bytes, other control characters take six
+/// (`\u00XX`), and every other byte one.
+fn json_len(text: &str) -> usize {
+    let escapes: usize = text
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
+            0..=0x1f => 5,
+            _ => 0,
+        })
+        .sum();
+    text.len().saturating_add(escapes)
+}
 
 impl StreamDecoder for AnthropicDecoder {
     fn decode(&mut self, event: &SseEvent, out: &mut Vec<Event>) -> Result<(), CallError> {

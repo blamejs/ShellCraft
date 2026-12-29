@@ -27,9 +27,14 @@ const CATALOGS: &Embedded = &[];
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (catalog, _) = I18n::new(CATALOGS, &[]);
-    let language = catalog.system_lang();
-    let words = Words::from_i18n(Arc::new(catalog), language);
+    let words = match CATALOGS {
+        [] => Words::english(),
+        catalogs => {
+            let (catalog, _) = I18n::new(catalogs, &[]);
+            let language = catalog.system_lang();
+            Words::from_i18n(Arc::new(catalog), language)
+        }
+    };
     match run(&args, &mut io::stdout().lock(), &words) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -47,6 +52,9 @@ fn run(args: &[OsString], output: &mut impl Write, words: &Words) -> Result<(), 
     match args {
         [] => return output.write_all(usage().as_bytes()).map_err(output_error),
         [flag] if flag == "--help" || flag == "-h" => return output.write_all(usage().as_bytes()).map_err(output_error),
+        [area, verb, flag] if area == "app" && matches!(verb.to_str(), Some("version" | "docs")) && (flag == "--help" || flag == "-h") => {
+            return output.write_all(usage().as_bytes()).map_err(output_error);
+        }
         [area, verb, rest @ ..] if area == "app" && verb == "docs" => return generate_docs(rest, words),
         [area, verb, flag] if area == "app" && verb == "version" && flag == "--daemon" => {
             let result = daemon_version(words)?;
