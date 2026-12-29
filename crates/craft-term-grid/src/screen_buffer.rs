@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use craft_vt::ScreenSwitch;
 use craft_vt::rendition::Rendition;
 
-use crate::cell_style::{CellStyle, RowStyle, StylePlane};
+use crate::cell_style::{CellStyle, RowStyle, StylePlane, WrapAnchor};
 
 use crate::reflow::CursorAffinity;
 use crate::{Cell, Cursor, GridError, MAX_CELLS, RowId, TerminalGrid, next_row_id};
@@ -37,6 +37,7 @@ pub(super) struct RetainedRows {
 pub(super) struct StoredRow<'a> {
     pub(super) cells: &'a [Cell],
     pub(super) style: RowStyle<'a>,
+    pub(super) wrap_anchors: &'a [WrapAnchor],
     pub(super) wrap_at: Option<usize>,
     pub(super) id: RowId,
 }
@@ -58,7 +59,13 @@ impl RetainedRows {
     fn row(&self, slot: usize, columns: usize) -> Option<StoredRow<'_>> {
         let id = *self.row_ids.get(slot)?;
         let cells = &self.cells[slot * columns..(slot + 1) * columns];
-        Some(StoredRow { cells, style: self.styles.row(slot, columns), wrap_at: effective_wrap_column(cells, self.wrap_at[slot]), id })
+        Some(StoredRow {
+            cells,
+            style: self.styles.row(slot, columns),
+            wrap_anchors: self.styles.wrap_anchors(slot),
+            wrap_at: effective_wrap_column(cells, self.wrap_at[slot]),
+            id,
+        })
     }
 
     pub(super) fn clear(&mut self) {
@@ -171,6 +178,7 @@ impl ScreenBuffer {
         Some(StoredRow {
             cells,
             style: self.styles.row(slot, columns),
+            wrap_anchors: self.styles.wrap_anchors(slot),
             wrap_at: effective_wrap_column(cells, self.wrap_at[slot]),
             id: self.row_ids[slot],
         })

@@ -194,7 +194,14 @@ pub(super) struct StylePlane {
     styles: Vec<CellStyle>,
     rows: Vec<StyleRow>,
     free_rows: Vec<usize>,
+    wrap_anchors: Vec<WrapAnchor>,
     styled: bool,
+}
+
+pub(super) struct WrapAnchor {
+    slot: usize,
+    pub(super) column: usize,
+    pub(super) style: CellStyle,
 }
 
 impl StylePlane {
@@ -208,11 +215,39 @@ impl StylePlane {
     }
 
     pub(super) fn has_styled_row(&self, slot: usize) -> bool {
-        self.rows[slot] != StyleRow::Default
+        self.rows[slot] != StyleRow::Default || !self.wrap_anchors(slot).is_empty()
     }
 
     pub(super) fn has_styled_cells(&self) -> bool {
         self.styled
+    }
+
+    pub(super) fn wrap_anchors(&self, slot: usize) -> &[WrapAnchor] {
+        let start = self.wrap_anchors.partition_point(|anchor| anchor.slot < slot);
+        let end = start + self.wrap_anchors[start..].partition_point(|anchor| anchor.slot == slot);
+        &self.wrap_anchors[start..end]
+    }
+
+    pub(super) fn remember_wrap_style(&mut self, slot: usize, column: usize, style: CellStyle) -> Result<(), crate::GridError> {
+        let anchor = WrapAnchor { slot, column, style };
+        match self.wrap_anchors.binary_search_by_key(&(slot, column), |anchor| (anchor.slot, anchor.column)) {
+            Ok(index) => self.wrap_anchors[index] = anchor,
+            Err(index) => {
+                self.wrap_anchors.try_reserve(1).map_err(|_| crate::GridError::OutOfMemory)?;
+                self.wrap_anchors.insert(index, anchor);
+            }
+        }
+        self.styled = true;
+        Ok(())
+    }
+
+    pub(super) fn forget_wrap_styles(&mut self, slot: usize, columns: Range<usize>) {
+        if self.wrap_anchors.is_empty() {
+            return;
+        }
+        let start = self.wrap_anchors.partition_point(|anchor| (anchor.slot, anchor.column) < (slot, columns.start));
+        let end = start + self.wrap_anchors[start..].partition_point(|anchor| (anchor.slot, anchor.column) < (slot, columns.end));
+        self.wrap_anchors.drain(start..end);
     }
 
     pub(super) fn compact_retained_row(&mut self, slot: usize, columns: usize) {
@@ -251,6 +286,7 @@ impl StylePlane {
     }
 
     pub(super) fn paint_style(&mut self, slot: usize, columns: usize, range: Range<usize>, style: CellStyle) {
+        self.forget_wrap_styles(slot, range.clone());
         let previous = self.rows[slot];
         if let Some(row) = previous.overwrite(range.start as u32..range.end as u32, style) {
             self.styled |= row != StyleRow::Default;
@@ -261,6 +297,7 @@ impl StylePlane {
     }
 
     pub(super) fn erase_style(&mut self, slot: usize, columns: usize, range: Range<usize>, style: CellStyle) -> bool {
+        self.forget_wrap_styles(slot, range.clone());
         let previous = self.rows[slot];
         if let Some(row) = previous.overwrite(range.start as u32..range.end as u32, style) {
             self.styled |= row != StyleRow::Default;
@@ -277,7 +314,7 @@ impl StylePlane {
     }
 
     pub(super) fn style_for_change(&mut self, slot: usize, columns: usize, needed: bool) -> Option<&mut [CellStyle]> {
-        (needed || self.has_styled_row(slot)).then(|| self.row_styles_mut(slot, columns))
+        (needed || self.rows[slot] != StyleRow::Default).then(|| self.row_styles_mut(slot, columns))
     }
 
     pub(super) fn row_styles_mut(&mut self, slot: usize, columns: usize) -> &mut [CellStyle] {
@@ -315,6 +352,7 @@ impl StylePlane {
     }
 
     pub(super) fn clear_row_style(&mut self, slot: usize, columns: usize, fill: CellStyle) -> bool {
+        self.forget_wrap_styles(slot, 0..columns);
         let replacement = StyleRow::span(0, columns as u32, fill);
         let previous = std::mem::replace(&mut self.rows[slot], replacement);
         if let StyleRow::Dense(row) = previous {
@@ -325,6 +363,7 @@ impl StylePlane {
     }
 
     pub(super) fn clear(&mut self, columns: usize, fill: CellStyle) {
+        self.wrap_anchors.clear();
         self.free_rows.clear();
         self.styles.clear();
         let initial = StyleRow::span(0, columns as u32, fill);
@@ -333,6 +372,7 @@ impl StylePlane {
     }
 
     pub(super) fn clear_rows(&mut self) {
+        self.wrap_anchors.clear();
         self.free_rows.clear();
         self.styles.clear();
         self.rows.clear();

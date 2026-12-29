@@ -146,7 +146,7 @@ impl ReflowedViewport {
                     let start = slot * self.columns;
                     entry.line.copy_row(offset, &mut screen.cells[start..start + self.columns]);
                     if RENDITION {
-                        entry.line.paint_row(offset, slot, &mut screen.styles);
+                        entry.line.paint_row(offset, slot, &mut screen.styles)?;
                     }
                     screen.wrap_at[slot] = wrap_at;
                     if let Some(id) = id {
@@ -157,7 +157,7 @@ impl ReflowedViewport {
                     let start = slot * self.columns;
                     entry.line.copy_row(offset, &mut retained.cells[start..start + self.columns]);
                     if RENDITION {
-                        entry.line.paint_row(offset, slot, &mut retained.styles);
+                        entry.line.paint_row(offset, slot, &mut retained.styles)?;
                     }
                     retained.wrap_at.push(wrap_at);
                     retained.row_ids.push(id.unwrap_or_else(|| next_row_id(serial)));

@@ -147,16 +147,36 @@ impl ReflowedLine {
         true
     }
 
-    pub(super) fn paint_row(&self, row: usize, slot: usize, target: &mut StylePlane) {
+    pub(super) fn paint_row(&self, row: usize, slot: usize, target: &mut StylePlane) -> Result<(), GridError> {
         let rows = self.rows.as_slice();
         let projected = &rows[row];
         let range = projected.cells.clone();
+        self.paint_glyphs(slot, range.clone(), target);
         if row + 1 < rows.len()
             && projected.used < self.columns
             && let Ok(index) = self.wrap_styles.binary_search_by_key(&range.end, |&(boundary, _)| boundary)
         {
             target.paint_style(slot, self.columns, projected.used..self.columns, self.wrap_styles[index].1);
         }
+        let first = self.wrap_styles.partition_point(|&(boundary, _)| boundary < range.start);
+        let mut column = 0;
+        let mut previous = range.start;
+        for &(boundary, style) in self.wrap_styles[first..].iter().take_while(|&&(boundary, _)| boundary < range.end) {
+            if !matches!(self.cells[boundary], Cell::Wide(_)) {
+                continue;
+            }
+            if boundary == range.start && row > 0 && rows[row - 1].used < self.columns {
+                // This anchor is already visible as padding on the preceding row.
+                continue;
+            }
+            column += self.cells[previous..boundary].iter().map(|&cell| width_at(cell, self.columns)).sum::<usize>();
+            target.remember_wrap_style(slot, column, style)?;
+            previous = boundary;
+        }
+        Ok(())
+    }
+
+    fn paint_glyphs(&self, slot: usize, range: Range<usize>, target: &mut StylePlane) {
         if range.start >= self.styles.len() {
             return;
         }
@@ -282,6 +302,7 @@ impl<'a> BufferView<'a> {
         let mut cells = Vec::new();
         let mut styles = Vec::new();
         let mut wrap_styles = Vec::new();
+        let mut visible_padding = None;
         let mut caret = None;
         let mut saved_caret = None;
         let mut next = start;
@@ -327,13 +348,24 @@ impl<'a> BufferView<'a> {
                         .map(|(column, _)| stored.style.cell(column)),
                 );
             }
+            let mut boundary = cells.len();
+            let mut preceding_column = 0;
+            for anchor in stored.wrap_anchors.iter().take_while(|anchor| anchor.column < used) {
+                boundary += physical[preceding_column..anchor.column].iter().filter(|&&cell| cell != Cell::Continuation).count();
+                if visible_padding != Some(boundary) {
+                    wrap_styles.try_reserve(1).map_err(|_| GridError::OutOfMemory)?;
+                    wrap_styles.push((boundary, anchor.style));
+                }
+                preceding_column = anchor.column;
+            }
             cells.extend(physical[..used].iter().copied().filter_map(logical_cell));
-            if has_wide_padding {
+            visible_padding = has_wide_padding.then_some(cells.len());
+            if let Some(boundary) = visible_padding {
                 // Wide glyphs leave one physical column unused without adding a logical cell.
                 let padding_style = stored.style.cell(self.columns - 1);
                 if padding_style != CellStyle::DEFAULT {
                     wrap_styles.try_reserve(1).map_err(|_| GridError::OutOfMemory)?;
-                    wrap_styles.push((cells.len(), padding_style));
+                    wrap_styles.push((boundary, padding_style));
                 }
             }
             next = row + 1;

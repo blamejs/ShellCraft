@@ -1205,6 +1205,29 @@ fn resize_keeps_the_background_of_wide_wrap_padding_without_adding_a_cell() -> R
 }
 
 #[test]
+fn wrap_padding_survives_a_width_round_trip_until_its_glyph_is_overwritten() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(5, 3, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "\x1b[44m\x1b[2K\x1b[mabcd文".as_bytes());
+    let blue = Rendition { background: Color::Indexed(4), ..Rendition::default() };
+    assert_eq!(grid.cell(0, 4), Some(Cell::Blank));
+    assert_eq!(grid.cell_rendition(0, 4), Some(blue));
+
+    let mut wider = grid.resized(6, 3)?;
+    assert_eq!(wider.cell(0, 4), Some(Cell::Wide('文')));
+    assert_eq!(wider.cell_rendition(0, 4), Some(Rendition::default()));
+    let restored = wider.resized(5, 3)?;
+    assert_eq!(restored.cell(0, 4), Some(Cell::Blank));
+    assert_eq!(restored.cell_rendition(0, 4), Some(blue));
+
+    feed.advance(&mut wider, "\x1b[1;5H文".as_bytes());
+    let edited = wider.resized(5, 3)?;
+    assert_eq!(edited.cell(1, 0), Some(Cell::Wide('文')));
+    assert_eq!(edited.cell_rendition(0, 4), Some(Rendition::default()));
+    Ok(())
+}
+
+#[test]
 fn background_erase_marks_blank_rows_and_saved_cursor_restores_style() -> Result<(), GridError> {
     let mut grid = RenditionGrid::new(4, 3, 0)?;
     let mut feed = TerminalFeed::new();

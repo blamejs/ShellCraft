@@ -151,6 +151,9 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
         let first = clear_split_cell(cells, column);
         let second = clear_split_cell(cells, cut);
         shift_line(cells, column..end, insert, Cell::Blank);
+        if RENDITION {
+            self.screen.styles.forget_wrap_styles(slot, first.map_or(column, |edge| edge - 1)..width);
+        }
         if RENDITION && let Some(styles) = self.screen.styles.style_for_change(slot, width, self.erased_style != CellStyle::DEFAULT) {
             for edge in [first, second].into_iter().flatten() {
                 styles[edge - 1..=edge].fill(self.erased_style);
