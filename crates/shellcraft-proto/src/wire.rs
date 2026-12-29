@@ -39,6 +39,8 @@ pub enum FrameKind {
     InputAck = 8,
     /// Commits the preceding viewport parts with this sequence. The payload is empty.
     ScreenCommit = 9,
+    /// Reports loss of queued input at a canonical-mode line limit. The payload is empty.
+    InputOverflow = 10,
 }
 
 impl TryFrom<u16> for FrameKind {
@@ -55,6 +57,7 @@ impl TryFrom<u16> for FrameKind {
             7 => Ok(Self::RequestKeyframe),
             8 => Ok(Self::InputAck),
             9 => Ok(Self::ScreenCommit),
+            10 => Ok(Self::InputOverflow),
             _ => Err(WireError::UnknownKind(kind)),
         }
     }

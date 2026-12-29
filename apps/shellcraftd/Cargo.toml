@@ -18,7 +18,16 @@ shellcraft-engine.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["process"] }
+interprocess.workspace = true
+mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
+rustix = { version = "1.1", features = ["process", "stdio"] }
+shellcraft-host-core = { path = "../../crates/shellcraft-host-core" }
+shellcraft-proto = { path = "../../crates/shellcraft-proto", features = ["local-session"] }
+signal-hook = "0.3"
+tokio = { workspace = true, features = ["process", "sync"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = { workspace = true, features = ["tokio"] }

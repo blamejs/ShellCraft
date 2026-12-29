@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{self, PipeReader, PipeWriter, Read};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
@@ -15,6 +16,9 @@ use shellcraft_proto::session::{
 };
 
 use crate::reply::Reply;
+
+#[cfg(target_os = "linux")]
+mod terminate;
 
 const BURST_BYTES: usize = 64 * 1024;
 const INPUT_BYTES: usize = 64 * 1024;
@@ -38,6 +42,12 @@ impl Default for SessionOptions {
 pub struct PendingSession(Option<Receiver<io::Result<InProcessSession>>>);
 
 impl PendingSession {
+    /// Waits for the launch worker in the dedicated native host process.
+    pub fn wait(mut self) -> io::Result<InProcessSession> {
+        let launch = self.0.take().ok_or_else(|| io::Error::other("terminal launch already taken"))?;
+        launch.recv().map_err(io::Error::other)?
+    }
+
     /// Takes the launch result once available. The owner can keep processing other work meanwhile.
     pub fn try_take(&mut self) -> io::Result<Option<InProcessSession>> {
         let Some(receiver) = &self.0 else { return Ok(None) };
@@ -60,6 +70,7 @@ pub struct InProcessSession {
     io: Option<PtyLoop>,
     child: Option<Child>,
     reaper: Option<Reaper>,
+    reaper_done: Option<thread::JoinHandle<io::Result<bool>>>,
     lifecycle: SessionLifecycle,
     size: ScreenSize,
     grid: Grid,
@@ -76,6 +87,18 @@ struct ReplyQueue {
 }
 
 impl InProcessSession {
+    /// The live PTY descriptor for host transports that multiplex terminal and client readiness.
+    pub fn pty_source(&self) -> Option<BorrowedFd<'_>> {
+        self.io.as_ref().filter(|io| !io.is_closed()).map(|io| io.pty().as_fd())
+    }
+
+    /// Whether the poller should watch the PTY for writable user input or terminal replies.
+    pub fn has_pending_input(&mut self) -> bool {
+        self.io.as_mut().is_some_and(|io| {
+            !io.is_input_closed() && (!io.input().is_empty() || self.replies.as_ref().is_some_and(|replies| !replies.frames.is_empty()))
+        })
+    }
+
     /// Starts the user's login shell through the packaged PTY helper at an absolute path.
     ///
     /// The startup worker owns the launch while the caller can continue polling existing sessions.
@@ -160,7 +183,7 @@ impl InProcessSession {
         } else {
             None
         };
-        let reaper = Reaper::start()?;
+        let (reaper, reaper_done) = Reaper::start_worker(wait_for_handoff)?;
         let initial_size = PtySize { rows: size.rows, cols: size.columns, pixel_width: 0, pixel_height: 0 };
         let (pty, child) =
             spawn.env_default("TERM", Some(OsStr::new("dumb"))).env_default("COLORTERM", None).size(initial_size).spawn_on_worker(helper)?;
@@ -168,6 +191,7 @@ impl InProcessSession {
             Ok(io) => io,
             Err(error) => {
                 reaper.handoff(Resources { io: None, child: Some(child) });
+                let _ = reaper_done.join();
                 return Err(error);
             }
         };
@@ -177,6 +201,7 @@ impl InProcessSession {
             io: Some(io),
             child: Some(child),
             reaper: Some(reaper),
+            reaper_done: Some(reaper_done),
             lifecycle,
             size,
             grid,
@@ -186,6 +211,20 @@ impl InProcessSession {
             background: [0; 3],
             dropped_query_replies: 0,
         })
+    }
+
+    /// Closes the session and waits for teardown before a dedicated host process exits.
+    pub fn close_and_wait(mut self) -> io::Result<()> {
+        self.finish_resources();
+        if let Some(worker) = self.reaper_done.take() {
+            match worker.join() {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return Err(io::Error::other("terminal cleanup handoff failed")),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(io::Error::other("terminal cleanup worker stopped")),
+            }
+        }
+        Ok(())
     }
 
     fn finish_resources(&mut self) {
@@ -426,28 +465,27 @@ struct Reaper {
 }
 
 impl Reaper {
-    fn start() -> io::Result<Self> {
-        let (reaper, worker) = Self::start_worker(wait_for_handoff)?;
-        drop(worker);
-        Ok(reaper)
-    }
-
-    fn start_worker(wait: impl FnOnce(PipeReader) -> io::Result<bool> + Send + 'static) -> io::Result<(Self, thread::JoinHandle<bool>)> {
+    fn start_worker(wait: impl FnOnce(PipeReader) -> io::Result<bool> + Send + 'static) -> io::Result<(Self, thread::JoinHandle<io::Result<bool>>)> {
         let (receiver, signal) = io::pipe()?;
         let resources = Arc::new(OnceLock::<Resources>::new());
         let worker_resources = Arc::clone(&resources);
         let worker = thread::Builder::new().name("shellcraft-terminal-reaper".into()).spawn(move || {
-            let ready = wait(receiver).unwrap_or(false);
+            let ready = wait(receiver)?;
             if ready && let Some(Resources { io, mut child }) = Arc::into_inner(worker_resources).and_then(OnceLock::into_inner) {
                 if let Some(child) = &mut child {
                     let _ = child.kill();
                 }
                 drop(io);
                 if let Some(mut child) = child {
-                    let _ = child.wait();
+                    #[cfg(target_os = "linux")]
+                    let jobs = terminate::remaining_jobs(child.pid());
+                    let exit = child.wait();
+                    #[cfg(target_os = "linux")]
+                    jobs?;
+                    exit?;
                 }
             }
-            ready
+            Ok(ready)
         })?;
         Ok((Self { resources: Some(resources), signal: Some(signal) }, worker))
     }
@@ -559,7 +597,7 @@ mod tests {
         entered_poll.recv()?;
         drop(reaper);
         release.try_send(())?;
-        assert!(reaper_worker.join().map_err(|_| io::Error::other("reaper worker panicked"))?);
+        assert!(reaper_worker.join().map_err(|_| io::Error::other("reaper worker panicked"))??);
         Ok(())
     }
 }

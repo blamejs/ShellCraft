@@ -20,6 +20,9 @@ craft-queue = { path = "../craft-queue" }
 [target.'cfg(unix)'.dev-dependencies]
 mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
 [dev-dependencies]
 serde_json.workspace = true
 stats_alloc.workspace = true
