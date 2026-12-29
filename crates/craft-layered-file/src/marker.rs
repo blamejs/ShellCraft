@@ -147,16 +147,17 @@ impl Markers {
         Some(self.read_exact(start.trim_end(), digits).unwrap_or(MarkerLine::Unreadable))
     }
 
-    /// Whether `line` is ordinary text only because [`CommentSyntax::Hash`] takes no white space
-    /// in front of a marker: without the white space, it is marker-shaped.
-    pub(crate) fn is_indented_marker(&self, line: &str) -> bool {
+    /// The first marker-shaped line that is ordinary text because hash comments must be unindented.
+    pub(crate) fn first_indented_marker<'a>(&self, text: &'a str) -> Option<(usize, &'a str)> {
         if self.syntax != CommentSyntax::Hash {
-            return false;
+            return None;
         }
-        let line = line.trim_start_matches(BOM);
-        let unindented = line.trim_start();
-        // Removing whitespace can expose a second BOM before the comment opener.
-        unindented.len() != line.len() && self.after_tag(unindented.trim_start_matches(BOM)).is_some()
+        lines(text).find(|(_, line)| {
+            let line = line.trim_start_matches(BOM);
+            let unindented = line.trim_start();
+            // Removing whitespace can expose a second BOM before the comment opener.
+            unindented.len() != line.len() && self.after_tag(unindented.trim_start_matches(BOM)).is_some()
+        })
     }
 
     /// The text after `<opener> <tag> :` when `trimmed` is marker-shaped.

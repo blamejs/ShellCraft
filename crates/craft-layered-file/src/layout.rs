@@ -206,11 +206,11 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
     }
     // `compose` always writes the markers unindented, so in a file without a section an indented
     // one was changed outside the program.
-    if scope == Scope::SharedBase && section.is_none() {
-        let found = file.split_inclusive('\n').map(strip_break).enumerate().find(|(_, line)| markers.is_indented_marker(line));
-        if let Some((i, line)) = found {
-            return Err(Damaged { kind: DamageKind::Indented, line: i + 1, text: line.to_owned() });
-        }
+    if scope == Scope::SharedBase
+        && section.is_none()
+        && let Some((n, line)) = markers.first_indented_marker(file)
+    {
+        return Err(Damaged { kind: DamageKind::Indented, line: n, text: line.to_owned() });
     }
     Ok(FileParts { before: file.get(..before_end).unwrap_or_default(), section, after: file.get(after_start..).unwrap_or_default() })
 }
