@@ -10,6 +10,8 @@ use craft::ui::runtime::{
 };
 use craft::ui::style::rgba_color;
 
+const MIN_CONTROL_TARGET: f32 = 24.0;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Screen {
     Terminal,
@@ -1351,6 +1353,11 @@ impl eframe::App for Preview {
             }
             style.spacing.item_spacing = vec2(metrics.space.gap.inline, metrics.space.gap.row);
             style.spacing.interact_size.y = metrics.size.control.md;
+            let scroll = &mut style.spacing.scroll;
+            scroll.bar_width = scroll.bar_width.max(MIN_CONTROL_TARGET);
+            // Match the thumb to its full pointer target before hover.
+            scroll.floating_width = scroll.bar_width;
+            scroll.floating_allocated_width = scroll.floating_allocated_width.max(scroll.bar_width);
         });
         ctx.data_mut(|data| data.insert_temp(Metrics::id(), metrics));
         self.applied_mode = Some(self.root.mode);
@@ -1396,10 +1403,10 @@ impl eframe::App for Preview {
             });
         });
         if matches!(self.screen, Screen::Terminal | Screen::Agent) {
-            egui::Panel::left("projects").exact_size(size.dock.column).frame(chrome_frame).show(ui, |ui| self.sidebar(ui));
+            egui::Panel::left("projects").exact_size(size.dock.column).resizable(false).frame(chrome_frame).show(ui, |ui| self.sidebar(ui));
         }
         if self.screen == Screen::Settings {
-            egui::Panel::left("settings-nav").exact_size(size.popup_min).frame(chrome_frame).show(ui, |ui| {
+            egui::Panel::left("settings-nav").exact_size(size.popup_min).resizable(false).frame(chrome_frame).show(ui, |ui| {
                 let words = &Env::of(ui);
                 heading(ui, text(words, "Settings"), 2);
                 ui.add_space(space.gap.item);
@@ -1626,7 +1633,7 @@ mod tests {
     impl Stage {
         fn new(screen: Screen) -> Self {
             let ctx = egui::Context::default();
-            let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
+            let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::NoWindows));
             craft::ui::install(&ctx, spec).unwrap();
             ctx.enable_accesskit();
             // A dialog fades in, which dims its colors.
@@ -2167,6 +2174,7 @@ mod tests {
         nodes: Vec<(NodeId, Node)>,
         shapes: Vec<egui::Shape>,
         visuals: egui::Visuals,
+        context: egui::Context,
     }
 
     impl Drawn {
@@ -2175,41 +2183,69 @@ mod tests {
         }
 
         fn at(screen: Screen, mode: ModeChoice, window: egui::Vec2) -> Self {
-            let ctx = egui::Context::default();
-            let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), Arc::new(craft::window::system::SystemWindows));
-            craft::ui::install(&ctx, spec).unwrap();
-            ctx.enable_accesskit();
-            // A dialog fades in, which dims its colors.
-            ctx.all_styles_mut(|style| style.animation_time = 0.0);
-            let logo = ctx.load_texture("logo", egui::ColorImage::example(), egui::TextureOptions::LINEAR);
-            let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json")).unwrap().theme);
-            let sizes = Arc::new(AppSizes::parse(include_bytes!("shellcraft-sizes.json")).unwrap());
-            let mut preview = Preview::new(screen, None, logo, theme, sizes);
+            Self::draw(screen, mode, window, None)
+        }
+
+        fn draw(screen: Screen, mode: ModeChoice, window: egui::Vec2, filter: Option<&str>) -> Self {
+            Self::settled(screen, mode, window, filter, false).0
+        }
+
+        fn settled(
+            screen: Screen,
+            mode: ModeChoice,
+            window: egui::Vec2,
+            filter: Option<&str>,
+            animated: bool,
+        ) -> (Self, impl FnMut(Vec<egui::Event>) -> Self) {
+            const FRAME_DT: f32 = 1.0 / 60.0;
+            let Stage { ctx, mut preview } = Stage::new(screen);
+            if animated {
+                let animation_time = egui::Style::default().animation_time;
+                ctx.all_styles_mut(|style| style.animation_time = animation_time);
+            }
             preview.root.mode = mode;
-            let mut output = egui::FullOutput::default();
-            for _ in 0..4 {
-                let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)), ..Default::default() };
+            if let Some(filter) = filter {
+                preview.filter = filter.to_owned();
+            }
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, window);
+            let mut time = 0.0;
+            let mut frame = move |events| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(window),
+                    events,
+                    time: animated.then_some(time),
+                    predicted_dt: FRAME_DT,
+                    ..Default::default()
+                };
+                time += f64::from(FRAME_DT);
                 eframe::App::raw_input_hook(&mut preview, &ctx, &mut input);
-                output = ctx.run_ui(input, |ui| eframe::App::ui(&mut preview, ui, &mut eframe::Frame::_new_kittest()));
+                let mut output = ctx.run_ui(input, |ui| eframe::App::ui(&mut preview, ui, &mut eframe::Frame::_new_kittest()));
                 output.textures_delta.clear();
+                let tree = output.platform_output.accesskit_update.unwrap();
+                Self {
+                    root: tree.tree.unwrap().root,
+                    nodes: tree.nodes,
+                    shapes: output.shapes.into_iter().map(|clipped| clipped.shape).collect(),
+                    visuals: ctx.global_style().visuals.clone(),
+                    context: ctx.clone(),
+                }
+            };
+            // Let the initial scrollbar animation finish with the pointer absent.
+            let warmup_frames = if animated { 30 } else { 3 };
+            for _ in 0..warmup_frames {
+                frame(Vec::new());
             }
-            let tree = output.platform_output.accesskit_update.unwrap();
-            Self {
-                root: tree.tree.unwrap().root,
-                nodes: tree.nodes,
-                shapes: output.shapes.into_iter().map(|clipped| clipped.shape).collect(),
-                visuals: ctx.global_style().visuals.clone(),
-            }
+            (frame(Vec::new()), frame)
         }
 
         fn with_role(&self, role: Role) -> impl Iterator<Item = &Node> {
             self.nodes.iter().map(|(_, node)| node).filter(move |node| node.role() == role)
         }
 
-        fn visible_order<'a>(&'a self, id: NodeId, ordered: &mut Vec<&'a Node>) {
+        fn visible_order<'a>(&'a self, id: NodeId, ordered: &mut Vec<(NodeId, &'a Node)>) {
             let (_, node) = self.nodes.iter().find(|(key, _)| *key == id).unwrap();
             if !node.is_hidden() {
-                ordered.push(node);
+                ordered.push((id, node));
                 for &child in node.children() {
                     self.visible_order(child, ordered);
                 }
@@ -2221,6 +2257,119 @@ mod tests {
             let text = |id: &NodeId| self.nodes.iter().find(|(other, _)| other == id).and_then(|(_, label)| label.value()).unwrap_or_default();
             node.label().map_or_else(|| node.labelled_by().iter().map(text).collect(), str::to_owned)
         }
+
+        fn pointer_target(&self, node_id: NodeId) -> Option<egui::Rect> {
+            let bounds = self.nodes.iter().find(|(id, _)| *id == node_id)?.1.bounds()?;
+            let nominal = egui::Rect::from_min_max(egui::pos2(bounds.x0 as f32, bounds.y0 as f32), egui::pos2(bounds.x1 as f32, bounds.y1 as f32));
+            let visible = nominal.intersect(self.context.content_rect());
+            if !visible.is_positive() {
+                return None;
+            }
+
+            // Locate the original egui id through hit testing, then read its clipped pointer rectangle.
+            let middle = visible.center();
+            let inner = visible.shrink2(visible.size().min(vec2(1.0, 1.0)) / 4.0);
+            [middle, inner.left_top(), inner.right_top(), inner.left_bottom(), inner.right_bottom()].into_iter().find_map(|point| {
+                let (widgets, _, _) = self.context.widgets_at(egui::ViewportId::ROOT, point)?;
+                let widget = widgets.into_iter().find(|id| id.accesskit_id() == node_id)?;
+                let target = self.context.read_response(widget)?.interact_rect;
+                target.is_positive().then_some(target)
+            })
+        }
+
+        fn assert_pointer_target(&self, id: NodeId, node: &Node, target: egui::Rect) {
+            let name = self.name(node);
+            let role = node.role();
+            assert!(target.width() >= MIN_CONTROL_TARGET && target.height() >= MIN_CONTROL_TARGET, "{role:?} control {name:?} measures {target:?}");
+            let probe = egui::Rect::from_center_size(target.center(), egui::Vec2::splat(MIN_CONTROL_TARGET - 1.0));
+            for point in [probe.center(), probe.left_top(), probe.right_top(), probe.left_bottom(), probe.right_bottom()] {
+                let (_, click, drag) = self.context.widgets_at(egui::ViewportId::ROOT, point).unwrap();
+                let winner = if role == Role::ScrollBar { drag } else { click };
+                let winner = winner.map(|winner| winner.accesskit_id());
+                assert_eq!(winner, Some(id), "{role:?} control {name:?} with target {target:?} did not receive input at {point:?}");
+            }
+        }
+
+        fn assert_named_button_target(&self, name: &str) {
+            let (id, node) = self
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Button && !node.is_disabled() && self.name(node) == name)
+                .unwrap_or_else(|| panic!("Expected enabled button {name:?}"));
+            let target = self.pointer_target(*id).unwrap_or_else(|| panic!("Expected visible pointer target for {name:?}"));
+            self.assert_pointer_target(*id, node, target);
+        }
+    }
+
+    #[test]
+    fn preview_scrollbars_and_representative_buttons_have_usable_hit_targets() {
+        let screens = [Screen::Terminal, Screen::Accounts, Screen::Hosts, Screen::Agent, Screen::Palette, Screen::Settings, Screen::Tools];
+        let minimum_size = vec2(900.0, 600.0);
+        for size in [vec2(1440.0, 900.0), minimum_size] {
+            for screen in screens {
+                let filter = (screen == Screen::Palette).then_some("Open settings");
+                let drawn = Drawn::draw(screen, ModeChoice::Dark, size, filter);
+                let mut visible = Vec::new();
+                drawn.visible_order(drawn.root, &mut visible);
+                let mut has_scrollbar = false;
+                for (id, node) in visible {
+                    assert_ne!(node.role(), Role::Splitter, "Fixed preview panels must not offer a resize target");
+                    if node.role() == Role::ScrollBar
+                        && !node.is_disabled()
+                        && let Some(target) = drawn.pointer_target(id)
+                    {
+                        drawn.assert_pointer_target(id, node, target);
+                        has_scrollbar = true;
+                    }
+                }
+                if screen == Screen::Accounts || (screen == Screen::Settings && size == minimum_size) {
+                    assert!(has_scrollbar, "Expected a scrollbar pointer target on {} at {size:?}", screen.label());
+                }
+                if screen == Screen::Palette {
+                    drawn.assert_named_button_target("Open settings");
+                }
+            }
+        }
+
+        let (drawn, mut frame) = Drawn::settled(Screen::Terminal, ModeChoice::Dark, minimum_size, None, true);
+        let sidebar_width = Metrics::of(&drawn.context).size.dock.column;
+        let (id, node, target) = drawn
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::ScrollBar && !node.is_disabled())
+            .filter_map(|(id, node)| Some((*id, node, drawn.pointer_target(*id)?)))
+            .find(|(_, _, target)| target.left() > sidebar_width / 2.0 && target.right() <= sidebar_width && target.height() > target.width())
+            .expect("Expected a vertical scrollbar in the project sidebar at minimum size");
+        drawn.assert_pointer_target(id, node, target);
+        let visible_claude_buttons = drawn
+            .nodes
+            .iter()
+            .filter(|(id, node)| node.role() == Role::Button && drawn.name(node) == "Claude 1" && drawn.pointer_target(*id).is_some())
+            .count();
+        assert_eq!(visible_claude_buttons, 0, "Claude 1 should start below the sidebar viewport");
+
+        // At minimum size the initial sidebar thumb covers the point 35% down the track.
+        let track = node.bounds().unwrap();
+        let press = egui::pos2(target.left() + 2.0, (track.y0 + 0.35 * (track.y1 - track.y0)) as f32);
+        assert!(target.contains(press));
+        let end = egui::pos2(press.x, target.bottom() - 2.0);
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let add_project_top =
+            |drawn: &Drawn| drawn.with_role(Role::Button).find(|node| drawn.name(node) == "Add project").unwrap().bounds().unwrap().y0;
+        let initial_top = add_project_top(&drawn);
+
+        frame(vec![egui::Event::PointerMoved(press), button(press, true)]);
+        // The sidebar lays out its contents before the scrollbar processes pointer input.
+        let held = frame(Vec::new());
+        assert!((add_project_top(&held) - initial_top).abs() < 1.0, "Pressing the thumb should leave the sidebar in place");
+
+        let dragging = frame(vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(dragging.context.dragged_id().map(|widget| widget.accesskit_id()), Some(id), "Expected the project scrollbar to receive the drag");
+        frame(Vec::new());
+        frame(vec![button(end, false)]);
+        let scrolled = frame(Vec::new());
+        scrolled.assert_named_button_target("Claude 1");
     }
 
     #[test]
@@ -2228,6 +2377,7 @@ mod tests {
         let drawn = Drawn::at(Screen::Terminal, ModeChoice::Dark, vec2(900.0, 600.0));
         let mut ordered = Vec::new();
         drawn.visible_order(drawn.root, &mut ordered);
+        let ordered: Vec<_> = ordered.into_iter().map(|(_, node)| node).collect();
         let transcript = ordered.iter().position(|node| node.value() == Some("cargo-build ~/lanes/vc-4412 (fix/issue-4412)")).unwrap();
         let bars: Vec<_> = ordered.iter().enumerate().filter(|(_, node)| node.label() == Some("Build progress")).collect();
         assert_eq!(bars.len(), 1);
