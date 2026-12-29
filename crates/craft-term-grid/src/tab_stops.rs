@@ -124,6 +124,9 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
 
     fn move_by_tabs(&mut self, count: u16, forward: bool) {
         let column = self.tab_stops.travel(self.cursor.column, usize::from(count.max(1)), self.columns - 1, forward);
+        // Like HT, a programmable tab preserves a pending wrap for the next glyph.
+        let pending_wrap = self.pending_wrap;
         self.set_cursor(self.cursor.row, column);
+        self.pending_wrap = pending_wrap;
     }
 }

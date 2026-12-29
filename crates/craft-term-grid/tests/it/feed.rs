@@ -587,6 +587,50 @@ fn explicit_full_screen_scroll_up_retains_primary_history() -> Result<(), GridEr
     Ok(())
 }
 
+#[test]
+fn counted_full_screen_scroll_matches_repeated_single_scrolls() -> Result<(), GridError> {
+    for history in [0, 3, 20] {
+        for text in [b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng".as_slice(), b"aaaaabbbbbcccccdddddeeeeefffff"] {
+            for resized in [false, true] {
+                let mut counted = Grid::new(5, 4, history)?;
+                let mut single = Grid::new(5, 4, history)?;
+                let mut counted_feed = TerminalFeed::new();
+                let mut single_feed = TerminalFeed::new();
+                for (grid, feed) in [(&mut counted, &mut counted_feed), (&mut single, &mut single_feed)] {
+                    feed.advance(grid, text);
+                    feed.advance(grid, b"\x1b7");
+                    if resized {
+                        *grid = grid.resized(4, 3)?;
+                    }
+                    grid.clear_row_damage();
+                }
+                counted_feed.advance(&mut counted, b"\x1b[3S");
+                single_feed.advance(&mut single, b"\x1b[S\x1b[S\x1b[S");
+
+                assert_eq!(counted.cursor(), single.cursor());
+                assert_eq!(counted.changed_rows().collect::<Vec<_>>(), (0..counted.rows()).collect::<Vec<_>>());
+                assert_eq!(counted.history_len(), single.history_len());
+                for row in 0..counted.history_len() {
+                    assert_eq!(counted.history_row_id(row), single.history_row_id(row));
+                    assert_eq!(counted.history_row_wrapped(row), single.history_row_wrapped(row));
+                    for column in 0..counted.columns() {
+                        assert_eq!(counted.history_cell(row, column), single.history_cell(row, column));
+                    }
+                }
+                for row in 0..counted.rows() {
+                    assert_eq!(counted.row_id(row), single.row_id(row));
+                    assert_eq!(counted.row_wrapped(row), single.row_wrapped(row));
+                    assert_eq!(row_cells(&counted, row), row_cells(&single, row));
+                }
+                counted_feed.advance(&mut counted, b"\x1b8");
+                single_feed.advance(&mut single, b"\x1b8");
+                assert_eq!(counted.cursor(), single.cursor());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn row_cells(grid: &Grid, row: usize) -> Vec<Cell> {
     (0..grid.columns()).filter_map(|column| grid.cell(row, column)).collect()
 }
@@ -1464,5 +1508,62 @@ fn writing_a_different_style_in_the_middle_preserves_both_sides_of_the_span() ->
     assert_eq!(grid.cell_rendition(1, 4), Some(Rendition::default()));
     assert!(grid.rendition_runs(0).eq([(0..5, blue)]));
     assert_eq!(grid.rendition_runs(1).next(), None);
+    Ok(())
+}
+
+#[test]
+fn terminal_tabs_preserve_an_already_pending_wrap() -> Result<(), GridError> {
+    let mut outcomes = Vec::new();
+    for tab in [b"\t".as_slice(), b"\x1b[I", b"\x1b[Z"] {
+        let mut grid = Grid::new(12, 2, 0)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, b"abcdefghijkl");
+        feed.advance(&mut grid, tab);
+        let tabbed = grid.cursor();
+        feed.advance(&mut grid, b"X");
+        outcomes.push((tabbed, grid.cursor(), grid.cell(1, 0), grid.cell(0, 11)));
+    }
+
+    let wrapped_cursor = Cursor { row: 1, column: 1 };
+    let cell = Some(Cell::Single('X'));
+    let previous = Some(Cell::Single('l'));
+    assert_eq!(
+        outcomes,
+        [
+            (Cursor { row: 0, column: 11 }, wrapped_cursor, cell, previous),
+            (Cursor { row: 0, column: 11 }, wrapped_cursor, cell, previous),
+            (Cursor { row: 0, column: 8 }, wrapped_cursor, cell, previous),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn terminal_reflow_keeps_pending_wrap_at_a_backward_tab_stop() -> Result<(), GridError> {
+    let mut observed = Vec::new();
+    for line in ["abcdefghijkl", "abcdefg文jkl"] {
+        for (saved, width) in [(false, 12), (true, 12), (false, 9), (true, 9)] {
+            let mut grid = Grid::new(12, 2, 0)?;
+            let mut feed = TerminalFeed::new();
+            feed.advance(&mut grid, line.as_bytes());
+            feed.advance(&mut grid, b"\x1b[Z");
+            if saved {
+                feed.advance(&mut grid, b"\x1b7\x1b[H");
+            }
+
+            let mut grown = grid.resized(width, 3)?;
+            if width != 12 {
+                grown = grown.resized(12, 3)?;
+            }
+            if saved {
+                feed.advance(&mut grown, b"\x1b8");
+            }
+            let projected = grown.cursor();
+            feed.advance(&mut grown, b"X");
+            observed.push((projected, grown.cursor(), grown.cell(1, 0), grown.cell(0, 11)));
+        }
+    }
+    let expected = (Cursor { row: 0, column: 8 }, Cursor { row: 1, column: 1 }, Some(Cell::Single('X')), Some(Cell::Single('l')));
+    assert_eq!(observed, [expected; 8]);
     Ok(())
 }

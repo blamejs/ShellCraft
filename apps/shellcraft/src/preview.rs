@@ -68,6 +68,7 @@ pub struct Preview {
     host: &'static str,
     focus_screen: bool,
     tools_id: Option<egui::Id>,
+    project_popup_opener: Option<egui::Id>,
     header_focus_after_release: Option<HeaderMenuFocus>,
     header_menu_keys_down: [bool; HEADER_MENU_KEYS.len()],
     root: RootEnv,
@@ -385,6 +386,7 @@ impl Preview {
             host: "cargo-build",
             focus_screen: false,
             tools_id: None,
+            project_popup_opener: None,
             header_focus_after_release: None,
             header_menu_keys_down: [false; HEADER_MENU_KEYS.len()],
             root,
@@ -453,7 +455,9 @@ impl Preview {
         let return_focus = if self.palette_return_focus.is_some() || self.focus_screen {
             self.palette_return_focus
         } else if egui::Popup::is_any_open(ctx) {
-            None
+            // Closing the palette already falls back to Tools. Keep the Project opener when its menu is active.
+            self.project_popup_opener
+                .filter(|&id| ctx.read_response(id).is_some_and(|project| egui::Popup::is_id_open(ctx, egui::Popup::default_response_id(&project))))
         } else {
             ctx.memory(|memory| memory.focused())
         };
@@ -462,7 +466,17 @@ impl Preview {
 
     fn theme_button(&mut self, ui: &mut Ui, words: &Env) {
         let light = self.root.mode == ModeChoice::Light;
-        if action(ui, words, if light { "Dark theme" } else { "Light theme" }, true) {
+        let theme = action_button(ui, words, text(words, if light { "Dark theme" } else { "Light theme" }), true);
+        if theme.clicked()
+            && (theme.clicked_by(egui::PointerButton::Primary)
+                || ui.input(|input| {
+                    input.has_accesskit_action_request(theme.id, egui::accesskit::Action::Click)
+                        || input
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, egui::Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: false, .. }))
+                }))
+        {
             self.root.mode = if light { ModeChoice::Dark } else { ModeChoice::Light };
             ui.ctx().request_repaint();
         }
@@ -543,6 +557,7 @@ impl Preview {
                 let _ = action(ui, words, "Add project", false);
                 selected
             });
+            self.project_popup_opener = Some(project.response.id);
             if project.inner == Some(true) || menu_closed_with_escape(&project.response, project.inner.is_some()) {
                 self.return_header_menu_focus(&project.response);
             }
@@ -656,23 +671,27 @@ impl Preview {
                 (3, "craft-libs", "Idle"),
             ] {
                 let session = ui.selectable_label(self.tab == index, text(words, label));
+                let status = text(words, state);
+                ui.ctx().accesskit_node_builder(session.id, |node| node.set_description(status.as_ref()));
                 reveal_keyboard_focus(&session);
                 if session.clicked() {
                     // The Projects sidebar stays visible on both session screens.
                     self.select_tab(index, !session.has_focus());
                 }
-                ui.indent((label, "status"), |ui| ui.weak(text(words, state)));
+                ui.indent((label, "status"), |ui| ui.weak(status));
             }
             ui.add_space(space.gap.section);
             group_heading(ui, words, "Hosts");
             for (name, state) in HOSTS {
                 ui.horizontal(|ui| {
                     let host = ui.button(name);
+                    let status = text(words, state);
+                    ui.ctx().accesskit_node_builder(host.id, |node| node.set_description(status.as_ref()));
                     reveal_keyboard_focus(&host);
                     if host.clicked() {
                         self.open_host(name);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, state)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(status));
                 });
             }
             ui.add_space(space.gap.section);
@@ -681,12 +700,13 @@ impl Preview {
                 let quota = ui
                     .horizontal(|ui| {
                         let account = ui.button(name);
+                        let status = text(words, label);
+                        ui.ctx().accesskit_node_builder(account.id, |node| node.set_description(status.as_ref()));
                         reveal_keyboard_focus(&account);
                         if account.clicked() {
                             self.open_screen(Screen::Accounts);
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.colored_label(self.quota_color(ui, value), text(words, label)))
-                            .inner
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.colored_label(self.quota_color(ui, value), status)).inner
                     })
                     .inner;
                 if let Some(value) = value {
@@ -715,12 +735,21 @@ impl Preview {
     fn session_tabs(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         ui.horizontal_wrapped(|ui| {
-            for (index, label) in TABS.iter().enumerate() {
-                let tab = ui.selectable_label(self.tab == index, text(words, label));
-                if tab.clicked() {
-                    self.select_tab(index, !tab.has_focus());
+            ui.scope_builder(egui::UiBuilder::new().accessibility_role(egui::accesskit::Role::TabList), |ui| {
+                ui.ctx().accesskit_node_builder(ui.unique_id(), |node| node.set_label(text(words, "Session tabs")));
+                for (index, label) in TABS.iter().enumerate() {
+                    let selected = self.tab == index;
+                    let tab = ui.selectable_label(selected, text(words, label));
+                    ui.ctx().accesskit_node_builder(tab.id, |node| {
+                        node.set_role(egui::accesskit::Role::Tab);
+                        node.clear_toggled();
+                        node.set_selected(selected);
+                    });
+                    if tab.clicked() {
+                        self.select_tab(index, !tab.has_focus());
+                    }
                 }
-            }
+            });
             actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
         });
         ui.separator();
@@ -2000,11 +2029,18 @@ mod tests {
         }
         let agent_tab = picture.tree.focus;
         assert_eq!(picture.node(agent_tab).label(), Some("Agent session"));
+        let tab_list = picture.read().into_iter().map(|id| picture.node(id)).find(|node| node.label() == Some("Session tabs")).unwrap();
+        assert_eq!(tab_list.role(), egui::accesskit::Role::TabList);
+        assert_eq!(tab_list.children().len(), TABS.len());
+        assert!(tab_list.children().contains(&agent_tab));
+        assert_eq!(picture.node(agent_tab).role(), egui::accesskit::Role::Tab);
+        assert_eq!(picture.node(agent_tab).is_selected(), Some(false));
 
         let _ = stage.frame_with_events(width, tap(Key::Enter));
         let agent = stage.settled(width);
         assert!(agent.reads("Conversation"));
         assert_eq!(agent.tree.focus, agent_tab);
+        assert_eq!(agent.node(agent_tab).is_selected(), Some(true));
         let next = stage.frame_with_events(width, tap(Key::Tab));
         let terminal_tab = next.tree.focus;
         assert_eq!(next.node(terminal_tab).label(), Some("craft-libs"));
@@ -2013,6 +2049,8 @@ mod tests {
         let terminal = stage.settled(width);
         assert!(stage.preview.screen == Screen::Terminal && stage.preview.tab == 3);
         assert_eq!(terminal.tree.focus, terminal_tab);
+        assert_eq!(terminal.node(terminal_tab).is_selected(), Some(true));
+        assert_eq!(terminal.node(agent_tab).is_selected(), Some(false));
     }
 
     #[test]

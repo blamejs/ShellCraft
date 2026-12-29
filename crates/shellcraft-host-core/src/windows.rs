@@ -267,6 +267,10 @@ fn drain_output(output: &Consumer<Output>, feed: &mut TerminalFeed, grid: &mut G
                 feed.advance(grid, &block.bytes[..block.len]);
                 bytes_read += block.len;
             }
+            Ok(Output::End) => {
+                feed.finish(grid);
+                return Ok((bytes_read, true));
+            }
             Ok(Output::Failed(error)) => return Err(error),
             Err(TryRecvError::Closed) => return Ok((bytes_read, true)),
             Err(TryRecvError::Empty | TryRecvError::Contended) => return Ok((bytes_read, false)),
@@ -362,6 +366,7 @@ impl Block {
 
 enum Output {
     Data(SlotRef<Block>),
+    End,
     Failed(io::Error),
 }
 
@@ -371,7 +376,10 @@ fn read_output(mut source: impl Read, mut slots: SlotPool<Block>, output: Produc
             slot.len = source.read(&mut slot.bytes)?;
             Ok::<_, io::Error>(())
         }) {
-            Ok(Some(block)) if block.len == 0 => return,
+            Ok(Some(block)) if block.len == 0 => {
+                send_output(&output, Output::End);
+                return;
+            }
             Ok(Some(block)) => {
                 if !send_output(&output, Output::Data(block)) {
                     return;
@@ -379,7 +387,10 @@ fn read_output(mut source: impl Read, mut slots: SlotPool<Block>, output: Produc
             }
             Ok(None) => thread::park(),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                send_output(&output, Output::End);
+                return;
+            }
             Err(error) => {
                 send_output(&output, Output::Failed(error));
                 return;
@@ -529,6 +540,45 @@ mod tests {
         assert!(producer.try_send(Output::Data(late)).is_ok());
         assert_eq!(drain_output(&consumer, &mut feed, &mut grid, wake.as_ref())?, (1, false));
         assert_eq!(grid.cell(0, OUTPUT_SLOTS), Some(Cell::Single('y')));
+        Ok(())
+    }
+
+    #[test]
+    fn reader_eof_finishes_utf8_but_a_queue_closed_after_a_read_error_does_not() -> Result<(), Box<dyn std::error::Error>> {
+        struct Tail {
+            bytes: &'static [u8],
+            end: Option<io::ErrorKind>,
+        }
+
+        impl Read for Tail {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.bytes.is_empty() {
+                    return self.end.map_or(Ok(0), |error| Err(error.into()));
+                }
+                self.bytes.read(out)
+            }
+        }
+
+        let wake = CountWake::default();
+        for end in [None, Some(io::ErrorKind::BrokenPipe), Some(io::ErrorKind::PermissionDenied)] {
+            let (producer, consumer) = Ring::new(OUTPUT_SLOTS)?.single_producer();
+            let pool = Pool::new(OUTPUT_SLOTS + 1)?.build(Block::new);
+            let mut grid = Grid::new(12, 3, 0)?;
+            let mut feed = TerminalFeed::new();
+
+            read_output(Tail { bytes: b"A\xe2\x98", end }, pool, producer);
+            let first = drain_output(&consumer, &mut feed, &mut grid, &wake);
+            let failed = end == Some(io::ErrorKind::PermissionDenied);
+            if failed {
+                assert_eq!(first.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            } else {
+                assert_eq!(first?, (3, true));
+            }
+            assert_eq!(drain_output(&consumer, &mut feed, &mut grid, &wake)?, (0, true));
+            assert_eq!(grid.cell(0, 0), Some(Cell::Single('A')));
+            assert_eq!(grid.cell(0, 1), Some(if failed { Cell::Blank } else { Cell::Single('\u{fffd}') }));
+            assert_eq!(grid.cell(0, 2), Some(Cell::Blank));
+        }
         Ok(())
     }
 

@@ -320,6 +320,44 @@ fn bytes_that_are_not_utf_8_print_replacement_characters() {
 }
 
 #[test]
+fn output_eof_prints_one_replacement_for_the_truncated_printable_character() {
+    for pending in [b"\xc2".as_slice(), b"\xe2\x98", b"\xf0\x9f\x90"] {
+        let mut parser = Parser::new();
+        let mut record = Record::default();
+        parser.advance(&mut record, b"A");
+        for byte in pending {
+            parser.advance(&mut record, std::slice::from_ref(byte));
+        }
+
+        assert_eq!(record.actions, [Action::Print('A')]);
+        parser.finish(&mut record);
+        parser.finish(&mut record);
+        assert_eq!(record.actions, [Action::Print('A'), Action::Print('\u{fffd}')]);
+    }
+
+    let mut parser = Parser::new();
+    let mut record = Record::default();
+    parser.advance(&mut record, b"\xe2\x98");
+    parser.advance(&mut record, b"\x83");
+    parser.finish(&mut record);
+    assert_eq!(record.actions, [Action::Print('\u{2603}')]);
+}
+
+#[test]
+fn output_eof_discards_incomplete_escape_and_control_strings() {
+    for bytes in [b"\x1b[31".as_slice(), b"\x1b]11;?", b"\x1b]11;?\x1b", b"\x1b]0;\xe2\x98", b"\x1bP1q\xe2\x98", b"\x1bP1q\xe2\x98\x1b"] {
+        let mut parser = Parser::new();
+        let mut record = Record::default();
+        parser.advance(&mut record, bytes);
+        parser.finish(&mut record);
+        assert_eq!(record, Record::default(), "{bytes:?}");
+
+        parser.advance(&mut record, b"\\A");
+        assert_eq!(record.actions, [Action::Print('\\'), Action::Print('A')], "{bytes:?}");
+    }
+}
+
+#[test]
 fn a_parser_is_send() {
     fn send<T: Send>() {}
     send::<Parser>();
