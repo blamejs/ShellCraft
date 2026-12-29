@@ -111,6 +111,9 @@ mod imp {
         let mut options = PipeListenerOptions::new().path(path.as_str());
         options.security_descriptor = Some(SecurityDescriptor::deserialize(acl.as_ucstr())?);
         options.accept_remote = false;
+        // Match the receive capacity of the standard Windows child pipe. The listener's
+        // default is smaller than each working chunk and throttles large captures.
+        options.input_buffer_size_hint = 64 * 1024;
         // Interprocess opens its listener in overlapped mode. Preserve the owned handle.
         let reader = File::from(OwnedHandle::from(options.create_recv_only::<Bytes>()?));
         let writer = OpenOptions::new().write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(path)?;
