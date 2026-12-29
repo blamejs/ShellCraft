@@ -1840,17 +1840,24 @@ fn check_workspace(root: &Path, wasm_crates: &[&str], targets: &[&str]) -> Resul
         // On a static Linux target, the members that an app built for it links.
         let mut musl_linked: BTreeSet<String> = BTreeSet::new();
         for (p, app) in apps.iter().filter(|(_, app)| app.targets.contains(target)) {
-            let tree = package_tree(root, &p.name, &p.id, Features::Listed(&app_features(p)), target, "normal,build")?;
+            let features = app_features(p);
+            let tree = package_tree(root, &p.name, &p.id, Features::Listed(&features), target, "normal,build")?;
             if MUSL_TARGETS.contains(&target) {
                 musl_linked.extend(linked_members(&tree, &p.name, &members).into_iter().flatten());
             }
-            match app.dependencies(&tree, &p.name) {
-                Some(linked) => on_target.extend(check_links(&p.name, app.banned, &linked)),
+            let linked = app.dependencies(&tree, &p.name);
+            match &linked {
+                Some(dependencies) => on_target.extend(check_links(&p.name, app.banned, dependencies)),
                 None => on_target.push(format!("`{}`: cargo tree did not list the app, so its dependencies could not be checked", p.name)),
             }
             if !app.release_banned.is_empty() {
-                let tree = package_tree(root, &p.name, &p.id, Features::Listed(&[]), target, "normal,build")?;
-                match app.dependencies(&tree, &p.name) {
+                let release = if features.is_empty() {
+                    linked
+                } else {
+                    let tree = package_tree(root, &p.name, &p.id, Features::Listed(&[]), target, "normal,build")?;
+                    app.dependencies(&tree, &p.name)
+                };
+                match release {
                     Some(linked) => {
                         on_target.extend(check_links(&p.name, app.release_banned, &linked).into_iter().map(|m| format!("{m} in a release build")))
                     }
