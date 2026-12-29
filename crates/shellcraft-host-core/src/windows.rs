@@ -1,13 +1,13 @@
 use std::convert::Infallible;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError as LaunchError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError as LaunchError};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
 
 use craft_pty::PtySize;
 pub use craft_pty::windows::CommandBuilder as WindowsCommand;
-use craft_pty::windows::ConPty;
+use craft_pty::windows::{ConPty, LeaderWait};
 use craft_queue::{Consumer, Pool, Producer, Ring, SlotPool, SlotRef, TryRecvError, TrySendError, Wake};
 use craft_term_grid::{Cell, Grid, TerminalFeed, TerminalModel};
 use shellcraft_model::{SessionEvent, SessionLifecycle};
@@ -50,8 +50,10 @@ pub struct WindowsSession {
     console: Option<ConPty>,
     shutdown: Sender<ConPty>,
     shutdown_done: Option<thread::JoinHandle<io::Result<()>>>,
+    leader_exit: Receiver<io::Result<()>>,
     input: Option<Producer<SlotRef<Block>>>,
     input_slots: SlotPool<Block>,
+    input_error: Receiver<io::Error>,
     output: Option<Consumer<Output>>,
     io_state: Arc<WorkerState>,
     wake_owner: Arc<dyn Wake>,
@@ -63,7 +65,7 @@ pub struct WindowsSession {
 }
 
 impl WindowsSession {
-    /// Starts a program on ConPTY. `wake_owner` signals input progress and new output.
+    /// Starts a program on ConPTY. `wake_owner` signals I/O progress and shell leader exit.
     pub fn launch(
         id: SessionId,
         size: ScreenSize,
@@ -100,8 +102,8 @@ impl WindowsSession {
             .wake_consumer(Arc::clone(&wake_owner))
             .single_producer();
         let io_state = Arc::new(WorkerState::default());
-        let (shutdown, shutdown_done) = start_shutdown()?;
         let (console, pipes) = ConPty::spawn(command, PtySize::cells(size.rows, size.columns))?;
+        let (shutdown, shutdown_done, leader_exit) = start_shutdown(console.leader_wait()?, Arc::clone(&wake_owner))?;
         if let Err(error) = thread::Builder::new().name("shellcraft-conpty-read".into()).spawn(move || {
             read_wake.bind();
             read_output(pipes.output, output_slots, to_read);
@@ -111,9 +113,10 @@ impl WindowsSession {
         }
         let written = Arc::clone(&io_state);
         let writer_owner = Arc::clone(&wake_owner);
+        let (write_error, input_error) = mpsc::sync_channel(1);
         if let Err(error) = thread::Builder::new().name("shellcraft-conpty-write".into()).spawn(move || {
             write_wake.bind();
-            write_input(pipes.input, to_write, &written, writer_owner.as_ref());
+            write_input(pipes.input, to_write, &written, &write_error, writer_owner.as_ref());
         }) {
             let _ = shutdown.send(console);
             return Err(error);
@@ -124,8 +127,10 @@ impl WindowsSession {
             console: Some(console),
             shutdown,
             shutdown_done: Some(shutdown_done),
+            leader_exit,
             input: Some(input),
             input_slots,
+            input_error,
             output: Some(output),
             io_state,
             wake_owner,
@@ -230,13 +235,20 @@ impl TerminalSession for WindowsSession {
         self.output_closed |= output_closed;
         if let Some(console) = &mut self.console
             && self.lifecycle.phase() == SessionPhase::Live
-            && let Some(status) = console.try_wait()?
         {
-            let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: Some(status.code().cast_signed()) }));
+            match self.leader_exit.try_recv() {
+                Ok(result) => {
+                    result?;
+                    let status = console.try_wait()?.ok_or_else(|| io::Error::other("The shell leader exit status is unavailable"))?;
+                    let _ = self.lifecycle.apply(SessionEvent::Ended(SessionEnd::ProcessExited { code: Some(status.code().cast_signed()) }));
+                }
+                Err(LaunchError::Empty) => {}
+                Err(LaunchError::Disconnected) => return Err(io::Error::other("Terminal exit worker stopped")),
+            }
         }
         Ok(SessionProgress {
             bytes_read,
-            bytes_written: self.io_state.written.swap(0, Ordering::AcqRel),
+            bytes_written: self.io_state.input_progress(&self.input_error, self.wake_owner.as_ref())?,
             output_closed: self.output_closed,
             input_line_overflow: false,
         })
@@ -271,20 +283,31 @@ impl Drop for WindowsSession {
     }
 }
 
-fn start_shutdown() -> io::Result<(Sender<ConPty>, thread::JoinHandle<io::Result<()>>)> {
+type Shutdown = (Sender<ConPty>, thread::JoinHandle<io::Result<()>>, Receiver<io::Result<()>>);
+
+fn start_shutdown(leader: LeaderWait, wake_owner: Arc<dyn Wake>) -> io::Result<Shutdown> {
+    let (exit, leader_exit) = mpsc::sync_channel(1);
+    let observer = thread::Builder::new().name("shellcraft-conpty-exit".into()).spawn(move || {
+        let _ = exit.send(leader.wait());
+        wake_owner.wake();
+    })?;
     let (send, receive) = mpsc::channel::<ConPty>();
     let worker = thread::Builder::new().name("shellcraft-conpty-stop".into()).spawn(move || {
-        if let Ok(mut console) = receive.recv() {
-            if console.try_wait()?.is_some() {
-                let _ = console.kill();
-            } else {
-                console.kill()?;
-                console.wait()?;
-            }
-        }
-        Ok(())
+        // Moving the console here drops its job even when explicit termination fails. The
+        // observer owns only a process handle, so it can leave its wait once the job closes.
+        let stopped = receive.recv().map_or(Ok(()), stop_console);
+        stopped.and(observer.join().map_err(|_| io::Error::other("Terminal exit worker stopped")))
     })?;
-    Ok((send, worker))
+    Ok((send, worker, leader_exit))
+}
+
+fn stop_console(mut console: ConPty) -> io::Result<()> {
+    let exited = console.try_wait()?.is_some();
+    console.kill()?;
+    if !exited {
+        console.wait()?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -308,6 +331,22 @@ impl Wake for ThreadWake {
 struct WorkerState {
     input_closed: AtomicBool,
     written: AtomicUsize,
+}
+
+impl WorkerState {
+    fn input_progress(&self, errors: &Receiver<io::Error>, wake_owner: &dyn Wake) -> io::Result<usize> {
+        let closed = self.input_closed.load(Ordering::Acquire);
+        let written = self.written.swap(0, Ordering::AcqRel);
+        if closed {
+            if written != 0 {
+                // Let the owner see accepted bytes before it sees a terminal write error.
+                wake_owner.wake();
+            } else if let Ok(error) = errors.try_recv() {
+                return Err(error);
+            }
+        }
+        Ok(written)
+    }
 }
 
 struct Block {
@@ -362,7 +401,7 @@ fn send_output(output: &Producer<Output>, mut event: Output) -> bool {
     }
 }
 
-fn write_input(mut sink: impl Write, input: Consumer<SlotRef<Block>>, state: &WorkerState, wake_owner: &dyn Wake) {
+fn write_input(mut sink: impl Write, input: Consumer<SlotRef<Block>>, state: &WorkerState, errors: &SyncSender<io::Error>, wake_owner: &dyn Wake) {
     'worker: loop {
         match input.try_recv() {
             Ok(block) => {
@@ -376,7 +415,12 @@ fn write_input(mut sink: impl Write, input: Consumer<SlotRef<Block>>, state: &Wo
                             wake_owner.wake();
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break 'worker,
+                        Err(error) => {
+                            if !input_pipe_closed(&error) {
+                                let _ = errors.try_send(error);
+                            }
+                            break 'worker;
+                        }
                     }
                 }
             }
@@ -386,6 +430,13 @@ fn write_input(mut sink: impl Write, input: Consumer<SlotRef<Block>>, state: &Wo
     }
     state.input_closed.store(true, Ordering::Release);
     wake_owner.wake();
+}
+
+fn input_pipe_closed(error: &io::Error) -> bool {
+    const ERROR_HANDLE_EOF: i32 = 38;
+    const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+    matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof | io::ErrorKind::NotConnected)
+        || matches!(error.raw_os_error(), Some(ERROR_HANDLE_EOF | ERROR_PIPE_NOT_CONNECTED))
 }
 
 fn screen_cell(cell: Cell) -> ScreenCell {
@@ -408,6 +459,45 @@ mod tests {
         fn wake(&self) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    struct PartialWrite(Option<io::Error>);
+
+    impl Write for PartialWrite {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() == 4 { Ok(2) } else { Err(self.0.take().unwrap()) }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn input_progress_keeps_written_bytes_and_reports_unexpected_errors_once() -> Result<(), Box<dyn std::error::Error>> {
+        for (error, expected) in
+            [(io::Error::from_raw_os_error(233), None), (io::Error::from(io::ErrorKind::PermissionDenied), Some(io::ErrorKind::PermissionDenied))]
+        {
+            let wake = CountWake::default();
+            let state = WorkerState::default();
+            let (send, receive) = Ring::new(INPUT_SLOTS)?.single_producer();
+            let mut pool = Pool::new(1)?.build(Block::new);
+            let slot = pool
+                .try_fill(|slot| {
+                    slot.bytes[..4].copy_from_slice(b"test");
+                    slot.len = 4;
+                    Ok::<_, Infallible>(())
+                })?
+                .unwrap();
+            assert!(send.try_send(slot).is_ok());
+            let (error_send, errors) = mpsc::sync_channel(1);
+            write_input(PartialWrite(Some(error)), receive, &state, &error_send, &wake);
+            assert!(state.input_closed.load(Ordering::Acquire));
+            assert_eq!(state.input_progress(&errors, &wake)?, 2);
+            assert_eq!(state.input_progress(&errors, &wake).err().map(|error| error.kind()), expected);
+            assert_eq!(state.input_progress(&errors, &wake)?, 0);
+        }
+        Ok(())
     }
 
     #[test]
