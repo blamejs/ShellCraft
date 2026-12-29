@@ -1,6 +1,6 @@
 //! Section markers in a file's own comment syntax.
 
-use std::fmt;
+use std::fmt::{self, Write};
 
 use crate::device::DeviceId;
 
@@ -116,10 +116,27 @@ impl Markers {
     }
 
     fn render(&self, device: &DeviceId, which: &str) -> String {
+        let mut line = String::with_capacity(self.line_len(device, which));
+        self.write_line(&mut line, device, which);
+        line
+    }
+
+    pub(crate) fn line_len(&self, device: &DeviceId, which: &str) -> usize {
+        let (start, end) = self.delimiters();
+        let version_digits = MARKER_VERSION.checked_ilog10().unwrap_or(0) as usize + 1;
+        start.len() + self.tag.len() + ":v".len() + version_digits + " machine ".len() + device.as_str().len() + " ".len() + which.len() + end.len()
+    }
+
+    pub(crate) fn write_line(&self, output: &mut String, device: &DeviceId, which: &str) {
+        let (start, end) = self.delimiters();
         let tag = &self.tag;
+        let _ = write!(output, "{start}{tag}:v{MARKER_VERSION} machine {device} {which}{end}");
+    }
+
+    fn delimiters(&self) -> (&'static str, &'static str) {
         match self.syntax {
-            CommentSyntax::Html => format!("<!-- {tag}:v{MARKER_VERSION} machine {device} {which} -->"),
-            CommentSyntax::Hash => format!("# {tag}:v{MARKER_VERSION} machine {device} {which}"),
+            CommentSyntax::Html => ("<!-- ", " -->"),
+            CommentSyntax::Hash => ("# ", ""),
         }
     }
 

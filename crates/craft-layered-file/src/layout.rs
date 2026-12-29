@@ -44,7 +44,7 @@ pub enum ComposeError {
 /// writes both markers, so the device's place in the file stays marked.
 pub fn compose(scope: Scope, base: &str, section: &str, device: &DeviceId, markers: &Markers) -> Result<String, ComposeError> {
     if scope == Scope::SharedBase {
-        return Ok(shared_composition(base, section, device, markers)?.parts().concat());
+        return Ok(shared_composition(base, section, device, markers)?.render(device, markers));
     }
     if !section.is_empty() {
         return Err(ComposeError::SectionOutsideSharedBase);
@@ -68,34 +68,43 @@ fn shared_composition<'a>(base: &'a str, section: &'a str, device: &DeviceId, ma
     validate_base(base, section, markers)?;
     markers.check_text(section).map_err(ComposeError::MarkerInSection)?;
     let newline = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
-    let composition = SharedComposition {
-        base,
-        section,
-        begin: markers.begin(device),
-        end: markers.end(device),
-        newline,
-        base_break: base_final_break(base, newline),
-        section_break: final_break(section, newline),
-    };
-    if composition.parts().iter().map(|part| part.len()).sum::<usize>() > MAX_FILE_BYTES {
+    let base_break = base_final_break(base, newline);
+    let section_break = final_break(section, newline);
+    let length = base.len()
+        + base_break.len()
+        + markers.line_len(device, "begin")
+        + newline.len()
+        + section.len()
+        + section_break.len()
+        + markers.line_len(device, "end")
+        + newline.len();
+    if length > MAX_FILE_BYTES {
         return Err(ComposeError::TooLarge);
     }
-    Ok(composition)
+    Ok(SharedComposition { base, section, newline, base_break, section_break, length })
 }
 
 struct SharedComposition<'a> {
     base: &'a str,
     section: &'a str,
-    begin: String,
-    end: String,
     newline: &'static str,
     base_break: &'static str,
     section_break: &'static str,
+    length: usize,
 }
 
 impl SharedComposition<'_> {
-    fn parts(&self) -> [&str; 8] {
-        [self.base, self.base_break, &self.begin, self.newline, self.section, self.section_break, &self.end, self.newline]
+    fn render(self, device: &DeviceId, markers: &Markers) -> String {
+        let mut text = String::with_capacity(self.length);
+        text.push_str(self.base);
+        text.push_str(self.base_break);
+        markers.write_line(&mut text, device, "begin");
+        text.push_str(self.newline);
+        text.push_str(self.section);
+        text.push_str(self.section_break);
+        markers.write_line(&mut text, device, "end");
+        text.push_str(self.newline);
+        text
     }
 }
 
