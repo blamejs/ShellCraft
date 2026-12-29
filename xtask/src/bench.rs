@@ -104,17 +104,23 @@ struct Run {
 }
 
 /// `cargo xtask bench [--quick] [--platform] [--out <dir>]`.
-pub fn run(root: &Path, args: &[OsString]) -> Result<(), String> {
+pub fn run(root: impl FnOnce() -> Result<PathBuf, String>, args: &[OsString]) -> Result<(), String> {
     run_sets(root, args, END_TO_END, PLATFORM)
 }
 
 /// `run` with the end-to-end set `end_to_end` and the platform set `platform`.
-fn run_sets(root: &Path, args: &[OsString], end_to_end: &[Bench], platform: &[PlatformBench]) -> Result<(), String> {
+fn run_sets(
+    root: impl FnOnce() -> Result<PathBuf, String>,
+    args: &[OsString],
+    end_to_end: &[Bench],
+    platform: &[PlatformBench],
+) -> Result<(), String> {
     let options = parse(args)?;
     if options.help {
         let _ = io::stdout().write_all(USAGE.as_bytes());
         return Ok(());
     }
+    let root = &root()?;
     let duplicates = duplicate_rows(end_to_end, platform);
     if !duplicates.is_empty() {
         return Err(format!("bench: these benchmarks are listed more than once in xtask/src/bench.rs: {}", duplicates.join(", ")));
@@ -648,8 +654,8 @@ mod tests {
         std::fs::write(root.join("src/lib.rs"), "").unwrap();
         let absolute = temp_dir("out-elsewhere");
         let folder = root.file_name().unwrap().to_os_string();
-        let relative = run_sets(&root, &[OsString::from("--out"), folder.clone()], &[], &[]);
-        let given = run_sets(&root, &[OsString::from("--out"), absolute.clone().into_os_string()], &[], &[]);
+        let relative = run_sets(|| Ok(root.clone()), &[OsString::from("--out"), folder.clone()], &[], &[]);
+        let given = run_sets(|| Ok(root.clone()), &[OsString::from("--out"), absolute.clone().into_os_string()], &[], &[]);
         let in_workspace = root.join(&folder).join("report.json").is_file();
         let in_cwd = std::env::current_dir().unwrap().join(&folder).join("report.json").is_file();
         let at_absolute = absolute.join("report.json").is_file();
