@@ -110,7 +110,9 @@ fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
     out
 }
 
-/// Recognize a large replacement around short shared edges or one unique interior line.
+const MAX_INTERIOR_ANCHORS: usize = 4;
+
+/// Recognize a large replacement around short shared edges or a few unique interior lines.
 fn replacement(ancestor: &[&str], side: &[&str]) -> Option<Vec<Change>> {
     const MIN_LINES: usize = 256;
     const MIN_LINES_WITH_ANCHOR: usize = 4_096;
@@ -136,23 +138,28 @@ fn replacement(ancestor: &[&str], side: &[&str]) -> Option<Vec<Change>> {
     let new_lines = side.get(new.clone())?;
     let header = ancestor.get(..prefix)?;
     let footer = ancestor.get(old.end..)?;
-    let anchor = match first_shared(old_lines, new_lines) {
+    let anchors = match first_shared(old_lines, new_lines) {
         None => None,
-        Some(line) if old_lines.len().min(new_lines.len()) >= MIN_LINES_WITH_ANCHOR => Some(only_shared(old_lines, new_lines, line)?),
+        Some(line) if old_lines.len().min(new_lines.len()) >= MIN_LINES_WITH_ANCHOR => Some(ordered_shared(old_lines, new_lines, line)?),
         Some(_) => return None,
     };
     // A line that also matches an edge can move a hunk boundary. Let the ordinary diff resolve that.
     if (!header.is_empty() || !footer.is_empty()) && old_lines.iter().chain(new_lines).any(|line| header.contains(line) || footer.contains(line)) {
         return None;
     }
-    let Some((old_anchor, new_anchor)) = anchor else {
+    let Some(anchors) = anchors else {
         return Some(vec![Change { old, new }]);
     };
-    let old_anchor = old.start + old_anchor;
-    let new_anchor = new.start + new_anchor;
-    let before = Change { old: old.start..old_anchor, new: new.start..new_anchor };
-    let after = Change { old: old_anchor + 1..old.end, new: new_anchor + 1..new.end };
-    Some([before, after].into_iter().filter(|c| !c.old.is_empty() || !c.new.is_empty()).collect())
+    let mut changes = Vec::with_capacity(anchors.iter().flatten().count() + 1);
+    let (mut old_start, mut new_start) = (old.start, new.start);
+    for (old_offset, new_offset) in anchors.into_iter().flatten().chain(std::iter::once((old.len(), new.len()))) {
+        let (old_end, new_end) = (old.start + old_offset, new.start + new_offset);
+        if old_start != old_end || new_start != new_end {
+            changes.push(Change { old: old_start..old_end, new: new_start..new_end });
+        }
+        (old_start, new_start) = (old_end + 1, new_end + 1);
+    }
+    Some(changes)
 }
 
 /// A shared line, found without indexing a whole input when the overlap is near the start.
@@ -174,20 +181,38 @@ fn first_shared<'a>(ancestor: &[&'a str], side: &[&'a str]) -> Option<&'a str> {
     longer.iter().skip(shorter.len()).copied().find(|line| shorter_seen.contains(line))
 }
 
-/// Positions of the shared line if it occurs once per input and there are no other matches.
-fn only_shared(ancestor: &[&str], side: &[&str], line: &str) -> Option<(usize, usize)> {
-    let mut old_matches = ancestor.iter().enumerate().filter(|(_, value)| **value == line);
-    let mut new_matches = side.iter().enumerate().filter(|(_, value)| **value == line);
-    let (old, _) = old_matches.next()?;
-    let (new, _) = new_matches.next()?;
-    // Look for a second match beyond the first one before building a whole-body lookup.
-    let old_tail = ancestor.get(old + 1..)?;
-    let new_tail = side.get(new + 1..)?;
-    if first_shared(old_tail, new_tail).is_some() || old_matches.next().is_some() || new_matches.next().is_some() {
+/// Ordered positions of every shared line when each occurs once in each input.
+fn ordered_shared<'a>(ancestor: &[&'a str], side: &[&'a str], first: &'a str) -> Option<[Option<(usize, usize)>; MAX_INTERIOR_ANCHORS]> {
+    let mut positions = [None; MAX_INTERIOR_ANCHORS];
+    let mut lines = [None; MAX_INTERIOR_ANCHORS];
+    let (mut old_start, mut new_start) = (0, 0);
+    let mut next = Some(first);
+    for (position, value) in positions.iter_mut().zip(&mut lines) {
+        let Some(line) = next else { break };
+        let old = old_start + ancestor.get(old_start..)?.iter().position(|candidate| *candidate == line)?;
+        let new = new_start + side.get(new_start..)?.iter().position(|candidate| *candidate == line)?;
+        *position = Some((old, new));
+        *value = Some(line);
+        (old_start, new_start) = (old + 1, new + 1);
+        let old_tail = ancestor.get(old_start..)?;
+        let new_tail = side.get(new_start..)?;
+        if old_tail.get(..=MAX_INTERIOR_ANCHORS).is_some_and(|run| new_tail.starts_with(run)) {
+            return None;
+        }
+        next = first_shared(old_tail, new_tail);
+    }
+    // A dense set of common lines belongs on the ordinary path. Repeats can permit other alignments.
+    if next.is_some()
+        || lines.iter().flatten().any(|line| {
+            ancestor.iter().filter(|value| **value == *line).nth(1).is_some() || side.iter().filter(|value| **value == *line).nth(1).is_some()
+        })
+    {
         return None;
     }
-    let other_lines: HashSet<_> = ancestor.iter().copied().filter(|value| *value != line).collect();
-    (!side.iter().any(|value| *value != line && other_lines.contains(value))).then_some((old, new))
+    // Matches encountered out of order were not in both suffixes. Reject any such cases.
+    let is_anchor = |value: &str| lines.contains(&Some(value));
+    let other_lines: HashSet<_> = ancestor.iter().copied().filter(|value| !is_anchor(value)).collect();
+    (!side.iter().any(|value| !is_anchor(value) && other_lines.contains(value))).then_some(positions)
 }
 
 /// The side's text for the ancestor's lines `group`, given the side's changes inside it.

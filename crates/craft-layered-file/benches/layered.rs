@@ -89,12 +89,23 @@ fn main() {
         let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
     });
 
-    // Two common lines still exercise the general diff.
     let separated = |line: &str| format!("{}first\n{}second\n{}", line.repeat(3_333), line.repeat(3_332), line.repeat(3_333));
     let a = separated("a\n");
     let m = separated("m\n");
     let t = separated("t\n");
     bench("diff3, 10,000 lines, two shared interior lines", 5, || {
+        let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
+    });
+
+    // Five common lines still exercise the general diff.
+    let separated = |line: &str| {
+        let body = line.repeat(1_666);
+        format!("{body}first\n{body}second\n{body}third\n{body}fourth\n{body}fifth\n{}", line.repeat(1_665))
+    };
+    let a = separated("a\n");
+    let m = separated("m\n");
+    let t = separated("t\n");
+    bench("diff3, 10,000 lines, five shared interior lines", 5, || {
         let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
     });
 }
