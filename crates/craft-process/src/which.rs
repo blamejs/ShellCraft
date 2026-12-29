@@ -5,6 +5,9 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
 /// The first match for `name` on the `PATH` of this process. See [`which_in`].
 pub fn which(name: impl AsRef<OsStr>) -> Option<PathBuf> {
     let path = std::env::var_os("PATH");
@@ -18,8 +21,9 @@ pub fn which(name: impl AsRef<OsStr>) -> Option<PathBuf> {
 /// A `name` with more than one path component, or an absolute one, is not looked up: it is
 /// returned when it names an executable file, relative to the current folder. An empty `name`
 /// and empty entries of `path` match nothing. On Unix a match is a regular file this process may
-/// execute (`access` with `X_OK`); on Windows it is a file, and a `name` without one of the extensions in `PATHEXT` (by default
-/// `.COM`, `.EXE`, `.BAT` and `.CMD`) is tried with each of them in turn.
+/// execute (`access` with `X_OK`). On Windows a match is a file. A name ending in `.COM`, `.EXE`,
+/// `.BAT`, `.CMD` or a configured `PATHEXT` suffix is looked up as written. Other names are tried
+/// with each suffix in `PATHEXT` in turn, defaulting to those four suffixes when unset.
 pub fn which_in(name: impl AsRef<OsStr>, path: Option<impl AsRef<OsStr>>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for hit in executable_paths(name.as_ref(), path.as_ref().map(AsRef::as_ref)) {
@@ -35,7 +39,7 @@ fn executable_paths<'a>(name: &'a OsStr, path: Option<&'a OsStr>) -> impl Iterat
     let explicit = name.is_absolute() || name.components().count() > 1;
     #[cfg(windows)]
     let choose = {
-        let pathext = std::env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+        let pathext = std::env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(DEFAULT_PATHEXT));
         move |base, explicit| first_candidate(base, explicit, &pathext)
     };
     #[cfg(not(windows))]
@@ -59,10 +63,9 @@ fn first_candidate(base: PathBuf, explicit: bool, pathext: &OsStr) -> Option<Pat
     }
     let pathext = pathext.to_string_lossy();
     let exts = pathext.split(';').filter(|ext| !ext.is_empty());
-    let has_ext = base
-        .extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|ext| exts.clone().any(|candidate| candidate.trim_start_matches('.').eq_ignore_ascii_case(ext)));
+    let has_ext = base.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+        exts.clone().chain(DEFAULT_PATHEXT.split(';')).any(|candidate| candidate.trim_start_matches('.').eq_ignore_ascii_case(ext))
+    });
     if has_ext {
         return is_executable(&base).then_some(base);
     }
@@ -89,4 +92,12 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_named_executable_can_be_found_when_pathext_omits_exe() -> std::io::Result<()> {
+    let executable = std::env::current_exe()?;
+    assert_eq!(first_candidate(executable.clone(), false, OsStr::new(".CMD")), Some(executable));
+    Ok(())
 }
