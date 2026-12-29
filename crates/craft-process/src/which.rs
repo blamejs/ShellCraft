@@ -94,12 +94,17 @@ fn first_candidate(base: PathBuf, explicit: bool, pathext: &OsStr) -> Option<Pat
     } else if extension.is_some_and(|ext| exts.clone().any(|candidate| candidate.trim_start_matches('.').eq_ignore_ascii_case(ext))) {
         return is_executable(&base).then_some(base);
     }
-    exts.map(|ext| {
-        let mut with: OsString = base.as_os_str().to_owned();
-        with.push(ext);
-        PathBuf::from(with)
-    })
-    .find(|candidate| is_executable(candidate))
+    let mut candidate = OsString::new();
+    for ext in exts {
+        candidate.clear();
+        candidate.reserve(base.as_os_str().len() + ext.len());
+        candidate.push(&base);
+        candidate.push(ext);
+        if is_executable(Path::new(&candidate)) {
+            return Some(candidate.into());
+        }
+    }
+    None
 }
 
 #[cfg(not(windows))]
