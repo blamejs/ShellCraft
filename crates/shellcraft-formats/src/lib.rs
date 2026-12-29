@@ -2,13 +2,15 @@
 //!
 //! Every format that ShellCraft saves has a row in [`FORMATS`]: its name, the crate that writes it,
 //! how a file of the format records its version, and the version this build writes. The code that
-//! writes a format takes the marker and the version from the format's row. Each version from 1 to
-//! the current one has fixtures in `tests/fixtures/<name>/v<N>/` in the crate that writes the
-//! format. `cargo xtask formats` checks the rows, those folders and the format tags in the other
-//! crates' sources.
+//! writes a format takes the marker and the version from the format's row; a crate that must not link
+//! this one has a test that compares its own with the row. Each version from 1 to the current one has
+//! fixtures in `tests/fixtures/<name>/v<N>/` in the crate that writes the format.
+//! `cargo xtask formats` checks the rows, those folders and the format tags in the other crates'
+//! sources.
 
 /// The formats ShellCraft writes, one row each.
-pub const FORMATS: &[Format] = &[];
+pub const FORMATS: &[Format] =
+    &[Format { name: "vault-database", owner: "shellcraft-vault-worker", marker: Marker::VersionTable("schema_version"), current: 1 }];
 
 /// A format that ShellCraft writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,4 +39,7 @@ pub enum Marker {
     Magic(&'static [u8]),
     /// SQLite's `PRAGMA user_version`.
     UserVersion,
+    /// A table of a SQLite database, with this name, whose one row holds the version in its
+    /// `version` column.
+    VersionTable(&'static str),
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/shellcraft", "apps/shellcraft-cli", "apps/shellcraftd", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-journal", "crates/craft-keywrap", "crates/craft-layered-file", "crates/craft-oauth", "crates/craft-process", "crates/craft-pty", "crates/craft-queue", "crates/craft-term-grid", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-daemon-client", "crates/shellcraft-engine", "crates/shellcraft-formats", "crates/shellcraft-host-core", "crates/shellcraft-model", "crates/shellcraft-proto", "xtask"]
+members = ["apps/shellcraft", "apps/shellcraft-cli", "apps/shellcraft-vault-worker", "apps/shellcraftd", "crates/craft-accounts", "crates/craft-chat", "crates/craft-chat-anthropic", "crates/craft-chat-openai", "crates/craft-journal", "crates/craft-keywrap", "crates/craft-layered-file", "crates/craft-oauth", "crates/craft-process", "crates/craft-pty", "crates/craft-queue", "crates/craft-term-grid", "crates/craft-vault", "crates/craft-vault-relay", "crates/craft-vt", "crates/shellcraft-daemon-client", "crates/shellcraft-engine", "crates/shellcraft-formats", "crates/shellcraft-host-core", "crates/shellcraft-model", "crates/shellcraft-proto", "xtask"]
 
 # Inherited by the `shellcraft-*` crates and `xtask`. The standalone `craft-<name>` crates set their own
 # package fields (AGENTS.md › `craft-<name>` crates).
