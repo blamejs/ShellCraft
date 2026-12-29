@@ -1425,6 +1425,8 @@ impl eframe::App for Preview {
             }
         });
 
+        // This group is the workspace behind the command palette, including its navigation and status.
+        ctx.accesskit_node_builder(ui.unique_id(), |node| node.set_role(egui::accesskit::Role::Group));
         if self.palette {
             self.command_palette(&ctx);
             if self.palette {
@@ -1868,6 +1870,11 @@ mod tests {
         assert!(closed.reads("Settings") && closed.reads("No live notifications in this preview."));
 
         let opener = stage.preview.tools_id.unwrap();
+        let workspace = closed
+            .read()
+            .into_iter()
+            .find(|id| closed.node(*id).role() == egui::accesskit::Role::Group && closed.read_from(*id).contains(&opener.accesskit_id()))
+            .expect("the Tools button belongs to the workspace group");
         stage.ctx.memory_mut(|memory| memory.request_focus(opener));
         assert_eq!(stage.settled(1440.0).tree.focus, opener.accesskit_id());
         stage.preview.open_palette_from_shortcut(&stage.ctx);
@@ -1875,6 +1882,7 @@ mod tests {
         let palette = open.read().into_iter().find(|id| open.node(*id).role() == egui::accesskit::Role::Dialog).unwrap();
         assert_eq!(open.node(palette).label(), Some("Command palette"));
         assert!(open.node(palette).is_modal());
+        assert!(open.node(workspace).is_hidden());
         let inside = open.read_from(palette);
         assert!(inside.contains(&open.tree.focus));
         for id in open.read() {
@@ -1887,6 +1895,7 @@ mod tests {
         let _ = stage.frame_with_events(1440.0, vec![escape(true), escape(false)]);
         let closed = stage.settled(1440.0);
         assert!(closed.reads("Settings"));
+        assert!(closed.read().contains(&workspace));
         assert_eq!(closed.tree.focus, opener.accesskit_id());
     }
 
