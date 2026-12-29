@@ -106,6 +106,38 @@ fn reflow_retains_wide_trail_and_pending_wrap_cursor_anchors() -> Result<(), Gri
 }
 
 #[test]
+fn reflowed_viewport_retains_rows_below_the_cursor_when_the_view_shrinks() -> Result<(), GridError> {
+    let mut grid = Grid::new(5, 4, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"one\r\ntwo\r\nthree\r\nfour\x1b[2;2H");
+    let cursor_line = grid.row_id(1).ok_or(GridError::Empty)?;
+    let below = grid.row_id(2).ok_or(GridError::Empty)?;
+    let mut viewport = grid.reflow_viewport(3, 1)?;
+    assert_eq!(viewport.visible_rows(), 1..2);
+    assert_eq!(viewport.stored_rows(), 6);
+    assert_eq!(viewport.stored_row_id(1), Some(cursor_line));
+    assert_eq!(viewport.stored_row_id(2), Some(below));
+    assert_eq!(viewport.stored_row_id(3), Some(below));
+    assert_eq!(viewport.cursor(), Some(ReflowCursor { position: Cursor { row: 0, column: 1 }, pending_wrap: false }));
+    let mut narrow = [Cell::Blank; 3];
+    assert!(viewport.copy_stored_row(2, &mut narrow));
+    assert_eq!(narrow, [Cell::Single('t'), Cell::Single('h'), Cell::Single('r')]);
+
+    viewport.set_size(1, 2)?;
+    viewport.set_size(5, 4)?;
+    assert_eq!(viewport.visible_rows(), 0..4);
+    assert_eq!(viewport.stored_row_id(2), Some(below));
+    assert_eq!(viewport.cursor(), Some(ReflowCursor { position: Cursor { row: 1, column: 1 }, pending_wrap: false }));
+    let mut wide = [Cell::Blank; 5];
+    assert!(viewport.copy_stored_row(2, &mut wide));
+    assert_eq!(wide, [Cell::Single('t'), Cell::Single('h'), Cell::Single('r'), Cell::Single('e'), Cell::Single('e')]);
+    assert_eq!(viewport.set_size(usize::MAX, 4), Err(GridError::TooLarge));
+    assert_eq!(viewport.visible_rows(), 0..4);
+    assert_eq!(grid.cursor(), Cursor { row: 1, column: 1 });
+    Ok(())
+}
+
+#[test]
 fn programmable_tab_stops_move_across_words_in_both_directions() -> Result<(), GridError> {
     let mut grid = Grid::new(140, 2, 0)?;
     let mut feed = TerminalFeed::new();

@@ -17,6 +17,7 @@ mod screen_buffer;
 mod screen_control;
 mod scroll_region;
 mod tab_stops;
+mod viewport;
 
 use screen_buffer::ScreenBuffer;
 use scroll_region::ScrollRegion;
@@ -24,6 +25,7 @@ use tab_stops::TabStops;
 
 pub use feed::{OscTerminator, TerminalFeed, TerminalQuery};
 pub use reflow::{ReflowCursor, ReflowedLine};
+pub use viewport::ReflowedViewport;
 
 const MAX_CELLS: usize = 1 << 26;
 
@@ -164,13 +166,21 @@ impl Grid {
     /// The number of columns before a soft wrap on a visible row, excluding unused padding.
     pub fn row_wrap_column(&self, row: usize) -> Option<usize> {
         let slot = (row < self.rows).then(|| self.screen_row(row))?;
-        self.screen.wrap_at[slot].map(|column| column.get() as usize)
+        self.wrap_column_at_slot(slot)
     }
 
     /// The corresponding wrap column of a history row, with the oldest row first.
     pub fn history_wrap_column(&self, row: usize) -> Option<usize> {
         let slot = self.history_row(row)?;
-        self.screen.wrap_at[slot].map(|column| column.get() as usize)
+        self.wrap_column_at_slot(slot)
+    }
+
+    fn wrap_column_at_slot(&self, slot: usize) -> Option<usize> {
+        let column = self.screen.wrap_at[slot]?.get() as usize;
+        // A width-two glyph may leave padding at the margin. Keep any text already there
+        // or written into that column later. This check is separate from output rendering.
+        let last = (slot + 1) * self.columns - 1;
+        Some(if column < self.columns && self.screen.cells[last] != Cell::Blank { self.columns } else { column })
     }
 
     /// The logical-line identity for a visible row.
@@ -261,10 +271,7 @@ impl Grid {
 
     fn wrap(&mut self) {
         let slot = self.screen_row(self.cursor.row);
-        // A width-two glyph may wrap before the final cell. A cell that already held content
-        // remains part of the line, even when the cursor has moved back to that column.
-        let last = (slot + 1) * self.columns - 1;
-        let column = if self.pending_wrap || self.screen.cells[last] != Cell::Blank { self.columns } else { self.cursor.column };
+        let column = if self.pending_wrap { self.columns } else { self.cursor.column };
         self.screen.wrap_at[slot] = NonZeroU32::new(column as u32);
         self.damage.mark_current();
         self.line_feed();
@@ -305,9 +312,6 @@ impl TerminalModel for Grid {
 
         let after = column + width;
         self.pending_wrap = after == self.columns;
-        if self.pending_wrap && self.screen.wrap_at[slot].is_some() {
-            self.screen.wrap_at[slot] = NonZeroU32::new(self.columns as u32);
-        }
         self.cursor.column = after.min(self.columns - 1);
     }
 
