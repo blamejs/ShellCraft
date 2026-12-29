@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use craft_vt::{CursorMove, EraseRange, ScreenControl};
 
+use crate::reflow::CursorAffinity;
 use crate::{Cell, Cursor, Grid};
 
 impl Grid {
@@ -10,6 +11,7 @@ impl Grid {
             ScreenControl::Move(movement) => self.move_cursor(movement),
             ScreenControl::EraseLine(range) => {
                 self.pending_wrap = false;
+                self.cursor_affinity = None;
                 self.erase_line(self.cursor.row, range);
             }
             ScreenControl::EraseDisplay(range) => self.erase_display(range),
@@ -19,8 +21,14 @@ impl Grid {
             ScreenControl::SetAutoWrap(enabled) => {
                 self.auto_wrap = enabled;
                 self.pending_wrap &= enabled;
+                if !enabled && self.active_cursor_affinity() == CursorAffinity::AfterEdge {
+                    self.cursor_affinity = None;
+                }
             }
-            ScreenControl::ReverseIndex => self.reverse_index(),
+            ScreenControl::ReverseIndex => {
+                self.cursor_affinity = None;
+                self.reverse_index();
+            }
             ScreenControl::SaveCursor => self.save_cursor(),
             ScreenControl::RestoreCursor => self.restore_cursor(),
             ScreenControl::SwitchScreen { alternate, mode } => self.switch_screen(alternate, mode),
@@ -28,13 +36,16 @@ impl Grid {
             ScreenControl::DeleteCells(count) => self.shift_cells(count, false),
             ScreenControl::EraseCells(count) => {
                 self.pending_wrap = false;
+                self.cursor_affinity = None;
                 let columns = self.cursor.column..self.cell_edit_end(count);
                 self.erase_columns(self.cursor.row, columns);
             }
             ScreenControl::InsertLines(count) => self.shift_lines(count, false),
             ScreenControl::DeleteLines(count) => self.shift_lines(count, true),
-            ScreenControl::ScrollUp(count) => self.scroll_margin(count, true),
-            ScreenControl::ScrollDown(count) => self.scroll_margin(count, false),
+            ScreenControl::ScrollUp(count) | ScreenControl::ScrollDown(count) => {
+                self.cursor_affinity = None;
+                self.scroll_margin(count, matches!(control, ScreenControl::ScrollUp(_)));
+            }
             ScreenControl::Tabs(tab) => self.apply_tab_control(tab),
         }
     }
@@ -64,11 +75,13 @@ impl Grid {
         }
         self.cursor = Cursor { row, column };
         self.pending_wrap = false;
+        self.cursor_affinity = None;
         self.cursor_wide_trail_hidden = false;
     }
 
     fn erase_display(&mut self, range: EraseRange) {
         self.pending_wrap = false;
+        self.cursor_affinity = None;
         if range == EraseRange::All {
             self.screen.clear_resize_context();
         }
@@ -120,6 +133,7 @@ impl Grid {
 
     fn shift_cells(&mut self, count: u16, insert: bool) {
         self.pending_wrap = false;
+        self.cursor_affinity = None;
         let column = self.cursor.column;
         let end = self.cell_edit_end(count);
         let width = self.columns;

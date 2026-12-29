@@ -47,14 +47,14 @@ impl Grid {
         self.set_cursor(self.scroll_region.absolute_row(0), 0);
     }
 
-    pub(super) fn index(&mut self) {
+    pub(super) fn index(&mut self, continued_at_bottom: bool) {
         let Cursor { row, column } = self.cursor;
         if row == self.scroll_region.bottom {
             self.pending_wrap = false;
             if self.scroll_region.top == 0 && row == self.rows - 1 {
                 self.scroll();
             } else {
-                self.shift_rows(self.scroll_region.top, row, 1, true);
+                self.shift_rows(self.scroll_region.top, row, 1, true, continued_at_bottom);
             }
         } else {
             self.set_cursor((row + 1).min(self.rows - 1), column);
@@ -65,7 +65,7 @@ impl Grid {
         let Cursor { row, column } = self.cursor;
         if row == self.scroll_region.top {
             self.pending_wrap = false;
-            self.shift_rows(row, self.scroll_region.bottom, 1, false);
+            self.shift_rows(row, self.scroll_region.bottom, 1, false, false);
         } else {
             self.set_cursor(row.saturating_sub(1), column);
         }
@@ -76,7 +76,7 @@ impl Grid {
         let row = self.cursor.row;
         if (top..=bottom).contains(&row) {
             self.set_cursor(row, 0);
-            self.shift_rows(row, bottom, usize::from(count.max(1)), up);
+            self.shift_rows(row, bottom, usize::from(count.max(1)), up, false);
         }
     }
 
@@ -88,24 +88,72 @@ impl Grid {
                 self.scroll();
             }
         } else {
-            self.shift_rows(top, bottom, usize::from(count.max(1)), up);
+            self.shift_rows(top, bottom, usize::from(count.max(1)), up, false);
         }
     }
 
-    fn shift_rows(&mut self, top: usize, bottom: usize, count: usize, up: bool) {
+    fn shift_rows(&mut self, top: usize, bottom: usize, count: usize, up: bool, continued_at_bottom: bool) {
         self.cursor_wide_trail_hidden = false;
         let len = bottom - top + 1;
         let count = count.min(len);
+        let mut surviving_line = None;
+        let mut keeps_predecessor = false;
+        let last_removed = top + count - 1;
+        if up && count < len && self.screen.wrap_at[self.screen_row(last_removed)].is_some() {
+            // A deleted head must start inside the removed range. A line connected through
+            // its predecessor keeps that head without scanning any earlier rows.
+            let head = (top..last_removed).rev().find(|&row| self.screen.wrap_at[self.screen_row(row)].is_none()).map(|row| row + 1);
+            keeps_predecessor = head.is_none() && self.wrap_before(top).is_some();
+            if !keeps_predecessor {
+                surviving_line = Some(self.screen.row_ids[self.screen_row(head.unwrap_or(top))]);
+            }
+        }
+        if !keeps_predecessor {
+            self.cut_wrap_before(top);
+        }
         if count < len {
             let rotate_left = if up { count } else { len - count };
             self.rotate_rows(top, bottom, rotate_left);
+            if !continued_at_bottom {
+                // A surviving row's old continuation cannot cross a newly inserted blank.
+                // A wrap that triggered the scroll deliberately continues on that row.
+                let last_survivor = self.screen_row(if up { bottom - count } else { bottom });
+                self.screen.wrap_at[last_survivor] = None;
+            }
         }
         let first_blank = if up { bottom + 1 - count } else { top };
         for row in first_blank..first_blank + count {
             self.blank_screen_row(row);
         }
+        if let Some(id) = surviving_line {
+            let first = self.screen_row(top);
+            self.screen.inherit_row_id(first, id);
+        }
         for row in top..=bottom {
             self.damage.mark_row(row);
+        }
+    }
+
+    fn wrap_before(&self, row: usize) -> Option<std::num::NonZeroU32> {
+        if let Some(previous) = row.checked_sub(1) {
+            self.screen.wrap_at[self.screen_row(previous)]
+        } else if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|last| self.history_row(last)) {
+            self.screen.wrap_at[slot]
+        } else {
+            self.screen.above.wrap_at.last().copied().flatten()
+        }
+    }
+
+    fn cut_wrap_before(&mut self, row: usize) {
+        if let Some(previous) = row.checked_sub(1) {
+            let slot = self.screen_row(previous);
+            if self.screen.wrap_at[slot].take().is_some() {
+                self.damage.mark_row(previous);
+            }
+        } else if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|last| self.history_row(last)) {
+            self.screen.wrap_at[slot] = None;
+        } else if let Some(wrap) = self.screen.above.wrap_at.last_mut() {
+            *wrap = None;
         }
     }
 

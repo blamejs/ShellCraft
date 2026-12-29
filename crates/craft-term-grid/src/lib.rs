@@ -119,6 +119,9 @@ pub struct Grid {
     auto_wrap: bool,
     pending_wrap: bool,
     cursor_wide_trail_hidden: bool,
+    // A resize can turn a right-margin caret into an interior position. Store its
+    // affinity with that position, so an ordinary print invalidates it as it advances.
+    cursor_affinity: Option<(Cursor, reflow::CursorAffinity)>,
     damage: RowDamage,
     scroll_region: ScrollRegion,
     tab_stops: TabStops,
@@ -147,10 +150,19 @@ impl Grid {
             auto_wrap: true,
             pending_wrap: false,
             cursor_wide_trail_hidden: false,
+            cursor_affinity: None,
             damage,
             scroll_region,
             tab_stops,
         })
+    }
+
+    fn active_cursor_affinity(&self) -> reflow::CursorAffinity {
+        if self.pending_wrap {
+            reflow::CursorAffinity::AfterEdge
+        } else {
+            self.cursor_affinity.filter(|&(position, _)| position == self.cursor).map_or(reflow::CursorAffinity::Natural, |(_, affinity)| affinity)
+        }
     }
 
     /// Yields changed visible row indices in screen order, once each.
@@ -241,21 +253,35 @@ impl Grid {
             self.screen.clear_resize_context();
             if let Some(id) = continued {
                 let first = self.screen_row(0);
-                self.screen.row_ids[first] = id;
+                self.screen.inherit_row_id(first, id);
             }
         }
-        let capacity = self.screen.wrap_at.len() - self.rows;
-        let evicts = self.screen.history_len == capacity;
+        let slots = self.screen.wrap_at.len();
+        let capacity = self.primary_history.min(slots - self.rows);
+        let previous_history = self.screen.history_len;
+        let history = (previous_history + 1).min(capacity);
+        let discarded = previous_history + 1 - history;
+        let inherit = if discarded == 0 {
+            None
+        } else {
+            let previous = self.physical_slot(self.ring_slot(self.screen.top + slots - previous_history + discarded - 1));
+            if self.screen.wrap_at[previous].is_none() {
+                None
+            } else if discarded == 1 {
+                Some(self.screen.row_ids[previous])
+            } else {
+                self.logical_row_id(discarded - 1)
+            }
+        };
         self.screen.top = self.ring_slot(self.screen.top + 1);
-        self.screen.history_len = (self.screen.history_len + 1).min(capacity);
+        self.screen.history_len = history;
         let bottom = self.screen_row(self.rows - 1);
-        let inherit = (evicts && self.screen.wrap_at[bottom].is_some()).then(|| self.screen.row_ids[bottom]);
         self.blank_slot(bottom);
         if let Some(id) = inherit {
             // When the first row of a logical line leaves the ring, the remaining rows still
             // refer to that line rather than taking on the next physical row's identity.
             let oldest = self.stored_row_slot(0);
-            self.screen.row_ids[oldest] = id;
+            self.screen.inherit_row_id(oldest, id);
         }
         self.damage.mark_all();
     }
@@ -272,17 +298,22 @@ impl Grid {
             self.screen.history_len = 0;
             if let Some(id) = id {
                 let oldest = self.screen_row(0);
-                self.screen.row_ids[oldest] = id;
+                self.screen.inherit_row_id(oldest, id);
             }
         }
     }
 
     fn wrap(&mut self) {
         let slot = self.screen_row(self.cursor.row);
-        let column = if self.pending_wrap { self.columns } else { self.cursor.column };
+        let column = if self.pending_wrap {
+            // A saved wrap can have been restored beside padding left by a wide glyph.
+            self.screen.wrap_at[slot].map_or(self.columns, |column| column.get() as usize)
+        } else {
+            self.cursor.column
+        };
         self.screen.wrap_at[slot] = NonZeroU32::new(column as u32);
         self.damage.mark_current();
-        self.line_feed();
+        self.index(true);
         self.carriage_return();
     }
 }
@@ -327,6 +358,7 @@ impl TerminalModel for Grid {
         if after == self.columns {
             self.pending_wrap = self.auto_wrap;
             self.cursor_wide_trail_hidden = false;
+            self.cursor_affinity = None;
         }
         self.cursor.column = after.min(self.columns - 1);
     }
@@ -335,20 +367,24 @@ impl TerminalModel for Grid {
         self.cursor.column = 0;
         self.pending_wrap = false;
         self.cursor_wide_trail_hidden = false;
+        self.cursor_affinity = None;
     }
 
     fn line_feed(&mut self) {
-        self.index();
+        self.cursor_affinity = None;
+        self.index(false);
     }
 
     fn backspace(&mut self) {
         self.cursor.column = self.cursor.column.saturating_sub(1);
         self.pending_wrap = false;
         self.cursor_wide_trail_hidden = false;
+        self.cursor_affinity = None;
     }
 
     fn tab(&mut self) {
         self.cursor.column = self.tab_stops.next(self.cursor.column, self.columns - 1);
+        self.cursor_affinity = None;
         self.cursor_wide_trail_hidden = false;
     }
 

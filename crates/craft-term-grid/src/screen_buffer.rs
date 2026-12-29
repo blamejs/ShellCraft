@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 
 use craft_vt::ScreenSwitch;
 
+use crate::reflow::CursorAffinity;
 use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId, next_row_id};
 
 #[derive(Clone, Copy)]
@@ -10,6 +11,7 @@ pub(super) struct SavedCursor {
     pub(super) retained: Option<RetainedCursor>,
     pub(super) auto_wrap: bool,
     pub(super) pending_wrap: bool,
+    pub(super) affinity: CursorAffinity,
     pub(super) wide_trail_hidden: bool,
     pub(super) origin_mode: bool,
 }
@@ -59,7 +61,15 @@ impl RetainedRows {
 
 impl Default for SavedCursor {
     fn default() -> Self {
-        Self { cursor: Cursor::default(), retained: None, auto_wrap: true, pending_wrap: false, wide_trail_hidden: false, origin_mode: false }
+        Self {
+            cursor: Cursor::default(),
+            retained: None,
+            auto_wrap: true,
+            pending_wrap: false,
+            affinity: CursorAffinity::Natural,
+            wide_trail_hidden: false,
+            origin_mode: false,
+        }
     }
 }
 
@@ -153,6 +163,7 @@ impl ScreenBuffer {
         }
         saved.retained = None;
         saved.pending_wrap = false;
+        saved.affinity = CursorAffinity::Natural;
         saved.wide_trail_hidden = false;
         (saved, fallback)
     }
@@ -160,6 +171,23 @@ impl ScreenBuffer {
     pub(super) fn clear_resize_context(&mut self) {
         self.above.clear();
         self.below.clear();
+    }
+
+    pub(super) fn inherit_row_id(&mut self, slot: usize, id: RowId) {
+        let previous = std::mem::replace(&mut self.row_ids[slot], id);
+        if previous == id {
+            return;
+        }
+        if let Some(anchor) = &mut self.saved_cursor.retained {
+            if anchor.id == previous {
+                anchor.id = id;
+            } else if anchor.id == id {
+                // The old line head was removed. Its physical position cannot follow its ID.
+                self.saved_cursor.retained = None;
+                self.saved_cursor.pending_wrap = false;
+                self.saved_cursor.wide_trail_hidden = false;
+            }
+        }
     }
 
     fn clear(&mut self, serial: &mut u64) {
@@ -186,19 +214,23 @@ impl Grid {
             retained: None,
             auto_wrap: self.auto_wrap,
             pending_wrap: self.pending_wrap,
+            affinity: self.active_cursor_affinity(),
             wide_trail_hidden: self.cursor_wide_trail_hidden,
             origin_mode: self.scroll_region.origin_mode,
         };
     }
 
     pub(super) fn restore_cursor(&mut self) {
-        let SavedCursor { cursor, retained, auto_wrap, pending_wrap, wide_trail_hidden, origin_mode } = self.screen.saved_cursor;
+        let SavedCursor { cursor, retained, auto_wrap, pending_wrap, affinity, wide_trail_hidden, origin_mode } = self.screen.saved_cursor;
         self.scroll_region.origin_mode = origin_mode;
         let row = if origin_mode { cursor.row.clamp(self.scroll_region.top, self.scroll_region.bottom) } else { cursor.row };
         self.set_cursor(row, cursor.column);
         self.auto_wrap = auto_wrap;
         self.pending_wrap = pending_wrap && retained.is_none();
-        self.cursor_wide_trail_hidden = wide_trail_hidden && retained.is_none() && row == cursor.row;
+        if retained.is_none() && row == cursor.row {
+            self.cursor_wide_trail_hidden = wide_trail_hidden;
+            self.cursor_affinity = (affinity != CursorAffinity::Natural).then_some((self.cursor, affinity));
+        }
     }
 
     pub(super) fn switch_screen(&mut self, alternate: bool, mode: ScreenSwitch) {
@@ -211,6 +243,7 @@ impl Grid {
             std::mem::swap(&mut self.screen, &mut self.inactive_screen);
             self.alternate_active = alternate;
             self.pending_wrap = false;
+            self.cursor_affinity = None;
             self.cursor_wide_trail_hidden = false;
             self.damage.mark_all();
         }
@@ -218,6 +251,7 @@ impl Grid {
             if alternate {
                 self.screen.clear(&mut self.next_row_serial);
                 self.pending_wrap = false;
+                self.cursor_affinity = None;
                 self.cursor_wide_trail_hidden = false;
                 self.damage.mark_all();
             } else {
