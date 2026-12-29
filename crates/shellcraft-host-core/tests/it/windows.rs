@@ -1,7 +1,8 @@
+use std::io::{self, Write};
+use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
+use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, Thread};
-use std::time::{Duration, Instant};
-use std::{fs, io};
 
 use craft_queue::Wake;
 use shellcraft_host_core::{WindowsCommand, WindowsSession};
@@ -12,6 +13,14 @@ struct WakeTest(Thread);
 impl Wake for WakeTest {
     fn wake(&self) {
         self.0.unpark();
+    }
+}
+
+struct ChannelWake(SyncSender<()>);
+
+impl Wake for ChannelWake {
+    fn wake(&self) {
+        let _ = self.0.try_send(());
     }
 }
 
@@ -40,9 +49,8 @@ fn a_live_windows_shell_paints_output_and_keeps_its_exit_status() -> Result<(), 
 
 #[test]
 fn a_quiet_windows_leader_wakes_the_host_with_an_attached_descendant() -> Result<(), Box<dyn std::error::Error>> {
-    let signals = tempfile::tempdir()?;
-    let descendant_started = signals.path().join("ready");
-    let release_leader = signals.path().join("exit");
+    let descendant_ready = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let release_leader = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut command = WindowsCommand::new("powershell.exe");
     command.args([
         "-NoLogo",
@@ -50,44 +58,36 @@ fn a_quiet_windows_leader_wakes_the_host_with_an_attached_descendant() -> Result
         "-NonInteractive",
         "-Command",
         r#"$ErrorActionPreference = 'Stop';
-        $descendant = Start-Process -NoNewWindow -PassThru -FilePath powershell.exe -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60';
-        [IO.File]::WriteAllText($env:SHELLCRAFT_DESCENDANT_STARTED, [string]$descendant.Id);
-        $deadline = [DateTime]::UtcNow.AddSeconds(30);
-        while (-not [IO.File]::Exists($env:SHELLCRAFT_RELEASE_LEADER)) {
-            if ([DateTime]::UtcNow -ge $deadline) { exit 90 }
-            Start-Sleep -Milliseconds 10
-        }
+        $descendant = '$control = [Net.Sockets.TcpClient]::new(''127.0.0.1'', [int]$env:SHELLCRAFT_DESCENDANT_PORT); $null = $control.GetStream().ReadByte()';
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($descendant));
+        Start-Process -NoNewWindow -FilePath powershell.exe -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $encoded";
+        $control = [Net.Sockets.TcpClient]::new('127.0.0.1', [int]$env:SHELLCRAFT_LEADER_PORT);
+        if ($control.GetStream().ReadByte() -ne 1) { exit 90 }
         exit 37"#,
     ]);
-    command.env("SHELLCRAFT_DESCENDANT_STARTED", &descendant_started);
-    command.env("SHELLCRAFT_RELEASE_LEADER", &release_leader);
+    command.env("SHELLCRAFT_DESCENDANT_PORT", descendant_ready.local_addr()?.port().to_string());
+    command.env("SHELLCRAFT_LEADER_PORT", release_leader.local_addr()?.port().to_string());
     let id = "df6f7540-6ef7-492a-b74c-d774705d913d".parse::<SessionId>()?;
     let size = ScreenSize { columns: 68, rows: 8 };
-    let wake = Arc::new(WakeTest(thread::current()));
-    let mut session = WindowsSession::launch(id, size, 32, command, wake)?.wait()?;
+    let (wake, notification) = mpsc::sync_channel(1);
+    let mut session = WindowsSession::launch(id, size, 32, command, Arc::new(ChannelWake(wake)))?.wait()?;
 
-    let startup_deadline = Instant::now() + Duration::from_secs(15);
-    while !descendant_started.exists() {
-        let _ = session.poll()?;
-        assert_eq!(session.phase(), SessionPhase::Live);
-        assert!(Instant::now() < startup_deadline, "the attached descendant did not start");
-        thread::sleep(Duration::from_millis(10));
-    }
+    // The descendant stays attached and silent while its control stream remains open.
+    let (descendant_control, _) = descendant_ready.accept()?;
+    let (mut leader_control, _) = release_leader.accept()?;
     let _ = session.poll()?;
-    thread::park_timeout(Duration::ZERO);
-    fs::write(&release_leader, [])?;
+    assert_eq!(session.phase(), SessionPhase::Live);
+    while notification.try_recv().is_ok() {}
+    leader_control.write_all(&[1])?;
 
-    let exit_deadline = Instant::now() + Duration::from_secs(10);
     while session.phase() == SessionPhase::Live {
-        let now = Instant::now();
-        assert!(now < exit_deadline, "the quiet leader's exit did not wake the host");
-        thread::park_timeout(exit_deadline - now);
-        assert!(Instant::now() < exit_deadline, "the quiet leader's exit did not wake the host");
+        notification.recv()?;
         let _ = session.poll()?;
     }
     assert_eq!(session.phase(), SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(37) }));
     assert_eq!(session.queue_input(b"late input"), Err(InputRejected::Closed));
     session.close_and_wait()?;
+    drop(descendant_control);
     Ok(())
 }
 
