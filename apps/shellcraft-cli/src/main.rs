@@ -10,9 +10,11 @@ use std::sync::Arc;
 
 use craft_i18n::{Embedded, I18n, Word, WordTemplate, Words};
 use serde_json::{Value, json};
+use shellcraft_daemon_client::DaemonError;
 
 const USAGE: &str = "\
 Usage: shellcraft-cli app version [--json OBJECT]
+       shellcraft-cli app version --daemon
        shellcraft-cli app docs [--output DIR]
        shellcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 
@@ -46,6 +48,10 @@ fn run(args: &[OsString], output: &mut impl Write, words: &Words) -> Result<(), 
         [] => return output.write_all(usage().as_bytes()).map_err(output_error),
         [flag] if flag == "--help" || flag == "-h" => return output.write_all(usage().as_bytes()).map_err(output_error),
         [area, verb, rest @ ..] if area == "app" && verb == "docs" => return generate_docs(rest, words),
+        [area, verb, flag] if area == "app" && verb == "version" && flag == "--daemon" => {
+            let result = daemon_version(words)?;
+            return writeln!(output, "{result}").map_err(output_error);
+        }
         [command, rest @ ..] if command == "mcp" => return mcp::run(rest, output, words),
         _ => {}
     }
@@ -70,6 +76,18 @@ fn run(args: &[OsString], output: &mut impl Write, words: &Words) -> Result<(), 
     writeln!(output, "{result}").map_err(output_error)
 }
 
+fn daemon_version(words: &Words) -> Result<Value, String> {
+    shellcraft_daemon_client::app_version().map_err(|error| daemon_version_error(words, error))
+}
+
+fn daemon_version_error(words: &Words, error: DaemonError) -> String {
+    let detail = match error {
+        DaemonError::Message(key) => words.get(Word::plain(key)).into_owned(),
+        DaemonError::Detail(detail) => detail,
+    };
+    WordTemplate::new(words.get(Word::plain("Could not get the daemon version: {error}"))).fill(&[("error", &detail)])
+}
+
 fn generate_docs(args: &[OsString], words: &Words) -> Result<(), String> {
     let directory = match args {
         [] => Path::new("docs"),
@@ -87,4 +105,26 @@ fn generate_docs(args: &[OsString], words: &Words) -> Result<(), String> {
 
 fn path_error(words: &Words, key: &'static str, path: &Path, error: &io::Error) -> String {
     WordTemplate::new(words.get(Word::plain(key))).fill(&[("path", &path.to_string_lossy()), ("error", &error.to_string())])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_daemon_messages_and_keeps_system_details() {
+        let missing = "No ShellCraft daemon is running.";
+        let text = format!(
+            "\t{missing}\tShellCraft-Daemon läuft nicht.\n\tCould not get the daemon version: {{error}}\tDaemon-Version nicht verfügbar: {{error}}"
+        );
+        let (catalog, problems) = I18n::from_owned([("de".into(), String::new(), text)], &["de"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let language = catalog.languages()[1];
+        let words = Words::from_i18n(Arc::new(catalog), language);
+        assert_eq!(daemon_version_error(&words, DaemonError::Message(missing)), "Daemon-Version nicht verfügbar: ShellCraft-Daemon läuft nicht.");
+        assert_eq!(
+            daemon_version_error(&words, DaemonError::Detail(missing.into())),
+            "Daemon-Version nicht verfügbar: No ShellCraft daemon is running."
+        );
+    }
 }

@@ -150,8 +150,10 @@ check, and CI runs it on Linux, macOS and Windows.
 | `shellcraft-formats` | L0 |
 | `shellcraft-host-core` | L3 |
 | `shellcraft-model` | L0 |
+| `shellcraft-daemon-client` | L3 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
+| `shellcraftd` | L5 |
 | `shellcraft-proto` | L0 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
