@@ -47,6 +47,9 @@ fn run(args: &[OsString], output: &mut impl Write, words: &Words) -> Result<(), 
     match args {
         [] => return output.write_all(usage().as_bytes()).map_err(output_error),
         [flag] if flag == "--help" || flag == "-h" => return output.write_all(usage().as_bytes()).map_err(output_error),
+        [area, verb, flag] if area == "app" && matches!(verb.to_str(), Some("version" | "docs")) && (flag == "--help" || flag == "-h") => {
+            return output.write_all(usage().as_bytes()).map_err(output_error);
+        }
         [area, verb, rest @ ..] if area == "app" && verb == "docs" => return generate_docs(rest, words),
         [area, verb, flag] if area == "app" && verb == "version" && flag == "--daemon" => {
             let result = daemon_version(words)?;
