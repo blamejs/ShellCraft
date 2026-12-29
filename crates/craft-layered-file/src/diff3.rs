@@ -97,8 +97,8 @@ struct Change {
 
 /// The changes from `ancestor` to `side`, in order, with touching changes joined.
 fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
-    if disjoint(&ancestor.lines, &side.lines) {
-        return vec![Change { old: 0..ancestor.len(), new: 0..side.len() }];
+    if let Some(change) = replacement(&ancestor.lines, &side.lines) {
+        return vec![change];
     }
     let mut out: Vec<Change> = Vec::new();
     for op in capture_diff_slices(Algorithm::Myers, &ancestor.lines, &side.lines) {
@@ -117,13 +117,43 @@ fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
     out
 }
 
-/// Avoid a quadratic diff for large replacements whose inputs share no whole lines.
-fn disjoint(ancestor: &[&str], side: &[&str]) -> bool {
-    // Small diffs and unchanged boundary lines do not need a lookup.
+/// Recognize a large replacement, optionally retaining a short unchanged header or footer.
+fn replacement(ancestor: &[&str], side: &[&str]) -> Option<Change> {
     const MIN_LINES: usize = 256;
-    if ancestor.len().min(side.len()) < MIN_LINES || ancestor.first() == side.first() || ancestor.last() == side.last() {
-        return false;
+    // Stop at a short run of shared edge lines. Most small edits are handled by the usual diff.
+    const MAX_SHARED_EDGE: usize = 16;
+    if ancestor.len().min(side.len()) < MIN_LINES {
+        return None;
     }
+    let prefix = ancestor.iter().zip(side).take(MAX_SHARED_EDGE + 1).take_while(|(a, b)| a == b).count();
+    if prefix > MAX_SHARED_EDGE {
+        return None;
+    }
+    let suffix = ancestor.iter().rev().zip(side.iter().rev()).take(MAX_SHARED_EDGE + 1).take_while(|(a, b)| a == b).count();
+    if suffix > MAX_SHARED_EDGE {
+        return None;
+    }
+    let old = prefix..ancestor.len() - suffix;
+    let new = prefix..side.len() - suffix;
+    if old.len().min(new.len()) < MIN_LINES {
+        return None;
+    }
+    let old_lines = ancestor.get(old.clone())?;
+    let new_lines = side.get(new.clone())?;
+    let header = ancestor.get(..prefix)?;
+    let footer = ancestor.get(old.end..)?;
+    // A line that also matches an edge can move a hunk boundary. Let the ordinary diff resolve that.
+    if !disjoint(old_lines, new_lines)
+        || ((!header.is_empty() || !footer.is_empty())
+            && old_lines.iter().chain(new_lines).any(|line| header.contains(line) || footer.contains(line)))
+    {
+        return None;
+    }
+    Some(Change { old, new })
+}
+
+/// Whether the two line ranges have no lines in common.
+fn disjoint(ancestor: &[&str], side: &[&str]) -> bool {
     let (shorter, longer) = if ancestor.len() <= side.len() { (ancestor, side) } else { (side, ancestor) };
     // Walk both inputs together so a shared line can end the search before indexing either file.
     let mut shorter_seen = HashSet::new();
