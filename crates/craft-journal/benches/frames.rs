@@ -25,8 +25,7 @@ mod native {
 
     const STREAM: [u8; 16] = [1; 16];
     const FIRST: NonZeroU64 = NonZeroU64::MIN;
-    const WHEN: Timestamp = Timestamp { elapsed_nanos: 0, unix_millis: 0 };
-    const SEGMENT_FRAMES: usize = 32;
+    const WHEN: Timestamp = Timestamp { elapsed_nanos: 123, unix_millis: -456 };
     const TEXT: &[u8] = "\x1b[32mcompiled\x1b[0m café \u{2192} target/debug\r\n".as_bytes();
 
     pub(super) fn run() -> io::Result<()> {
@@ -48,10 +47,11 @@ mod native {
         let small: Vec<u8> = TEXT.iter().copied().cycle().take(4096).collect();
         let large: Vec<u8> = TEXT.iter().copied().cycle().take(MAX_PAYLOAD).collect();
         for (name, payload) in [("styled text 4 KiB", small), ("styled text 64 KiB", large), ("incompressible 64 KiB", incompressible)] {
-            let passes = target_bytes.div_ceil(payload.len() * SEGMENT_FRAMES);
-            let frames = passes * SEGMENT_FRAMES;
-            let mut writer = Writer::new(io::sink(), STREAM, &key, FIRST)?;
-            writer.append(Kind::Output, WHEN, &payload, &mut SysRng)?;
+            let frames = target_bytes.div_ceil(payload.len());
+            let mut warmup = Writer::new(Vec::new(), STREAM, &key, FIRST)?;
+            warmup.append(Kind::Output, WHEN, &payload, &mut SysRng)?;
+            let frame_bytes = warmup.into_inner().len();
+            let mut writer = Writer::new(Vec::with_capacity(frame_bytes * frames), STREAM, &key, FIRST)?;
 
             let allocations = Region::new(GLOBAL);
             let started = Instant::now();
@@ -60,41 +60,40 @@ mod native {
             }
             let elapsed = started.elapsed();
             let counts = allocations.change();
-            report(name, "append", frames * payload.len(), elapsed, counts.allocations + counts.reallocations);
 
-            let mut writer = Writer::new(Vec::new(), STREAM, &key, FIRST)?;
-            for _ in 0..SEGMENT_FRAMES {
-                writer.append(Kind::Output, WHEN, &payload, &mut SysRng)?;
-            }
-            let segment = writer.into_inner();
-            let mut verify = Reader::new(segment.as_slice(), STREAM, &key, FIRST)?;
-            read_segment(&mut verify, &payload, true)?;
+            let sealed = writer.into_inner();
+            let mut verify = Reader::new(sealed.as_slice(), STREAM, &key, FIRST)?;
+            read_frames(&mut verify, frames, &payload, true)?;
+            check_end(&mut verify)?;
+            report(name, "append capture", frames * payload.len(), elapsed, counts.allocations + counts.reallocations);
 
-            let mut elapsed = Duration::ZERO;
-            let mut alloc_count = 0;
-            for _ in 0..passes {
-                let mut reader = Reader::new(segment.as_slice(), STREAM, &key, FIRST)?;
-                let allocations = Region::new(GLOBAL);
-                let started = Instant::now();
-                read_segment(&mut reader, &payload, false)?;
-                elapsed += started.elapsed();
-                let counts = allocations.change();
-                alloc_count += counts.allocations + counts.reallocations;
-            }
-            report(name, "replay", frames * payload.len(), elapsed, alloc_count);
-            println!("    {SEGMENT_FRAMES} frames per segment, {} stored bytes", segment.len());
+            let mut reader = Reader::new(sealed.as_slice(), STREAM, &key, FIRST)?;
+            let allocations = Region::new(GLOBAL);
+            let started = Instant::now();
+            read_frames(&mut reader, frames, &payload, false)?;
+            let elapsed = started.elapsed();
+            let counts = allocations.change();
+            check_end(&mut reader)?;
+            report(name, "replay capture", frames * payload.len(), elapsed, counts.allocations + counts.reallocations);
+            println!("    {frames} frames, {} stored bytes", sealed.len());
         }
         Ok(())
     }
 
-    fn read_segment(reader: &mut Reader<impl Read>, payload: &[u8], verify: bool) -> io::Result<()> {
-        for _ in 0..SEGMENT_FRAMES {
+    fn read_frames(reader: &mut Reader<impl Read>, frames: usize, payload: &[u8], verify: bool) -> io::Result<()> {
+        for index in 0..frames {
             let frame = reader.read_next()?.ok_or(ErrorKind::UnexpectedEof)?;
-            if frame.kind != Kind::Output || frame.payload.len() != payload.len() || (verify && frame.payload != payload) {
+            let mismatched_receipt =
+                verify && (frame.payload != payload || frame.timestamp != WHEN || frame.sequence.get() != FIRST.get() + index as u64);
+            if frame.kind != Kind::Output || frame.payload.len() != payload.len() || mismatched_receipt {
                 return Err(io::Error::new(ErrorKind::InvalidData, "journal benchmark output changed"));
             }
             black_box(frame.payload);
         }
+        Ok(())
+    }
+
+    fn check_end(reader: &mut Reader<impl Read>) -> io::Result<()> {
         if reader.read_next()?.is_some() {
             return Err(io::Error::new(ErrorKind::InvalidData, "journal benchmark read extra frames"));
         }
@@ -104,7 +103,7 @@ mod native {
     fn report(name: &str, operation: &str, bytes: usize, elapsed: Duration, allocations: usize) {
         let bytes_per_second = bytes as f64 / elapsed.as_secs_f64();
         println!(
-            "{name:>24} {operation:<6} {:>9.2} MB/s {:>9.2} MiB/s   {allocations} allocations",
+            "{name:>24} {operation:<14} {:>9.2} MB/s {:>9.2} MiB/s   {allocations} allocations",
             bytes_per_second / 1_000_000.0,
             bytes_per_second / 1_048_576.0
         );
