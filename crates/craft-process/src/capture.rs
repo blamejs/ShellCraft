@@ -112,8 +112,13 @@ impl Lines {
     pub(crate) fn feed(&mut self, mut data: &[u8], emit: &mut dyn FnMut(&[u8])) {
         while let Some(i) = memchr::memchr(b'\n', data) {
             let (line, rest) = data.split_at(i);
-            self.append(line, emit);
-            let end = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf);
+            let end = if self.buf.is_empty() && line.len() < self.max {
+                line
+            } else {
+                self.append(line, emit);
+                self.buf.as_slice()
+            };
+            let end = end.strip_suffix(b"\r").unwrap_or(end);
             // A line that ended exactly at a cut was delivered whole by the cut.
             if !(self.cut && end.is_empty()) {
                 emit(end);
