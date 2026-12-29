@@ -148,6 +148,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-host-core` | L3 |
 | `shellcraft-model` | L0 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
@@ -382,6 +383,7 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 | `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
 | `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
+| `crates/shellcraft-host-core/src/unix.rs` | nonblocking PTY input, output, and screen updates |
 | `crates/shellcraft-proto/src` | checking and applying screen frame sequence state |
 
 ### Translations

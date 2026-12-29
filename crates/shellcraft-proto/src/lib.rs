@@ -3,6 +3,9 @@
 //! A receiver can tell whether a frame applies to the current screen before committing its
 //! sequence number. Each session owns its own receiver state.
 
+#[cfg(feature = "local-session")]
+pub mod session;
+
 /// The identity and prerequisite of a screen frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScreenFrame {
