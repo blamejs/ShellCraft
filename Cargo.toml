@@ -25,6 +25,7 @@ craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4
 craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
 craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
+craft-plist = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
 craft-xtask = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b", features = ["report"] }
 craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "e272db5d4dca4cbc3aa217efb51acaed557e0f4b" }
 

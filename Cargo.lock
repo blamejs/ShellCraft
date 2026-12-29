@@ -1828,6 +1828,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-plist"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=e272db5d4dca4cbc3aa217efb51acaed557e0f4b#e272db5d4dca4cbc3aa217efb51acaed557e0f4b"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-print"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=e272db5d4dca4cbc3aa217efb51acaed557e0f4b#e272db5d4dca4cbc3aa217efb51acaed557e0f4b"
@@ -6689,6 +6697,7 @@ dependencies = [
 name = "shellcraft-model"
 version = "0.1.0"
 dependencies = [
+ "craft-plist",
  "stats_alloc",
  "uuid",
 ]
