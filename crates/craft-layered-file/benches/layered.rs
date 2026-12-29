@@ -81,11 +81,20 @@ fn main() {
         let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
     });
 
-    // A common line inside the changed bodies keeps the general diff path.
+    // The unique common line stays between two replacements.
     let a = format!("{}common\n{}", "a\n".repeat(4_999), "a\n".repeat(5_000));
     let m = format!("{}common\n{}", "m\n".repeat(4_999), "m\n".repeat(5_000));
     let t = format!("{}common\n{}", "t\n".repeat(4_999), "t\n".repeat(5_000));
     bench("diff3, 10,000 lines, one shared interior line", 5, || {
+        let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
+    });
+
+    // Two common lines still exercise the general diff.
+    let separated = |line: &str| format!("{}first\n{}second\n{}", line.repeat(3_333), line.repeat(3_332), line.repeat(3_333));
+    let a = separated("a\n");
+    let m = separated("m\n");
+    let t = separated("t\n");
+    bench("diff3, 10,000 lines, two shared interior lines", 5, || {
         let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
     });
 }

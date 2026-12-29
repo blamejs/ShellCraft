@@ -90,8 +90,8 @@ struct Change {
 
 /// The changes from `ancestor` to `side`, in order, with touching changes joined.
 fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
-    if let Some(change) = replacement(&ancestor.lines, &side.lines) {
-        return vec![change];
+    if let Some(replacement) = replacement(&ancestor.lines, &side.lines) {
+        return replacement;
     }
     let mut out: Vec<Change> = Vec::new();
     for op in capture_diff_slices(Algorithm::Myers, &ancestor.lines, &side.lines) {
@@ -110,9 +110,10 @@ fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
     out
 }
 
-/// Recognize a large replacement, optionally retaining a short unchanged header or footer.
-fn replacement(ancestor: &[&str], side: &[&str]) -> Option<Change> {
+/// Recognize a large replacement around short shared edges or one unique interior line.
+fn replacement(ancestor: &[&str], side: &[&str]) -> Option<Vec<Change>> {
     const MIN_LINES: usize = 256;
+    const MIN_LINES_WITH_ANCHOR: usize = 4_096;
     // Stop at a short run of shared edge lines. Most small edits are handled by the usual diff.
     const MAX_SHARED_EDGE: usize = 16;
     if ancestor.len().min(side.len()) < MIN_LINES {
@@ -135,30 +136,58 @@ fn replacement(ancestor: &[&str], side: &[&str]) -> Option<Change> {
     let new_lines = side.get(new.clone())?;
     let header = ancestor.get(..prefix)?;
     let footer = ancestor.get(old.end..)?;
+    let anchor = match first_shared(old_lines, new_lines) {
+        None => None,
+        Some(line) if old_lines.len().min(new_lines.len()) >= MIN_LINES_WITH_ANCHOR => Some(only_shared(old_lines, new_lines, line)?),
+        Some(_) => return None,
+    };
     // A line that also matches an edge can move a hunk boundary. Let the ordinary diff resolve that.
-    if !disjoint(old_lines, new_lines)
-        || ((!header.is_empty() || !footer.is_empty())
-            && old_lines.iter().chain(new_lines).any(|line| header.contains(line) || footer.contains(line)))
-    {
+    if (!header.is_empty() || !footer.is_empty()) && old_lines.iter().chain(new_lines).any(|line| header.contains(line) || footer.contains(line)) {
         return None;
     }
-    Some(Change { old, new })
+    let Some((old_anchor, new_anchor)) = anchor else {
+        return Some(vec![Change { old, new }]);
+    };
+    let old_anchor = old.start + old_anchor;
+    let new_anchor = new.start + new_anchor;
+    let before = Change { old: old.start..old_anchor, new: new.start..new_anchor };
+    let after = Change { old: old_anchor + 1..old.end, new: new_anchor + 1..new.end };
+    Some([before, after].into_iter().filter(|c| !c.old.is_empty() || !c.new.is_empty()).collect())
 }
 
-/// Whether the two line ranges have no lines in common.
-fn disjoint(ancestor: &[&str], side: &[&str]) -> bool {
+/// A shared line, found without indexing a whole input when the overlap is near the start.
+fn first_shared<'a>(ancestor: &[&'a str], side: &[&'a str]) -> Option<&'a str> {
     let (shorter, longer) = if ancestor.len() <= side.len() { (ancestor, side) } else { (side, ancestor) };
     // Walk both inputs together so a shared line can end the search before indexing either file.
     let mut shorter_seen = HashSet::new();
     let mut longer_seen = HashSet::new();
     for (&shorter_line, &longer_line) in shorter.iter().zip(longer) {
-        if shorter_line == longer_line || shorter_seen.contains(longer_line) || longer_seen.contains(shorter_line) {
-            return false;
+        if shorter_line == longer_line || longer_seen.contains(shorter_line) {
+            return Some(shorter_line);
+        }
+        if shorter_seen.contains(longer_line) {
+            return Some(longer_line);
         }
         shorter_seen.insert(shorter_line);
         longer_seen.insert(longer_line);
     }
-    longer.iter().skip(shorter.len()).all(|line| !shorter_seen.contains(line))
+    longer.iter().skip(shorter.len()).copied().find(|line| shorter_seen.contains(line))
+}
+
+/// Positions of the shared line if it occurs once per input and there are no other matches.
+fn only_shared(ancestor: &[&str], side: &[&str], line: &str) -> Option<(usize, usize)> {
+    let mut old_matches = ancestor.iter().enumerate().filter(|(_, value)| **value == line);
+    let mut new_matches = side.iter().enumerate().filter(|(_, value)| **value == line);
+    let (old, _) = old_matches.next()?;
+    let (new, _) = new_matches.next()?;
+    // Look for a second match beyond the first one before building a whole-body lookup.
+    let old_tail = ancestor.get(old + 1..)?;
+    let new_tail = side.get(new + 1..)?;
+    if first_shared(old_tail, new_tail).is_some() || old_matches.next().is_some() || new_matches.next().is_some() {
+        return None;
+    }
+    let other_lines: HashSet<_> = ancestor.iter().copied().filter(|value| *value != line).collect();
+    (!side.iter().any(|value| *value != line && other_lines.contains(value))).then_some((old, new))
 }
 
 /// The side's text for the ancestor's lines `group`, given the side's changes inside it.

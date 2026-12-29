@@ -166,10 +166,10 @@ Reading each side's lines from the hunks in order gives back that side's text. `
 one-sided changes and equal changes and marks each conflict.
 
 The line diff uses the Myers algorithm from `similar`. It recognizes large replacements early
-when the changed bodies share no lines. A short common header or footer can be kept when no line
-in either body matches it. Comparing large, heavily edited inputs with some common lines can still
-be slow. Each input is capped at `MAX_DIFF_LINES` (10,000) lines. Run the diff on a thread that can
-wait.
+when the changed bodies share no lines or keep just one line that occurs once in each body. A short
+common header or footer can stay in place when no line in either body matches it. Comparing large,
+heavily edited inputs with other common lines can still be slow. Each input is capped at
+`MAX_DIFF_LINES` (10,000) lines. Run the diff on a thread that can wait.
 
 ## Costs
 
