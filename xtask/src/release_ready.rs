@@ -1,6 +1,6 @@
 //! `cargo xtask release-ready` counts the pull requests merged into `main` since the previous alpha
-//! tag, or since the root commit while no alpha tag exists. It exits 0 only when a previous alpha
-//! tag exists and at least [`MIN_PULL_REQUESTS`] have merged since it.
+//! tag, or since the root commit while no alpha tag exists. A readiness run exits 0 only when
+//! a previous alpha tag exists and at least [`MIN_PULL_REQUESTS`] have merged since it.
 //!
 //! An alpha tag is `v<version>-alpha.<n>`, such as `v0.1.0-alpha.1`. The previous alpha tag is the
 //! highest alpha tag, by version, that is the counted revision or one of its ancestors. A pull
@@ -25,7 +25,7 @@
 //! clone differ from the alpha tags on GitHub (a tag on one side only, or a tag that points at
 //! another object), or, without `--ref`, when `origin/main` differs from `main` on GitHub. The tag
 //! named by `--tag` is left out of the tag comparison. The exit code is 0 when ready, 1 when not
-//! ready, and 2 on an error.
+//! ready, and 2 on an error. `--help` and `-h` print the options without checking readiness.
 //!
 //! Each run runs on the caller's thread and makes one `gh` request for `main`, one per 100 alpha
 //! tags and one per 100 closed pull requests the repository has ever had, so the pull request
@@ -123,6 +123,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 
 /// Runs the command with `args`, the words after `release-ready`, and returns its exit code.
 pub fn main(args: &[OsString]) -> ExitCode {
+    if let [flag] = args
+        && matches!(flag.to_str(), Some("-h" | "--help"))
+    {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     match run(args) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
