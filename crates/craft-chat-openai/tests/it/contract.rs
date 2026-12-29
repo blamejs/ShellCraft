@@ -70,6 +70,23 @@ fn a_function_call_streams_its_arguments_and_stops_for_tool_use() {
 }
 
 #[test]
+fn a_malformed_echo_still_fails_after_arguments_have_streamed() {
+    for arguments in [r#"{"path":"src"}"#, r#""\uDC00""#] {
+        let done = format!(r#"{{"type":"response.output_item.done","output_index":0,"item":{{"type":"function_call","arguments":{arguments}}}}}"#);
+        let stream = [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"list"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}"#,
+            done.as_str(),
+        ]
+        .map(frame)
+        .concat();
+        let (events, error) = support::decode(&stream);
+        assert_eq!(error, Some(MALFORMED), "{arguments}");
+        assert_eq!(events.last(), Some(&Event::ToolArguments { index: 0, delta: "{}".into() }), "{events:?}");
+    }
+}
+
+#[test]
 fn a_function_call_without_deltas_takes_its_arguments_from_the_done_item() {
     let stream = [
         r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"list","arguments":""}}"#,
