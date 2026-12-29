@@ -7,9 +7,9 @@ mod damage;
 
 use std::fmt;
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 use craft_vt::SgrParams;
-use craft_vt::rendition::Rendition;
 use damage::RowDamage;
 use unicode_width::UnicodeWidthChar;
 
@@ -22,11 +22,12 @@ mod scroll_region;
 mod tab_stops;
 mod viewport;
 
-use cell_style::CellStyle;
+use cell_style::{CellStyle, RowStyle};
 use screen_buffer::{ScreenBuffer, effective_wrap_column};
 use scroll_region::ScrollRegion;
 use tab_stops::TabStops;
 
+pub use craft_vt::rendition::{Color as RenditionColor, Rendition, Underline as RenditionUnderline};
 pub use feed::{OscTerminator, TerminalFeed, TerminalQuery};
 pub use reflow::{ReflowCursor, ReflowedLine};
 pub use viewport::ReflowedViewport;
@@ -239,6 +240,15 @@ impl Grid {
     /// Text attributes associated with a visible cell, including a wide character's continuation.
     pub fn cell_rendition(&self, row: usize, column: usize) -> Option<Rendition> {
         (row < self.rows && column < self.columns).then(|| self.screen.styles.row(self.screen_row(row), self.columns).cell(column).rendition())
+    }
+
+    /// Nondefault rendition runs in a visible row, ordered by column.
+    ///
+    /// Returned ranges include wide-character continuation cells. Columns outside the runs use
+    /// the default rendition. Reading a row outside the viewport returns no runs.
+    pub fn rendition_runs(&self, row: usize) -> impl Iterator<Item = (Range<usize>, Rendition)> + '_ {
+        let style = if row < self.rows { self.screen.styles.row(self.screen_row(row), self.columns) } else { RowStyle::Default };
+        style.runs().map(|(columns, style)| (columns, style.rendition()))
     }
 
     /// Text attributes for a scrollback cell, with historical rows indexed oldest first.

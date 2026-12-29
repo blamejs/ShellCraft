@@ -1207,8 +1207,12 @@ fn writing_a_different_style_in_the_middle_preserves_both_sides_of_the_span() ->
     assert_eq!(grid.cell(0, 2), Some(Cell::Single('Z')));
     assert_eq!(grid.cell_rendition(0, 2), Some(Rendition::default()));
     assert_eq!(grid.cell_rendition(0, 3), Some(red));
+    assert!(grid.rendition_runs(0).eq([(0..2, red), (3..5, red)]));
     feed.advance(&mut grid, b"\x1b[44m\x1b[2K");
-    assert_eq!(grid.cell_rendition(0, 4), Some(Rendition { background: Color::Indexed(4), ..Rendition::default() }));
+    let blue = Rendition { background: Color::Indexed(4), ..Rendition::default() };
+    assert_eq!(grid.cell_rendition(0, 4), Some(blue));
     assert_eq!(grid.cell_rendition(1, 4), Some(Rendition::default()));
+    assert!(grid.rendition_runs(0).eq([(0..5, blue)]));
+    assert_eq!(grid.rendition_runs(1).next(), None);
     Ok(())
 }

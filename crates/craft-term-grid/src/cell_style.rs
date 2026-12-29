@@ -133,7 +133,7 @@ pub(super) enum RowStyle<'a> {
     Dense(&'a [CellStyle]),
 }
 
-impl RowStyle<'_> {
+impl<'a> RowStyle<'a> {
     pub(super) fn cell(self, column: usize) -> CellStyle {
         match self {
             Self::Span { start, end, style } if (start..end).contains(&column) => style,
@@ -148,6 +148,24 @@ impl RowStyle<'_> {
             Self::Span { end, .. } => end,
             Self::Dense(styles) => styles.iter().rposition(|&style| style != CellStyle::DEFAULT).map_or(0, |column| column + 1),
         }
+    }
+
+    pub(super) fn runs(self) -> impl Iterator<Item = (Range<usize>, CellStyle)> + 'a {
+        let mut column = 0;
+        std::iter::from_fn(move || match self {
+            Self::Default => None,
+            Self::Span { start, end, style } if column < end => {
+                column = end;
+                Some((start..end, style))
+            }
+            Self::Span { .. } => None,
+            Self::Dense(styles) => {
+                let start = column + styles[column..].iter().position(|&style| style != CellStyle::DEFAULT)?;
+                let style = styles[start];
+                column = styles[start..].iter().position(|&next| next != style).map_or(styles.len(), |length| start + length);
+                Some((start..column, style))
+            }
+        })
     }
 }
 
