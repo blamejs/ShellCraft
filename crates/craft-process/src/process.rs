@@ -34,7 +34,7 @@ pub const DEFAULT_MAX_LINE: usize = 1024 * 1024;
 /// waiting for them.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// How long cleanup waits for a killed program before a thread of its own reaps it once it exits.
-const REAP_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const REAP_GRACE: Duration = Duration::from_secs(5);
 /// The longest wait between two checks of the exit status, the cancel token and the deadlines.
 const MAX_TICK: Duration = Duration::from_millis(25);
 /// The read buffer of each output stream.
@@ -252,11 +252,15 @@ impl Command {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // The time it takes to start the program and group it counts against the wall-clock deadline.
         let start = Instant::now();
-        let (mut child, mut group, mut pipes) = platform::launch(cmd).map_err(|e| Error::start(&self.program, e))?;
+        #[cfg(windows)]
+        let launched = platform::launch(cmd, self.env_clear, !matches!(self.stdin, Stdin::Null));
+        #[cfg(not(windows))]
+        let launched = platform::launch(cmd);
+        let (mut child, mut group, mut pipes) = launched.map_err(|e| Error::start(&self.program, e))?;
 
         let pid = child.id();
         // The idle deadline counts from here, so a slow start does not use it up.
-        let activity = Arc::new(AtomicU64::new(nanos(start.elapsed())));
+        let activity = self.idle.map(|_| Arc::new(AtomicU64::new(nanos(start.elapsed()))));
         let finished = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel();
         let gate = Arc::new(Gate::new(events_tx.clone()));
@@ -323,12 +327,11 @@ impl Command {
             program: self.program.clone(),
             start,
             wall: self.wall,
-            idle: self.idle,
+            idle: self.idle.zip(activity),
             cancel: self.cancel.take(),
             events: events_rx,
             open: readers.len(),
             streams_complete: true,
-            activity,
             finished,
             gate,
             readers,
@@ -589,14 +592,13 @@ struct Supervisor {
     program: OsString,
     start: Instant,
     wall: Duration,
-    idle: Option<Duration>,
+    idle: Option<(Duration, Arc<AtomicU64>)>,
     cancel: Option<CancelToken>,
     events: Receiver<Event>,
     /// Readers that have not reported the end of their pipe.
     open: usize,
     /// Whether every reader that has stopped reached EOF.
     streams_complete: bool,
-    activity: Arc<AtomicU64>,
     /// Set once the result is made; a reader still running then discards what it reads.
     finished: Arc<AtomicBool>,
     /// Admits line callback calls until the result is made.
@@ -652,10 +654,10 @@ impl Supervisor {
                 return Ok(Some(End::TimedOut));
             };
             let mut wait = tick.min(left);
-            if let Some(idle) = self.idle
+            if let Some((idle, activity)) = &self.idle
                 && !self.gate.has_active_calls()
             {
-                let Some(idle_left) = idle.checked_sub(quiet_for(&self.activity, elapsed)).filter(|d| !d.is_zero()) else {
+                let Some(idle_left) = idle.checked_sub(quiet_for(activity, elapsed)).filter(|d| !d.is_zero()) else {
                     return Ok(Some(End::Idle));
                 };
                 wait = wait.min(idle_left);
@@ -793,11 +795,19 @@ fn nanos(d: Duration) -> u64 {
 struct Reader {
     buf: Arc<Mutex<Capped>>,
     sink: Option<(LineSink, usize)>,
-    activity: Arc<AtomicU64>,
+    activity: Option<Arc<AtomicU64>>,
     start: Instant,
     finished: Arc<AtomicBool>,
     gate: Arc<Gate>,
     events: Sender<Event>,
+}
+
+impl Reader {
+    fn note_activity(&self) {
+        if let Some(activity) = &self.activity {
+            note_activity(activity, self.start.elapsed());
+        }
+    }
 }
 
 /// Admits line callbacks until the result is being made.
@@ -891,7 +901,7 @@ fn read_stream<R: ReadOutput>(mut pipe: R, reader: Reader) {
             lines = None;
             break false;
         }
-        note_activity(&reader.activity, reader.start.elapsed());
+        reader.note_activity();
         let data = chunk.get(..n).unwrap_or_default();
         reader.buf.lock().unwrap_or_else(PoisonError::into_inner).push(data);
         if let (Some((sink, max)), Some(lines)) = (&reader.sink, &mut lines) {
@@ -925,7 +935,7 @@ fn deliver(reader: &Reader, sink: &LineSink, max: usize, line: &[u8]) {
         let (piece, rest) = remaining.split_at(remaining.floor_char_boundary(max.max(4)));
         if !reader.gate.run(|| {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| sink(piece)));
-            note_activity(&reader.activity, reader.start.elapsed());
+            reader.note_activity();
         }) || rest.is_empty()
         {
             break;
@@ -970,7 +980,7 @@ mod tests {
         let reader = Reader {
             buf: buf.clone(),
             sink: Some((sink, DEFAULT_MAX_LINE)),
-            activity: Arc::new(AtomicU64::new(0)),
+            activity: None,
             start: Instant::now(),
             finished: Arc::new(AtomicBool::new(true)),
             gate: Arc::new(Gate::new(events.clone())),
@@ -995,7 +1005,7 @@ mod tests {
         let reader = Reader {
             buf: Arc::new(Mutex::new(Capped::new(1024))),
             sink: Some((sink, DEFAULT_MAX_LINE)),
-            activity: Arc::new(AtomicU64::new(0)),
+            activity: None,
             start: Instant::now(),
             finished: Arc::new(AtomicBool::new(false)),
             gate,
@@ -1021,7 +1031,7 @@ mod tests {
         let reader = Reader {
             buf: Arc::new(Mutex::new(Capped::new(1024))),
             sink: None,
-            activity: Arc::new(AtomicU64::new(0)),
+            activity: None,
             start: Instant::now(),
             finished: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(Gate::new(events.clone())),
@@ -1040,7 +1050,7 @@ mod tests {
         let reader = Reader {
             buf: Arc::new(Mutex::new(Capped::new(1024))),
             sink: Some((sink, 4)),
-            activity: Arc::new(AtomicU64::new(0)),
+            activity: None,
             start: Instant::now(),
             finished: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(Gate::new(events.clone())),

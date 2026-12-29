@@ -4,6 +4,8 @@
 //! host workers so both can make progress independently.
 
 use std::io;
+use std::os::windows::io::{AsHandle, OwnedHandle};
+use std::time::Duration;
 
 pub use conpty_oxide::ExitStatus;
 pub use conpty_oxide::blocking::Command as CommandBuilder;
@@ -16,6 +18,16 @@ use crate::PtySize;
 pub struct ConPty {
     child: Child,
     controller: PtyController,
+}
+
+/// A wait for the shell leader that owns neither the console nor its job.
+pub struct LeaderWait(OwnedHandle);
+
+impl LeaderWait {
+    /// Waits for the shell leader on a dedicated worker. Dropping a managed `ConPty` stops its job.
+    pub fn wait(self) -> io::Result<()> {
+        if child_tree_windows::wait_exit(&self.0, Duration::MAX)? { Ok(()) } else { Err(io::Error::other("Waiting for the shell leader timed out")) }
+    }
 }
 
 /// Independent handles for a host's input and output workers.
@@ -37,8 +49,14 @@ impl ConPty {
         let backend = ConPtyBackend::system().map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
         let options = SessionOptions::new().size(size).backend(backend);
         let session = command.spawn_with(options).map_err(|error| {
-            let kind = error.io_error().map_or(io::ErrorKind::Other, io::Error::kind);
-            io::Error::new(kind, "could not start the program in the Windows pseudoconsole")
+            let source = error.io_error();
+            // Preserve the system's reason without the executable path in the backend's text.
+            if let Some(code) = source.and_then(io::Error::raw_os_error) {
+                io::Error::from_raw_os_error(code)
+            } else {
+                let kind = source.map_or(io::ErrorKind::Other, io::Error::kind);
+                io::Error::new(kind, "could not start the program in the Windows pseudoconsole")
+            }
         })?;
         let parts = session.into_parts();
         Ok((Self { child: parts.child, controller: parts.controller }, Pipes { output: parts.output, input: parts.input }))
@@ -53,6 +71,11 @@ impl ConPty {
     pub fn size(&self) -> PtySize {
         let size = self.controller.size();
         PtySize::cells(size.rows(), size.cols())
+    }
+
+    /// Duplicates the already-owned shell handle so a worker can wait independently of the pipes.
+    pub fn leader_wait(&self) -> io::Result<LeaderWait> {
+        self.child.as_handle().try_clone_to_owned().map(LeaderWait)
     }
 
     /// Checks for the attached child's exit without waiting.

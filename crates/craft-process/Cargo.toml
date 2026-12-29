@@ -18,12 +18,15 @@ fuzzing = []
 rustix = { version = "1.1", default-features = false, features = ["std", "event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+child-tree-windows = "=0.2.6"
 compio = { version = "=0.19.2", default-features = false, features = ["fs"] }
 futures-channel = "0.3"
 getrandom = "0.4"
 interprocess = { version = "=2.4.4", default-features = false }
 process-wrap = { version = "=11.0.0", default-features = false, features = ["std", "creation-flags", "job-object", "kill-on-drop"] }
 widestring = "1"
+windows-registry = "=0.6.1"
+windows-spawn = "=0.1.0"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]

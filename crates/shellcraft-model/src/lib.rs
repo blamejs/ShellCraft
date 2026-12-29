@@ -3,6 +3,9 @@
 //! A terminal session keeps its identity across UI detach and host recovery. Once it ends, a fresh
 //! shell has its own lifecycle. The runtime owns host selection and submits events in order.
 
+#[cfg(feature = "palette-import")]
+pub mod terminal_palette;
+
 use std::fmt;
 use std::str::FromStr;
 

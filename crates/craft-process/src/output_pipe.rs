@@ -1,8 +1,8 @@
 //! Interruptible output reads used by the process supervisor.
 
-#[cfg(windows)]
-pub(crate) use imp::pair;
 pub(crate) use imp::{Pipe, Stop, prepare};
+#[cfg(windows)]
+pub(crate) use imp::{pair, stdin_pair};
 
 /// Reads into the capture loop's reusable buffer. Overlapped I/O takes ownership of the
 /// buffer until completion. It returns that same buffer instead of copying into a second one.
@@ -24,25 +24,35 @@ fn stopped() -> std::io::Error {
 #[cfg(unix)]
 mod imp {
     use std::fs::File;
-    use std::io::{self, PipeReader, PipeWriter, Read};
+    use std::io::{self, Read};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
 
     use rustix::event::{PollFd, PollFlags, poll};
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use rustix::io::Errno;
 
     pub(crate) type Pipe = File;
-    /// Dropping the writer wakes the pending read without polling on a timer.
-    pub(crate) type Stop = PipeWriter;
+
+    /// Dropping the stop handle wakes the pending read, even if a fork still holds a duplicate.
+    pub(crate) struct Stop(UnixStream);
+
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            // A socket shutdown signals the peer before every descriptor for this end is closed.
+            let _ = self.0.shutdown(Shutdown::Write);
+        }
+    }
 
     pub(crate) fn prepare(pipe: Pipe) -> io::Result<(Prepared, Stop)> {
         fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
-        let (wake, stop) = io::pipe()?;
-        Ok((Prepared { pipe, wake }, stop))
+        let (wake, stop) = UnixStream::pair()?;
+        Ok((Prepared { pipe, wake }, Stop(stop)))
     }
 
     pub(crate) struct Prepared {
         pipe: Pipe,
-        wake: PipeReader,
+        wake: UnixStream,
     }
 
     impl Prepared {
@@ -71,6 +81,29 @@ mod imp {
                     result => return result,
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+
+        use super::*;
+        use crate::output_pipe::ReadOutput;
+
+        #[test]
+        fn stopping_before_open_wins_over_output_with_a_duplicate_wake_writer() -> io::Result<()> {
+            let (reader, mut writer) = io::pipe()?;
+            let (prepared, stop) = prepare(File::from(OwnedFd::from(reader)))?;
+            let fork_copy = stop.0.try_clone()?;
+            writer.write_all(b"buffered child output")?;
+            drop(stop);
+
+            let mut reader = prepared.open()?;
+            assert_eq!(reader.read_output(&mut vec![0; 32]).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+            drop(fork_copy);
+            Ok(())
         }
     }
 }
@@ -102,15 +135,24 @@ mod imp {
         startup_writer: File,
     }
 
-    /// The parent is overlapped. The handle passed to the child is a normal blocking pipe.
-    pub(crate) fn pair() -> io::Result<(Pipe, File)> {
+    fn private_pipe_path(stream: &str) -> io::Result<String> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
-        let path = format!(r"\\.\pipe\craft-process-output-{:032x}", u128::from_le_bytes(nonce)); // format-tag-ok: temporary Windows pipe address
+        Ok(format!(r"\\.\pipe\craft-process-{stream}-{:032x}", u128::from_le_bytes(nonce))) // format-tag-ok: temporary Windows pipe address
+    }
+
+    fn private_pipe_options(path: &str) -> io::Result<PipeListenerOptions<'_>> {
         let acl = U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)").map_err(io::Error::other)?;
-        let mut options = PipeListenerOptions::new().path(path.as_str());
+        let mut options = PipeListenerOptions::new().path(path);
         options.security_descriptor = Some(SecurityDescriptor::deserialize(acl.as_ucstr())?);
         options.accept_remote = false;
+        Ok(options)
+    }
+
+    /// The parent is overlapped. The handle passed to the child is a normal blocking pipe.
+    pub(crate) fn pair() -> io::Result<(Pipe, File)> {
+        let path = private_pipe_path("output")?;
+        let mut options = private_pipe_options(&path)?;
         // Match the receive capacity of the standard Windows child pipe. The listener's
         // default is smaller than each working chunk and throttles large captures.
         options.input_buffer_size_hint = 64 * 1024;
@@ -119,6 +161,16 @@ mod imp {
         let writer = OpenOptions::new().write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(path)?;
         let startup_writer = writer.try_clone()?;
         Ok((Pipe { reader, startup_writer }, writer))
+    }
+
+    /// Keeps the parent's end overlapped, as required by the standard library's `ChildStdin`.
+    pub(crate) fn stdin_pair() -> io::Result<(std::process::ChildStdin, File)> {
+        let path = private_pipe_path("input")?;
+        let mut options = private_pipe_options(&path)?;
+        options.output_buffer_size_hint = 64 * 1024;
+        let writer = OwnedHandle::from(options.create_send_only::<Bytes>()?);
+        let reader = OpenOptions::new().read(true).security_qos_flags(SECURITY_IDENTIFICATION).open(path)?;
+        Ok((std::process::ChildStdin::from(writer), reader))
     }
 
     /// Dropping the sender ends the pending read on the worker's own completion port.
@@ -247,22 +299,23 @@ mod tests {
     use super::{Pipe, ReadOutput, prepare};
 
     #[cfg(unix)]
-    fn local_pipe() -> io::Result<(Pipe, impl Write)> {
+    fn local_output() -> io::Result<(Pipe, std::os::unix::net::UnixStream)> {
         use std::fs::File;
         use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
 
-        let (reader, writer) = io::pipe()?;
+        let (reader, writer) = UnixStream::pair()?;
         Ok((File::from(OwnedFd::from(reader)), writer))
     }
 
     #[cfg(windows)]
-    fn local_pipe() -> io::Result<(Pipe, impl Write)> {
+    fn local_output() -> io::Result<(Pipe, impl Write)> {
         super::pair()
     }
 
     #[test]
     fn closing_the_writer_produces_eof_without_stopping_capture() {
-        let (pipe, writer) = local_pipe().unwrap();
+        let (pipe, writer) = local_output().unwrap();
         let (prepared, stop) = prepare(pipe).unwrap();
         let mut reader = prepared.open().unwrap();
 
@@ -273,7 +326,7 @@ mod tests {
 
     #[test]
     fn stopping_an_output_reader_closes_it_while_the_writer_is_live() {
-        let (pipe, mut writer) = local_pipe().unwrap();
+        let (pipe, mut writer) = local_output().unwrap();
         let (prepared, stop) = prepare(pipe).unwrap();
         let mut reader = prepared.open().unwrap();
         writer.write_all(b"first").unwrap();
@@ -291,6 +344,16 @@ mod tests {
         drop(stop);
         assert_eq!(reader.read_output(&mut buffer).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
         drop(reader);
+        #[cfg(unix)]
+        {
+            use rustix::event::{PollFd, PollFlags, poll};
+
+            // A fork can briefly retain the output descriptor. Request the socket hangup
+            // explicitly so Darwin registers a read watch for the peer closing.
+            let mut output = [PollFd::new(&writer, PollFlags::HUP)];
+            assert_eq!(poll(&mut output, None).unwrap(), 1);
+            assert!(output[0].revents().contains(PollFlags::HUP));
+        }
         assert_eq!(writer.write_all(b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 }

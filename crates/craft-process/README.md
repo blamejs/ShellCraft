@@ -60,26 +60,32 @@ the failure maps `Error::kind` to its own translated text.
 
 ## Thread model and costs
 
-`Command::spawn` returns at once. Each run has one supervisor thread, one reader thread per output
-stream, and, for `Stdin::Bytes`, one writer thread that ends when the bytes are written. A reader
-blocks only on its own pipe. The supervisor waits on a channel that the readers and
-`RunningProcess::kill` write to, with a timeout of at most 25 ms between checks of the exit
-status, the cancel token and the deadlines, so a kill takes effect at once and an exit, a cancel
-or a deadline within 25 ms once the program has started. After the run ends, the supervisor waits
+`Command::spawn` starts the OS process and sets up supervision on the calling thread. The caller
+gets a handle once startup succeeds and can continue while the supervisor tracks the run.
+Startup counts toward the wall-clock deadline, which the supervisor begins checking after startup.
+
+Each run has one supervisor thread, one reader thread per output stream, and, for `Stdin::Bytes`,
+one writer thread that ends when the bytes are written. The supervisor waits on a channel that
+the readers and `RunningProcess::kill` write to. Its waits last at most 25 ms between checks of the
+exit status, the cancel token and the deadlines. After the run ends, the supervisor waits
 at most 5 s for a killed program to be gone and at most 2 s for the output pipes to close. A
 program still running after the 5 s grace is reaped on a thread of its own once it exits, and the
 result does not wait for it; when no thread can be started, the supervisor waits for the killed
 program itself. `Output::streams_closed` says whether the output pipes closed.
 
-`Command::run` and `RunningProcess::wait` block the calling thread until the run ends. On a UI
-thread, call `spawn` and poll `RunningProcess::try_result` instead.
+`Command::run` and `RunningProcess::wait` keep the caller waiting until the result is ready.
+For a responsive UI, call `Command::spawn` on a worker and transfer the resulting handle to the
+UI thread. The UI can poll `RunningProcess::try_result` while remaining responsive.
 
 A run costs one process start, three or four thread starts and one 64 KiB read buffer per stream.
 Each read appends to its stream's buffer under an uncontended lock. The crate is not meant for a
 hot path.
 
-`cargo bench -p craft-process` (Unix) prints the time of one run of `true` and the capture
-throughput of 64 MiB through `cat`.
+`cargo bench -p craft-process` prints the time of one run of `true` and the capture throughput
+of 64 MiB through `cat` on Unix. On Windows it reports mean launch and completion for its own
+short-lived fixture, and checks all 64 MiB of a capture workload after the child signals that
+it is ready. The Windows platform suite (`cargo xtask bench --platform`) includes this target.
+With `--bench process -- --quick`, Windows runs 20 launches and captures 8 MiB.
 
 The line splitter and the capped buffer have a hostile-input sweep in the unit tests and a
 cargo-fuzz target, `lines`, in `fuzz/`: run `cargo +nightly fuzz run lines` from

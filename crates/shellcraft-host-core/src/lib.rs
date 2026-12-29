@@ -4,7 +4,15 @@
 //! run on workers so the owner can keep polling active sessions.
 
 #[cfg(unix)]
+mod reply;
+#[cfg(unix)]
 mod unix;
 
 #[cfg(unix)]
-pub use unix::{InProcessSession, PendingSession};
+pub use unix::{InProcessSession, PendingSession, SessionOptions};
+
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::{PendingWindowsSession, WindowsCommand, WindowsSession};
