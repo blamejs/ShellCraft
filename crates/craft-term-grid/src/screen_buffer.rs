@@ -280,19 +280,26 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     #[cold]
     #[inline(never)]
     pub(super) fn hard_reset(&mut self) {
+        let save_primary_viewport = !self.alternate_active;
         self.switch_screen(false, ScreenSwitch::Preserve);
         if RENDITION {
             self.set_rendition(Rendition::default());
         }
         self.screen.saved_cursor = SavedCursor::default();
         self.inactive_screen.saved_cursor = SavedCursor::default();
-        self.screen.clear_resize_context();
-        if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|row| self.history_row(row)) {
-            // Keep saved cells but disconnect any continuation into the erased viewport.
-            self.screen.wrap_at[slot] = None;
+        if save_primary_viewport {
+            for _ in 0..self.rows {
+                self.scroll(false);
+            }
+        } else {
+            self.screen.clear_resize_context();
+            for row in 0..self.rows {
+                self.blank_slot(self.screen_row(row));
+            }
         }
-        for row in 0..self.rows {
-            self.blank_slot(self.screen_row(row));
+        if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|row| self.history_row(row)) {
+            // Start a new logical line at the cleared viewport.
+            self.screen.wrap_at[slot] = None;
         }
         self.inactive_screen.clear(&mut self.next_row_serial, self.columns, CellStyle::DEFAULT);
         self.scroll_region = ScrollRegion::full(self.rows);

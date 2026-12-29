@@ -618,6 +618,41 @@ fn fullscreen_program_returns_to_the_shell_cursor_and_output() -> Result<(), Gri
 }
 
 #[test]
+fn a_primary_hard_reset_saves_displayed_rows_with_the_normal_history_limit() -> Result<(), GridError> {
+    for capacity in [2, 4] {
+        let mut grid = RenditionGrid::new(4, 3, capacity)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, b"\x1b[31maaaa\r\n\x1b[42mbbbbccccdddd");
+        assert_eq!(grid.history_len(), 1);
+        let ids = [grid.history_row_id(0), grid.row_id(0), grid.row_id(1), grid.row_id(2)];
+
+        feed.advance(&mut grid, b"\x1bc");
+
+        assert_eq!(grid.cursor(), Cursor::default());
+        assert_eq!(grid.history_len(), capacity);
+        let old_rows = [b'a', b'b', b'c', b'd'];
+        let oldest = old_rows.len() - capacity;
+        for (offset, &glyph) in old_rows[oldest..].iter().enumerate() {
+            let background = if glyph == b'a' { Color::Default } else { Color::Indexed(2) };
+            for column in 0..4 {
+                assert_eq!(grid.history_cell(offset, column), Some(Cell::Single(char::from(glyph))));
+                assert_eq!(
+                    grid.history_rendition(offset, column),
+                    Some(Rendition { foreground: Color::Indexed(1), background, ..Rendition::default() })
+                );
+            }
+            assert_eq!(grid.history_row_id(offset), ids[oldest + offset]);
+            assert_eq!(grid.history_row_wrapped(offset), Some(matches!(glyph, b'b' | b'c')));
+        }
+        for row in 0..3 {
+            assert_eq!(grid.cell(row, 0), Some(Cell::Blank));
+            assert_eq!(grid.cell_rendition(row, 0), Some(Rendition::default()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn hard_reset_clears_both_displays_and_restores_startup_state_without_losing_scrollback() -> Result<(), GridError> {
     let mut grid = RenditionGrid::new(12, 4, 4)?;
     let mut feed = TerminalFeed::new();
