@@ -25,7 +25,9 @@ owns the feed and model and supplies the bytes directly.
 Newly exposed rows are blank. Scrolling keeps the last requested number of rows and
 discards the oldest when that space is full. Printing in the final column leaves wrapping
 pending until the next printable character. Carriage return, line feed, and backspace
-cancel the pending wrap. Tab stops start every eight columns. Programs can set or clear
+cancel the pending wrap. Programs can disable autowrap. Later single-width characters then
+replace the last cell, and a wide character that does not fit leaves the row intact.
+Tab stops start every eight columns. Programs can set or clear
 stops and move forward or backward by a counted number, staying within the viewport.
 
 Cursor controls set positions or move within the visible screen. Erase controls clear an
@@ -45,7 +47,7 @@ margins. A full-screen upward scroll can preserve rows in primary scrollback.
 Fullscreen applications can switch to an alternate screen without discarding the primary
 screen's contents or scrollback. The alternate buffer is the size of the viewport and has
 no scrollback. Cursor saves are independent for each buffer and restore the position,
-origin mode, and pending wrap. Entering mode 1049 clears the alternate screen while keeping
+origin mode, autowrap mode, and pending wrap. Entering mode 1049 clears the alternate screen while keeping
 the cursor in place. A screen switch damages the entire viewport.
 
 Two-column characters have a leading cell and a trailing spacer. Writing over either half
