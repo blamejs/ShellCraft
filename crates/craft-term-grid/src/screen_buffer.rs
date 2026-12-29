@@ -280,33 +280,72 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     #[cold]
     #[inline(never)]
     pub(super) fn hard_reset(&mut self) {
-        let save_primary_viewport = !self.alternate_active;
+        let from_alternate = self.alternate_active;
+        // The first visible alternate row may continue a logical line retained above it.
+        let alternate_head = if from_alternate { self.row_id(0) } else { None };
         self.switch_screen(false, ScreenSwitch::Preserve);
         if RENDITION {
             self.set_rendition(Rendition::default());
         }
         self.screen.saved_cursor = SavedCursor::default();
         self.inactive_screen.saved_cursor = SavedCursor::default();
-        if save_primary_viewport {
+        if from_alternate {
+            self.save_alternate_viewport(alternate_head);
+        } else {
             for _ in 0..self.rows {
                 self.scroll(false);
             }
-        } else {
-            self.screen.clear_resize_context();
-            for row in 0..self.rows {
-                self.blank_slot(self.screen_row(row));
-            }
         }
-        if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|row| self.history_row(row)) {
-            // Start a new logical line at the cleared viewport.
-            self.screen.wrap_at[slot] = None;
-        }
+        // Start a new logical line at the cleared viewport.
+        self.end_history_line();
         self.inactive_screen.clear(&mut self.next_row_serial, self.columns, CellStyle::DEFAULT);
         self.scroll_region = ScrollRegion::full(self.rows);
         self.auto_wrap = true;
         self.apply_tab_control(TabControl::Reset);
         self.set_cursor(0, 0);
         self.damage.mark_all();
+    }
+
+    fn save_alternate_viewport(&mut self, first_line: Option<RowId>) {
+        self.screen.clear_resize_context();
+        // The old shared history may wrap into the hidden primary viewport.
+        self.end_history_line();
+        if self.primary_history == 0 {
+            self.screen.history_len = 0;
+            for row in 0..self.rows {
+                self.blank_slot(self.screen_row(row));
+            }
+            return;
+        }
+
+        for row in 0..self.rows {
+            let source = &self.inactive_screen;
+            let from = source.stored_row_slot(source.history_len + row);
+            let to = self.screen_row(0);
+            let from_start = from * self.columns;
+            let to_start = to * self.columns;
+            self.screen.cells[to_start..to_start + self.columns].copy_from_slice(&source.cells[from_start..from_start + self.columns]);
+            self.screen.wrap_at[to] = source.wrap_at[from];
+            self.screen.row_ids[to] = if row == 0 { first_line.unwrap_or(source.row_ids[from]) } else { source.row_ids[from] };
+            if RENDITION {
+                let styles = &mut self.screen.styles;
+                styles.clear_row_style(to, self.columns, CellStyle::DEFAULT);
+                for (range, style) in source.styles.row(from, self.columns).runs() {
+                    styles.paint_style(to, self.columns, range, style);
+                }
+                for anchor in source.styles.wrap_anchors(from) {
+                    // Dormant padding is fallible resize metadata. The visible row is already copied.
+                    let _ = styles.remember_wrap_style(to, anchor.column, anchor.style);
+                }
+            }
+            self.scroll(false);
+        }
+    }
+
+    fn end_history_line(&mut self) {
+        if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|row| self.history_row(row)) {
+            self.screen.wrap_at[slot] = None;
+        }
     }
 
     pub(super) fn switch_screen(&mut self, alternate: bool, mode: ScreenSwitch) {
