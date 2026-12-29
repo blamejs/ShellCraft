@@ -1,5 +1,6 @@
 //! The three-way line diff and merge.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 
@@ -96,6 +97,9 @@ struct Change {
 
 /// The changes from `ancestor` to `side`, in order, with touching changes joined.
 fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
+    if disjoint(&ancestor.lines, &side.lines) {
+        return vec![Change { old: 0..ancestor.len(), new: 0..side.len() }];
+    }
     let mut out: Vec<Change> = Vec::new();
     for op in capture_diff_slices(Algorithm::Myers, &ancestor.lines, &side.lines) {
         let (tag, old, new) = op.as_tag_tuple();
@@ -111,6 +115,27 @@ fn changes(ancestor: &Lines<'_>, side: &Lines<'_>) -> Vec<Change> {
         }
     }
     out
+}
+
+/// Avoid a quadratic diff for large replacements whose inputs share no whole lines.
+fn disjoint(ancestor: &[&str], side: &[&str]) -> bool {
+    // Small diffs and unchanged boundary lines do not need a lookup.
+    const MIN_LINES: usize = 256;
+    if ancestor.len().min(side.len()) < MIN_LINES || ancestor.first() == side.first() || ancestor.last() == side.last() {
+        return false;
+    }
+    let (shorter, longer) = if ancestor.len() <= side.len() { (ancestor, side) } else { (side, ancestor) };
+    // Walk both inputs together so a shared line can end the search before indexing either file.
+    let mut shorter_seen = HashSet::new();
+    let mut longer_seen = HashSet::new();
+    for (&shorter_line, &longer_line) in shorter.iter().zip(longer) {
+        if shorter_line == longer_line || shorter_seen.contains(longer_line) || longer_seen.contains(shorter_line) {
+            return false;
+        }
+        shorter_seen.insert(shorter_line);
+        longer_seen.insert(longer_line);
+    }
+    longer.iter().skip(shorter.len()).all(|line| !shorter_seen.contains(line))
 }
 
 /// The side's text for the ancestor's lines `group`, given the side's changes inside it.

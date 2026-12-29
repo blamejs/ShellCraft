@@ -65,11 +65,19 @@ fn main() {
         let _ = black_box(merge(black_box(&base), black_box(&mine), black_box(&theirs)));
     });
 
-    // The slowest case the line limit allows: every line differs on both sides.
+    // A complete rewrite at the line limit, with no shared lines.
     let a = "a\n".repeat(10_000);
     let m = "m\n".repeat(10_000);
     let t = "t\n".repeat(10_000);
     bench("diff3, 10,000 lines, every line changed on both sides", 5, || {
+        let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
+    });
+
+    // The shared header keeps both sides on the general diff path.
+    let a = format!("header\n{}", "a\n".repeat(9_999));
+    let m = format!("header\n{}", "m\n".repeat(9_999));
+    let t = format!("header\n{}", "t\n".repeat(9_999));
+    bench("diff3, 10,000 lines, only the header shared", 5, || {
         let _ = black_box(diff3(black_box(&a), black_box(&m), black_box(&t)));
     });
 }
