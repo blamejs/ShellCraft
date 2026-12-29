@@ -80,8 +80,9 @@ instead of the web PKI roots. Release builds leave it off.
   `error`, so another local process cannot end a sign-in by guessing.
 - The loopback listener binds the IPv4 loopback address only. It answers a request for another
   path with `404` and one that is not the flow's redirect with `400` and the failure page, and
-  goes on waiting. It reads at most 8 connections at once and closes the oldest when another one
-  arrives, so connections that send nothing do not hold up the browser's redirect. A request head
+  goes on waiting. It reads at most 8 connections at once. When another arrives, it checks the
+  oldest for a complete request already available and closes it, so idle connections cannot hold
+  up the browser's redirect. A request head
   longer than 8 KiB is refused. Each answer is written without waiting on the browser: as much of
   it as the connection takes at once, after which the connection closes, so a page should stay
   within a few KiB. Dropping the `wait` future cancels the sign-in and closes the listener and
@@ -113,9 +114,9 @@ that has to send it.
 
 ## Threads and cost
 
-The crate starts no threads. `LoopbackListener::wait` is one future on the caller's Tokio runtime,
-and it reads each connection on a task of its own. Starting a flow reads 64 random bytes and hashes
-43 bytes with SHA-256. Reading a redirect, a pasted code or a token response is linear in its
+The crate starts no threads. `LoopbackListener::wait` reads its connections within one future on
+the caller's Tokio runtime. Starting a flow reads 64 random bytes and hashes 43 bytes with
+SHA-256. Reading a redirect, a pasted code or a token response is linear in its
 length, and each is bounded as above. `TokenClient::send` is one future on the caller's Tokio
 runtime that drives its own connection; each call opens one TCP connection, runs one TLS handshake
 and keeps at most 64 KiB of the answer. `cargo bench -p craft-oauth` prints the time per

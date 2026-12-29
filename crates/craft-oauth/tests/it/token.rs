@@ -2,7 +2,22 @@
 
 use std::time::Duration;
 
-use craft_oauth::{Error, MAX_TOKEN_RESPONSE, parse_token_response};
+use craft_oauth::{AuthorizationFlow, Endpoints, Error, MAX_TOKEN_RESPONSE, parse_token_response};
+
+use crate::support::{AUTHORIZE, CLIENT, TOKEN, param};
+
+#[test]
+fn a_token_response_accepts_the_scopes_requested_by_the_flow() {
+    let first = "a".repeat(2048);
+    let second = "b".repeat(2048);
+    let endpoints = Endpoints::new(AUTHORIZE, TOKEN, CLIENT, &[&first, &second], &[]).unwrap();
+    let flow = AuthorizationFlow::new(endpoints, "https://auth.example/oauth/paste").unwrap();
+    let scope = param(&flow.authorization_url(), "scope").unwrap();
+    assert_eq!(scope.len(), 4097);
+    let answer = serde_json::json!({"access_token": "sample", "token_type": "Bearer", "scope": &scope});
+    let tokens = parse_token_response(200, &serde_json::to_vec(&answer).unwrap()).unwrap();
+    assert_eq!(tokens.scope(), Some(scope.as_str()));
+}
 
 #[test]
 fn a_success_is_read_only_when_it_is_a_bearer_token_response() {
