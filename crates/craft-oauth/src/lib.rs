@@ -33,9 +33,9 @@
 //!
 //! # Threads and cost
 //!
-//! The crate starts no threads. [`LoopbackListener::wait`] is one future on the caller's Tokio
-//! runtime; it reads each connection on a task of its own, at most [`MAX_CONNECTIONS`] at a time,
-//! so a connection that sends nothing does not hold up the browser's redirect. Starting a flow
+//! The crate starts no threads. [`LoopbackListener::wait`] drives reads for at most
+//! [`MAX_CONNECTIONS`] connections concurrently in one future on the caller's Tokio runtime.
+//! A connection that sends nothing does not hold up the browser's redirect. Starting a flow
 //! reads 64 bytes from the operating system's random source and hashes 43 bytes with SHA-256.
 //! Reading a redirect or a pasted code is linear in its length, which is bounded by
 //! [`MAX_REQUEST_HEAD`] and [`MAX_PASTE_LEN`]. `TokenClient::send` is one future on the caller's
