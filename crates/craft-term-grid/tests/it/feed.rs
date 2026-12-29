@@ -1,4 +1,4 @@
-use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel, TerminalQuery};
+use craft_term_grid::{Cell, Cursor, Grid, GridError, ReflowCursor, TerminalFeed, TerminalModel, TerminalQuery};
 
 #[test]
 fn soft_wrap_columns_distinguish_wide_padding_from_text_in_visible_rows_and_history() -> Result<(), GridError> {
@@ -51,6 +51,57 @@ fn wrapped_line_identity_survives_ring_eviction_and_history_clear() -> Result<()
     feed.advance(&mut grid, b"\x1b[1;4H\x1b[K");
     assert_eq!(grid.row_id(1), Some(second));
     assert_eq!(grid.cell(1, 0), Some(Cell::Single('x')));
+    Ok(())
+}
+
+#[test]
+fn reflow_retains_wide_text_and_the_same_cursor_across_repeated_width_changes() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 4, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "abc文def".as_bytes());
+    let id = grid.row_id(0).ok_or(GridError::Empty)?;
+    let mut line = grid.reflow_line(1, 1)?.ok_or(GridError::Empty)?;
+    assert_eq!(line.id(), id);
+    assert_eq!(line.row_count(), 8);
+    let mut narrow = [Cell::Blank];
+    assert!(line.copy_row(3, &mut narrow));
+    assert_eq!(narrow, [Cell::Single('文')]);
+    assert_eq!(line.cursor(), Some(ReflowCursor { position: Cursor { row: 7, column: 0 }, pending_wrap: false }));
+
+    for width in [8, 2, 1, 4, 3, 1, 4] {
+        line.set_columns(width)?;
+        assert_eq!(line.id(), id);
+    }
+    assert_eq!(line.row_count(), 3);
+    assert_eq!(line.wrap_column(0), Some(3));
+    let mut row = [Cell::Blank; 4];
+    assert!(line.copy_row(1, &mut row));
+    assert_eq!(row, [Cell::Wide('文'), Cell::Continuation, Cell::Single('d'), Cell::Single('e')]);
+    assert!(line.copy_row(2, &mut row));
+    assert_eq!(row, [Cell::Single('f'), Cell::Blank, Cell::Blank, Cell::Blank]);
+    let cursor = Some(ReflowCursor { position: Cursor { row: 2, column: 1 }, pending_wrap: false });
+    assert_eq!(line.cursor(), cursor);
+    assert_eq!(line.set_columns(0), Err(GridError::Empty));
+    assert_eq!(line.cursor(), cursor);
+    Ok(())
+}
+
+#[test]
+fn reflow_retains_wide_trail_and_pending_wrap_cursor_anchors() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "文x\x1b[2G".as_bytes());
+    let mut line = grid.reflow_line(0, 1)?.ok_or(GridError::Empty)?;
+    assert_eq!(line.cursor(), Some(ReflowCursor { position: Cursor::default(), pending_wrap: false }));
+    line.set_columns(4)?;
+    assert_eq!(line.cursor(), Some(ReflowCursor { position: Cursor { row: 0, column: 1 }, pending_wrap: false }));
+
+    let mut grid = Grid::new(4, 2, 0)?;
+    feed.advance(&mut grid, b"abcd");
+    let mut line = grid.reflow_line(0, 2)?.ok_or(GridError::Empty)?;
+    assert_eq!(line.cursor(), Some(ReflowCursor { position: Cursor { row: 1, column: 1 }, pending_wrap: true }));
+    line.set_columns(4)?;
+    assert_eq!(line.cursor(), Some(ReflowCursor { position: Cursor { row: 0, column: 3 }, pending_wrap: true }));
     Ok(())
 }
 

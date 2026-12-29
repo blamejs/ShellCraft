@@ -12,6 +12,7 @@ use damage::RowDamage;
 use unicode_width::UnicodeWidthChar;
 
 mod feed;
+mod reflow;
 mod screen_buffer;
 mod screen_control;
 mod scroll_region;
@@ -22,6 +23,7 @@ use scroll_region::ScrollRegion;
 use tab_stops::TabStops;
 
 pub use feed::{OscTerminator, TerminalFeed, TerminalQuery};
+pub use reflow::{ReflowCursor, ReflowedLine};
 
 const MAX_CELLS: usize = 1 << 26;
 
@@ -181,14 +183,18 @@ impl Grid {
         (row < self.screen.history_len).then(|| self.logical_row_id(row))
     }
 
-    fn logical_row_id(&self, mut row: usize) -> RowId {
+    fn logical_line_start(&self, mut row: usize) -> usize {
         while let Some(previous) = row.checked_sub(1) {
             if self.screen.wrap_at[self.stored_row_slot(previous)].is_none() {
                 break;
             }
             row = previous;
         }
-        self.screen.row_ids[self.stored_row_slot(row)]
+        row
+    }
+
+    fn logical_row_id(&self, row: usize) -> RowId {
+        self.screen.row_ids[self.stored_row_slot(self.logical_line_start(row))]
     }
 
     fn stored_row_slot(&self, row: usize) -> usize {
