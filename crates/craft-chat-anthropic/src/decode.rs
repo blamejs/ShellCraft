@@ -63,7 +63,7 @@ pub struct AnthropicDecoder {
 #[derive(Debug)]
 enum Block {
     Text,
-    Tool { input: Option<String>, streamed: bool },
+    Tool { input: Option<Cow<'static, str>>, streamed: bool },
     Thinking { thinking: String, signature: String, json: usize },
     Redacted(Box<RawValue>),
     Skipped,
@@ -95,7 +95,10 @@ impl AnthropicDecoder {
                 let (Some(id), Some(name)) = (block.id, block.name) else { return Err(MALFORMED) };
                 out.push(Event::ToolCallStart { index, id: id.into_owned(), name: name.into_owned() });
                 // The block's starting input, `{}` included, stands unless a delta carries JSON.
-                let input = block.input.map(|raw| raw.get().trim().to_owned());
+                let input = block.input.map(|raw| match raw.get().trim() {
+                    "{}" => Cow::Borrowed("{}"),
+                    input => Cow::Owned(input.to_owned()),
+                });
                 Block::Tool { input, streamed: false }
             }
             "thinking" => {
@@ -129,10 +132,13 @@ impl AnthropicDecoder {
                     out.push(Event::Text(text.into_owned()));
                 }
             }
-            ("input_json_delta", Block::Tool { streamed, .. }) => {
+            ("input_json_delta", Block::Tool { input, streamed }) => {
                 let json = delta.partial_json.ok_or(MALFORMED)?;
                 // Empty and blank deltas before the first JSON are dropped and leave the starting input.
-                *streamed |= !trim_json(&json).is_empty();
+                if !*streamed && !trim_json(&json).is_empty() {
+                    *streamed = true;
+                    *input = None;
+                }
                 if *streamed && !json.is_empty() {
                     out.push(Event::ToolArguments { index, delta: json.into_owned() });
                 }
@@ -168,7 +174,7 @@ impl AnthropicDecoder {
             Block::Text | Block::Skipped => {}
             Block::Tool { input, streamed } => {
                 if let (Some(input), false) = (input, streamed) {
-                    out.push(Event::ToolArguments { index, delta: input });
+                    out.push(Event::ToolArguments { index, delta: input.into_owned() });
                 }
                 out.push(Event::ToolCallEnd { index });
             }
