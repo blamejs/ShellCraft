@@ -69,6 +69,7 @@ pub struct Preview {
     status_colors: Option<Status<StatusColors>>,
     palette: bool,
     focus_palette: bool,
+    palette_submit_held: bool,
     palette_return_focus: Option<egui::Id>,
     filter: String,
     vault_filter: String,
@@ -136,6 +137,14 @@ const GIT_TRANSCRIPT: &str = concat!(
 
 fn text(words: &Env, key: &'static str) -> Cow<'static, str> {
     words.view().resolve(&Label::Word(Word::plain(key))).into()
+}
+
+fn palette_search_id() -> egui::Id {
+    egui::Id::unique("command-palette-search")
+}
+
+fn is_traversal_tab(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if !modifiers.any() || modifiers.shift_only())
 }
 
 fn consume_palette_shortcut(input: &mut egui::InputState) -> bool {
@@ -313,6 +322,7 @@ impl Preview {
             status_colors: None,
             palette: screen == Screen::Palette,
             focus_palette: screen == Screen::Palette,
+            palette_submit_held: false,
             palette_return_focus: None,
             filter: if screen == Screen::Palette { "run".into() } else { String::new() },
             vault_filter: String::new(),
@@ -956,12 +966,42 @@ impl Preview {
                     ui.close();
                 }
             });
-            let filter = egui::TextEdit::singleline(&mut self.filter).desired_width(f32::INFINITY).hint_text(text(words, "Search commands"));
+            let filter = egui::TextEdit::singleline(&mut self.filter)
+                .id(palette_search_id())
+                .desired_width(f32::INFINITY)
+                .hint_text(text(words, "Search commands"))
+                .return_key(None);
             let input = field(ui, filter);
+            let query_focused = input.has_focus() && !input.gained_focus() && !self.focus_palette;
             if self.focus_palette {
                 input.request_focus();
                 self.focus_palette = false;
             }
+            let submit = query_focused && {
+                let has_preedit = egui::TextEdit::load_state(ctx, input.id).is_some_and(|state| state.preedit().is_some());
+                ui.input_mut(|keys| {
+                    let Some(enter) = keys.events.iter().position(|event| {
+                        matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. } if *modifiers == egui::Modifiers::NONE)
+                    }) else {
+                        return false;
+                    };
+                    // Backward traversal can leave focus on the query until the next pass.
+                    let earlier_tab = keys.events[..enter].iter().any(is_traversal_tab);
+                    let composing = has_preedit || keys.events.iter().any(|event| matches!(event, egui::Event::Ime(_)));
+                    let later_edit = keys.events[enter + 1..].iter().any(|event| match event {
+                        egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::MiddleClickPaste { .. }
+                        | egui::Event::Cut
+                        | egui::Event::AccessKitActionRequest(_) => true,
+                        egui::Event::Key { key, pressed: true, .. } => *key != Key::Enter,
+                        _ => false,
+                    });
+                    keys.events.remove(enter);
+                    self.palette_submit_held = keys.key_down(Key::Enter);
+                    !earlier_tab && !composing && !later_edit
+                })
+            };
             input.accessible_name(text(words, "Search commands"));
             ui.separator();
             ScrollArea::vertical().max_height(screen.y * 0.65).show(ui, |ui| {
@@ -985,13 +1025,20 @@ impl Preview {
                 let tabs = TABS.iter().enumerate().skip(1).map(|(index, label)| (text(words, label), Some(PaletteAction::Tab(index))));
                 let hosts = HOSTS.into_iter().map(|(host, _)| (Cow::Borrowed(host), Some(PaletteAction::Host(host))));
                 let mut has_match = false;
+                let mut submitted_match = None;
+                let mut multiple_enabled_matches = false;
                 for (label, command) in command_labels.chain(tabs).chain(hosts) {
                     if label.to_lowercase().contains(&query) {
                         has_match = true;
                         if action_button(ui, words, label, command.is_some()) {
                             selection = command;
+                        } else if submit && let Some(command) = command {
+                            multiple_enabled_matches |= submitted_match.replace(command).is_some();
                         }
                     }
+                }
+                if submit && selection.is_none() && !multiple_enabled_matches {
+                    selection = submitted_match;
                 }
                 if !has_match {
                     let message = ui.label(text(words, "No matching commands, sessions, or hosts"));
@@ -1051,7 +1098,35 @@ fn project_profile(ui: &mut Ui, words: &Env) {
 }
 
 impl eframe::App for Preview {
-    fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.palette_submit_held &= input.focused;
+        let mut query_has_traversal =
+            self.palette && input.focused && input.events.iter().any(is_traversal_tab) && ctx.memory(|memory| memory.has_focus(palette_search_id()));
+        if self.palette_submit_held || query_has_traversal {
+            let mut before_tab = true;
+            let mut after_backward_tab = false;
+            // Read traversal order before egui consumes Tab. Backward focus can be deferred.
+            input.events.retain(|event| match event {
+                egui::Event::Key { key: Key::Enter, pressed, modifiers, .. }
+                    if self.palette_submit_held
+                        || (query_has_traversal && (before_tab || after_backward_tab) && *pressed && *modifiers == egui::Modifiers::NONE) =>
+                {
+                    self.palette_submit_held = *pressed;
+                    !*pressed
+                }
+                egui::Event::Key { modifiers, .. } if is_traversal_tab(event) => {
+                    before_tab = false;
+                    after_backward_tab |= modifiers.shift_only();
+                    true
+                }
+                egui::Event::WindowFocused(false) => {
+                    self.palette_submit_held = false;
+                    query_has_traversal = false;
+                    true
+                }
+                _ => true,
+            });
+        }
         // Restore focus before egui handles keyboard traversal for this pass.
         let return_focus = if self.focus_screen { self.tools_id } else { self.palette_return_focus };
         if !self.palette
@@ -1544,6 +1619,143 @@ mod tests {
         let closed = stage.settled(1440.0);
         assert!(closed.reads("Settings"));
         assert_eq!(closed.tree.focus, opener.accesskit_id());
+    }
+
+    #[test]
+    fn palette_enter_keeps_query_focus_when_submission_is_unavailable() {
+        for (query, repeat, modifiers) in [
+            ("zz-no-preview-match", false, egui::Modifiers::NONE),
+            ("run on build host", false, egui::Modifiers::NONE),
+            ("open", false, egui::Modifiers::NONE),
+            ("open settings", true, egui::Modifiers::NONE),
+            ("open settings", false, egui::Modifiers::SHIFT),
+            ("open settings", false, egui::Modifiers::ALT),
+        ] {
+            let mut stage = Stage::new(Screen::Terminal);
+            stage.preview.open_palette_from_shortcut(&stage.ctx);
+            stage.preview.filter = if repeat { "open" } else { query }.to_owned();
+            let open = stage.settled(1440.0);
+            assert_eq!(open.node(open.tree.focus).label(), Some("Search commands"));
+
+            if repeat {
+                // egui classifies a second press without a release as a repeat.
+                let initial = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers };
+                let _ = stage.frame_with_events(1440.0, vec![initial]);
+                assert!(stage.preview.palette);
+                stage.preview.filter = query.to_owned();
+            }
+            let enter = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat, modifiers };
+            let after = stage.frame_with_events(1440.0, vec![enter]);
+            assert!(stage.preview.palette, "Enter opened an unrelated command for {query:?} (repeat {repeat}, modifiers {modifiers:?})");
+            assert!(stage.preview.screen == Screen::Terminal, "Enter changed screens for {query:?}");
+            assert_eq!(after.node(after.tree.focus).label(), Some("Search commands"), "Enter moved the query focus for {query:?}");
+        }
+    }
+
+    #[test]
+    fn palette_submission_stays_with_the_focused_query_and_the_current_press() {
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let enter = key(Key::Enter, true);
+        let release = key(Key::Enter, false);
+        let width = 1440.0;
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.filter = "open settings".to_owned();
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
+
+        // The key that opened the palette is still in the input pass when search receives focus.
+        let _ = stage.frame_with_events(width, vec![enter.clone()]);
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+        let _ = stage.frame_with_events(width, vec![release.clone()]);
+
+        stage.preview.filter = "open settingsx".to_owned();
+        let frame = stage.frame_with_events(width, vec![key(Key::End, true), enter.clone(), key(Key::Backspace, true)]);
+        assert_eq!(stage.preview.filter, "open settings");
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+        assert_eq!(frame.node(frame.tree.focus).label(), Some("Search commands"));
+        let _ = stage.frame_with_events(width, vec![release.clone()]);
+
+        stage.preview.filter = "open setting".to_owned();
+        let pos = stage.ctx.read_response(palette_search_id()).unwrap().rect.center();
+        let paste = egui::Event::MiddleClickPaste { pos, text: "s".to_owned() };
+        let frame = stage.frame_with_events(width, vec![egui::Event::PointerMoved(pos), enter.clone(), paste]);
+        assert_eq!(stage.preview.filter, "open settings");
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+        assert_eq!(frame.node(frame.tree.focus).label(), Some("Search commands"));
+        let _ = stage.frame_with_events(width, vec![release.clone()]);
+
+        let _ = stage.frame_with_events(width, vec![enter.clone()]);
+        assert!(!stage.preview.palette && stage.preview.screen == Screen::Settings);
+        let mut input = egui::RawInput { events: vec![enter.clone(), release.clone(), enter.clone()], ..Default::default() };
+        eframe::App::raw_input_hook(&mut stage.preview, &stage.ctx, &mut input);
+        assert_eq!(input.events, vec![release, enter]);
+    }
+
+    #[test]
+    fn palette_enter_before_tab_does_not_activate_the_result() {
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let width = 1440.0;
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
+        stage.preview.filter = "open settings".to_owned();
+        let open = stage.settled(width);
+        assert_eq!(open.node(open.tree.focus).label(), Some("Search commands"));
+
+        let enter = key(Key::Enter, true);
+        let after_tab = stage.frame_with_events(width, vec![enter.clone(), key(Key::Tab, true), key(Key::Tab, false)]);
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+        assert_eq!(after_tab.node(after_tab.tree.focus).label(), Some("Open settings"));
+
+        let repeat = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        let _ = stage.frame_with_events(width, vec![repeat]);
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+
+        let _ = stage.frame_with_events(width, vec![key(Key::Enter, false), enter]);
+        assert!(!stage.preview.palette && stage.preview.screen == Screen::Settings);
+    }
+
+    #[test]
+    fn palette_shift_tab_before_enter_does_not_submit_the_query() {
+        let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        let width = 1440.0;
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
+        stage.preview.filter = "open settings".to_owned();
+        let open = stage.settled(width);
+        assert_eq!(open.node(open.tree.focus).label(), Some("Search commands"));
+
+        let shift = egui::Modifiers::SHIFT;
+        let _ = stage
+            .frame_with_events(width, vec![key(Key::Tab, true, shift), key(Key::Tab, false, shift), key(Key::Enter, true, egui::Modifiers::NONE)]);
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+        let after = stage.frame(width);
+        assert_eq!(after.node(after.tree.focus).label(), Some("Close"));
+    }
+
+    #[test]
+    fn palette_ambiguous_query_enter_repeats_do_not_activate_a_result() {
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let width = 1440.0;
+        let mut stage = Stage::new(Screen::Terminal);
+        stage.preview.open_palette_from_shortcut(&stage.ctx);
+        stage.preview.filter = "open".to_owned();
+        let open = stage.settled(width);
+        assert_eq!(open.node(open.tree.focus).label(), Some("Search commands"));
+
+        let enter = key(Key::Enter, true);
+        let rejected = stage.frame_with_events(width, vec![enter.clone()]);
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+        assert_eq!(rejected.node(rejected.tree.focus).label(), Some("Search commands"));
+
+        let after_tab = stage.frame_with_events(width, vec![key(Key::Tab, true), key(Key::Tab, false)]);
+        assert_eq!(after_tab.node(after_tab.tree.focus).label(), Some("Open settings"));
+
+        let repeat = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        let after_repeat = stage.frame_with_events(width, vec![repeat]);
+        assert!(stage.preview.palette && stage.preview.screen == Screen::Terminal);
+        assert_eq!(after_repeat.node(after_repeat.tree.focus).label(), Some("Open settings"));
+
+        let _ = stage.frame_with_events(width, vec![key(Key::Enter, false), enter]);
+        assert!(!stage.preview.palette && stage.preview.screen == Screen::Settings);
     }
 
     #[test]
