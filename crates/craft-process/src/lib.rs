@@ -46,8 +46,9 @@
 //! for its own pipe or for capture to stop. The supervisor waits on a channel that the
 //! readers and [`RunningProcess::kill`] write to, with a timeout of at most 25 ms between checks
 //! of the exit status, the cancel token and the deadlines. [`Command::run`] and
-//! [`RunningProcess::wait`] block the calling thread until the run ends: never call them on a UI
-//! thread; poll [`RunningProcess::try_result`] there instead.
+//! [`RunningProcess::wait`] keep the caller waiting until the result is ready. To keep a UI
+//! responsive, call [`Command::spawn`] on a worker and poll [`RunningProcess::try_result`] on the
+//! UI thread after receiving the handle.
 //!
 //! A run costs one process start, three or four thread starts and one 64 KiB read buffer per
 //! stream. Each read appends to its stream's buffer under an uncontended lock, and a line callback
