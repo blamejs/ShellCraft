@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::device::DeviceId;
-use crate::marker::{BOM, MarkerInText, MarkerLine, Markers, strip_break};
+use crate::marker::{BOM, MarkerInText, MarkerLine, Markers, absolute_line_number, strip_break};
 
 /// The most bytes a managed file holds. A larger file is shown, not managed.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
@@ -190,13 +190,15 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
     }
     let mut at = At::Before;
     let (mut before_end, mut section, mut after_start) = (file.len(), None, file.len());
-    let mut offset = 0;
-    for (i, raw) in file.split_inclusive('\n').enumerate() {
+    let remaining = markers.marker_search_tail(file);
+    let skipped = file.len() - remaining.len();
+    let mut offset = skipped;
+    for (i, raw) in remaining.split_inclusive('\n').enumerate() {
         let n = i + 1;
         let next = offset + raw.len();
         let line = strip_break(raw);
         if let Some(kind) = markers.classify(line) {
-            let damaged = |kind| Damaged { kind, line: n, text: line.to_owned() };
+            let damaged = |kind| Damaged { kind, line: absolute_line_number(file, skipped, n), text: line.to_owned() };
             if scope != Scope::SharedBase {
                 return Err(damaged(DamageKind::MarkerOutsideSharedBase));
             }
@@ -222,15 +224,15 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
         offset = next;
     }
     if let At::Inside(_, line, text) = at {
-        return Err(Damaged { kind: DamageKind::BeginWithoutEnd, line, text: text.to_owned() });
+        return Err(Damaged { kind: DamageKind::BeginWithoutEnd, line: absolute_line_number(file, skipped, line), text: text.to_owned() });
     }
     // `compose` always writes the markers unindented, so in a file without a section an indented
     // one was changed outside the program.
     if scope == Scope::SharedBase
         && section.is_none()
-        && let Some((n, line)) = markers.first_indented_marker(file)
+        && let Some((n, line)) = markers.first_indented_marker(remaining)
     {
-        return Err(Damaged { kind: DamageKind::Indented, line: n, text: line.to_owned() });
+        return Err(Damaged { kind: DamageKind::Indented, line: absolute_line_number(file, skipped, n), text: line.to_owned() });
     }
     Ok(FileParts { before: file.get(..before_end).unwrap_or_default(), section, after: file.get(after_start..).unwrap_or_default() })
 }
@@ -258,12 +260,16 @@ pub fn local_edit(scope: Scope, base: &str, section: &str, file: &str, device: &
     if scope != Scope::SharedBase {
         return Ok(if file == base { LocalEdit::None } else { LocalEdit::Whole(parts.before.to_owned()) });
     }
-    let nl = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
-    if parts.before.strip_prefix(base) != Some(base_final_break(base, nl)) || !parts.after.is_empty() {
+    let base_needs_break = !base_final_break(base, "\n").is_empty();
+    let section_needs_break = !final_break(section, "\n").is_empty();
+    let nl = if (base_needs_break || section_needs_break) && (base.contains("\r\n") || section.contains("\r\n")) { "\r\n" } else { "\n" };
+    let base_break = if base_needs_break { nl } else { "" };
+    let section_break = if section_needs_break { nl } else { "" };
+    if parts.before.strip_prefix(base) != Some(base_break) || !parts.after.is_empty() {
         return Ok(LocalEdit::Outside(parts.into_owned()));
     }
     match parts.section {
-        Some(s) if s.strip_prefix(section) == Some(final_break(section, nl)) => Ok(LocalEdit::None),
+        Some(s) if s.strip_prefix(section) == Some(section_break) => Ok(LocalEdit::None),
         Some(s) => Ok(LocalEdit::Section(s.to_owned())),
         None => Ok(LocalEdit::Outside(parts.into_owned())),
     }

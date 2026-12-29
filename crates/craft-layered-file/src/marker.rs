@@ -199,11 +199,47 @@ impl Markers {
 
     /// Checks that `text` holds no marker-shaped line, as a base or a section body must not.
     pub fn check_text(&self, text: &str) -> Result<(), MarkerInText> {
-        match lines(text).find(|(_, line)| self.classify(line).is_some()) {
-            Some((n, line)) => Err(MarkerInText { line: n, text: line.to_owned() }),
+        let remaining = self.marker_search_tail(text);
+        let skipped = text.len() - remaining.len();
+        match lines(remaining).find(|(_, line)| self.classify(line).is_some()) {
+            Some((n, line)) => Err(MarkerInText { line: absolute_line_number(text, skipped, n), text: line.to_owned() }),
             None => Ok(()),
         }
     }
+
+    /// The suffix starting before the first possible marker-shaped line.
+    pub(crate) fn marker_search_tail<'a>(&self, text: &'a str) -> &'a str {
+        let opener_start = match self.syntax {
+            CommentSyntax::Html => '<',
+            CommentSyntax::Hash => '#',
+        };
+        marker_search_tail(text, |prefix| prefix.contains(opener_start))
+    }
+}
+
+/// Skip complete lines whose prefix contains no possible marker. Leave long lines to the parser.
+pub(crate) fn marker_search_tail(mut remaining: &str, may_contain_marker: impl Fn(&str) -> bool) -> &str {
+    const SCAN_BYTES: usize = 8 * 1024;
+    loop {
+        let limit = remaining.floor_char_boundary(remaining.len().min(SCAN_BYTES));
+        let prefix = remaining.get(..limit).unwrap_or_default();
+        if may_contain_marker(prefix) {
+            break;
+        }
+        if limit == remaining.len() {
+            return "";
+        }
+        let Some(last_break) = prefix.rfind('\n') else { break };
+        remaining = remaining.get(last_break + 1..).unwrap_or_default();
+    }
+
+    remaining
+}
+
+/// Translate the one-based line number of a suffix back to the original text.
+pub(crate) fn absolute_line_number(text: &str, skipped: usize, line: usize) -> usize {
+    let prefix = text.get(..skipped).unwrap_or_default();
+    prefix.bytes().filter(|byte| *byte == b'\n').count() + line
 }
 
 /// The lines of `text` with their numbers from 1, without their line breaks (`\n` or `\r\n`).
