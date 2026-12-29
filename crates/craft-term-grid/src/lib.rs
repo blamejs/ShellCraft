@@ -246,9 +246,14 @@ impl Grid {
         &mut self.screen.cells[start..start + self.columns]
     }
 
-    fn scroll(&mut self) {
+    fn scroll(&mut self, continued_at_bottom: bool) {
         self.cursor_wide_trail_hidden = false;
         if !self.screen.above.row_ids.is_empty() || !self.screen.below.row_ids.is_empty() {
+            if !continued_at_bottom {
+                // An explicit scroll replaces the retained continuation with a blank row.
+                let previous_bottom = self.screen_row(self.rows - 1);
+                self.screen.wrap_at[previous_bottom] = None;
+            }
             let continued = if self.screen.above.wrap_at.last().is_some_and(Option::is_some) { self.row_id(0) } else { None };
             self.screen.clear_resize_context();
             if let Some(id) = continued {

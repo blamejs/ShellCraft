@@ -211,6 +211,22 @@ fn resizing_preserves_a_saved_cursor_past_the_last_glyph_of_its_line() -> Result
 }
 
 #[test]
+fn an_evicted_saved_position_does_not_rearm_wrap_after_another_resize() -> Result<(), GridError> {
+    let mut grid = Grid::new(2, 2, 1)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"ab\x1b7cd");
+    let mut short = grid.resized(2, 1)?;
+    feed.advance(&mut short, b"\x1b[3J");
+    let mut narrow = short.resized(1, 2)?;
+    feed.advance(&mut narrow, b"\x1b8");
+    assert_eq!(narrow.cursor(), Cursor { row: 1, column: 0 });
+    feed.advance(&mut narrow, b"X");
+    assert_eq!(narrow.cell(0, 0), Some(Cell::Single('c')));
+    assert_eq!(narrow.cell(1, 0), Some(Cell::Single('X')));
+    Ok(())
+}
+
+#[test]
 fn resizing_preserves_the_cursor_in_padding_before_a_wrapped_wide_glyph() -> Result<(), GridError> {
     let mut grid = Grid::new(4, 3, 0)?;
     let mut feed = TerminalFeed::new();
@@ -286,6 +302,31 @@ fn resize_keeps_a_saved_caret_on_a_new_wide_trailing_cell() -> Result<(), GridEr
     feed.advance(&mut narrow, b"X");
     assert_eq!(narrow.cell(1, 0), Some(Cell::Blank));
     assert_eq!(narrow.cell(1, 1), Some(Cell::Single('X')));
+    Ok(())
+}
+
+#[test]
+fn reflow_line_indexes_only_exposed_alternate_rows() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 3, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[?1049haa\r\nbb\r\ncc");
+    let narrow = grid.resized(4, 1)?;
+    assert_eq!(narrow.history_len(), 0);
+    let line = narrow.reflow_line(0, 4)?.ok_or(GridError::Empty)?;
+    let mut cells = [Cell::Blank; 4];
+    assert!(line.copy_row(0, &mut cells));
+    assert_eq!(cells[0], Cell::Single('c'));
+    assert!(narrow.reflow_line(1, 4)?.is_none());
+
+    let mut wrapped = Grid::new(4, 3, 2)?;
+    feed.advance(&mut wrapped, b"\x1b[?1049habcdefghijk");
+    let narrow = wrapped.resized(4, 1)?;
+    let line = narrow.reflow_line(0, 12)?.ok_or(GridError::Empty)?;
+    assert_eq!(Some(line.id()), narrow.row_id(0));
+    let mut cells = [Cell::Blank; 12];
+    assert!(line.copy_row(0, &mut cells));
+    assert_eq!(cells[0], Cell::Single('a'));
+    assert_eq!(cells[10], Cell::Single('k'));
     Ok(())
 }
 
@@ -450,6 +491,24 @@ fn tab_reset_restores_defaults_and_ignores_unrelated_parameters() -> Result<(), 
     let mut narrow = Grid::new(1, 1, 0)?;
     feed.advance(&mut narrow, b"\x1b[3g\t\x1b[65535Z\x1b[65535I");
     assert_eq!(narrow.cursor(), Cursor::default());
+    Ok(())
+}
+
+#[test]
+fn clearing_all_tab_stops_applies_to_columns_exposed_by_resize() -> Result<(), GridError> {
+    let mut grid = Grid::new(8, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[3g\x1b[6G\x1bH\r");
+    let mut wide = grid.resized(66, 2)?;
+    feed.advance(&mut wide, b"\t");
+    assert_eq!(wide.cursor().column, 5);
+    feed.advance(&mut wide, b"\t");
+    assert_eq!(wide.cursor().column, wide.columns() - 1);
+
+    feed.advance(&mut wide, b"\x1b[?5W\x1b[65G");
+    let mut wider = wide.resized(140, 2)?;
+    feed.advance(&mut wider, b"\x1b[8I");
+    assert_eq!(wider.cursor().column, 128);
     Ok(())
 }
 
@@ -819,6 +878,32 @@ fn deleting_across_a_hard_break_keeps_the_surviving_lines_separate() -> Result<(
     assert_eq!(grid.row_id(0), Some(first));
     assert_eq!(grid.row_id(1), Some(second));
     assert_eq!(grid.cell(1, 0), Some(Cell::Single('G')));
+    Ok(())
+}
+
+#[test]
+fn reflow_cuts_only_stale_wraps_when_a_full_screen_scroll_loses_retained_rows() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 3, 3)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"abcdefghijkl\x1b[2;4H");
+    for input in [b"\x1b[S\rX".as_slice(), b"\r\nX".as_slice()] {
+        let mut narrow = grid.resized(4, 2)?;
+        feed.advance(&mut narrow, input);
+        assert_eq!(narrow.row_wrapped(0), Some(false));
+        let line = narrow.reflow_line(2, 12)?.ok_or(GridError::Empty)?;
+        let mut cells = [Cell::Blank; 12];
+        assert!(line.copy_row(0, &mut cells));
+        assert_eq!(cells[0], Cell::Single('X'));
+    }
+
+    let mut narrow = grid.resized(4, 2)?;
+    feed.advance(&mut narrow, b"HX");
+    assert_eq!(narrow.row_wrapped(0), Some(true));
+    let line = narrow.reflow_line(2, 12)?.ok_or(GridError::Empty)?;
+    let mut cells = [Cell::Blank; 12];
+    assert!(line.copy_row(0, &mut cells));
+    assert_eq!(cells[0], Cell::Single('a'));
+    assert_eq!(cells[8], Cell::Single('X'));
     Ok(())
 }
 

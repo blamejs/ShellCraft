@@ -52,7 +52,7 @@ impl Grid {
         if row == self.scroll_region.bottom {
             self.pending_wrap = false;
             if self.scroll_region.top == 0 && row == self.rows - 1 {
-                self.scroll();
+                self.scroll(continued_at_bottom);
             } else {
                 self.shift_rows(self.scroll_region.top, row, 1, true, continued_at_bottom);
             }
@@ -85,7 +85,7 @@ impl Grid {
         self.pending_wrap = false;
         if up && top == 0 && bottom == self.rows - 1 {
             for _ in 0..usize::from(count.max(1)).min(self.rows) {
-                self.scroll();
+                self.scroll(false);
             }
         } else {
             self.shift_rows(top, bottom, usize::from(count.max(1)), up, false);

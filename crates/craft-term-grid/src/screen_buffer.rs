@@ -73,6 +73,15 @@ impl Default for SavedCursor {
     }
 }
 
+impl SavedCursor {
+    fn forget_retained_position(&mut self) {
+        self.retained = None;
+        self.pending_wrap = false;
+        self.affinity = CursorAffinity::Natural;
+        self.wide_trail_hidden = false;
+    }
+}
+
 pub(super) struct ScreenBuffer {
     pub(super) cells: Vec<Cell>,
     pub(super) wrap_at: Vec<Option<NonZeroU32>>,
@@ -161,10 +170,7 @@ impl ScreenBuffer {
         if let Some(row) = (0..self.visible_start() + rows + self.below.row_ids.len()).find(|&row| has_anchor(row)) {
             return (saved, row);
         }
-        saved.retained = None;
-        saved.pending_wrap = false;
-        saved.affinity = CursorAffinity::Natural;
-        saved.wide_trail_hidden = false;
+        saved.forget_retained_position();
         (saved, fallback)
     }
 
@@ -183,9 +189,7 @@ impl ScreenBuffer {
                 anchor.id = id;
             } else if anchor.id == id {
                 // The old line head was removed. Its physical position cannot follow its ID.
-                self.saved_cursor.retained = None;
-                self.saved_cursor.pending_wrap = false;
-                self.saved_cursor.wide_trail_hidden = false;
+                self.saved_cursor.forget_retained_position();
             }
         }
     }

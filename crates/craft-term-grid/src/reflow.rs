@@ -169,9 +169,14 @@ impl ReflowedLine {
 impl Grid {
     /// Captures the logical line containing a stored row and projects it at a new width.
     ///
-    /// Stored rows start with the oldest history row, followed by the visible viewport.
+    /// Indices start with the oldest history row, followed by the visible viewport.
+    /// A logical line may extend into rows retained outside that range by a resize.
     pub fn reflow_line(&self, row: usize, columns: usize) -> Result<Option<ReflowedLine>, GridError> {
-        let Some((mut line, _)) = self.active_buffer_view().capture_line(row)? else { return Ok(None) };
+        if row >= self.screen.history_len + self.rows {
+            return Ok(None);
+        }
+        let stored_row = self.screen.above.row_ids.len() + row;
+        let Some((mut line, _)) = self.active_buffer_view().capture_line(stored_row)? else { return Ok(None) };
         line.set_columns(columns)?;
         Ok(Some(line))
     }
