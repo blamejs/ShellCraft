@@ -55,11 +55,15 @@ Run `cargo run -p shellcraft-cli -- app version` to print the version as JSON. R
 `cargo xtask version` prints the workspace version, and `cargo xtask version set <version>` changes
 it in `Cargo.toml` and `Cargo.lock`.
 
-`cargo xtask bench` runs the end-to-end benchmarks and `cargo xtask bench --platform` the
-benchmarks for the operating system it runs on; `--quick` makes a short run. The output of each
-benchmark and a `report.json` with the host and the commit go to `bench/` in Cargo's target folder,
-or to the folder `--out <dir>` names. Neither set has a benchmark yet, so both write a report with
-no benchmarks. `AGENTS.md` describes the benchmarks.
+`cargo xtask bench` runs the end-to-end suite. It measures terminal parsing and grid updates,
+session lifecycle events, and decoding and sequencing screen updates.
+`cargo xtask bench --platform` runs the native PTY benchmarks on macOS, Windows, and Linux.
+On Linux it also measures the session input-to-screen round trip. On Windows it also measures
+process launch and completion times and ordinary process output capture throughput.
+
+Add `--quick` to use shorter workloads. Each suite writes the benchmark output and a
+`report.json` with the host and commit to `bench/` in Cargo's target folder, or to the folder
+`--out <dir>` names. See [Benchmarks](AGENTS.md#benchmarks) for the benchmark rules.
 
 `cargo xtask` builds with `--locked`, so it stops when `Cargo.lock` does not match `Cargo.toml`.
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
