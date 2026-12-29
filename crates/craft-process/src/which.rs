@@ -59,9 +59,10 @@ fn executable_paths<'a>(name: &'a OsStr, path: Option<&'a OsStr>) -> impl Iterat
     let name = Path::new(name);
     let explicit = name.is_absolute() || name.components().count() > 1;
     #[cfg(windows)]
-    let choose = {
+    let mut choose = {
         let pathext = std::env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(DEFAULT_PATHEXT));
-        move |base, explicit| first_candidate(base, explicit, &pathext)
+        let mut candidate = OsString::new();
+        move |base, explicit| first_candidate(base, explicit, &pathext, &mut candidate)
     };
     #[cfg(not(windows))]
     let choose = first_candidate;
@@ -78,7 +79,7 @@ fn executable_paths<'a>(name: &'a OsStr, path: Option<&'a OsStr>) -> impl Iterat
 }
 
 #[cfg(windows)]
-fn first_candidate(base: PathBuf, explicit: bool, pathext: &OsStr) -> Option<PathBuf> {
+fn first_candidate(base: PathBuf, explicit: bool, pathext: &OsStr, candidate: &mut OsString) -> Option<PathBuf> {
     if explicit && base.extension().is_some() && is_executable(&base) {
         return Some(base);
     }
@@ -94,14 +95,13 @@ fn first_candidate(base: PathBuf, explicit: bool, pathext: &OsStr) -> Option<Pat
     } else if extension.is_some_and(|ext| exts.clone().any(|candidate| candidate.trim_start_matches('.').eq_ignore_ascii_case(ext))) {
         return is_executable(&base).then_some(base);
     }
-    let mut candidate = OsString::new();
     for ext in exts {
         candidate.clear();
         candidate.reserve(base.as_os_str().len() + ext.len());
         candidate.push(&base);
         candidate.push(ext);
-        if is_executable(Path::new(&candidate)) {
-            return Some(candidate.into());
+        if is_executable(Path::new(candidate.as_os_str())) {
+            return Some(std::mem::take(candidate).into());
         }
     }
     None
@@ -128,7 +128,7 @@ fn is_executable(path: &Path) -> bool {
 #[test]
 fn a_named_executable_can_be_found_when_pathext_omits_exe() -> std::io::Result<()> {
     let executable = std::env::current_exe()?;
-    assert_eq!(first_candidate(executable.clone(), false, OsStr::new(".CMD")), Some(executable));
+    assert_eq!(first_candidate(executable.clone(), false, OsStr::new(".CMD"), &mut OsString::new()), Some(executable));
     Ok(())
 }
 
@@ -139,11 +139,12 @@ fn a_named_windows_executable_uses_suffix_order_after_a_literal_miss() -> std::i
     let base = std::env::current_exe()?.with_file_name(name);
     let fallback = base.with_extension("exe.CMD");
     std::fs::OpenOptions::new().write(true).create_new(true).open(&fallback)?;
-    let narrowed = first_candidate(base.clone(), false, OsStr::new(".CMD"));
-    let standard = first_candidate(base.clone(), false, OsStr::new(".EXE;.CMD"));
-    let direct = first_candidate(base.clone(), true, OsStr::new(".EXE;.CMD"));
+    let mut candidate = OsString::new();
+    let narrowed = first_candidate(base.clone(), false, OsStr::new(".CMD"), &mut candidate);
+    let standard = first_candidate(base.clone(), false, OsStr::new(".EXE;.CMD"), &mut candidate);
+    let direct = first_candidate(base.clone(), true, OsStr::new(".EXE;.CMD"), &mut candidate);
     std::fs::OpenOptions::new().write(true).create_new(true).open(&base)?;
-    let literal = first_candidate(base.clone(), false, OsStr::new(".EXE;.CMD"));
+    let literal = first_candidate(base.clone(), false, OsStr::new(".EXE;.CMD"), &mut candidate);
     std::fs::remove_file(&base)?;
     std::fs::remove_file(&fallback)?;
     assert_eq!(narrowed, Some(fallback.clone()));
