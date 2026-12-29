@@ -30,8 +30,8 @@ cargo xtask ci
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
 | `egui-fork` | checks the pinned egui fork, craft-libs, and `winit` revisions in resolved packages and unused patches, and checks that resolved packages include at most one version of `windows` |
-| `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `test` | the workspace tests, then the tests of the `xtask` package |
+| `clippy` | `cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings` |
+| `test` | the workspace tests with `craft-journal/fs`, then the tests of the `xtask` package |
 | `test-lint` | tests that a wrong result can pass, in the lines changed since a base; `AGENTS.md` › Tests describes the rules and the base |
 | `layers` | each crate depends only on crates in its own layer or a lower one, and the crate manifests follow the rules in `AGENTS.md` |
 | `unsafe` | `unsafe` code appears only in the modules that `AGENTS.md` lists, and the crate lints forbid it everywhere else |
@@ -46,6 +46,7 @@ cargo xtask ci
 Each step also runs on its own, for example `cargo xtask clippy`. The `licenses` step needs
 the network and cargo-deny: `cargo install cargo-deny --locked`. The `wasm` step needs the target:
 `rustup target add wasm32-unknown-unknown`. The crates it checks are listed in `xtask/src/wasm.rs`.
+This WebAssembly check compiles the journal format with filesystem support disabled.
 `cargo xtask ci --report <file>` also writes the result
 of each step to `<file>` as JSON.
 
@@ -71,10 +72,12 @@ If `version set` stops before it updates `Cargo.lock` and no other `version set`
 
 `cargo xtask release-ready` counts the pull requests merged into `main` since the previous alpha
 tag (`v<version>-alpha.<n>`), or since the root commit while there is no alpha tag, and lists them
-with their authors as mentions. An alpha release needs 50. The command exits 0 at 50 or more, 1
-below that and 2 on an error. Before the first alpha tag it exits 1 at any count and lists what the
-first alpha also needs. It reads the pull requests with `gh`, so `gh` must be signed in or
-`GH_TOKEN` set; each run makes one request for every 100 closed pull requests. `--ref <revision>`
+with their authors as mentions. After the first alpha tag, the command exits 0 at 50 or more and 1
+below 50. Before the first alpha tag, it exits 1 at any count. The first alpha also needs release
+signing identities, update signing keys, and the self-updater. An error returns 2.
+
+The command reads pull requests with `gh`. Sign in to `gh` or set `GH_TOKEN` before running it.
+Each run makes one request for every 100 closed pull requests. `--ref <revision>`
 counts up to a revision other than `origin/main`, and `--tag <tag>` names the alpha tag being
 released, which is not taken as the previous one. The command stops with an error when the clone
 is shallow, when its alpha tags differ from the ones on GitHub, or, without `--ref`, when
