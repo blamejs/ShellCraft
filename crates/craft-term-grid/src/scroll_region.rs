@@ -84,12 +84,44 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
         let ScrollRegion { top, bottom, .. } = self.scroll_region;
         self.pending_wrap = false;
         if up && top == 0 && bottom == self.rows - 1 {
-            for _ in 0..usize::from(count.max(1)).min(self.rows) {
+            let count = usize::from(count.max(1)).min(self.rows);
+            if !RENDITION && count > 1 && self.scroll_plain_rows(count) {
+                return;
+            }
+            for _ in 0..count {
                 self.scroll(false);
             }
         } else {
             self.shift_rows(top, bottom, usize::from(count.max(1)), up, false);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scroll_plain_rows(&mut self, count: usize) -> bool {
+        let screen = &self.screen;
+        if self.alternate_active || screen.reordered_rows || !screen.above.row_ids.is_empty() || !screen.below.row_ids.is_empty() {
+            return false;
+        }
+        let slots = screen.wrap_at.len();
+        let capacity = self.primary_history.min(slots - self.rows);
+        let retained = (screen.history_len + count).min(capacity);
+        let discarded = screen.history_len + count - retained;
+        let oldest = self.ring_slot(screen.top + slots - screen.history_len);
+        // Keep per-row inheritance whenever a discarded row continues the logical line.
+        if screen.wrap_at[oldest..].iter().chain(&screen.wrap_at).take(discarded).any(Option::is_some) {
+            return false;
+        }
+
+        let blank = self.ring_slot(screen.top + self.rows);
+        self.screen.top = self.ring_slot(screen.top + count);
+        self.screen.history_len = retained;
+        self.cursor_wide_trail_hidden = false;
+        for offset in 0..count {
+            self.blank_slot(self.ring_slot(blank + offset));
+        }
+        self.damage.mark_all();
+        true
     }
 
     fn shift_rows(&mut self, top: usize, bottom: usize, count: usize, up: bool, continued_at_bottom: bool) {
