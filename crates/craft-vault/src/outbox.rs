@@ -8,7 +8,7 @@ use ed25519_dalek::SigningKey;
 
 use crate::entry::{DeviceId, Entry, EntryDraft, EntryHash, EntryKind, ItemId};
 use crate::item::{Protection, Recipient, Scope, WrapStore, read_item_header};
-use crate::log::{Log, LogError};
+use crate::log::{Log, LogError, Position};
 
 /// The bounds of an outbox. A write past either bound is refused, so the caller can tell the user;
 /// the outbox never drops a write it holds.
@@ -65,6 +65,9 @@ pub enum OutboxError {
         /// The drafts held.
         held: usize,
     },
+    /// The log has not reached this position, which it knows from a checkpoint or from the head of
+    /// the log or device that verified one. The caller accepts the vault's entries up to it first.
+    LogBehind(Position),
     /// The log is full, so no entry can follow its head.
     LogFull,
     /// The oldest draft is a version of this item whose key is wrapped per device, and its wraps
@@ -82,7 +85,8 @@ pub enum OutboxError {
     NotAnItem(usize),
     /// The log would refuse the oldest draft for this reason. A draft that adds a device the log
     /// cannot add, for example because another device added it first, or that sets the recovery
-    /// key after the vault was created, is removed with [`Outbox::discard_oldest`].
+    /// key after the vault was created, is removed with [`Outbox::discard_oldest`], and so is a
+    /// delete whose bound is 0 or past its own sequence.
     /// [`LogError::BadFirstEntry`] means that the log is empty and the draft is not the first
     /// device adding itself: the drafts are kept until the log holds the vault's entries.
     Refused(LogError),
@@ -94,6 +98,7 @@ impl fmt::Display for OutboxError {
             Self::Full { drafts, bytes } => write!(f, "the outbox is full ({drafts} writes, {bytes} bytes)"),
             Self::NotEnrolled(_) => f.write_str("the device is not in the vault with this key"),
             Self::AcknowledgedTooMany { acknowledged, held } => write!(f, "{acknowledged} writes were acknowledged, but the outbox holds {held}"),
+            Self::LogBehind(position) => write!(f, "the log has not reached entry {}, which the vault already holds", position.sequence),
             Self::LogFull => f.write_str("the log holds the most entries it can"),
             Self::StaleWraps(_) => f.write_str("the oldest write's item key is not wrapped to every device of the item's scope"),
             Self::NoDraft { index, held } => write!(f, "the outbox holds {held} writes, so it has none at index {index}"),
@@ -212,12 +217,19 @@ impl Outbox {
     /// whose wraps are stale (see [`Outbox::stale`]); when that is the oldest draft, `batch`
     /// returns [`OutboxError::StaleWraps`].
     ///
-    /// The batch also ends before the first device add or recovery key that the log would refuse
-    /// after the entries before it. When that is the oldest draft, `batch` returns
+    /// The batch also ends before the first device add, recovery key or delete that the log would
+    /// refuse after the entries before it. When that is the oldest draft, `batch` returns
     /// [`OutboxError::Refused`], and the drafts after it go out once the caller has removed it with
     /// [`Outbox::discard_oldest`]. `batch` also returns [`OutboxError::Refused`] when `log` is
     /// empty and the oldest draft cannot be its first entry.
+    ///
+    /// A log that started from a checkpoint, or took a tombstone with one, can know of a later
+    /// entry it has yet to reach. Until it does, `batch` returns [`OutboxError::LogBehind`],
+    /// because entries signed after its head would fork the vault's chain.
     pub fn batch(&self, log: &Log, wraps: &WrapStore, device: DeviceId, key: &SigningKey, limits: BatchLimits) -> Result<Vec<Entry>, OutboxError> {
+        if let Some(position) = log.must_reach() {
+            return Err(OutboxError::LogBehind(position));
+        }
         if !log.may_sign(device, &key.verifying_key()) {
             return Err(OutboxError::NotEnrolled(device));
         }
@@ -311,8 +323,8 @@ impl Outbox {
         Ok(())
     }
 
-    /// Removes the oldest draft without sending it and returns it, for a device add or a recovery
-    /// key that [`Outbox::batch`] refused. For an item version, use [`Outbox::discard_item`].
+    /// Removes the oldest draft without sending it and returns it, for a device add, a recovery
+    /// key or a delete that [`Outbox::batch`] refused. For an item version, use [`Outbox::discard_item`].
     pub fn discard_oldest(&mut self) -> Option<EntryDraft> {
         let draft = self.drafts.pop_front()?;
         self.bytes -= draft.entry_len();
@@ -320,8 +332,8 @@ impl Outbox {
     }
 
     /// Removes every held version of `item` without sending it and returns them, oldest first.
-    /// The other drafts keep their order. The caller acknowledges what a back end accepted of the
-    /// last batch before this call, as before [`Outbox::batch`].
+    /// The other drafts, a delete of the item included, keep their order. The caller acknowledges
+    /// what a back end accepted of the last batch before this call, as before [`Outbox::batch`].
     pub fn discard_item(&mut self, item: ItemId) -> Vec<EntryDraft> {
         let (removed, kept): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.drafts).into_iter().partition(|draft| draft.kind() == EntryKind::Item && draft.item_id() == item);

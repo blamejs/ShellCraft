@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use craft_vault::{
-    Accepted, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, Holder, ItemContext, ItemError, ItemId, ItemKey, ItemVersions, Log,
-    LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft, VaultKey, WrapSecretKey,
-    WrapStore, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
+    Accepted, Access, Basis, BatchLimits, Class, DeviceId, EntryDraft, EntryHash, EntryKind, Holder, ItemContext, ItemError, ItemId, ItemKey,
+    ItemVersions, Log, LogError, MAX_BODY, MAX_DEVICES, MergeError, Opener, Outbox, OutboxError, OutboxLimits, Recipient, Scope, StaleDraft,
+    VaultKey, WrapSecretKey, WrapStore, Writer, check_wraps, open_item, seal_under_vault_key, seal_wrapped, wrap_to_scope,
 };
 
 use crate::support::{Device, TestRng, VAULT, append, item, new_log, sign_next};
@@ -111,6 +111,49 @@ fn a_recovery_key_the_log_would_refuse_is_refused_and_can_be_discarded() {
     assert_eq!(outbox.discard_oldest(), Some(late));
     let batch = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()).unwrap();
     assert_eq!(log.accept(&batch[0]), Ok(Accepted::Appended));
+}
+
+#[test]
+fn a_delete_goes_out_after_the_writes_before_it() {
+    let (a, _, mut log) = two_devices();
+    let version = item(1, b"x");
+    let entry = sign_next(&log, &a, &version);
+    log.accept(&entry).unwrap();
+    let mut outbox = Outbox::default();
+    let delete = EntryDraft::delete(version.item_id(), log.len(), 0);
+    for draft in [item(2, b"y"), delete.clone(), item(1, b"z")] {
+        outbox.push(draft).unwrap();
+    }
+    // Only the item's versions leave the outbox with it; the delete still goes out.
+    assert_eq!(outbox.discard_item(version.item_id()), [item(1, b"z")]);
+    let batch = outbox.batch(&log, &no_wraps(), a.id, &a.key, BatchLimits::default()).unwrap();
+    assert_eq!(batch.iter().map(|e| e.header().kind).collect::<Vec<_>>(), [EntryKind::Item, EntryKind::Delete]);
+    assert_eq!(batch[1].body(), delete.body());
+    for entry in &batch {
+        assert_eq!(log.accept(entry), Ok(Accepted::Appended));
+    }
+}
+
+#[test]
+fn a_delete_the_log_would_refuse_ends_the_batch_and_can_be_discarded() {
+    let (a, _, log) = two_devices();
+    let mut outbox = Outbox::default();
+    // At sequence 3 the bound is one too high.
+    let early = EntryDraft::delete(ItemId([1; 16]), log.len() + 2, 0);
+    for draft in [item(2, b"y"), early.clone(), item(3, b"z")] {
+        outbox.push(draft).unwrap();
+    }
+    let send = |outbox: &Outbox, log: &Log| outbox.batch(log, &no_wraps(), a.id, &a.key, BatchLimits::default());
+    let mut log = log;
+    let batch = send(&outbox, &log).unwrap();
+    assert_eq!(batch.len(), 1);
+    outbox.acknowledge(1).unwrap();
+    // Before the acknowledged write is in the log, the delete would be at sequence 2.
+    assert_eq!(send(&outbox, &log), Err(OutboxError::Refused(LogError::BadDelete)));
+    log.accept(&batch[0]).unwrap();
+    assert_eq!(send(&outbox, &log), Err(OutboxError::Refused(LogError::BadDelete)));
+    assert_eq!(outbox.discard_oldest(), Some(early));
+    assert_eq!(send(&outbox, &log).unwrap()[0].header().item, ItemId([3; 16]));
 }
 
 #[test]
@@ -240,8 +283,8 @@ impl Wrapped {
     /// the devices in `a`'s log, keeps the wraps, and returns the draft.
     fn draft(&mut self, counter: u64, text: &[u8]) -> EntryDraft {
         let mut rng = TestRng::new(counter as u8);
-        let context = ItemContext { vault: VAULT, item: ITEM, counter, basis: Basis::default() };
-        let body = seal_wrapped(&mut rng, &context, Class::Secret, 0, &Scope::AllDevices, &self.key, text).unwrap();
+        let context = ItemContext { vault: VAULT, item: ITEM, writer: self.a.id, counter, basis: Basis::default() };
+        let body = seal_wrapped(&mut rng, &context, Class::Secret(Access::Unattended), 0, &Scope::AllDevices, &self.key, text).unwrap();
         let wrap_set = self.wrap(counter);
         EntryDraft::item(ITEM, counter, wrap_set, body, 0).unwrap()
     }
@@ -446,12 +489,12 @@ fn a_device_add_does_not_make_items_under_the_vault_key_or_scoped_to_listed_devi
     let mut v = wrapped();
     let mut outbox = Outbox::default();
     let vault_key = VaultKey::from_bytes(&[0x77; 32]);
-    let context = ItemContext { vault: VAULT, item: ITEM, counter: 1, basis: Basis::default() };
+    let context = ItemContext { vault: VAULT, item: ITEM, writer: v.a.id, counter: 1, basis: Basis::default() };
     let body = seal_under_vault_key(&mut TestRng::new(1), &vault_key, &context, Class::Settings, 0, &v.key, b"x").unwrap();
     outbox.push(EntryDraft::item(ITEM, 1, EntryHash::ZERO, body, 0).unwrap()).unwrap();
     for scope in [Scope::Devices(ids(&[&v.a, &v.b])), Scope::ThisDevice(v.a.id)] {
-        let context = ItemContext { vault: VAULT, item: ITEM, counter: 2, basis: Basis::default() };
-        let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &v.key, b"x").unwrap();
+        let context = ItemContext { vault: VAULT, item: ITEM, writer: v.a.id, counter: 2, basis: Basis::default() };
+        let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Unattended), 0, &scope, &v.key, b"x").unwrap();
         let writer = Writer { log: &v.a_log, device: v.a.id, signing_key: &v.a.key, epoch: 0 };
         let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, ITEM, 0, &scope, &v.key).unwrap();
         let wrap_set = v.store.insert(ITEM, wraps).unwrap();
@@ -470,8 +513,8 @@ fn a_device_add_does_not_make_items_under_the_vault_key_or_scoped_to_listed_devi
 fn a_draft_with_a_narrow_scope_is_held_back_when_the_store_does_not_hold_its_wraps() {
     let mut v = wrapped();
     for scope in [Scope::Devices(ids(&[&v.a, &v.b])), Scope::ThisDevice(v.a.id)] {
-        let context = ItemContext { vault: VAULT, item: ITEM, counter: 1, basis: Basis::default() };
-        let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &v.key, b"x").unwrap();
+        let context = ItemContext { vault: VAULT, item: ITEM, writer: v.a.id, counter: 1, basis: Basis::default() };
+        let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Unattended), 0, &scope, &v.key, b"x").unwrap();
         let writer = Writer { log: &v.a_log, device: v.a.id, signing_key: &v.a.key, epoch: 0 };
         let wraps = wrap_to_scope(&mut TestRng::new(3), &writer, ITEM, 0, &scope, &v.key).unwrap();
         let wrap_set = v.store.insert(ITEM, wraps).unwrap();
@@ -522,8 +565,8 @@ fn a_draft_that_cannot_open_an_empty_log_is_refused_before_its_wraps_are_checked
     let mut v = wrapped();
     let empty = Log::new(VAULT, v.a.id, v.a.key.verifying_key());
     let scope = Scope::ThisDevice(v.a.id);
-    let context = ItemContext { vault: VAULT, item: ITEM, counter: 1, basis: Basis::default() };
-    let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret, 0, &scope, &v.key, b"x").unwrap();
+    let context = ItemContext { vault: VAULT, item: ITEM, writer: v.a.id, counter: 1, basis: Basis::default() };
+    let body = seal_wrapped(&mut TestRng::new(2), &context, Class::Secret(Access::Unattended), 0, &scope, &v.key, b"x").unwrap();
     let mut outbox = Outbox::default();
     outbox.push(EntryDraft::item(ITEM, 1, EntryHash([1; 32]), body, 0).unwrap()).unwrap();
     let refused = outbox.batch(&empty, &no_wraps(), v.a.id, &v.a.key, BatchLimits::default());

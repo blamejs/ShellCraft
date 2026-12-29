@@ -157,8 +157,9 @@ pub enum HeadError {
     /// The signature does not verify against the device's key.
     BadSignature,
     /// One of the device's heads names an earlier entry than the other but has the later time:
-    /// the device's own log went back. When the log holds a different hash at the sequence of
-    /// either head, [`HeadBook::report`] lists the device in [`HeadReport::forked`] too.
+    /// the device's own log went back. When the log holds or expects a different hash at the
+    /// sequence of either head, [`HeadBook::report`] lists the device in [`HeadReport::forked`]
+    /// too.
     WentBack(DeviceId),
     /// The head names another entry at the same sequence as the device's kept head: the device
     /// signed two different logs, and [`HeadBook::report`] lists it in [`HeadReport::forked`] for
@@ -219,8 +220,9 @@ pub enum ViewCheck {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadReport {
     /// Other devices whose head, or another head held as proof of a fork, names an entry this log
-    /// holds with a different hash, whose heads [`HeadBook::record`] found to be a fork from every
-    /// log, or whose head was verified with another key than the one this log holds for the device.
+    /// holds, or expects to reach, with a different hash, whose heads [`HeadBook::record`] found to
+    /// be a fork from every log, or whose head was verified with another key than the one this log
+    /// holds for the device.
     pub forked: Vec<DeviceId>,
     /// Other devices, not listed as forked, whose head is past this log's head; their entries can
     /// be fetched.
@@ -327,9 +329,9 @@ impl Fork {
     }
 }
 
-/// Whether `log` holds a different entry at the sequence `head` names.
+/// Whether `log` holds, or expects, a different entry at the sequence `head` names.
 fn differs(log: &Log, head: &SignedHead) -> bool {
-    log.hash_at(head.position.sequence).is_some_and(|hash| hash != head.position.hash)
+    log.known_hash_at(head.position.sequence).is_some_and(|hash| hash != head.position.hash)
 }
 
 impl HeadBook {
@@ -372,9 +374,9 @@ impl HeadBook {
     /// result of this call is.
     ///
     /// The kept head and `head` are both compared with `log`, whether `head` is then kept, set
-    /// aside or refused as [`HeadError::WentBack`]. When `log` holds a different hash at the
-    /// sequence of either one, the device is listed in [`HeadReport::forked`] for `log` from then
-    /// on, in whichever order the two arrive and whatever is recorded later. When the one that
+    /// aside or refused as [`HeadError::WentBack`]. When `log` holds or expects a different hash at
+    /// the sequence of either one, the device is listed in [`HeadReport::forked`] for `log` from
+    /// then on, in whichever order the two arrive and whatever is recorded later. When the one that
     /// differs names the earlier entry and the head is not refused, the book keeps the head that
     /// names the later entry and the result is [`Recorded::Forked`].
     ///
@@ -383,8 +385,8 @@ impl HeadBook {
     /// [`MAX_FORK_PROOFS`] for each device and never replaces one: a device that needs one more is
     /// listed as forked for every log. What the book knows about forks lasts as long as the book:
     /// [`Self::get`] returns the kept head only, and a new book starts without it. The comparison
-    /// uses the entries `log` holds at that time: a head whose entry `log` does not reach yet is
-    /// compared again only while it is the kept head.
+    /// uses the entries `log` holds or expects at that time: a head whose entry `log` knows no hash
+    /// for yet is compared again only while it is the kept head.
     ///
     /// The book keeps the key that verified each head. When the head verifies against `log`'s key
     /// for the device but that key is not the one kept with the device's head, the head is
@@ -461,7 +463,8 @@ impl HeadBook {
     /// the head comes from a log that added the device differently: its device is listed in
     /// [`HeadReport::forked`] and the head confirms nothing. A device that [`Self::record`] found
     /// to have forked from `log`, or from every log, is listed there too, and its kept head
-    /// confirms nothing.
+    /// confirms nothing. When `log` started from a checkpoint, a head before it confirms nothing
+    /// and does not count as ahead.
     pub fn report(&self, log: &Log, own: DeviceId, back_end: Option<Option<Position>>, now_ms: u64, max_age_ms: u64) -> HeadReport {
         let mut report = HeadReport {
             forked: Vec::new(),
@@ -486,7 +489,8 @@ impl HeadBook {
             let forked = differs(log, head) || fork.differs_from(log);
             if forked {
                 report.forked.push(head.device);
-            } else if log.hash_at(position.sequence).is_none() {
+            } else if position.sequence >= log.start() && log.hash_at(position.sequence).is_none() {
+                // Before the checkpoint a log started from, most entries have no hash to compare.
                 report.ahead.push(head.device);
             }
             if let Some(shown) = back_end
@@ -494,7 +498,9 @@ impl HeadBook {
             {
                 report.withheld_from.push(head.device);
             }
-            let matches = !forked && log.hash_at(position.sequence) == Some(position.hash);
+            // A head before the checkpoint a log started from has not reached the entries this
+            // device holds, even when it names a key entry the log keeps.
+            let matches = !forked && position.sequence >= log.start() && log.hash_at(position.sequence) == Some(position.hash);
             for candidate in std::iter::once(head).chain(later.values()) {
                 if candidate.time_ms > now_ms.saturating_add(FUTURE_SKEW_MS) {
                     continue;

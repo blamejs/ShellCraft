@@ -2,7 +2,8 @@
 
 The log of an end-to-end encrypted vault that several devices share: signed entries in one hash
 chain, signed heads that show rollback, forks and withheld entries, an outbox of writes that no
-back end has accepted yet, and the per-item keys and sync scopes that items are sealed with. The
+back end has accepted yet, the per-item keys and sync scopes that items are sealed with, and the
+grants that open a secret item after the user's presence or within its grace period. The
 crate does no I/O, reads no clock and takes its randomness from the caller, and it compiles for
 `wasm32-unknown-unknown`.
 
@@ -28,10 +29,12 @@ which no device may already have. The log accepts it only as the vault's second 
 creates the vault, and no later entry from any device can set or replace it. A vault created
 without one has no recovery key. An entry the log already holds is reported as `AlreadyHeld`; a different entry
 at a held sequence is a fork. The log keeps 32 bytes per entry, the entry hashes, and not the
-bodies.
+bodies, plus its device-add and recovery-key entries, at most 17, which a checkpoint carries.
 
 `Log::compare` tells how another log's head relates to this one: the same, ahead, behind (a back
-end that shows it has rolled back or is withholding entries), or forked.
+end that shows it has rolled back or is withholding entries), or forked. A log that catches up with
+an entry it knows of from a checkpoint reports a head with another hash at that sequence as forked,
+and so does `HeadBook::report`.
 
 ## Heads
 
@@ -52,7 +55,8 @@ device's clock. A head that names another entry than the kept head at one sequen
 `Conflict`, and the device is listed as forked for every log after that.
 
 `record` compares the head and the kept one with the log, also when it then refuses the head as
-`WentBack`. When either names an entry the log holds with a different hash, `HeadBook::report` lists
+`WentBack`. When either names an entry the log holds, or expects after a checkpoint, with a different
+hash, `HeadBook::report` lists
 the device as forked for that log from then on, whatever is recorded later, and its heads confirm
 nothing. When the differing head is the one that names the earlier entry and the head is not refused,
 `record` returns `Forked` and the book keeps the head that names the later entry. The book holds a
@@ -88,12 +92,17 @@ batch that the log now holds (`Log::hash_at` returns the entry's hash at its seq
 `batch` again. Otherwise the same drafts are signed and sent a second time. Each accepted entry is
 acknowledged once, since `acknowledge` removes the oldest drafts by count.
 
-A batch ends before a device add or a recovery key that the log would refuse, for example an add of a
-device that another device added first, or a recovery key after the vault was created. When that is
+A batch ends before a device add, a recovery key or a delete that the log would refuse, for example
+an add of a device that another device added first, a recovery key after the vault was created, or a
+delete whose bound is past its own sequence. When that is
 the oldest draft, `batch` returns `Refused` with the log's reason, and `Outbox::discard_oldest`
 removes the draft so that the ones after it can be sent. When the log is empty and the oldest draft
 is not the first device adding itself, the reason is `BadFirstEntry`: the caller keeps the drafts,
-accepts the vault's entries into the log, and calls `batch` again.
+accepts the vault's entries into the log, and calls `batch` again. A log that started from a
+checkpoint, or took a tombstone with one, can know of a later entry it has yet to reach (see
+Deletes, tombstones and checkpoints). Until the log reaches it, `batch` returns `LogBehind` with that
+entry's position and signs nothing, because entries signed after the log's head would fork the
+vault's chain.
 
 `batch` also takes the device's `WrapStore`. An item whose scope is `AllDevices` and whose key is
 wrapped per device needs a wrap for every device added before its entry, so a draft wrapped before
@@ -117,7 +126,10 @@ it still wants again, with the basis and counter that `ItemVersions` gives.
 
 For a stale draft scoped to `AllDevices` whose item was not narrowed since, the caller wraps the item key again with
 `wrap_to_scope`, keeps the records with `WrapStore::insert`, and passes the hash it returns to
-`Outbox::replace_wrap_set`, which keeps the draft's place and body. A caller that keeps the outbox
+`Outbox::replace_wrap_set`, which keeps the draft's place and body. `wrap_to_scope` wraps only to
+devices in the log, so when the missing device is added by an earlier draft in the outbox, the
+caller first sends the batch that holds that add, accepts and acknowledges it, and then wraps the
+item again against the updated log. A caller that keeps the outbox
 across restarts also keeps the item key of every pending draft that is wrapped per device and
 scoped to `AllDevices`, stale or not, in the device's key store, never beside the drafts: `ItemKey::to_bytes`
 returns the key and `ItemKey::from_bytes` restores it. It also puts the pending drafts' wrap sets that
@@ -127,8 +139,9 @@ no narrowing deleted back into the store before it calls `batch`.
 
 Every version of an item is sealed with XChaCha20-Poly1305 under the item's own 32-byte `ItemKey`,
 with a random 24-byte nonce from the caller's `CryptoRng`. The associated data covers the vault id,
-the item id, the writer's Lamport counter and the body's unencrypted header: the format version, the
-class (`Settings` or `Secret`), how the key is protected, the key generation, the `Scope` and the
+the item id, the writing device's id, its Lamport counter and the body's unencrypted header: the format version, the
+class (`Settings`, or `Secret` with its `Access` rule, see Secrets and the user's presence), how
+the key is protected, the key generation, the `Scope` and the
 versions the item version replaces (see Merging versions). A body moved to another item or version,
 or with a changed header, does not open.
 
@@ -172,12 +185,14 @@ currently holds for the item that contains one of the recipient's records, acros
 generations. A partial set would fail to match its entry's wrap-set hash. The store deletes
 the whole set, which prevents anyone from opening that version from the store. `WrapStore::remove_item`
 deletes every wrap set the store holds for an item. Versions sealed under the vault key have no
-wrap records and still open with the vault key.
+wrap records and still open with the vault key. Deleting sets does not reach item keys that a device
+already unwrapped and kept.
 
 The caller deletes the sets only after `ItemVersions::apply` has accepted the narrower version from
 the log. On a device that the narrower scope keeps, it first stores that version's own wraps and
-opens it with `open_item`. If it deleted the old sets sooner, the store could hold no records that
-open the item. A device that the narrower scope leaves out has no wrap for the new version, so it
+opens it with `open_item`. A secret whose rule is `Presence` or `Grace` needs a `Grant` for that
+version's entry from the `PresenceGate`, and opens with `open_secret`. If the caller deleted the old
+sets sooner, the store could hold no records that open the item. A device that the narrower scope leaves out has no wrap for the new version, so it
 deletes its sets without opening it.
 
 When the deletion is interrupted, the caller runs it again. `remove_recipient` also deletes the sets
@@ -191,7 +206,8 @@ deletion removes its wrap set too when it names a removed recipient. To keep the
 opens such a version and writes it again with the narrower scope, and waits with the deletion until
 the new version meets the same conditions: applied from the log, wraps stored, and opened.
 
-The store remembers each set it deleted records from, 48 bytes per set. `insert` refuses those sets,
+The store remembers each set it deleted records from and each set given to `WrapStore::remove_set`
+(see Deletes, tombstones and checkpoints), 48 bytes per set. `insert` refuses those sets,
 including copies fetched later. A caller that has not loaded every set for the item uses
 `WrapStore::restore_removed` to mark each set the narrowing removes before or instead of loading
 it, using the item and the wrap-set hash its entry carries. A caller that keeps the store across
@@ -201,6 +217,91 @@ restarts saves `WrapStore::removed_sets` with the records and passes each one to
 The caller passes the vault's epoch to the writer and the oldest accepted epoch to the opener, and
 `craft-keywrap` refuses wraps from an earlier epoch. Vault keys, item keys and opened content are
 zeroed when dropped, and their `Debug` forms show none of them.
+
+## Secrets and the user's presence
+
+A `Secret` item carries an `Access` rule in its header:
+
+- `Presence`, the rule new secret items take: every use needs the user's presence.
+- `Grace(ms)`: a use needs the user's presence, or a confirmation of it for the same item less than
+  `ms` milliseconds earlier. The period is 1 ms to 15 minutes (`MAX_GRACE_MS`).
+- `Unattended`: the item opens without the user's presence. It is meant for items used on every
+  call, such as login sessions and the keys of a project's memory and conversations. The crate
+  accepts the rule on any secret; the caller that writes a secret checks that its item is one of
+  these.
+
+A settings item's class takes 1 byte of the header. A secret's takes 6: the class, the rule and a
+4-byte grace period, which is zero unless the rule is `Grace`. The sealing functions refuse a grace
+period of 0 or over 15 minutes as `BadGrace`, and `read_item_header` refuses an unknown rule, a
+period on a rule that has none, and a period outside those bounds. The content's authentication
+tag and the entry's signature cover the rule, so a body whose rule was changed does not open, and
+every device that holds the log, and a back end, can read each version's rule.
+
+`open_item` refuses a secret whose rule is `Presence` or `Grace` with `PresenceNeeded`.
+`open_secret` opens it with a `Grant` for that entry; it refuses a grant given for another entry,
+as `GrantNotForEntry`, before it checks or opens anything. A grant names the entry's hash, which
+covers the vault, the item and the version. It cannot be copied or built outside the crate, and
+`open_secret` takes it, so each grant opens one version once.
+
+A `PresenceGate` gives grants. For each item of each vault it keeps a record of the newest version
+it has recorded and the item's grace period, so a confirmation for one vault's item does not
+open another vault's item with the same id. It does no I/O and reads no clock: the caller asks for
+the user's presence (Touch ID, Windows Hello or a passphrase) and passes the time in milliseconds
+by its own clock.
+
+The newest version has the higher Lamport counter. With equal counters, the lower device id is
+newer, as in `ItemVersions::current` and `MergeRule::LastWriter`. The same device id and counter
+name the same version, so it is not older than itself.
+
+- `PresenceGate::admit` gives a grant without asking for presence: for a settings item, an
+  `Unattended` secret, or a secret within its grace period that is not older than the newest
+  recorded version of the item. Otherwise it returns `PresenceNeeded`. A secret that needs
+  presence gets a record with no period even before its first confirmation, if capacity allows.
+  Settings and unattended secrets get no new record.
+- `PresenceGate::confirm` gives a grant after the caller has confirmed the user's presence for the
+  item. For a version not older than the recorded one, a `Grace` secret starts the item's grace
+  period, replacing an earlier one, and a `Presence` secret ends any period the item had. Both
+  record the version. Settings and unattended secrets update only an existing record, keeping
+  its period. A confirmation for an older version starts no period and leaves the record as it was.
+- `PresenceGate::end` ends the period of one vault's item and drops its record, and
+  `PresenceGate::end_all` drops every record, as the caller does when the vault locks, the device
+  sleeps or the user changes.
+
+Using an item does not extend its period. The rule of each newer version the gate is given
+applies to the item's period from then on:
+
+- a version with a shorter grace period shortens the period, for that version and every later one;
+- a version given after its own shorter grace period has passed ends the period;
+- a version that needs presence on every use ends the period, so neither an earlier version nor a
+  later one that loosens the rule again opens without the user's presence;
+- a version with a longer grace period does not extend the period.
+
+A secret that needs presence and is older than the recorded version opens only after a confirmation
+of the user's presence. On admission, a time before the confirmation or at or after the period's
+end ends the period before the version is checked, even when an older version is refused. Moving
+the clock back and forward again does not reopen the period. Both functions take the log and refuse
+an entry that is not an item entry, that the log does not hold (`NotInLog`) or whose body is not a
+sealed item, and the gate records nothing for it.
+
+The gate keeps records for at most `GRACE_CAPACITY` (256) items by default, or the capacity given
+to `PresenceGate::with_capacity`. A full gate drops records in this order, by the time of the
+admission or confirmation: records whose period has ended, the earliest end first, then records
+without a period, then the running period that ends first. Admission never drops a running
+period. If every record has one, it adds nothing and still returns `PresenceNeeded`. Losing a
+record also loses its version history and grace period. With a capacity of 0 the gate keeps no
+record.
+
+A grant is not bound to a time. The caller opens the entry as soon as it has the grant, and asks
+the gate again for a later use.
+
+`Class::loosened_by` tells whether a new version can be used with less of the user's presence than
+the current one: a secret that becomes settings, a secret that becomes `Unattended`, a `Presence`
+secret that gets a grace period, or a longer grace period. The caller asks for the user's presence before it writes such a
+version.
+
+A grant reads at most 752 bytes of the body (the header, the sealed item key and the nonce) and
+looks up the item in the gate's records. Adding a new record when the gate is full walks its
+records at most once.
 
 ## Merging versions
 
@@ -223,7 +324,8 @@ entry that is not later in the log than the versions already applied; a counter 
 higher than the same device's earlier version or than every version the basis names; and a counter
 more than one past every version applied before it, which no writer could have taken from the log.
 It also refuses a log that does not hold the last version applied; a caller that replaces its log
-with another one starts a new `ItemVersions` and applies the item's versions from the start.
+with another one starts a new `ItemVersions` and applies the item's versions from the start, or
+starts it with `ItemVersions::from_checkpoint` when the new log started from a checkpoint.
 A refused version changes nothing. Naming a version that has not been applied yet has no effect, so
 a version written later stays current.
 
@@ -254,21 +356,162 @@ The caller maps each item kind to a `MergeRule`, and `ItemVersions::resolve` app
   passes them in that order to `merge_fields`. Each field takes the value with the latest stamp; with
   equal stamps, the value from the version listed first wins.
 
-Replaced versions stay in the log. Applying a version reads at most 747 bytes of the body (the header,
+Replaced versions stay in the log. Applying a version reads at most 752 bytes of the body (the header,
 the sealed item key and the nonce) and costs at most 16 removals from a map of at most 16 versions. `merge_fields` costs one map
 lookup and at most one insertion per field of each version.
 
+## Deletes, tombstones and checkpoints
+
+`EntryDraft::delete` writes a delete entry for an item. Its body is an 8-byte bound, and it deletes
+every version of the item at a sequence below the bound. The log accepts a delete only when the
+bound is at least 1 and at most the delete's own sequence, and its counter and wrap-set hash are
+zero. `ItemVersions::apply` takes a delete in log order: it removes the current versions below the
+bound and keeps each writer's latest counter, so a later version of the item still needs a counter
+past every deleted one. A version that waits in an outbox has no sequence yet, so before the caller
+queues a delete it removes the item's pending versions with `Outbox::discard_item`. After a delete,
+the caller removes each deleted version's wrap set with `WrapStore::remove_set` when no kept version
+carries the same wrap-set hash. The store then refuses that set when a copy is fetched later.
+
+A deleted version's body and wraps can be removed, but its header and signature stay as a
+`Tombstone` (240 bytes), whose hash is the entry's hash, so the chain still verifies. A tombstone
+has no body, and so no basis, and a tracker never applies one: a device that replays the log past a
+tombstone starts its trackers from a checkpoint instead.
+
+A `Checkpoint` records the log at one entry: the vault, the entry's sequence and hash, the vault's
+device-add and recovery-key entries, and for every item with a version or a delete the delete
+bound, each writer's latest counter, and the current versions with their sequences, entry hashes
+and wrap-set hashes. `Checkpoint::build` makes it from the log and the item trackers at the head;
+it refuses an empty log, a tracker that has applied an entry past the head or an entry the log does
+not hold, and two trackers of one item. The log holds no item ids, so `build` cannot find an item
+the caller passed no tracker for, or a tracker that has not applied every entry of its item. A
+device writes one every `CHECKPOINT_INTERVAL` (10,000) entries, or when the user asks. Every device
+that holds the same log and tracks the same items builds the same checkpoint byte for byte, so a
+second device builds its own, compares the two, and signs with `Checkpoint::sign` only when they
+are equal. A `CheckpointSignature` (82 bytes) is a device id and an Ed25519 signature over the
+checkpoint's BLAKE3 digest; the digest and the signature each use their own context string.
+
+`Checkpoint::verify` checks a checkpoint for a new device. It takes an `Enrollment`: the vault's
+id, its first device and that device's key, the enrolling device and its key, the enrolling
+device's head, and a `KeyEntryList` of the device-add and recovery-key entries that device's log
+holds up to its head, all from the enrollment code and the fingerprint the user confirmed, not from a
+back end. `KeyEntryList::of` makes the list from the enrolling device's log: each entry's 8-byte
+sequence and 32-byte hash, at most 17 of them. `KeyEntryList::new` makes it from the positions the new
+device received; it refuses an 18th position before keeping it, and sequences that are not in
+ascending order or repeat. `verify` refuses a checkpoint of another vault as `OtherVault`, and more than 16 signatures before
+checking any. It replays the device-add and recovery-key entries as the log accepts them,
+starting from the first device adding itself: the recovery key is still accepted only at sequence 1,
+entries at consecutive sequences must chain, and an entry at the checkpoint's sequence must have
+the checkpoint's hash. No current version may be at a key entry's sequence, and one at the
+sequence of the checkpoint's head or of another current version must have the same entry hash. Every
+writer an item's state names must be a device those entries add. The checkpoint must be at or before
+the enrolling device's head, with the head's hash where it holds one at that sequence. The enrollment's list may hold no
+entry after that head. The checkpoint's key entries must be exactly the entries the list holds up to
+the checkpoint, with the same sequences and hashes; otherwise `verify` returns the first sequence
+that differs as `Fork`. The holder of a stolen device key, the enrolling device's included, therefore
+cannot add a device in a checkpoint's key entries. A key entry that
+adds the enrolling device must add it with the enrollment's key, and no other device may have that
+key. That key must be a point of the prime-order subgroup other than the identity, as in a device-add
+entry; otherwise `verify` returns `EnrollerKey`. The enrolling device must have signed, checked with
+the enrollment's key, and at least
+`MIN_CHECKPOINT_SIGNERS` (2) different devices must have signed in all, each other one a device the
+key entries add. The result is a `VerifiedCheckpoint`.
+
+`Checkpoint::verify_with_log` checks a checkpoint for a device that holds a log. It refuses a
+checkpoint of another vault as `OtherVault`, and checks the key entries, current versions and writers
+from the log's first device. Every key entry before the log's length must be the entry the log holds
+at that sequence, a later one must match any hash the log expects there, and the checkpoint must hold
+every key entry of the log up to its head. When the log started from a checkpoint verified with an
+enrollment, the key entries up to the enrolling device's head must be the ones the enrollment lists.
+The hash of the checkpoint's head and each current
+version's entry hash must match any hash the log holds or expects at its sequence. A log that started
+from a later checkpoint and holds no hash at the head's sequence refuses it as `BeforeStart`. A
+signature counts only when the log adds its device; one from a device that only the checkpoint
+adds is checked and not counted, and at least 2 must count.
+
+`Log::from_checkpoint` starts a log at a verified checkpoint's entry. It holds the hashes of the
+key entries and current item versions before that entry, so `check_wraps` and `open_item` can check
+and open fetched current versions with valid bodies, wraps and keys. `Log::accept` returns
+`AlreadyHeld` for those entries and refuses a different hash at a recorded sequence as a fork.
+Other entries before the checkpoint are refused as `BeforeStart`. `Log::compare` reports a head
+before the start as behind unless its hash conflicts with a recorded hash. `HeadBook::report`
+reports those conflicts as forks; a head before the start never confirms the view or counts as
+ahead. A device whose fork is proved only by heads before the start, at sequences the new log holds
+no hash for, is not listed as forked for the new log. For a checkpoint from `Checkpoint::verify`, the
+entry the log takes at the enrolling
+device's head must have the head's hash, and `Log::holds` tells when the log has reached it. Up to
+that head, the log takes a device-add or recovery-key entry only when the enrollment lists it, and at
+each sequence the list names it takes only a device-add or recovery-key entry with the listed hash; it
+refuses others as `Fork`. A list that names an item or delete entry therefore stops the log at that
+entry. A log started from a checkpoint that `verify_with_log` checked with this log keeps the
+list. For a
+checkpoint from `Checkpoint::verify_with_log`, the new log keeps what the old one knew past the
+checkpoint: the entry it takes at each later sequence the old log held or expected a hash at must
+have that hash. When the checkpoint is past the old log's head, its two signers vouch for the entries
+in between: only its key entries, head and current versions are compared with what the old log held
+or expected. A device that wants every entry checked accepts them into the old log instead.
+`ItemVersions::from_checkpoint` starts a tracker from the checkpoint's state of
+one item, on a log that holds the checkpoint's entry; it then takes the entries after it. A
+log that started from a later checkpoint refuses it as `CheckpointNotInLog`, even when it holds the
+hash of that entry, since it does not hold every entry in between. On a log
+that started from that checkpoint, holding its entry is enough. On any other log, the checkpoint
+must also pass the check `Log::accept_tombstone` makes, described below, and the item's current
+versions must match the hashes the log holds; otherwise it returns
+`CheckpointNotForLog` with the log's `Fork` or `CheckpointSigners` error.
+`ItemVersions::all_from_checkpoint` starts the trackers of every item the checkpoint holds. It makes
+the check of the checkpoint against the log once, and compares every item's current versions.
+
+A device that is behind a delete takes tombstones with `Log::accept_tombstone`, which needs a
+verified checkpoint of the same vault and first device. However the checkpoint was verified, it
+checks it against its own log as `Checkpoint::verify_with_log` does, except that a log that has
+reached the checkpoint's head does not compare its current versions again: every key entry before the
+log's length must be the entry the log holds, and, unless the log started from that checkpoint, at
+least 2 of the devices whose signatures counted must be devices the log adds, each with the key its
+signature was checked with. Otherwise it refuses
+the tombstone with `Fork` or `CheckpointSigners`. It accepts a tombstone only of an item
+version that a delete removed before the checkpoint's entry, at the next sequence of the log, and
+signed by a device the log holds. When the checkpoint holds a hash at the version's sequence, a key
+entry's or a current version's, the tombstone must have that hash, or it is refused as `Fork`. For
+every checkpoint a tombstone is given with, also one the log already holds, the entry the log takes
+at the checkpoint's sequence must have the checkpoint's hash, and so must the entries it takes at
+the sequences of the checkpoint's key entries and current versions. The first tombstone taken with a
+checkpoint compares every current version, and the ones that follow with the same checkpoint do not.
+When the log is already past the checkpoint, it must hold the checkpoint's hash, and a log that
+started from a later checkpoint and holds no hash there refuses the tombstone as `BeforeStart`.
+The device then starts its trackers from the checkpoint. A vault with one device
+cannot make a checkpoint that verifies, so back ends keep the bodies of a single-device vault.
+
+A device behind a delete counts only the checkpoint signers its own log adds. When a signer was
+added after that device's head, it can count fewer than 2: `Checkpoint::verify_with_log` returns
+`NotEnoughSigners`, and `Log::accept_tombstone` with a checkpoint verified another way returns
+`CheckpointSigners`. The device then cannot take the tombstone or reach the entries after it. A
+back end therefore keeps a deleted version's body until the signed head of every device in the
+vault names an entry of the chain the checkpoint is on, with the hash the back end holds at that
+sequence, at or past the device-add entries of at least 2 of the signers of a checkpoint that covers
+the delete. A device that is stuck behind a removed body starts a new log from that checkpoint with
+`Checkpoint::verify`. The enrolling device must be one of the checkpoint's signers, and the other
+signatures it is given must be from devices that the checkpoint's key entries add, at least 2
+signers in all.
+
 ## Byte forms
 
-`Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`, and `WrapRecord` has
-both as well. Integers are big endian. Each of these decoders reads one record and refuses
-trailing bytes, an unknown format version or entry kind, and a body over 64 KiB before reading it,
-and `Entry::from_bytes` refuses a body that does not match the header's body hash. Signatures are
-checked by the log and the head book, against keys they have verified.
+`Entry`, `EntryDraft` and `SignedHead` each have `to_bytes` and `from_bytes`. `WrapRecord`,
+`Tombstone`, `Checkpoint` and `CheckpointSignature` have both as well. Integers are big endian. Each
+of these decoders reads one record and refuses trailing bytes, an unknown format version or entry
+kind, and a body over 64 KiB before reading it, and `Entry::from_bytes` refuses a body that does not
+match the header's body hash. Signatures are checked by the log and the head book, against keys they
+have verified. An `Enrollment` has no byte form here: the caller writes and reads the enrollment code
+and makes the key-entry list from it with `KeyEntryList::new`.
+
+Each current-version record in a checkpoint holds a 16-byte device id, an 8-byte counter, an 8-byte
+sequence, the 32-byte entry hash and the 32-byte wrap-set hash. `Checkpoint::from_bytes` refuses a
+key-entry count of 0 or over 17, a key entry over the longest device add, an entry of another kind
+or vault, items out of id order, more than 16 counters or current versions in an item, a zero
+counter, a current version that is not its writer's latest or lies past the checkpoint or below the
+delete bound, and an item with neither a counter nor a delete.
 
 `read_item_header` reads a sealed body's header. It refuses a body over 64 KiB before reading it,
-an unknown format version, class or key protection, a scope or basis that is not in its one written
-form, a body under the vault key whose scope is not `AllDevices`, and a body too short for its sealed key,
+an unknown format version, class, access rule or key protection, a grace period that is out of its
+bounds or on a rule that has none, a scope or basis that is not in its one written form, a body under the vault key whose scope is not `AllDevices`, and a body too short for its sealed key,
 nonce and tag. If the item key is sealed under the vault key, its 24-byte nonce and 48-byte sealed
 key follow the header. The content's 24-byte nonce comes next. The reader treats all bytes after
 the content nonce as ciphertext, including the 16-byte tag and any appended bytes. `open_item`
@@ -277,8 +520,9 @@ authenticates the ciphertext and refuses a changed body.
 ## Tests
 
 `cargo test -p craft-vault` runs the unit tests, the multi-device tests, the item key and scope
-tests, the merge tests and the hostile-input sweep of every decoder. The fuzz target in `fuzz/`
-decodes entries, drafts, heads, item headers and wrap records and feeds entries to a log:
+tests, the secret and presence tests, the merge tests, the checkpoint and tombstone tests and the hostile-input sweep of every
+decoder. The fuzz target in `fuzz/` decodes entries, drafts, heads, item headers, wrap records,
+tombstones, checkpoints and checkpoint signatures, feeds entries to a log and checks checkpoints:
 
 ```sh
 cd fuzz && cargo +nightly fuzz run decode
