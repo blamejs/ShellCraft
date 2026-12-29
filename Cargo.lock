@@ -1864,6 +1864,7 @@ dependencies = [
 name = "craft-process"
 version = "0.1.0"
 dependencies = [
+ "child-tree-windows",
  "compio",
  "craft-testkit",
  "futures-channel",
@@ -1872,6 +1873,8 @@ dependencies = [
  "process-wrap",
  "rustix 1.1.6",
  "widestring",
+ "windows-registry",
+ "windows-spawn",
  "windows-sys 0.61.2",
 ]
 
