@@ -293,6 +293,11 @@ pub fn diff3<'a>(ancestor: &'a str, mine: &'a str, theirs: &'a str) -> Result<Ve
 /// equal changes of both are taken once, and each conflict is written as a [`MINE_MARK`] line,
 /// `mine`'s lines, a [`SPLIT_MARK`] line, `theirs`' lines and a [`THEIRS_MARK`] line.
 pub fn merge(ancestor: &str, mine: &str, theirs: &str) -> Result<Merged, DiffError> {
+    let mine_unchanged = mine == ancestor;
+    let theirs_unchanged = theirs == ancestor;
+    if mine_unchanged || theirs_unchanged || mine == theirs {
+        return merge_agreement(ancestor, if mine_unchanged { theirs } else { mine }, mine_unchanged && theirs_unchanged);
+    }
     let hunks = diff3(ancestor, mine, theirs)?;
     // A conflict can emit both sides. Reserve for those bytes, three marker lines and up to
     // three extra line breaks, using the larger newline size for the capacity estimate.
@@ -332,6 +337,17 @@ pub fn merge(ancestor: &str, mine: &str, theirs: &str) -> Result<Merged, DiffErr
         }
     }
     Ok(Merged { text, conflicts })
+}
+
+fn merge_agreement(ancestor: &str, text: &str, unchanged: bool) -> Result<Merged, DiffError> {
+    let exceeds_line_limit = |input: &str| {
+        let final_line = usize::from(!input.is_empty() && !input.ends_with('\n'));
+        memchr::memchr_iter(b'\n', input.as_bytes()).nth(MAX_DIFF_LINES - final_line).is_some()
+    };
+    if exceeds_line_limit(ancestor) || (!unchanged && exceeds_line_limit(text)) {
+        return Err(DiffError::TooManyLines);
+    }
+    Ok(Merged { text: text.to_owned(), conflicts: 0 })
 }
 
 /// Ends the text's last line, so the next mark starts a line.

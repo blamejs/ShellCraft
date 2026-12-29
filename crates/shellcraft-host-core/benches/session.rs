@@ -34,13 +34,25 @@ mod unix {
     use stats_alloc::Region;
 
     const DEADLINE: Duration = Duration::from_secs(5);
+    const FINAL_MARKER_MODE: &str = if cfg!(target_os = "macos") { "confirm" } else { "finish" };
+    #[cfg(target_os = "macos")]
+    const CLOSE_OUTPUT_CHILD: &str = "--close-output-child";
+    #[cfg(target_os = "macos")]
+    const WAIT_FOR_RELEASE: &str = "--wait-for-release";
+    #[cfg(target_os = "macos")]
+    const LEADER_CONFIRMED: &str = "leader-confirmed";
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(target_os = "macos")]
+        run_closed_output_child()?;
         let samples = if std::env::args_os().any(|arg| arg == "--quick") { 32 } else { 256 };
         let helper = pty_helper()?;
         let id = "40fd6499-7058-4776-99fe-bc11ec342166".parse::<SessionId>()?;
         round_trips(id, &helper, samples)?;
+        #[cfg(not(target_os = "macos"))]
         late_output(id, &helper)?;
+        #[cfg(target_os = "macos")]
+        final_output_before_exit(id, &helper)?;
         close_output_before_exit(id, &helper)?;
         terminal_query_round_trip(id, &helper)?;
         query_flood_does_not_stop_output(id, &helper)?;
@@ -87,6 +99,7 @@ mod unix {
         Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn late_output(id: SessionId, helper: &Path) -> io::Result<()> {
         let signal_dir = tempfile::tempdir()?;
         let release = signal_dir.path().join("release");
@@ -127,6 +140,31 @@ mod unix {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn final_output_before_exit(id: SessionId, helper: &Path) -> io::Result<()> {
+        // macOS revokes the controlling terminal when its session leader exits.
+        // Keep the shell alive until the host has observed its final output.
+        let script = r#"
+            [ "$TERM/$COLORTERM" = custom/marked ] || exit 1
+            stty raw -echo
+            printf 'final output'
+            [ "$(dd bs=1 count=1 2>/dev/null)" = g ] || exit 2
+            exit 9
+        "#;
+        let spawn = Spawn::new(FALLBACK_SHELL).arg("-c").arg(script).env("TERM", "custom").env("COLORTERM", "marked");
+        let mut session = launch(id, spawn, helper)?;
+        poll_until(&mut session, Duration::from_millis(10), |session, progress| {
+            session.phase() == SessionPhase::Live && !progress.output_closed && shows(session, 0, "final output")
+        })?;
+        session.queue_input(b"g").map_err(|_| io::Error::other("terminal did not accept the exit acknowledgment"))?;
+        poll_until(&mut session, Duration::from_millis(10), |session, progress| progress.output_closed && session.phase() != SessionPhase::Live)?;
+        if session.phase() != SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(9) }) || !shows(&session, 0, "final output") {
+            return Err(io::Error::other("terminal final output or exit status did not match"));
+        }
+        println!("final output: painted the last marker before leader exit and observed terminal closure");
+        Ok(())
+    }
+
     fn launch(id: SessionId, spawn: Spawn, helper: &Path) -> io::Result<InProcessSession> {
         let mut pending = InProcessSession::launch(id, ScreenSize { columns: 40, rows: 4 }, 16, spawn, helper)?;
         let until = Instant::now() + DEADLINE;
@@ -139,16 +177,66 @@ mod unix {
         Err(io::Error::new(io::ErrorKind::TimedOut, "terminal did not launch"))
     }
 
+    #[cfg(target_os = "macos")]
+    fn run_closed_output_child() -> io::Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let mut args = std::env::args_os().skip(1);
+        let Some(mode) = args.next() else { return Ok(()) };
+        if mode != CLOSE_OUTPUT_CHILD && mode != WAIT_FOR_RELEASE {
+            return Ok(());
+        }
+        let release = PathBuf::from(args.next().ok_or_else(|| io::Error::other("missing terminal fixture release path"))?);
+        let leader = std::process::id().to_string();
+        if mode == CLOSE_OUTPUT_CHILD {
+            // A shell may keep a terminal descriptor after redirecting stdio.
+            // Exec the benchmark itself with null stdio and keep the same session leader.
+            return Err(Command::new(std::env::current_exe()?)
+                .arg(WAIT_FOR_RELEASE)
+                .arg(&release)
+                .arg(leader)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .exec());
+        }
+        if args.next().as_deref() != Some(OsStr::new(&leader)) {
+            return Err(io::Error::other("closing terminal output changed the session leader"));
+        }
+        std::fs::write(release.with_file_name(LEADER_CONFIRMED), [])?;
+        let until = Instant::now() + DEADLINE;
+        while Instant::now() < until {
+            if release.is_file() {
+                std::process::exit(8);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "terminal fixture never received its release"))
+    }
+
     fn close_output_before_exit(id: SessionId, helper: &Path) -> io::Result<()> {
         let signal_dir = tempfile::tempdir()?;
         let release = signal_dir.path().join("release");
+        #[cfg(target_os = "macos")]
+        let spawn = Spawn::new(std::env::current_exe()?).arg(CLOSE_OUTPUT_CHILD).arg(&release);
+        #[cfg(not(target_os = "macos"))]
         let spawn = Spawn::new(FALLBACK_SHELL)
             .arg("-c")
             .arg("exec 0<&- 1>&- 2>&-; attempts=200; while [ ! -e \"$1\" ]; do attempts=$((attempts-1)); [ \"$attempts\" -gt 0 ] || exit 1; sleep 0.025; done; exit 8")
             .arg("closed-output")
             .arg(&release);
         let mut session = launch(id, spawn, helper)?;
-        poll_until(&mut session, Duration::from_millis(10), |session, progress| progress.output_closed && session.phase() == SessionPhase::Live)?;
+        #[cfg(target_os = "macos")]
+        let confirmed = release.with_file_name(LEADER_CONFIRMED);
+        poll_until(&mut session, Duration::from_millis(10), |session, progress| {
+            #[cfg(target_os = "macos")]
+            if !confirmed.is_file() {
+                return false;
+            }
+            progress.output_closed && session.phase() == SessionPhase::Live
+        })?;
         let start = Instant::now();
         let wait = Duration::from_millis(8);
         let progress = session.poll_for(wait)?;
@@ -173,13 +261,22 @@ mod unix {
             [ "$actual" = "$expected" ] || exit 2
             stty min 0 time 1
             [ -z "$(dd bs=1 count=1 2>/dev/null)" ] || exit 3
+            if [ "$1" = confirm ]; then
+                stty min 1 time 0 || exit 4
+            fi
             printf '\rqueries ok\r\n'
+            if [ "$1" = confirm ]; then
+                IFS= read -r line && [ "$line" = a ] || exit 4
+            fi
         "#;
-        let spawn = Spawn::new(FALLBACK_SHELL).arg("-c").arg(script);
+        let spawn = Spawn::new(FALLBACK_SHELL).arg("-c").arg(script).arg("queries").arg(FINAL_MARKER_MODE);
         let mut session = launch(id, spawn, helper)?;
         poll_until(&mut session, Duration::from_millis(10), |session, _| shows(session, 0, "ready"))?;
         session.set_background_color([0x12, 0x34, 0x56]);
         session.queue_input(b"g").map_err(|_| io::Error::other("terminal did not accept the query test trigger"))?;
+        if cfg!(target_os = "macos") {
+            acknowledge_marker(&mut session, 1, "queries ok")?;
+        }
         poll_until(&mut session, Duration::from_millis(10), |session, progress| progress.output_closed && session.phase() != SessionPhase::Live)?;
         if session.phase() != SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(0) }) || !shows(&session, 1, "queries ok") {
             return Err(io::Error::other("terminal queries did not return exactly one ordered reply each"));
@@ -196,17 +293,36 @@ mod unix {
             IFS= read -r line || exit 1
             case "$line" in *g) ;; *) exit 1 ;; esac
             printf 'keyboard works\r\n'
+            if [ "$1" = confirm ]; then
+                IFS= read -r line || exit 2
+                case "$line" in *a) ;; *) exit 2 ;; esac
+            fi
         "#;
-        let spawn = Spawn::new(FALLBACK_SHELL).arg("-c").arg(script);
+        let spawn = Spawn::new(FALLBACK_SHELL).arg("-c").arg(script).arg("query-flood").arg(FINAL_MARKER_MODE);
         let mut session = launch(id, spawn, helper)?;
         poll_until(&mut session, Duration::from_millis(10), |session, _| shows(session, 0, "flood survived"))?;
         if session.dropped_query_replies() == 0 {
             return Err(io::Error::other("terminal query flood did not reach the reply queue limit"));
         }
         session.queue_input(b"g\n").map_err(|_| io::Error::other("a full reply queue refused keyboard input"))?;
-        poll_until(&mut session, Duration::from_millis(10), |session, _| shows(session, 1, "keyboard works"))?;
+        if cfg!(target_os = "macos") {
+            acknowledge_marker(&mut session, 1, "keyboard works")?;
+            poll_until(&mut session, Duration::from_millis(10), |session, progress| progress.output_closed && session.phase() != SessionPhase::Live)?;
+            if session.phase() != SessionPhase::Ended(SessionEnd::ProcessExited { code: Some(0) }) {
+                return Err(io::Error::other("the terminal query flood acknowledgment did not reach the shell"));
+            }
+        } else {
+            poll_until(&mut session, Duration::from_millis(10), |session, _| shows(session, 1, "keyboard works"))?;
+        }
         println!("terminal query flood: ordinary output and keyboard input kept working with a full reply queue");
         Ok(())
+    }
+
+    fn acknowledge_marker(session: &mut InProcessSession, row: usize, marker: &str) -> io::Result<()> {
+        poll_until(session, Duration::from_millis(10), |session, progress| {
+            session.phase() == SessionPhase::Live && !progress.output_closed && shows(session, row, marker)
+        })?;
+        session.queue_input(b"a\n").map_err(|_| io::Error::other("terminal did not accept the marker acknowledgment"))
     }
 
     fn canonical_input_keeps_its_line(id: SessionId, helper: &Path) -> io::Result<()> {

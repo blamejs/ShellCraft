@@ -455,6 +455,7 @@ impl FormBody {
         progress: Arc<Progress>,
         failure: Arc<OnceLock<CallError>>,
     ) -> Self {
+        let piece_len = usize::try_from(file_len).unwrap_or(PIECE).min(PIECE);
         Self {
             head: Some(Bytes::from(framed.head)),
             file,
@@ -462,7 +463,7 @@ impl FormBody {
             ended: false,
             tail: Some(Bytes::from(framed.tail)),
             size,
-            piece: vec![0; PIECE].into_boxed_slice(),
+            piece: vec![0; piece_len].into_boxed_slice(),
             progress,
             failure,
         }
