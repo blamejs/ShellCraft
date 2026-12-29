@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::device::DeviceId;
-use crate::marker::{BOM, MarkerInText, MarkerLine, Markers, absolute_line_number, strip_break};
+use crate::marker::{BOM, MarkerCandidate, MarkerInText, Markers, absolute_line_number, strip_break};
 
 /// The most bytes a managed file holds. A larger file is shown, not managed.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
@@ -44,7 +44,7 @@ pub enum ComposeError {
 /// writes both markers, so the device's place in the file stays marked.
 pub fn compose(scope: Scope, base: &str, section: &str, device: &DeviceId, markers: &Markers) -> Result<String, ComposeError> {
     if scope == Scope::SharedBase {
-        return Ok(shared_composition(base, section, device, markers)?.parts().concat());
+        return Ok(shared_composition(base, section, device, markers)?.render(device, markers));
     }
     if !section.is_empty() {
         return Err(ComposeError::SectionOutsideSharedBase);
@@ -68,34 +68,43 @@ fn shared_composition<'a>(base: &'a str, section: &'a str, device: &DeviceId, ma
     validate_base(base, section, markers)?;
     markers.check_text(section).map_err(ComposeError::MarkerInSection)?;
     let newline = if base.contains("\r\n") || section.contains("\r\n") { "\r\n" } else { "\n" };
-    let composition = SharedComposition {
-        base,
-        section,
-        begin: markers.begin(device),
-        end: markers.end(device),
-        newline,
-        base_break: base_final_break(base, newline),
-        section_break: final_break(section, newline),
-    };
-    if composition.parts().iter().map(|part| part.len()).sum::<usize>() > MAX_FILE_BYTES {
+    let base_break = base_final_break(base, newline);
+    let section_break = final_break(section, newline);
+    let length = base.len()
+        + base_break.len()
+        + markers.line_len(device, "begin")
+        + newline.len()
+        + section.len()
+        + section_break.len()
+        + markers.line_len(device, "end")
+        + newline.len();
+    if length > MAX_FILE_BYTES {
         return Err(ComposeError::TooLarge);
     }
-    Ok(composition)
+    Ok(SharedComposition { base, section, newline, base_break, section_break, length })
 }
 
 struct SharedComposition<'a> {
     base: &'a str,
     section: &'a str,
-    begin: String,
-    end: String,
     newline: &'static str,
     base_break: &'static str,
     section_break: &'static str,
+    length: usize,
 }
 
 impl SharedComposition<'_> {
-    fn parts(&self) -> [&str; 8] {
-        [self.base, self.base_break, &self.begin, self.newline, self.section, self.section_break, &self.end, self.newline]
+    fn render(self, device: &DeviceId, markers: &Markers) -> String {
+        let mut text = String::with_capacity(self.length);
+        text.push_str(self.base);
+        text.push_str(self.base_break);
+        markers.write_line(&mut text, device, "begin");
+        text.push_str(self.newline);
+        text.push_str(self.section);
+        text.push_str(self.section_break);
+        markers.write_line(&mut text, device, "end");
+        text.push_str(self.newline);
+        text
     }
 }
 
@@ -186,10 +195,9 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
         /// Inside the section, which starts at this byte offset after the begin marker on this
         /// line.
         Inside(usize, usize, &'a str),
-        After,
     }
     let mut at = At::Before;
-    let (mut before_end, mut section, mut after_start) = (file.len(), None, file.len());
+    let mut before_end = file.len();
     let remaining = markers.marker_search_tail(file);
     let skipped = file.len() - remaining.len();
     let mut offset = skipped;
@@ -197,28 +205,29 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
         let n = i + 1;
         let next = offset + raw.len();
         let line = strip_break(raw);
-        if let Some(kind) = markers.classify(line) {
+        if let Some(kind) = markers.candidate(line) {
             let damaged = |kind| Damaged { kind, line: absolute_line_number(file, skipped, n), text: line.to_owned() };
             if scope != Scope::SharedBase {
                 return Err(damaged(DamageKind::MarkerOutsideSharedBase));
             }
-            match (kind, &at) {
-                (MarkerLine::UnknownVersion, _) => return Err(damaged(DamageKind::UnknownVersion)),
-                (MarkerLine::Unreadable, _) => return Err(damaged(DamageKind::Unreadable)),
-                (MarkerLine::Begin(id) | MarkerLine::End(id), _) if &id != device => return Err(damaged(DamageKind::OtherDevice(id))),
-                (MarkerLine::Begin(_), At::Before) => {
+            match (device_marker(kind, device).map_err(damaged)?, &at) {
+                (DeviceMarker::Begin, At::Before) => {
                     // A byte order mark at the start of the file stays with the text before the
                     // section, so the file reads back as it was written.
                     before_end = if offset == 0 { line.len() - line.trim_start_matches(BOM).len() } else { offset };
                     at = At::Inside(next, n, line);
                 }
-                (MarkerLine::End(_), At::Inside(start, _, _)) => {
-                    section = Some(file.get(*start..offset).unwrap_or_default());
-                    after_start = next;
-                    at = At::After;
+                (DeviceMarker::End, At::Inside(start, _, _)) => {
+                    let after = file.get(next..).unwrap_or_default();
+                    if !after.is_empty() {
+                        check_trailing_markers(file, after, device, markers)?;
+                    }
+                    let before = file.get(..before_end).unwrap_or_default();
+                    let section = Some(file.get(*start..offset).unwrap_or_default());
+                    return Ok(FileParts { before, section, after });
                 }
-                (MarkerLine::End(_), At::Before) => return Err(damaged(DamageKind::EndWithoutBegin)),
-                (_, _) => return Err(damaged(DamageKind::Repeated)),
+                (DeviceMarker::End, At::Before) => return Err(damaged(DamageKind::EndWithoutBegin)),
+                (DeviceMarker::Begin, At::Inside(..)) => return Err(damaged(DamageKind::Repeated)),
             }
         }
         offset = next;
@@ -229,12 +238,42 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
     // `compose` always writes the markers unindented, so in a file without a section an indented
     // one was changed outside the program.
     if scope == Scope::SharedBase
-        && section.is_none()
         && let Some((n, line)) = markers.first_indented_marker(remaining)
     {
         return Err(Damaged { kind: DamageKind::Indented, line: absolute_line_number(file, skipped, n), text: line.to_owned() });
     }
-    Ok(FileParts { before: file.get(..before_end).unwrap_or_default(), section, after: file.get(after_start..).unwrap_or_default() })
+    Ok(FileParts { before: file, section: None, after: "" })
+}
+
+enum DeviceMarker {
+    Begin,
+    End,
+}
+
+fn device_marker(marker: MarkerCandidate<'_>, device: &DeviceId) -> Result<DeviceMarker, DamageKind> {
+    match marker {
+        MarkerCandidate::UnknownVersion => Err(DamageKind::UnknownVersion),
+        MarkerCandidate::Unreadable => Err(DamageKind::Unreadable),
+        // An exact match can reuse the current device ID's validation.
+        MarkerCandidate::Begin(id) | MarkerCandidate::End(id) if id != device.as_str() => {
+            Err(DeviceId::parse(id).map(DamageKind::OtherDevice).unwrap_or(DamageKind::Unreadable))
+        }
+        MarkerCandidate::Begin(_) => Ok(DeviceMarker::Begin),
+        MarkerCandidate::End(_) => Ok(DeviceMarker::End),
+    }
+}
+
+fn check_trailing_markers(file: &str, after: &str, device: &DeviceId, markers: &Markers) -> Result<(), Damaged> {
+    let remaining = markers.marker_search_tail(after);
+    let skipped = file.len() - remaining.len();
+    for (i, raw) in remaining.split_inclusive('\n').enumerate() {
+        let line = strip_break(raw);
+        if let Some(marker) = markers.candidate(line) {
+            let kind = device_marker(marker, device).err().unwrap_or(DamageKind::Repeated);
+            return Err(Damaged { kind, line: absolute_line_number(file, skipped, i + 1), text: line.to_owned() });
+        }
+    }
+    Ok(())
 }
 
 /// What changed in a managed file since its last write, from [`local_edit`].
@@ -279,8 +318,7 @@ impl Parts {
     /// The edit assigned to the base: the base becomes the text outside the section, and the
     /// section stays as the file holds it. Returns `(base, section)`.
     pub fn into_base(self) -> (String, String) {
-        let mut base = self.before;
-        base.push_str(&self.after);
+        let base = append_text(self.before, self.after);
         (base, self.section.unwrap_or_default())
     }
 
@@ -298,12 +336,22 @@ impl Parts {
         let base = base.strip_prefix(BOM).unwrap_or(base);
         let tail = before.strip_prefix(base)?;
         let added = ["\n", "\r\n"].iter().find_map(|nl| tail.strip_prefix(base_final_break(base, nl)))?;
-        let mut section = added.to_owned();
-        section.push_str(self.section.as_deref().unwrap_or_default());
-        section.push_str(&self.after);
+        let section = if added.is_empty() {
+            append_text(self.section.unwrap_or_default(), self.after)
+        } else {
+            [added, self.section.as_deref().unwrap_or_default(), &self.after].concat()
+        };
         let base = if bom { format!("{BOM}{base}") } else { base.to_owned() };
         Some((base, section))
     }
+}
+
+fn append_text(mut text: String, suffix: String) -> String {
+    if text.is_empty() {
+        return suffix;
+    }
+    text.push_str(&suffix);
+    text
 }
 
 impl fmt::Display for ComposeError {
