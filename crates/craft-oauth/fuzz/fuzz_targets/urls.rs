@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::LazyLock;
 
-use craft_oauth::{AuthorizationFlow, Endpoints, Error, Field, TokenClient};
+use craft_oauth::{AuthorizationFlow, Endpoints, Error, Field, Proxy, TokenClient};
 use libfuzzer_sys::fuzz_target;
 
 const AUTHORIZE: &str = "https://auth.example/authorize";
@@ -30,8 +30,18 @@ fn on_allowlist(authority: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip == IpAddr::from(Ipv6Addr::LOCALHOST) || ip == IpAddr::from([192, 0, 2, 7]))
 }
 
-// The same bytes as an authorization endpoint, a token endpoint, a redirect URI, an allowlist entry
-// and a token URL checked against an allowlist. Each is accepted with the checks the crate
+/// Whether `host`, read without the crate, is an IP address, an IPv6 address in brackets, or a DNS
+/// name within the length limits of DNS.
+fn proxy_host(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.strip_suffix(']').is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok());
+    }
+    let label = |label: &str| (1..=63).contains(&label.len()) && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    host.parse::<IpAddr>().is_ok() || (host.len() <= 253 && host.split('.').all(label))
+}
+
+// The same bytes as an authorization endpoint, a token endpoint, a redirect URI, an allowlist entry,
+// a proxy host and a token URL checked against an allowlist. Each is accepted with the checks the crate
 // documents, or refused with the error for its field.
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else { return };
@@ -69,6 +79,10 @@ fuzz_target!(|data: &[u8]| {
             assert!(bracketed.unwrap_or(text).parse::<IpAddr>().is_ok() || !text.contains(':'), "an allowlist entry has a port");
         }
         Err(error) => assert_eq!(error, Error::Invalid(Field::AllowedHost)),
+    }
+    match Proxy::new(text, 8080) {
+        Ok(_) => assert!(proxy_host(text), "an accepted proxy host is not an address or a DNS name"),
+        Err(error) => assert!(error == Error::Invalid(Field::Proxy) && text.parse::<IpAddr>().is_err(), "an address was refused as a proxy host"),
     }
     let allowed = text.strip_prefix("https://").is_some_and(|rest| on_allowlist(rest.split(['/', '?']).next().unwrap_or_default()));
     match CLIENT.check_host(text) {

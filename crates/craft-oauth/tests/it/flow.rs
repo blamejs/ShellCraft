@@ -48,11 +48,14 @@ fn a_pasted_code_may_hold_query_characters() {
     let flow = AuthorizationFlow::new(endpoints(), PASTE_PAGE).unwrap();
     let state = param(&flow.authorization_url(), "state").unwrap();
     // Codes that read as query strings too: the `state` after the last `#` ties them to the flow.
-    let query_like = ["code=abc", "state=abc", "abc&error=def", "abc&state=def", "code=a&code=b", "code=a#b"];
+    let query_like = ["code=abc", "error=abc", "state=abc", "abc&code=def", "abc&error=def", "abc&state=def", "code=a&code=b", "code=a#b"];
     for code in ["abc?def", "abc&def", "abc=def", "a#b", "abc def"].into_iter().chain(query_like) {
         let pasted = flow.check_pasted(&format!("{code}#{state}"));
-        assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).ok().as_deref(), Some(code));
+        assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).ok().as_deref(), Some(code), "{code}");
     }
+    // A query with a fragment and its own `state` is still read as a query.
+    let pasted = flow.check_pasted(&format!("code=abc&state={state}#_=_"));
+    assert_eq!(pasted.map(|code| code.expose_secret().to_owned()).ok().as_deref(), Some("abc"));
 }
 
 #[test]
@@ -118,6 +121,9 @@ fn a_pasted_code_without_this_flows_state_is_refused() {
     let cases = [
         ("abc123".to_owned(), Error::MissingState),
         ("code=abc123".to_owned(), Error::MissingState),
+        ("code=abc123#".to_owned(), Error::MissingState),
+        ("code=abc123#_=_".to_owned(), Error::MissingState),
+        (format!("code=abc123#{other}"), Error::MissingState),
         (format!("abc123#{other}"), Error::StateMismatch),
         (format!("abc123#{}", &state[..42]), Error::StateMismatch),
         (format!("{PASTE_PAGE}?code=abc123&state={other}"), Error::StateMismatch),
@@ -160,8 +166,9 @@ fn a_pasted_provider_denial_preserves_its_error_code() {
 #[test]
 fn provider_data_outside_the_rules_is_refused() {
     let invalid = |field| Err(Error::Invalid(field));
-    let cases: [(&str, &str, &str, &[&str], &[(&str, &str)], Result<(), Error>); 20] = [
+    let cases: [(&str, &str, &str, &[&str], &[(&str, &str)], Result<(), Error>); 21] = [
         ("https://auth.example/a?scope=x", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
+        ("https://auth.example/a?%73tat%65=x", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
         ("https://auth.example/a?tenant=a", TOKEN, CLIENT, &[], &[("tenant", "b")], invalid(Field::ExtraParam)),
         ("http://auth.example/a", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),
         ("https://auth.example/a#f", TOKEN, CLIENT, &[], &[], invalid(Field::AuthorizeUrl)),

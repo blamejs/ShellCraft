@@ -13,6 +13,13 @@ craft-oauth = { path = "..", features = ["fuzzing", "https"] }
 form_urlencoded = "1"
 
 [[bin]]
+name = "connect"
+path = "fuzz_targets/connect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "endpoints"
 path = "fuzz_targets/endpoints.rs"
 test = false
