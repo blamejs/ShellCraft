@@ -353,11 +353,11 @@ the commit, and each benchmark's status and run time. When a benchmark fails to 
 output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. Before the first
 build, the run removes the report and the files of its benchmarks that an earlier run left in the
 folder, and stops with an error when one of them cannot be removed. The report names the host by the
-value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
-to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
-request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
-row names a bench target the workspace does not have or a set lists a row twice. The platform set
-writes an empty report until its first benchmark is added.
+value of `BENCH_HOST` when it is set. `--out <dir>` resolves relative paths from the workspace root
+and uses absolute paths as given. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`,
+and the pull request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
+row names a bench target the workspace does not have or a set lists a row twice. If no platform
+benchmark matches the host, the report contains no runs.
 
 CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
 `cargo xtask bench --platform` on each operating system it measures and list the results in its
