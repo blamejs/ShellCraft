@@ -4,6 +4,8 @@
 //! host workers so both can make progress independently.
 
 use std::io;
+use std::os::windows::io::{AsHandle, OwnedHandle};
+use std::time::Duration;
 
 pub use conpty_oxide::ExitStatus;
 pub use conpty_oxide::blocking::Command as CommandBuilder;
@@ -16,6 +18,16 @@ use crate::PtySize;
 pub struct ConPty {
     child: Child,
     controller: PtyController,
+}
+
+/// A wait for the shell leader that owns neither the console nor its job.
+pub struct LeaderWait(OwnedHandle);
+
+impl LeaderWait {
+    /// Waits for the shell leader on a dedicated worker. Dropping a managed `ConPty` stops its job.
+    pub fn wait(self) -> io::Result<()> {
+        if child_tree_windows::wait_exit(&self.0, Duration::MAX)? { Ok(()) } else { Err(io::Error::other("Waiting for the shell leader timed out")) }
+    }
 }
 
 /// Independent handles for a host's input and output workers.
@@ -53,6 +65,11 @@ impl ConPty {
     pub fn size(&self) -> PtySize {
         let size = self.controller.size();
         PtySize::cells(size.rows(), size.cols())
+    }
+
+    /// Duplicates the already-owned shell handle so a worker can wait independently of the pipes.
+    pub fn leader_wait(&self) -> io::Result<LeaderWait> {
+        self.child.as_handle().try_clone_to_owned().map(LeaderWait)
     }
 
     /// Checks for the attached child's exit without waiting.
