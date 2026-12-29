@@ -58,6 +58,7 @@ const END_TO_END: &[Bench] = &[
 /// names. The pull request that adds one of these benchmarks adds its row here, in order by package
 /// and target.
 const PLATFORM: &[PlatformBench] = &[
+    PlatformBench { bench: Bench { package: "craft-process", target: "process" }, os: &["windows"] },
     PlatformBench { bench: Bench { package: "craft-pty", target: "pty" }, os: &["linux", "macos", "windows"] },
     PlatformBench { bench: Bench { package: "shellcraft-host-core", target: "session" }, os: &["linux"] },
 ];
