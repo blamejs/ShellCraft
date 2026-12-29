@@ -1,6 +1,6 @@
 //! A native input and screen round trip through a packaged PTY helper.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[global_allocator]
 static GLOBAL: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
@@ -9,7 +9,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     unix::run()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "session/windows.rs"]
+mod windows;
+
+#[cfg(windows)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    windows::run()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn main() {}
 
 #[cfg(unix)]
