@@ -306,8 +306,7 @@ impl Parts {
     /// The edit assigned to the base: the base becomes the text outside the section, and the
     /// section stays as the file holds it. Returns `(base, section)`.
     pub fn into_base(self) -> (String, String) {
-        let mut base = self.before;
-        base.push_str(&self.after);
+        let base = append_text(self.before, self.after);
         (base, self.section.unwrap_or_default())
     }
 
@@ -325,12 +324,22 @@ impl Parts {
         let base = base.strip_prefix(BOM).unwrap_or(base);
         let tail = before.strip_prefix(base)?;
         let added = ["\n", "\r\n"].iter().find_map(|nl| tail.strip_prefix(base_final_break(base, nl)))?;
-        let mut section = added.to_owned();
-        section.push_str(self.section.as_deref().unwrap_or_default());
-        section.push_str(&self.after);
+        let section = if added.is_empty() {
+            append_text(self.section.unwrap_or_default(), self.after)
+        } else {
+            [added, self.section.as_deref().unwrap_or_default(), &self.after].concat()
+        };
         let base = if bom { format!("{BOM}{base}") } else { base.to_owned() };
         Some((base, section))
     }
+}
+
+fn append_text(mut text: String, suffix: String) -> String {
+    if text.is_empty() {
+        return suffix;
+    }
+    text.push_str(&suffix);
+    text
 }
 
 impl fmt::Display for ComposeError {
