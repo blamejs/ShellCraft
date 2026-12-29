@@ -484,11 +484,12 @@ impl Preview {
         if self.palette || self.focus_screen {
             return;
         }
+        let popup_id = ctx.read_response(opener).map(|button| egui::Popup::default_response_id(&button));
+        if popup_id.is_some_and(|id| egui::Popup::is_id_open(ctx, id)) {
+            return;
+        }
         let focused = ctx.memory(|memory| memory.focused());
-        let focused_closed_menu = focused
-            .and_then(|id| ctx.read_response(id))
-            .zip(ctx.read_response(opener))
-            .is_some_and(|(focused, button)| focused.layer_id.id == egui::Popup::default_response_id(&button));
+        let focused_closed_menu = focused.and_then(|id| ctx.read_response(id)).is_some_and(|focused| Some(focused.layer_id.id) == popup_id);
         if focused.is_none_or(|id| id == opener) || focused_closed_menu {
             ctx.memory_mut(|memory| memory.request_focus(opener));
         }
@@ -1784,6 +1785,42 @@ mod tests {
             assert_eq!(egui::Popup::is_id_open(&stage.ctx, egui::Popup::default_response_id(&project_button)), reopen);
             assert_eq!(stage.settled(width).tree.focus, project.accesskit_id());
         }
+    }
+
+    #[test]
+    fn releasing_escape_keeps_focus_inside_a_project_menu_reopened_by_pointer() {
+        let mut stage = Stage::new(Screen::Terminal);
+        let width = 900.0;
+        let event = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let tap = |key| vec![event(key, true), event(key, false)];
+
+        let _ = stage.settled(width);
+        let _ = stage.frame_with_events(width, tap(Key::Tab));
+        let opener = stage.ctx.memory(|memory| memory.focused()).unwrap();
+        let button = stage.ctx.read_response(opener).unwrap();
+        let popup_id = egui::Popup::default_response_id(&button);
+        let _ = stage.frame_with_events(width, tap(Key::Enter));
+        let _ = stage.settled(width);
+        assert!(egui::Popup::is_id_open(&stage.ctx, popup_id));
+        let _ = stage.frame_with_events(width, tap(Key::ArrowDown));
+        let _ = stage.frame_with_events(width, vec![event(Key::Escape, true)]);
+        assert!(!egui::Popup::is_id_open(&stage.ctx, popup_id));
+
+        let _ = stage.frame_with_events(width, tap(Key::Tab));
+        let pos = stage.ctx.read_response(opener).unwrap().rect.center();
+        let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let _ = stage.frame_with_events(width, vec![egui::Event::PointerMoved(pos), click(true)]);
+        let _ = stage.frame_with_events(width, vec![click(false)]);
+        let _ = stage.settled(width);
+        assert!(egui::Popup::is_id_open(&stage.ctx, popup_id));
+        let _ = stage.frame_with_events(width, tap(Key::ArrowDown));
+        let menu = stage.settled(width);
+        let entry = stage.ctx.memory(|memory| memory.focused()).unwrap();
+        assert_eq!(stage.ctx.read_response(entry).unwrap().layer_id.id, popup_id);
+        assert_eq!(menu.node(entry.accesskit_id()).label(), Some(PROJECT));
+
+        let released = stage.frame_with_events(width, vec![event(Key::Escape, false)]);
+        assert_eq!(released.tree.focus, entry.accesskit_id());
     }
 
     #[test]
