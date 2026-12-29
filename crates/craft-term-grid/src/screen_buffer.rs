@@ -7,10 +7,17 @@ use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId, next_row_id};
 #[derive(Clone, Copy)]
 pub(super) struct SavedCursor {
     pub(super) cursor: Cursor,
+    pub(super) retained: Option<RetainedCursor>,
     pub(super) auto_wrap: bool,
     pub(super) pending_wrap: bool,
     pub(super) wide_trail_hidden: bool,
     pub(super) origin_mode: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RetainedCursor {
+    pub(super) row: usize,
+    pub(super) id: RowId,
 }
 
 #[derive(Default)]
@@ -52,7 +59,7 @@ impl RetainedRows {
 
 impl Default for SavedCursor {
     fn default() -> Self {
-        Self { cursor: Cursor::default(), auto_wrap: true, pending_wrap: false, wide_trail_hidden: false, origin_mode: false }
+        Self { cursor: Cursor::default(), retained: None, auto_wrap: true, pending_wrap: false, wide_trail_hidden: false, origin_mode: false }
     }
 }
 
@@ -117,6 +124,39 @@ impl ScreenBuffer {
         Some(StoredRow { cells, wrap_at: effective_wrap_column(cells, self.wrap_at[slot]), id: self.row_ids[slot] })
     }
 
+    pub(super) fn visible_start(&self) -> usize {
+        self.above.row_ids.len() + self.history_len
+    }
+
+    pub(super) fn logical_line_start(&self, mut row: usize, columns: usize, rows: usize) -> usize {
+        while let Some(previous) = row.checked_sub(1) {
+            if self.stored_row(previous, columns, rows).is_none_or(|row| row.wrap_at.is_none()) {
+                break;
+            }
+            row = previous;
+        }
+        row
+    }
+
+    pub(super) fn saved_position(&self, columns: usize, rows: usize) -> (SavedCursor, usize) {
+        let mut saved = self.saved_cursor;
+        let fallback = self.visible_start() + saved.cursor.row;
+        let Some(anchor) = saved.retained else { return (saved, fallback) };
+        let has_anchor = |row| self.stored_row(row, columns, rows).is_some_and(|stored| stored.id == anchor.id);
+        if has_anchor(anchor.row) {
+            return (saved, anchor.row);
+        }
+        // Output may shift the ring after resize. Match the retained row's identity before
+        // trusting an old position, and use the saved viewport fallback after its eviction.
+        if let Some(row) = (0..self.visible_start() + rows + self.below.row_ids.len()).find(|&row| has_anchor(row)) {
+            return (saved, row);
+        }
+        saved.retained = None;
+        saved.pending_wrap = false;
+        saved.wide_trail_hidden = false;
+        (saved, fallback)
+    }
+
     pub(super) fn clear_resize_context(&mut self) {
         self.above.clear();
         self.below.clear();
@@ -143,6 +183,7 @@ impl Grid {
     pub(super) fn save_cursor(&mut self) {
         self.screen.saved_cursor = SavedCursor {
             cursor: self.cursor,
+            retained: None,
             auto_wrap: self.auto_wrap,
             pending_wrap: self.pending_wrap,
             wide_trail_hidden: self.cursor_wide_trail_hidden,
@@ -151,13 +192,13 @@ impl Grid {
     }
 
     pub(super) fn restore_cursor(&mut self) {
-        let SavedCursor { cursor, auto_wrap, pending_wrap, wide_trail_hidden, origin_mode } = self.screen.saved_cursor;
+        let SavedCursor { cursor, retained, auto_wrap, pending_wrap, wide_trail_hidden, origin_mode } = self.screen.saved_cursor;
         self.scroll_region.origin_mode = origin_mode;
         let row = if origin_mode { cursor.row.clamp(self.scroll_region.top, self.scroll_region.bottom) } else { cursor.row };
         self.set_cursor(row, cursor.column);
         self.auto_wrap = auto_wrap;
-        self.pending_wrap = pending_wrap;
-        self.cursor_wide_trail_hidden = wide_trail_hidden && row == cursor.row;
+        self.pending_wrap = pending_wrap && retained.is_none();
+        self.cursor_wide_trail_hidden = wide_trail_hidden && retained.is_none() && row == cursor.row;
     }
 
     pub(super) fn switch_screen(&mut self, alternate: bool, mode: ScreenSwitch) {

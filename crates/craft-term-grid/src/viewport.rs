@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use crate::damage::RowDamage;
 use crate::reflow::BufferView;
-use crate::screen_buffer::{RetainedRows, SavedCursor, ScreenBuffer};
+use crate::screen_buffer::{RetainedCursor, RetainedRows, SavedCursor, ScreenBuffer};
 use crate::scroll_region::ScrollRegion;
 use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, ReflowCursor, ReflowedLine, RowId, next_row_id};
 
@@ -144,26 +144,28 @@ impl ReflowedViewport {
         Ok(screen)
     }
 
-    fn project_saved_cursor(&self, view: BufferView<'_>) -> Result<SavedCursor, GridError> {
-        let saved = view.screen.saved_cursor;
-        let row = view.screen.above.row_ids.len() + view.screen.history_len + saved.cursor.row;
-        let saved_view = BufferView {
-            cursor: ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap },
-            cursor_wide_trail_hidden: saved.wide_trail_hidden,
-            ..view
-        };
+    fn project_saved_cursor(&self, view: BufferView<'_>, replacement: &ScreenBuffer) -> Result<SavedCursor, GridError> {
+        let saved = view.saved_cursor;
+        let saved_view = view.with_saved_cursor();
         let fallback = SavedCursor { auto_wrap: saved.auto_wrap, ..SavedCursor::default() };
-        let Some((mut line, _)) = saved_view.capture_line(row)? else { return Ok(fallback) };
+        let Some((mut line, _)) = saved_view.capture_line(saved_view.cursor_row)? else { return Ok(fallback) };
         line.set_columns(self.columns)?;
         let Some(cursor) = line.cursor() else { return Ok(fallback) };
         let first = self.lines.iter().find(|entry| entry.line.id() == line.id()).ok_or(GridError::Empty)?.first_row;
         let absolute = first + cursor.position.row;
         let visible = self.visible_rows();
+        let retained = if visible.contains(&absolute) {
+            None
+        } else {
+            let id = replacement.stored_row(absolute, self.columns, self.height).ok_or(GridError::Empty)?.id;
+            Some(RetainedCursor { row: absolute, id })
+        };
         Ok(SavedCursor {
             cursor: Cursor { row: absolute.saturating_sub(visible.start).min(self.height - 1), column: cursor.position.column },
+            retained,
             auto_wrap: saved.auto_wrap,
-            pending_wrap: self.visible_rows().contains(&absolute) && cursor.pending_wrap,
-            wide_trail_hidden: self.visible_rows().contains(&absolute) && self.columns == 1 && line.cursor_wide_trail(),
+            pending_wrap: cursor.pending_wrap,
+            wide_trail_hidden: self.columns == 1 && line.cursor_wide_trail(),
             origin_mode: saved.origin_mode,
         })
     }
@@ -182,19 +184,20 @@ impl Grid {
     pub fn resized(&self, columns: usize, rows: usize) -> Result<Self, GridError> {
         let active = self.active_buffer_view();
         let saved = self.inactive_screen.saved_cursor;
-        let inactive = BufferView {
-            screen: &self.inactive_screen,
-            columns: self.columns,
-            rows: self.rows,
-            cursor: ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap },
-            cursor_wide_trail_hidden: saved.wide_trail_hidden,
-        };
+        let inactive = BufferView::new(
+            &self.inactive_screen,
+            self.columns,
+            self.rows,
+            ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap },
+            saved.wide_trail_hidden,
+        )
+        .with_saved_cursor();
         let mut serial = self.next_row_serial;
         let primary_history = self.primary_history;
         let mut resize_buffer = |view: BufferView<'_>, primary: bool| -> Result<_, GridError> {
             let viewport = view.reflow_viewport(columns, rows)?;
             let mut buffer = viewport.materialize(primary.then_some(primary_history), &mut serial)?;
-            buffer.saved_cursor = viewport.project_saved_cursor(view)?;
+            buffer.saved_cursor = viewport.project_saved_cursor(view, &buffer)?;
             Ok((buffer, viewport.cursor(), viewport.cursor_wide_trail))
         };
         let (screen, cursor, cursor_wide_trail) = resize_buffer(active, !self.alternate_active)?;

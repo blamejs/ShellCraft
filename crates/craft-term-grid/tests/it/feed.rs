@@ -179,6 +179,46 @@ fn resizing_preserves_both_screen_buffers_and_the_saved_primary_cursor() -> Resu
 }
 
 #[test]
+fn resizing_retains_saved_cursors_on_both_sides_of_the_viewport() -> Result<(), GridError> {
+    for (saved_row, active_row, setup) in [(0, 2, b"\x1b[1;3H\x1b7\x1b[3;2H"), (2, 0, b"\x1b[3;3H\x1b7\x1b[1;2H")] {
+        let mut grid = Grid::new(4, 3, 2)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, b"one\r\ntwo\r\nend");
+        feed.advance(&mut grid, setup);
+        assert_eq!(grid.cursor().row, active_row);
+
+        let mut narrow = grid.resized(4, 1)?;
+        feed.advance(&mut narrow, b"\x1b8");
+        assert_eq!(narrow.cursor(), Cursor { row: 0, column: 2 });
+
+        let mut restored = narrow.resized(4, 3)?;
+        feed.advance(&mut restored, b"\x1b8");
+        assert_eq!(restored.cursor(), Cursor { row: saved_row, column: 2 });
+    }
+    Ok(())
+}
+
+#[test]
+fn alternate_screen_row_identity_includes_its_retained_line_head() -> Result<(), GridError> {
+    let mut grid = Grid::new(3, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[?1049habcdef");
+    let id = grid.row_id(0).ok_or(GridError::Empty)?;
+    assert_eq!(grid.row_id(1), Some(id));
+
+    let mut narrow = grid.resized(1, 1)?;
+    assert_eq!(narrow.cell(0, 0), Some(Cell::Single('f')));
+    assert_eq!(narrow.row_id(0), Some(id));
+    let restored = narrow.resized(3, 2)?;
+    assert_eq!(restored.row_id(restored.cursor().row), Some(id));
+
+    feed.advance(&mut narrow, b"g");
+    assert_eq!(narrow.cell(0, 0), Some(Cell::Single('g')));
+    assert_eq!(narrow.row_id(0), Some(id));
+    Ok(())
+}
+
+#[test]
 fn resizing_through_one_column_restores_a_cursor_on_a_wide_trail() -> Result<(), GridError> {
     let mut grid = Grid::new(4, 2, 0)?;
     let mut feed = TerminalFeed::new();

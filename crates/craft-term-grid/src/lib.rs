@@ -187,26 +187,23 @@ impl Grid {
 
     /// The logical-line identity for a visible row.
     pub fn row_id(&self, row: usize) -> Option<RowId> {
-        (row < self.rows).then(|| self.logical_row_id(self.screen.history_len + row))
+        if row >= self.rows {
+            return None;
+        }
+        self.logical_row_id(self.screen.visible_start() + row)
     }
 
     /// The logical-line identity for a history row, with the oldest row first.
     pub fn history_row_id(&self, row: usize) -> Option<RowId> {
-        (row < self.screen.history_len).then(|| self.logical_row_id(row))
-    }
-
-    fn logical_line_start(&self, mut row: usize) -> usize {
-        while let Some(previous) = row.checked_sub(1) {
-            if self.screen.wrap_at[self.stored_row_slot(previous)].is_none() {
-                break;
-            }
-            row = previous;
+        if row >= self.screen.history_len {
+            return None;
         }
-        row
+        self.logical_row_id(self.screen.above.row_ids.len() + row)
     }
 
-    fn logical_row_id(&self, row: usize) -> RowId {
-        self.screen.row_ids[self.stored_row_slot(self.logical_line_start(row))]
+    fn logical_row_id(&self, row: usize) -> Option<RowId> {
+        let start = self.screen.logical_line_start(row, self.columns, self.rows);
+        self.screen.stored_row(start, self.columns, self.rows).map(|stored| stored.id)
     }
 
     fn stored_row_slot(&self, row: usize) -> usize {
@@ -240,7 +237,12 @@ impl Grid {
     fn scroll(&mut self) {
         self.cursor_wide_trail_hidden = false;
         if !self.screen.above.row_ids.is_empty() || !self.screen.below.row_ids.is_empty() {
+            let continued = if self.screen.above.wrap_at.last().is_some_and(Option::is_some) { self.row_id(0) } else { None };
             self.screen.clear_resize_context();
+            if let Some(id) = continued {
+                let first = self.screen_row(0);
+                self.screen.row_ids[first] = id;
+            }
         }
         let capacity = self.screen.wrap_at.len() - self.rows;
         let evicts = self.screen.history_len == capacity;
@@ -266,10 +268,12 @@ impl Grid {
 
     fn erase_history(&mut self) {
         if self.screen.history_len != 0 {
-            let id = self.logical_row_id(self.screen.history_len);
+            let id = self.row_id(0);
             self.screen.history_len = 0;
-            let oldest = self.screen_row(0);
-            self.screen.row_ids[oldest] = id;
+            if let Some(id) = id {
+                let oldest = self.screen_row(0);
+                self.screen.row_ids[oldest] = id;
+            }
         }
     }
 

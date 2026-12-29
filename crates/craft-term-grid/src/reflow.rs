@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::screen_buffer::ScreenBuffer;
+use crate::screen_buffer::{SavedCursor, ScreenBuffer};
 use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId};
 
 /// The cursor position relative to a reflowed logical line.
@@ -37,6 +37,9 @@ pub(super) struct BufferView<'a> {
     pub(super) rows: usize,
     pub(super) cursor: ReflowCursor,
     pub(super) cursor_wide_trail_hidden: bool,
+    pub(super) cursor_row: usize,
+    pub(super) saved_cursor: SavedCursor,
+    pub(super) saved_row: usize,
 }
 
 pub(super) struct LineRow {
@@ -143,42 +146,49 @@ impl Grid {
     }
 
     pub(super) fn active_buffer_view(&self) -> BufferView<'_> {
-        BufferView {
-            screen: &self.screen,
-            columns: self.columns,
-            rows: self.rows,
-            cursor: ReflowCursor { position: self.cursor, pending_wrap: self.pending_wrap },
-            cursor_wide_trail_hidden: self.cursor_wide_trail_hidden,
-        }
+        BufferView::new(
+            &self.screen,
+            self.columns,
+            self.rows,
+            ReflowCursor { position: self.cursor, pending_wrap: self.pending_wrap },
+            self.cursor_wide_trail_hidden,
+        )
     }
 }
 
-impl BufferView<'_> {
+impl<'a> BufferView<'a> {
+    pub(super) fn new(screen: &'a ScreenBuffer, columns: usize, rows: usize, cursor: ReflowCursor, cursor_wide_trail_hidden: bool) -> Self {
+        let (saved_cursor, saved_row) = screen.saved_position(columns, rows);
+        let cursor_row = screen.visible_start() + cursor.position.row;
+        Self { screen, columns, rows, cursor, cursor_wide_trail_hidden, cursor_row, saved_cursor, saved_row }
+    }
+
+    pub(super) fn with_saved_cursor(self) -> Self {
+        let saved = self.saved_cursor;
+        Self {
+            cursor: ReflowCursor { position: saved.cursor, pending_wrap: saved.pending_wrap },
+            cursor_wide_trail_hidden: saved.wide_trail_hidden,
+            cursor_row: self.saved_row,
+            ..self
+        }
+    }
+
     pub(super) fn capture_line(&self, row: usize) -> Result<Option<(ReflowedLine, usize)>, GridError> {
-        let visible_start = self.screen.above.row_ids.len() + self.screen.history_len;
-        let end = visible_start + self.rows + self.screen.below.row_ids.len();
+        let end = self.screen.visible_start() + self.rows + self.screen.below.row_ids.len();
         if row >= end {
             return Ok(None);
         }
-        let mut start = row;
-        while let Some(previous) = start.checked_sub(1) {
-            if self.screen.stored_row(previous, self.columns, self.rows).is_none_or(|row| row.wrap_at.is_none()) {
-                break;
-            }
-            start = previous;
-        }
+        let start = self.screen.logical_line_start(row, self.columns, self.rows);
         let id = self.screen.stored_row(start, self.columns, self.rows).ok_or(GridError::Empty)?.id;
-        let cursor_row = visible_start + self.cursor.position.row;
-        let saved = self.screen.saved_cursor;
-        let saved_row = visible_start + saved.cursor.row;
+        let saved = self.saved_cursor;
         let mut cells = Vec::new();
         let mut caret = None;
         let mut next = start;
         for row in start..end {
             let stored = self.screen.stored_row(row, self.columns, self.rows).ok_or(GridError::Empty)?;
             let physical = stored.cells;
-            let cursor = (row == cursor_row).then_some(self.cursor.position.column + usize::from(self.cursor.pending_wrap));
-            let saved_column = if row == saved_row { saved.cursor.column + usize::from(saved.pending_wrap) } else { 0 };
+            let cursor = (row == self.cursor_row).then_some(self.cursor.position.column + usize::from(self.cursor.pending_wrap));
+            let saved_column = if row == self.saved_row { saved.cursor.column + usize::from(saved.pending_wrap) } else { 0 };
             let used = stored.wrap_at.unwrap_or_else(|| {
                 physical.iter().rposition(|&cell| cell != Cell::Blank).map_or(0, |column| column + 1).max(cursor.unwrap_or(0)).max(saved_column)
             });
