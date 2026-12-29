@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufReader, ErrorKind, Seek, SeekFrom};
+use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -21,7 +21,7 @@ pub struct VerifiedPrefix {
 /// Verifies a stable segment and locates its verified prefix without changing file contents.
 /// After a short final read, replay only the verified prefix and continue in a new segment.
 /// Verification or I/O errors other than a short final read are returned to the caller.
-pub fn scan_tail(file: &mut File, stream: [u8; 16], key: &[u8; 32], first: NonZeroU64) -> io::Result<VerifiedPrefix> {
+pub fn scan_tail(file: &mut (impl Read + Seek), stream: [u8; 16], key: &[u8; 32], first: NonZeroU64) -> io::Result<VerifiedPrefix> {
     file.rewind()?;
     let (unverified_tail, bytes, next_sequence) = {
         let mut reader = Reader::new(BufReader::with_capacity(32 * 1024, &mut *file), stream, key, first)?;

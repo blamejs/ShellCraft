@@ -81,6 +81,46 @@ fn reads_the_frozen_version_one_fixture() -> io::Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "fs")]
+#[test]
+fn file_recovery_batches_reads_over_multiple_buffer_fills() -> io::Result<()> {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+
+    struct ReadTally<'a> {
+        bytes: Cursor<&'a [u8]>,
+        reads: usize,
+    }
+
+    impl Read for ReadTally<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            self.bytes.read(buffer)
+        }
+    }
+
+    impl Seek for ReadTally<'_> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(position)
+        }
+    }
+
+    let key = fixture_key()?;
+    let mut writer = Writer::new(Vec::new(), STREAM, &key, INITIAL)?;
+    for _ in 0..1024 {
+        writer.append(Kind::Output, METADATA, b"test record", &mut SysRng)?;
+    }
+    let records = writer.into_inner();
+    let max_reads = records.len().div_ceil(32 * 1024) + 1;
+    let mut source = ReadTally { bytes: Cursor::new(&records), reads: 0 };
+    let prefix = craft_journal::scan_tail(&mut source, STREAM, &key, INITIAL)?;
+
+    assert_eq!(prefix.bytes, records.len() as u64);
+    assert_eq!(prefix.next_sequence.get(), 1025);
+    assert!(!prefix.unverified_tail);
+    assert!(source.reads <= max_reads, "expected at most {max_reads} reads, found {}", source.reads);
+    Ok(())
+}
+
 #[test]
 fn a_truncated_record_fails_after_the_last_complete_frame() -> io::Result<()> {
     let key = fixture_key()?;
