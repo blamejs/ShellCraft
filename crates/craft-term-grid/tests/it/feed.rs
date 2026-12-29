@@ -630,7 +630,7 @@ fn a_primary_hard_reset_saves_displayed_rows_with_the_normal_history_limit() -> 
 
         assert_eq!(grid.cursor(), Cursor::default());
         assert_eq!(grid.history_len(), capacity);
-        let old_rows = [b'a', b'b', b'c', b'd'];
+        let old_rows = *b"abcd";
         let oldest = old_rows.len() - capacity;
         for (offset, &glyph) in old_rows[oldest..].iter().enumerate() {
             let background = if glyph == b'a' { Color::Default } else { Color::Indexed(2) };
