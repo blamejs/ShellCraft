@@ -34,7 +34,14 @@ impl ReflowedViewport {
     /// Returns an error without changing the previous projection if the new size cannot be used.
     pub fn set_size(&mut self, columns: usize, height: usize) -> Result<(), GridError> {
         let limit = layout_limit(columns, height)?;
-        if self.columns == columns && self.height == height {
+        if self.columns == columns {
+            if self.height != height {
+                let cursor = self.cursor.map(|mut cursor| {
+                    cursor.position.row += self.top;
+                    cursor
+                });
+                self.place_viewport(height, cursor);
+            }
             return Ok(());
         }
         let mut pending = Vec::new();
@@ -46,11 +53,11 @@ impl ReflowedViewport {
         for entry in &self.lines {
             let rows = entry.line.layout_rows(columns)?;
             let first_row = stored_rows;
-            stored_rows += rows.len();
+            stored_rows += rows.as_slice().len();
             if stored_rows > limit {
                 return Err(GridError::TooLarge);
             }
-            if let Some(mut position) = entry.line.cursor_at_width(columns, &rows) {
+            if let Some(mut position) = entry.line.cursor_at_width(columns, rows.as_slice()) {
                 position.position.row += first_row;
                 cursor = Some(position);
                 cursor_wide_trail = entry.line.cursor_wide_trail();
@@ -58,24 +65,29 @@ impl ReflowedViewport {
             }
             pending.push((first_row, rows));
         }
-        let top =
-            cursor.map_or(0, |cursor| cursor.position.row.saturating_sub(self.anchor_row.min(height - 1))).min(stored_rows.saturating_sub(height));
         for (entry, (first_row, rows)) in self.lines.iter_mut().zip(pending) {
             entry.first_row = first_row;
             entry.line.rows = rows;
             entry.line.columns = columns;
         }
         self.columns = columns;
-        self.height = height;
-        self.top = top;
         self.stored_rows = stored_rows;
         self.cursor_wide_trail = cursor_wide_trail;
         self.cursor_affinity = cursor_affinity;
+        self.place_viewport(height, cursor);
+        Ok(())
+    }
+
+    fn place_viewport(&mut self, height: usize, cursor: Option<ReflowCursor>) {
+        let top = cursor
+            .map_or(0, |cursor| cursor.position.row.saturating_sub(self.anchor_row.min(height - 1)))
+            .min(self.stored_rows.saturating_sub(height));
+        self.height = height;
+        self.top = top;
         self.cursor = cursor.map(|mut cursor| {
             cursor.position.row -= top;
             cursor
         });
-        Ok(())
     }
 
     /// The part of the stored projection shown in the viewport.
@@ -124,25 +136,26 @@ impl ReflowedViewport {
         screen.history_len = actual_history;
         screen.above = RetainedRows::new(above, self.columns)?;
         screen.below = RetainedRows::new(below, self.columns)?;
-        for row in 0..self.stored_rows {
-            let entry = self.line_at(row).ok_or(GridError::Empty)?;
-            let offset = row - entry.first_row;
-            let wrap_at = entry.line.wrap_column(offset).and_then(|column| NonZeroU32::new(column as u32));
-            let id = (offset == 0).then(|| entry.line.id());
-            if (above..visible.end).contains(&row) {
-                let slot = row - above;
-                let start = slot * self.columns;
-                entry.line.copy_row(offset, &mut screen.cells[start..start + self.columns]);
-                screen.wrap_at[slot] = wrap_at;
-                if let Some(id) = id {
-                    screen.row_ids[slot] = id;
+        for entry in &self.lines {
+            for offset in 0..entry.line.row_count() {
+                let row = entry.first_row + offset;
+                let wrap_at = entry.line.wrap_column(offset).and_then(|column| NonZeroU32::new(column as u32));
+                let id = (offset == 0).then(|| entry.line.id());
+                if (above..visible.end).contains(&row) {
+                    let slot = row - above;
+                    let start = slot * self.columns;
+                    entry.line.copy_row(offset, &mut screen.cells[start..start + self.columns]);
+                    screen.wrap_at[slot] = wrap_at;
+                    if let Some(id) = id {
+                        screen.row_ids[slot] = id;
+                    }
+                } else {
+                    let (retained, slot) = if row < above { (&mut screen.above, row) } else { (&mut screen.below, row - visible.end) };
+                    let start = slot * self.columns;
+                    entry.line.copy_row(offset, &mut retained.cells[start..start + self.columns]);
+                    retained.wrap_at.push(wrap_at);
+                    retained.row_ids.push(id.unwrap_or_else(|| next_row_id(serial)));
                 }
-            } else {
-                let (retained, slot) = if row < above { (&mut screen.above, row) } else { (&mut screen.below, row - visible.end) };
-                let start = slot * self.columns;
-                entry.line.copy_row(offset, &mut retained.cells[start..start + self.columns]);
-                retained.wrap_at.push(wrap_at);
-                retained.row_ids.push(id.unwrap_or_else(|| next_row_id(serial)));
             }
         }
         Ok(screen)

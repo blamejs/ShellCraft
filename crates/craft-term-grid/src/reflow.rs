@@ -22,7 +22,7 @@ pub struct ReflowedLine {
     caret: Option<Caret>,
     saved_caret: Option<Caret>,
     pub(super) columns: usize,
-    pub(super) rows: Vec<LineRow>,
+    pub(super) rows: LayoutRows,
 }
 
 #[derive(Clone, Copy)]
@@ -52,9 +52,26 @@ pub(super) struct BufferView<'a> {
     pub(super) saved_row: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct LineRow {
     cells: Range<usize>,
     used: usize,
+}
+
+pub(super) enum LayoutRows {
+    Empty,
+    One(LineRow),
+    Many(Vec<LineRow>),
+}
+
+impl LayoutRows {
+    pub(super) fn as_slice(&self) -> &[LineRow] {
+        match self {
+            Self::Empty => &[],
+            Self::One(row) => std::slice::from_ref(row),
+            Self::Many(rows) => rows,
+        }
+    }
 }
 
 impl ReflowedLine {
@@ -64,12 +81,13 @@ impl ReflowedLine {
     }
 
     pub fn row_count(&self) -> usize {
-        self.rows.len()
+        self.rows.as_slice().len()
     }
 
     /// The used columns when this row continues on the following row.
     pub fn wrap_column(&self, row: usize) -> Option<usize> {
-        (row < self.rows.len() - 1).then(|| self.rows[row].used)
+        let rows = self.rows.as_slice();
+        (row < rows.len().saturating_sub(1)).then(|| rows[row].used)
     }
 
     /// Recomputes the projection. An error leaves the previous projection intact.
@@ -79,11 +97,11 @@ impl ReflowedLine {
         Ok(())
     }
 
-    pub(super) fn layout_rows(&self, columns: usize) -> Result<Vec<LineRow>, GridError> {
+    pub(super) fn layout_rows(&self, columns: usize) -> Result<LayoutRows, GridError> {
         if columns == 0 {
             return Err(GridError::Empty);
         }
-        let mut rows = Vec::new();
+        let mut rows = LayoutRows::Empty;
         let mut start = 0;
         let mut used = 0;
         for (index, &cell) in self.cells.iter().enumerate() {
@@ -109,7 +127,7 @@ impl ReflowedLine {
     ///
     /// Returns `false` for a missing row or the wrong buffer width without modifying the buffer.
     pub fn copy_row(&self, row: usize, output: &mut [Cell]) -> bool {
-        let Some(row) = self.rows.get(row).filter(|_| output.len() == self.columns) else { return false };
+        let Some(row) = self.rows.as_slice().get(row).filter(|_| output.len() == self.columns) else { return false };
         output.fill(Cell::Blank);
         let mut column = 0;
         for &cell in &self.cells[row.cells.clone()] {
@@ -128,7 +146,7 @@ impl ReflowedLine {
 
     /// The current projection of the original cursor, if it was on this logical line.
     pub fn cursor(&self) -> Option<ReflowCursor> {
-        self.cursor_at_width(self.columns, &self.rows)
+        self.cursor_at_width(self.columns, self.rows.as_slice())
     }
 
     pub(super) fn cursor_wide_trail(&self) -> bool {
@@ -141,7 +159,7 @@ impl ReflowedLine {
 
     pub(super) fn saved_cursor(&self) -> Option<(ReflowCursor, bool, CursorAffinity)> {
         let caret = self.saved_caret?;
-        self.project_caret(caret, self.columns, &self.rows).map(|position| (position, caret.within_wide, caret.affinity))
+        self.project_caret(caret, self.columns, self.rows.as_slice()).map(|position| (position, caret.within_wide, caret.affinity))
     }
 
     pub(super) fn cursor_at_width(&self, columns: usize, rows: &[LineRow]) -> Option<ReflowCursor> {
@@ -264,7 +282,7 @@ impl<'a> BufferView<'a> {
                 break;
             }
         }
-        let layout = ReflowedLine { id, cells, caret, saved_caret, columns: 0, rows: Vec::new() };
+        let layout = ReflowedLine { id, cells, caret, saved_caret, columns: 0, rows: LayoutRows::Empty };
         Ok(Some((layout, next)))
     }
 }
@@ -306,11 +324,24 @@ fn width_at(cell: Cell, columns: usize) -> usize {
     if matches!(cell, Cell::Wide(_)) { 2.min(columns) } else { 1 }
 }
 
-fn push_row(rows: &mut Vec<LineRow>, cells: Range<usize>, used: usize, columns: usize) -> Result<(), GridError> {
-    if rows.len() >= MAX_CELLS / columns {
+fn push_row(rows: &mut LayoutRows, cells: Range<usize>, used: usize, columns: usize) -> Result<(), GridError> {
+    if rows.as_slice().len() >= MAX_CELLS / columns {
         return Err(GridError::TooLarge);
     }
-    rows.try_reserve(1).map_err(|_| GridError::OutOfMemory)?;
-    rows.push(LineRow { cells, used });
+    let row = LineRow { cells, used };
+    match rows {
+        LayoutRows::Empty => *rows = LayoutRows::One(row),
+        LayoutRows::One(first) => {
+            let mut wrapped = Vec::new();
+            wrapped.try_reserve(2).map_err(|_| GridError::OutOfMemory)?;
+            wrapped.push(first.clone());
+            wrapped.push(row);
+            *rows = LayoutRows::Many(wrapped);
+        }
+        LayoutRows::Many(rows) => {
+            rows.try_reserve(1).map_err(|_| GridError::OutOfMemory)?;
+            rows.push(row);
+        }
+    }
     Ok(())
 }
