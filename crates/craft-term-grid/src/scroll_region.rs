@@ -144,6 +144,6 @@ impl Grid {
     fn blank_screen_row(&mut self, row: usize) {
         let slot = self.screen_row(row);
         self.row_cells_mut(slot).fill(Cell::Blank);
-        self.screen.wrapped[slot] = false;
+        self.screen.wrap_at[slot] = None;
     }
 }

@@ -97,9 +97,9 @@ impl Grid {
         if changed {
             erased.fill(Cell::Blank);
         }
-        let unwrapped = erases_wrap && self.screen.wrapped[slot];
+        let unwrapped = erases_wrap && self.screen.wrap_at[slot].is_some();
         if unwrapped {
-            self.screen.wrapped[slot] = false;
+            self.screen.wrap_at[slot] = None;
         }
         if changed || unwrapped {
             self.damage.mark_row(row);
@@ -128,7 +128,7 @@ impl Grid {
             cells.copy_within(end.., column);
             cells[width - (end - column)..].fill(Cell::Blank);
         }
-        self.screen.wrapped[slot] = false;
+        self.screen.wrap_at[slot] = None;
         self.damage.mark_current();
     }
 }

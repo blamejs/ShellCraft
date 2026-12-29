@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use craft_vt::ScreenSwitch;
 
 use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS};
@@ -11,7 +13,7 @@ pub(super) struct SavedCursor {
 
 pub(super) struct ScreenBuffer {
     pub(super) cells: Vec<Cell>,
-    pub(super) wrapped: Vec<bool>,
+    pub(super) wrap_at: Vec<Option<NonZeroU32>>,
     pub(super) row_order: Vec<u32>,
     pub(super) reordered_rows: bool,
     pub(super) top: usize,
@@ -25,20 +27,20 @@ impl ScreenBuffer {
         let cell_count = columns.checked_mul(total_rows).filter(|&count| count <= MAX_CELLS).ok_or(GridError::TooLarge)?;
         let mut cells = Vec::new();
         cells.try_reserve_exact(cell_count).map_err(|_| GridError::OutOfMemory)?;
-        let mut wrapped = Vec::new();
-        wrapped.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
+        let mut wrap_at = Vec::new();
+        wrap_at.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
         let mut row_order = Vec::new();
         row_order.try_reserve_exact(total_rows).map_err(|_| GridError::OutOfMemory)?;
         cells.resize(cell_count, Cell::Blank);
-        wrapped.resize(total_rows, false);
+        wrap_at.resize(total_rows, None);
         // The cell cap also bounds the number of rows, even at one column.
         row_order.extend((0..total_rows).map(|slot| slot as u32));
-        Ok(Self { cells, wrapped, row_order, reordered_rows: false, top: 0, history_len: 0, saved_cursor: SavedCursor::default() })
+        Ok(Self { cells, wrap_at, row_order, reordered_rows: false, top: 0, history_len: 0, saved_cursor: SavedCursor::default() })
     }
 
     fn clear(&mut self) {
         self.cells.fill(Cell::Blank);
-        self.wrapped.fill(false);
+        self.wrap_at.fill(None);
     }
 }
 

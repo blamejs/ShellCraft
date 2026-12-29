@@ -6,6 +6,7 @@
 mod damage;
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use damage::RowDamage;
 use unicode_width::UnicodeWidthChar;
@@ -145,13 +146,25 @@ impl Grid {
         self.damage.clear();
     }
 
+    /// The number of columns before a soft wrap on a visible row, excluding unused padding.
+    pub fn row_wrap_column(&self, row: usize) -> Option<usize> {
+        let slot = (row < self.rows).then(|| self.screen_row(row))?;
+        self.screen.wrap_at[slot].map(|column| column.get() as usize)
+    }
+
+    /// The corresponding wrap column of a history row, with the oldest row first.
+    pub fn history_wrap_column(&self, row: usize) -> Option<usize> {
+        let slot = self.history_row(row)?;
+        self.screen.wrap_at[slot].map(|column| column.get() as usize)
+    }
+
     fn screen_row(&self, row: usize) -> usize {
         self.physical_slot(self.ring_slot(self.screen.top + row))
     }
 
     fn history_row(&self, row: usize) -> Option<usize> {
         (row < self.screen.history_len)
-            .then(|| self.physical_slot(self.ring_slot(self.screen.top + self.screen.wrapped.len() - self.screen.history_len + row)))
+            .then(|| self.physical_slot(self.ring_slot(self.screen.top + self.screen.wrap_at.len() - self.screen.history_len + row)))
     }
 
     fn physical_slot(&self, logical_slot: usize) -> usize {
@@ -160,7 +173,7 @@ impl Grid {
 
     /// A slot computed from two in-range row indices crosses the ring boundary at most once.
     fn ring_slot(&self, index: usize) -> usize {
-        let slots = self.screen.wrapped.len();
+        let slots = self.screen.wrap_at.len();
         if index < slots { index } else { index - slots }
     }
 
@@ -171,16 +184,20 @@ impl Grid {
 
     fn scroll(&mut self) {
         self.screen.top = self.ring_slot(self.screen.top + 1);
-        self.screen.history_len = (self.screen.history_len + 1).min(self.screen.wrapped.len() - self.rows);
+        self.screen.history_len = (self.screen.history_len + 1).min(self.screen.wrap_at.len() - self.rows);
         let bottom = self.screen_row(self.rows - 1);
         self.row_cells_mut(bottom).fill(Cell::Blank);
-        self.screen.wrapped[bottom] = false;
+        self.screen.wrap_at[bottom] = None;
         self.damage.mark_all();
     }
 
     fn wrap(&mut self) {
         let slot = self.screen_row(self.cursor.row);
-        self.screen.wrapped[slot] = true;
+        // A width-two glyph may wrap before the final cell. A cell that already held content
+        // remains part of the line, even when the cursor has moved back to that column.
+        let last = (slot + 1) * self.columns - 1;
+        let column = if self.pending_wrap || self.screen.cells[last] != Cell::Blank { self.columns } else { self.cursor.column };
+        self.screen.wrap_at[slot] = NonZeroU32::new(column as u32);
         self.damage.mark_current();
         self.line_feed();
         self.carriage_return();
@@ -220,6 +237,9 @@ impl TerminalModel for Grid {
 
         let after = column + width;
         self.pending_wrap = after == self.columns;
+        if self.pending_wrap && self.screen.wrap_at[slot].is_some() {
+            self.screen.wrap_at[slot] = NonZeroU32::new(self.columns as u32);
+        }
         self.cursor.column = after.min(self.columns - 1);
     }
 
@@ -262,7 +282,7 @@ impl TerminalModel for Grid {
     }
 
     fn row_wrapped(&self, row: usize) -> Option<bool> {
-        (row < self.rows).then(|| self.screen.wrapped[self.screen_row(row)])
+        (row < self.rows).then(|| self.screen.wrap_at[self.screen_row(row)].is_some())
     }
 
     fn history_len(&self) -> usize {
@@ -277,7 +297,7 @@ impl TerminalModel for Grid {
     }
 
     fn history_row_wrapped(&self, row: usize) -> Option<bool> {
-        self.history_row(row).map(|slot| self.screen.wrapped[slot])
+        self.history_row(row).map(|slot| self.screen.wrap_at[slot].is_some())
     }
 }
 

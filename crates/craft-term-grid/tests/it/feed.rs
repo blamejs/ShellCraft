@@ -1,6 +1,30 @@
 use craft_term_grid::{Cell, Cursor, Grid, GridError, TerminalFeed, TerminalModel, TerminalQuery};
 
 #[test]
+fn soft_wrap_columns_distinguish_wide_padding_from_text_in_visible_rows_and_history() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 2, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "abc文abX".as_bytes());
+    assert_eq!(grid.history_wrap_column(0), Some(3));
+    assert_eq!(grid.history_cell(0, 3), Some(Cell::Blank));
+    assert_eq!(grid.row_wrap_column(0), Some(4));
+    assert_eq!(grid.row_wrap_column(1), None);
+
+    let mut grid = Grid::new(4, 2, 0)?;
+    feed.advance(&mut grid, "abc文".as_bytes());
+    assert_eq!(grid.row_wrap_column(0), Some(3));
+    feed.advance(&mut grid, b"\x1b[1;4Hd");
+    assert_eq!(grid.row_wrap_column(0), Some(4));
+    assert_eq!(grid.cell(0, 3), Some(Cell::Single('d')));
+
+    let mut grid = Grid::new(4, 2, 0)?;
+    feed.advance(&mut grid, "abcd\x1b[4G文".as_bytes());
+    assert_eq!(grid.row_wrap_column(0), Some(4));
+    assert_eq!(grid.cell(0, 3), Some(Cell::Single('d')));
+    Ok(())
+}
+
+#[test]
 fn programmable_tab_stops_move_across_words_in_both_directions() -> Result<(), GridError> {
     let mut grid = Grid::new(140, 2, 0)?;
     let mut feed = TerminalFeed::new();
