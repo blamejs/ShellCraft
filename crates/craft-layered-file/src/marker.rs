@@ -67,6 +67,14 @@ pub enum MarkerLine {
     Unreadable,
 }
 
+/// The shape of a marker before its device ID needs to be owned.
+pub(crate) enum MarkerCandidate<'a> {
+    Begin(&'a str),
+    End(&'a str),
+    UnknownVersion,
+    Unreadable,
+}
+
 /// A marker-shaped line found in text that must not hold one, from [`Markers::check_text`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerInText {
@@ -143,6 +151,15 @@ impl Markers {
     /// What `line` is when it is marker-shaped, or `None` for an ordinary line. A trailing line
     /// break and leading byte order marks (U+FEFF) are ignored.
     pub fn classify(&self, line: &str) -> Option<MarkerLine> {
+        Some(match self.candidate(line)? {
+            MarkerCandidate::Begin(id) => DeviceId::parse(id).map(MarkerLine::Begin).unwrap_or(MarkerLine::Unreadable),
+            MarkerCandidate::End(id) => DeviceId::parse(id).map(MarkerLine::End).unwrap_or(MarkerLine::Unreadable),
+            MarkerCandidate::UnknownVersion => MarkerLine::UnknownVersion,
+            MarkerCandidate::Unreadable => MarkerLine::Unreadable,
+        })
+    }
+
+    pub(crate) fn candidate<'a>(&self, line: &'a str) -> Option<MarkerCandidate<'a>> {
         let line = line.trim_start_matches(BOM);
         let start = match self.syntax {
             CommentSyntax::Html => line.trim_start(),
@@ -151,17 +168,17 @@ impl Markers {
         let after_colon = self.after_tag(start)?;
         let rest = after_colon.trim_start();
         let Some(version) = rest.strip_prefix('v').or_else(|| rest.strip_prefix('V')) else {
-            return Some(MarkerLine::Unreadable);
+            return Some(MarkerCandidate::Unreadable);
         };
         let digits = version.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 {
-            return Some(MarkerLine::Unreadable);
+            return Some(MarkerCandidate::Unreadable);
         }
         let known = version.get(..digits).and_then(|d| d.parse::<u32>().ok()) == Some(MARKER_VERSION);
         if !known {
-            return Some(MarkerLine::UnknownVersion);
+            return Some(MarkerCandidate::UnknownVersion);
         }
-        Some(self.read_exact(start.trim_end(), digits).unwrap_or(MarkerLine::Unreadable))
+        Some(self.read_exact(start.trim_end(), digits).unwrap_or(MarkerCandidate::Unreadable))
     }
 
     /// The first marker-shaped line that is ordinary text because hash comments must be unindented.
@@ -193,7 +210,7 @@ impl Markers {
 
     /// The begin or end marker that `trimmed` is, written exactly as [`Markers::begin`] and
     /// [`Markers::end`] write it.
-    fn read_exact(&self, trimmed: &str, digits: usize) -> Option<MarkerLine> {
+    fn read_exact<'a>(&self, trimmed: &'a str, digits: usize) -> Option<MarkerCandidate<'a>> {
         let body = match self.syntax {
             CommentSyntax::Html => trimmed.strip_prefix("<!-- ")?.strip_suffix(" -->")?,
             CommentSyntax::Hash => trimmed.strip_prefix("# ")?,
@@ -206,10 +223,9 @@ impl Markers {
         }
         let rest = rest.strip_prefix(" machine ")?;
         let (id, which) = rest.split_once(' ')?;
-        let device = DeviceId::parse(id).ok()?;
         match which {
-            "begin" => Some(MarkerLine::Begin(device)),
-            "end" => Some(MarkerLine::End(device)),
+            "begin" => Some(MarkerCandidate::Begin(id)),
+            "end" => Some(MarkerCandidate::End(id)),
             _ => None,
         }
     }
@@ -218,7 +234,7 @@ impl Markers {
     pub fn check_text(&self, text: &str) -> Result<(), MarkerInText> {
         let remaining = self.marker_search_tail(text);
         let skipped = text.len() - remaining.len();
-        match lines(remaining).find(|(_, line)| self.classify(line).is_some()) {
+        match lines(remaining).find(|(_, line)| self.candidate(line).is_some()) {
             Some((n, line)) => Err(MarkerInText { line: absolute_line_number(text, skipped, n), text: line.to_owned() }),
             None => Ok(()),
         }

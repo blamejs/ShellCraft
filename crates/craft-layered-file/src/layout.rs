@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::device::DeviceId;
-use crate::marker::{BOM, MarkerInText, MarkerLine, Markers, absolute_line_number, strip_break};
+use crate::marker::{BOM, MarkerCandidate, MarkerInText, Markers, absolute_line_number, strip_break};
 
 /// The most bytes a managed file holds. A larger file is shown, not managed.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
@@ -205,7 +205,7 @@ pub(crate) fn read_parts<'a>(scope: Scope, file: &'a str, device: &DeviceId, mar
         let n = i + 1;
         let next = offset + raw.len();
         let line = strip_break(raw);
-        if let Some(kind) = markers.classify(line) {
+        if let Some(kind) = markers.candidate(line) {
             let damaged = |kind| Damaged { kind, line: absolute_line_number(file, skipped, n), text: line.to_owned() };
             if scope != Scope::SharedBase {
                 return Err(damaged(DamageKind::MarkerOutsideSharedBase));
@@ -250,13 +250,16 @@ enum DeviceMarker {
     End,
 }
 
-fn device_marker(marker: MarkerLine, device: &DeviceId) -> Result<DeviceMarker, DamageKind> {
+fn device_marker(marker: MarkerCandidate<'_>, device: &DeviceId) -> Result<DeviceMarker, DamageKind> {
     match marker {
-        MarkerLine::UnknownVersion => Err(DamageKind::UnknownVersion),
-        MarkerLine::Unreadable => Err(DamageKind::Unreadable),
-        MarkerLine::Begin(id) | MarkerLine::End(id) if &id != device => Err(DamageKind::OtherDevice(id)),
-        MarkerLine::Begin(_) => Ok(DeviceMarker::Begin),
-        MarkerLine::End(_) => Ok(DeviceMarker::End),
+        MarkerCandidate::UnknownVersion => Err(DamageKind::UnknownVersion),
+        MarkerCandidate::Unreadable => Err(DamageKind::Unreadable),
+        // An exact match can reuse the current device ID's validation.
+        MarkerCandidate::Begin(id) | MarkerCandidate::End(id) if id != device.as_str() => {
+            Err(DeviceId::parse(id).map(DamageKind::OtherDevice).unwrap_or(DamageKind::Unreadable))
+        }
+        MarkerCandidate::Begin(_) => Ok(DeviceMarker::Begin),
+        MarkerCandidate::End(_) => Ok(DeviceMarker::End),
     }
 }
 
@@ -265,7 +268,7 @@ fn check_trailing_markers(file: &str, after: &str, device: &DeviceId, markers: &
     let skipped = file.len() - remaining.len();
     for (i, raw) in remaining.split_inclusive('\n').enumerate() {
         let line = strip_break(raw);
-        if let Some(marker) = markers.classify(line) {
+        if let Some(marker) = markers.candidate(line) {
             let kind = device_marker(marker, device).err().unwrap_or(DamageKind::Repeated);
             return Err(Damaged { kind, line: absolute_line_number(file, skipped, i + 1), text: line.to_owned() });
         }
