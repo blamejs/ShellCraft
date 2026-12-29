@@ -55,8 +55,6 @@ pub struct Merged {
 struct Lines<'a> {
     text: &'a str,
     lines: Vec<&'a str>,
-    /// The byte offset where each line starts, and the text's length after the last.
-    starts: Vec<usize>,
 }
 
 impl<'a> Lines<'a> {
@@ -66,14 +64,7 @@ impl<'a> Lines<'a> {
         if lines.len() > MAX_DIFF_LINES {
             return Err(DiffError::TooManyLines);
         }
-        let mut starts = Vec::with_capacity(lines.len() + 1);
-        let mut at = 0;
-        for line in &lines {
-            starts.push(at);
-            at += line.len();
-        }
-        starts.push(at);
-        Ok(Self { text, lines, starts })
+        Ok(Self { text, lines })
     }
 
     fn len(&self) -> usize {
@@ -82,7 +73,9 @@ impl<'a> Lines<'a> {
 
     /// The lines in `range` as one slice of the text.
     fn slice(&self, range: Range<usize>) -> &'a str {
-        let at = |i: usize| self.starts.get(i).copied().unwrap_or(self.text.len());
+        // Each line was sliced from text, so its address is at or after the text start.
+        let start = self.text.as_ptr().addr();
+        let at = |i: usize| self.lines.get(i).map_or(self.text.len(), |line| line.as_ptr().addr() - start);
         self.text.get(at(range.start)..at(range.end)).unwrap_or_default()
     }
 }
