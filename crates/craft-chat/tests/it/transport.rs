@@ -217,12 +217,13 @@ async fn an_event_over_the_limit_fails_the_call() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn events_before_an_event_over_the_limit_are_delivered() {
+async fn events_before_a_malformed_event_are_delivered() {
     let oversized = format!("data: {}\n", "x".repeat(4096));
     let limits = Limits { max_event: 1024, ..Limits::default() };
     let cases = [
         (sse("text", "kept") + &oversized, vec![Event::Text("kept".into())], Some(CallError::BrokeAfterOutput(Fault::Malformed))),
         (sse("text", "kept") + &sse("stop", "end_turn") + &oversized, vec![Event::Text("kept".into()), Event::Stop(StopReason::EndTurn)], None),
+        (sse("text", "kept") + "data: unnamed\n\n", vec![Event::Text("kept".into())], Some(CallError::BrokeAfterOutput(Fault::Malformed))),
     ];
     for (i, (chunk, expected, expected_error)) in cases.into_iter().enumerate() {
         let server = ScriptedServer::new([Reply::stream([chunk])]);
