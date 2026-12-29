@@ -208,28 +208,32 @@ impl Markers {
     }
 
     /// The suffix starting before the first possible marker-shaped line.
-    pub(crate) fn marker_search_tail<'a>(&self, mut remaining: &'a str) -> &'a str {
-        const SCAN_BYTES: usize = 8 * 1024;
+    pub(crate) fn marker_search_tail<'a>(&self, text: &'a str) -> &'a str {
         let opener_start = match self.syntax {
             CommentSyntax::Html => '<',
             CommentSyntax::Hash => '#',
         };
-        loop {
-            let limit = remaining.floor_char_boundary(remaining.len().min(SCAN_BYTES));
-            let prefix = remaining.get(..limit).unwrap_or_default();
-            if prefix.contains(opener_start) {
-                break;
-            }
-            if limit == remaining.len() {
-                return "";
-            }
-            // Skip complete lines only. A line longer than the scan keeps the regular parser.
-            let Some(last_break) = prefix.rfind('\n') else { break };
-            remaining = remaining.get(last_break + 1..).unwrap_or_default();
-        }
-
-        remaining
+        marker_search_tail(text, |prefix| prefix.contains(opener_start))
     }
+}
+
+/// Skip complete lines whose prefix contains no possible marker. Leave long lines to the parser.
+pub(crate) fn marker_search_tail(mut remaining: &str, may_contain_marker: impl Fn(&str) -> bool) -> &str {
+    const SCAN_BYTES: usize = 8 * 1024;
+    loop {
+        let limit = remaining.floor_char_boundary(remaining.len().min(SCAN_BYTES));
+        let prefix = remaining.get(..limit).unwrap_or_default();
+        if may_contain_marker(prefix) {
+            break;
+        }
+        if limit == remaining.len() {
+            return "";
+        }
+        let Some(last_break) = prefix.rfind('\n') else { break };
+        remaining = remaining.get(last_break + 1..).unwrap_or_default();
+    }
+
+    remaining
 }
 
 /// Translate the one-based line number of a suffix back to the original text.

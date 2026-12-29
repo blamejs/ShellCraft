@@ -7,7 +7,7 @@ use crate::diff3::{DiffError, Hunk, MINE_MARK, Merged, THEIRS_MARK, diff3, merge
 use crate::fs::Expect;
 use crate::hash::ContentHash;
 use crate::layout::{ComposeError, Damaged, FileParts, MAX_FILE_BYTES, Scope, read_parts, validate_shared_composition};
-use crate::marker::{BOM, Markers, strip_break};
+use crate::marker::{BOM, Markers, absolute_line_number, marker_search_tail, strip_break};
 
 /// The state of a managed file, from [`assess`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,10 +210,8 @@ impl Conflict {
                 Ok(Resolution::Write(self.theirs.clone()))
             }
             Choice::Merge(text) => {
-                let mark =
-                    text.split_inclusive('\n').position(|l| matches!(strip_break(l).trim_start_matches(BOM).trim_end(), MINE_MARK | THEIRS_MARK));
-                if let Some(i) = mark {
-                    return Err(ResolveError::UnresolvedConflict { line: i + 1 });
+                if let Some(line) = unresolved_line(&text) {
+                    return Err(ResolveError::UnresolvedConflict { line });
                 }
                 resolution_parts(scope, &text, device, markers)?;
                 Ok(Resolution::Write(text))
@@ -236,6 +234,22 @@ impl Conflict {
             }
         }
     }
+}
+
+fn unresolved_line(text: &str) -> Option<usize> {
+    let is_marker = |line: &str| matches!(strip_break(line).trim_start_matches(BOM).trim_end(), MINE_MARK | THEIRS_MARK);
+    // Keep an unresolved marker at the start cheap to reject without scanning the chunk first.
+    let prefix = text.get(..text.floor_char_boundary(text.len().min(128))).unwrap_or_default();
+    let mut remaining = text;
+    if let Some((first, rest)) = prefix.split_once('\n') {
+        if is_marker(first) {
+            return Some(1);
+        }
+        remaining = text.get(prefix.len() - rest.len()..).unwrap_or_default();
+    }
+    let remaining = marker_search_tail(remaining, |prefix| prefix.contains(MINE_MARK) || prefix.contains(THEIRS_MARK));
+    let line = remaining.split_inclusive('\n').position(is_marker)?;
+    Some(absolute_line_number(text, text.len() - remaining.len(), line + 1))
 }
 
 fn resolution_parts<'a>(scope: Scope, text: &'a str, device: &DeviceId, markers: &Markers) -> Result<FileParts<'a>, ResolveError> {
