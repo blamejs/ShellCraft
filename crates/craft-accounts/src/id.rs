@@ -2,6 +2,7 @@
 
 use std::borrow::Borrow;
 use std::fmt;
+use std::sync::Arc;
 
 /// The longest identifier, in bytes, that [`ProviderId::new`], [`AccountId::new`],
 /// [`MeterId::new`] and [`IdentityKey::new`](crate::IdentityKey::new) accept.
@@ -49,10 +50,10 @@ pub(crate) fn check(value: &str) -> Result<(), IdError> {
 }
 
 macro_rules! id_type {
-    ($(#[$doc:meta])* $name:ident) => {
+    ($(#[$doc:meta])* $name:ident, $storage:ty) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(Box<str>);
+        pub struct $name($storage);
 
         impl $name {
             /// The identifier `value`, or why it was refused.
@@ -83,17 +84,20 @@ macro_rules! id_type {
 
 id_type!(
     /// A provider entry's id, chosen by the app that keeps the provider entries.
-    ProviderId
+    ProviderId,
+    Box<str>
 );
 
 id_type!(
     /// An account's id, chosen by the app when the account is added. It never changes, so it can
     /// be stored with conversations and settings that refer to the account.
-    AccountId
+    AccountId,
+    Box<str>
 );
 
 id_type!(
     /// The id of one meter a provider counts an account's use against, for example a short usage
     /// window or a weekly window. The provider's meter table names them.
-    MeterId
+    MeterId,
+    Arc<str>
 );
