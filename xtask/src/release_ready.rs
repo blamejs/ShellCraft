@@ -82,7 +82,13 @@ pub struct TagRef {
 struct History {
     revision: String,
     previous: Option<String>,
-    commits: HashSet<String>,
+    commit_lines: String,
+}
+
+impl History {
+    fn commit_ids(&self) -> HashSet<&str> {
+        self.commit_lines.lines().collect()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,7 +155,7 @@ fn run(args: &[OsString]) -> Result<bool, String> {
         same_main(&history.revision, github.trim())?;
     }
     let lines = output(&root, "gh", &["api", "--paginate", PULLS_ENDPOINT, "--jq", PULLS_JQ])?;
-    let merged = merged_in_range(parse_pull_requests(&lines)?, &history.commits);
+    let merged = merged_in_range(parse_pull_requests(&lines)?, &history.commit_ids());
     let previous = history.previous.as_deref();
     print!("{}", report(&history.revision, previous, &merged));
     Ok(is_ready(previous, merged.len()))
@@ -228,8 +234,8 @@ fn history(root: &Path, options: &Options, remote: &[TagRef]) -> Result<History,
         Some(tag) => format!("refs/tags/{tag}..{revision}"),
         None => revision.clone(),
     };
-    let commits = output(root, "git", &["rev-list", &range])?.lines().map(str::to_string).collect();
-    Ok(History { revision, previous, commits })
+    let commit_lines = output(root, "git", &["rev-list", &range])?;
+    Ok(History { revision, previous, commit_lines })
 }
 
 /// Whether `count` merged pull requests are enough for an alpha release, given the previous alpha
@@ -324,8 +330,8 @@ pub fn parse_pull_requests(lines: &str) -> Result<Vec<PullRequest>, String> {
 }
 
 /// The pull requests whose merge commit is in `commits`, once each, by number.
-pub fn merged_in_range(prs: Vec<PullRequest>, commits: &HashSet<String>) -> Vec<PullRequest> {
-    let mut merged: Vec<PullRequest> = prs.into_iter().filter(|pr| commits.contains(&pr.merge_commit)).collect();
+pub fn merged_in_range(prs: Vec<PullRequest>, commits: &HashSet<&str>) -> Vec<PullRequest> {
+    let mut merged: Vec<PullRequest> = prs.into_iter().filter(|pr| commits.contains(pr.merge_commit.as_str())).collect();
     merged.sort_by_key(|pr| pr.number);
     merged.dedup_by_key(|pr| pr.number);
     merged
@@ -419,8 +425,8 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
-    fn set(list: &[&str]) -> HashSet<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    fn set<'a>(list: &[&'a str]) -> HashSet<&'a str> {
+        list.iter().copied().collect()
     }
 
     #[test]
@@ -680,24 +686,24 @@ mod tests {
         let second = repo.commit("second");
         let all = history(&repo.dir, &options("HEAD", None), &[]).unwrap();
         assert_eq!((all.revision.as_str(), all.previous.as_deref()), (second.as_str(), None));
-        assert_eq!(all.commits, set(&[root.as_str(), second.as_str()]));
+        assert_eq!(all.commit_ids(), set(&[root.as_str(), second.as_str()]));
 
         // After an alpha tag on `second`, only the commits after it count.
         repo.git(&["tag", "v0.1.0-alpha.1"]);
         let third = repo.commit("third");
         let after = history(&repo.dir, &options("main", None), &repo.tags()).unwrap();
         assert_eq!(after.previous.as_deref(), Some("v0.1.0-alpha.1"));
-        assert_eq!(after.commits, set(&[third.as_str()]));
+        assert_eq!(after.commit_ids(), set(&[third.as_str()]));
 
         // The tag being released is not the previous one, even when it is on the counted commit.
         repo.git(&["tag", "-a", "-m", "alpha 2", "v0.1.0-alpha.2"]);
         let released = history(&repo.dir, &options("HEAD", Some("v0.1.0-alpha.2")), &repo.tags()).unwrap();
         assert_eq!(released.previous.as_deref(), Some("v0.1.0-alpha.1"));
-        assert_eq!(released.commits, set(&[third.as_str()]));
+        assert_eq!(released.commit_ids(), set(&[third.as_str()]));
         // Of two alpha tags in the history, the higher one is the previous tag.
         let next = history(&repo.dir, &options("HEAD", None), &repo.tags()).unwrap();
         assert_eq!(next.previous.as_deref(), Some("v0.1.0-alpha.2"));
-        assert!(next.commits.is_empty());
+        assert!(next.commit_ids().is_empty());
 
         // An alpha tag on another branch is not an ancestor of main.
         repo.git(&["switch", "--quiet", "-c", "other", &root]);
@@ -709,7 +715,7 @@ mod tests {
         assert_eq!(history(&repo.dir, &options("other", None), &tags).unwrap().previous.as_deref(), Some("v0.10.0-alpha.1"));
         // A branch named like a tag does not change which commits count.
         repo.git(&["branch", "v0.1.0-alpha.1", &root]);
-        assert_eq!(history(&repo.dir, &options("main", Some("v0.1.0-alpha.2")), &tags).unwrap().commits, set(&[third.as_str()]));
+        assert_eq!(history(&repo.dir, &options("main", Some("v0.1.0-alpha.2")), &tags).unwrap().commit_ids(), set(&[third.as_str()]));
 
         // alpha.10 is above alpha.9, though it sorts below it by name.
         repo.commit("fourth");
@@ -719,7 +725,7 @@ mod tests {
         let sixth = repo.commit("sixth");
         let tens = history(&repo.dir, &options("main", None), &repo.tags()).unwrap();
         assert_eq!(tens.previous.as_deref(), Some("v0.1.0-alpha.10"));
-        assert_eq!(tens.commits, set(&[sixth.as_str()]));
+        assert_eq!(tens.commit_ids(), set(&[sixth.as_str()]));
 
         // A revision that is not a commit is an error.
         let err = history(&repo.dir, &options("no-such-branch", None), &tags).unwrap_err();
