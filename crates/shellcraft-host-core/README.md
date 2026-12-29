@@ -36,3 +36,9 @@ interface. Separate workers wait for input and output so a blocked paste leaves 
 The owner polls bounded queues and receives a wake when workers make progress. Closing the owner
 hands the pseudoconsole to a teardown worker, which can terminate the job even while a writer is
 blocked.
+
+On Windows, the same platform benchmark reports median, p95, and maximum input-to-screen
+latency for an idle terminal owner and while the owner services console output from a second
+session. The loaded result includes how many console bytes arrived during the measurement and
+how many input samples overlapped a read from that session. Each latency sample ends when the
+reply reaches the host's screen grid.
