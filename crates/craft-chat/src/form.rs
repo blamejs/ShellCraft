@@ -113,12 +113,21 @@ impl Form {
         }
         head.extend_from_slice(b"\r\n");
 
-        let mut marker = Vec::with_capacity(boundary.len() + 2);
-        marker.extend_from_slice(b"--");
-        marker.extend_from_slice(boundary.as_bytes());
-        // The head ends with the file part's own delimiter, which is the one place the marker
-        // belongs; any earlier copy came from a field.
-        if head.windows(marker.len()).filter(|w| *w == marker.as_slice()).count() != self.fields.len() + 1 {
+        let mut marker = [0; MAX_BOUNDARY + 2];
+        let marker = &mut marker[..boundary.len() + 2];
+        marker[..2].copy_from_slice(b"--");
+        marker[2..].copy_from_slice(boundary.as_bytes());
+        // Each serialized part contributes one delimiter. Count all matches, even overlapping
+        // ones, so every extra occurrence in the serialized header is rejected.
+        let finder = memchr::memmem::Finder::new(marker);
+        let mut remaining = head.as_slice();
+        let matches = std::iter::from_fn(|| {
+            let start = finder.find(remaining)?;
+            remaining = &remaining[start + 1..];
+            Some(())
+        });
+        let expected = self.fields.len() + 1;
+        if matches.take(expected + 1).count() != expected {
             return Err(invalid("the form boundary appears in a field"));
         }
 
