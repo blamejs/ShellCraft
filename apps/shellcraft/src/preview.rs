@@ -68,6 +68,7 @@ pub struct Preview {
     host: &'static str,
     focus_screen: bool,
     tools_id: Option<egui::Id>,
+    project_popup_opener: Option<egui::Id>,
     header_focus_after_release: Option<HeaderMenuFocus>,
     header_menu_keys_down: [bool; HEADER_MENU_KEYS.len()],
     root: RootEnv,
@@ -385,6 +386,7 @@ impl Preview {
             host: "cargo-build",
             focus_screen: false,
             tools_id: None,
+            project_popup_opener: None,
             header_focus_after_release: None,
             header_menu_keys_down: [false; HEADER_MENU_KEYS.len()],
             root,
@@ -453,7 +455,9 @@ impl Preview {
         let return_focus = if self.palette_return_focus.is_some() || self.focus_screen {
             self.palette_return_focus
         } else if egui::Popup::is_any_open(ctx) {
-            None
+            // Closing the palette already falls back to Tools. Keep the Project opener when its menu is active.
+            self.project_popup_opener
+                .filter(|&id| ctx.read_response(id).is_some_and(|project| egui::Popup::is_id_open(ctx, egui::Popup::default_response_id(&project))))
         } else {
             ctx.memory(|memory| memory.focused())
         };
@@ -543,6 +547,7 @@ impl Preview {
                 let _ = action(ui, words, "Add project", false);
                 selected
             });
+            self.project_popup_opener = Some(project.response.id);
             if project.inner == Some(true) || menu_closed_with_escape(&project.response, project.inner.is_some()) {
                 self.return_header_menu_focus(&project.response);
             }
