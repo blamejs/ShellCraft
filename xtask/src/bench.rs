@@ -51,6 +51,7 @@ const END_TO_END: &[Bench] = &[
     Bench { package: "craft-term-grid", target: "feed" },
     Bench { package: "craft-term-grid", target: "grid" },
     Bench { package: "shellcraft-model", target: "lifecycle" },
+    Bench { package: "shellcraft-proto", target: "damage_sequence" },
 ];
 
 /// The platform set, which `cargo xtask bench --platform` runs on the operating systems each row
