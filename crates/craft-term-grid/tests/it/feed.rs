@@ -25,6 +25,36 @@ fn soft_wrap_columns_distinguish_wide_padding_from_text_in_visible_rows_and_hist
 }
 
 #[test]
+fn wrapped_line_identity_survives_ring_eviction_and_history_clear() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 2, 2)?;
+    let mut feed = TerminalFeed::new();
+    let initial = grid.row_id(0).ok_or(GridError::Empty)?;
+    feed.advance(&mut grid, b"abcdefghijklmnopqrstuvwxyz");
+    assert_eq!(grid.history_len(), 2);
+    assert_eq!(grid.history_cell(0, 0), Some(Cell::Single('m')));
+    assert_eq!(grid.history_row_id(0), Some(initial));
+    assert_eq!(grid.history_row_id(1), Some(initial));
+    assert_eq!(grid.row_id(1), Some(initial));
+
+    feed.advance(&mut grid, b"\x1b[3J");
+    assert_eq!(grid.history_row_id(0), None);
+    assert_eq!(grid.row_id(0), Some(initial));
+    feed.advance(&mut grid, b"\r\nx");
+    assert_eq!(grid.row_id(0), Some(initial));
+    assert_ne!(grid.row_id(1), Some(initial));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('x')));
+
+    let mut grid = Grid::new(4, 2, 0)?;
+    let second = grid.row_id(1).ok_or(GridError::Empty)?;
+    feed.advance(&mut grid, b"abcdx");
+    assert_eq!(grid.row_id(1), grid.row_id(0));
+    feed.advance(&mut grid, b"\x1b[1;4H\x1b[K");
+    assert_eq!(grid.row_id(1), Some(second));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('x')));
+    Ok(())
+}
+
+#[test]
 fn programmable_tab_stops_move_across_words_in_both_directions() -> Result<(), GridError> {
     let mut grid = Grid::new(140, 2, 0)?;
     let mut feed = TerminalFeed::new();

@@ -45,6 +45,16 @@ pub struct Cursor {
     pub column: usize,
 }
 
+/// Session-local identity of a logical line, shared by its soft-wrapped rows.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RowId(u64);
+
+fn next_row_id(serial: &mut u64) -> RowId {
+    let id = RowId(*serial);
+    *serial = serial.wrapping_add(1);
+    id
+}
+
 /// Why a screen and its scrollback could not be allocated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GridError {
@@ -96,6 +106,7 @@ pub trait TerminalModel {
 pub struct Grid {
     columns: usize,
     rows: usize,
+    next_row_serial: u64,
     screen: ScreenBuffer,
     inactive_screen: ScreenBuffer,
     alternate_active: bool,
@@ -111,14 +122,16 @@ impl Grid {
         if columns == 0 || rows == 0 {
             return Err(GridError::Empty);
         }
-        let screen = ScreenBuffer::new(columns, rows, history)?;
-        let inactive_screen = ScreenBuffer::new(columns, rows, 0)?;
+        let mut next_row_serial = 0;
+        let screen = ScreenBuffer::new(columns, rows, history, &mut next_row_serial)?;
+        let inactive_screen = ScreenBuffer::new(columns, rows, 0, &mut next_row_serial)?;
         let damage = RowDamage::new(rows)?;
         let scroll_region = ScrollRegion::full(rows);
         let tab_stops = TabStops::new(columns)?;
         Ok(Self {
             columns,
             rows,
+            next_row_serial,
             screen,
             inactive_screen,
             alternate_active: false,
@@ -158,6 +171,32 @@ impl Grid {
         self.screen.wrap_at[slot].map(|column| column.get() as usize)
     }
 
+    /// The logical-line identity for a visible row.
+    pub fn row_id(&self, row: usize) -> Option<RowId> {
+        (row < self.rows).then(|| self.logical_row_id(self.screen.history_len + row))
+    }
+
+    /// The logical-line identity for a history row, with the oldest row first.
+    pub fn history_row_id(&self, row: usize) -> Option<RowId> {
+        (row < self.screen.history_len).then(|| self.logical_row_id(row))
+    }
+
+    fn logical_row_id(&self, mut row: usize) -> RowId {
+        while let Some(previous) = row.checked_sub(1) {
+            if self.screen.wrap_at[self.stored_row_slot(previous)].is_none() {
+                break;
+            }
+            row = previous;
+        }
+        self.screen.row_ids[self.stored_row_slot(row)]
+    }
+
+    fn stored_row_slot(&self, row: usize) -> usize {
+        let slots = self.screen.wrap_at.len();
+        let position = self.ring_slot(self.screen.top + slots - self.screen.history_len);
+        self.physical_slot(self.ring_slot(position + row))
+    }
+
     fn screen_row(&self, row: usize) -> usize {
         self.physical_slot(self.ring_slot(self.screen.top + row))
     }
@@ -183,12 +222,35 @@ impl Grid {
     }
 
     fn scroll(&mut self) {
+        let capacity = self.screen.wrap_at.len() - self.rows;
+        let evicts = self.screen.history_len == capacity;
         self.screen.top = self.ring_slot(self.screen.top + 1);
-        self.screen.history_len = (self.screen.history_len + 1).min(self.screen.wrap_at.len() - self.rows);
+        self.screen.history_len = (self.screen.history_len + 1).min(capacity);
         let bottom = self.screen_row(self.rows - 1);
-        self.row_cells_mut(bottom).fill(Cell::Blank);
-        self.screen.wrap_at[bottom] = None;
+        let inherit = (evicts && self.screen.wrap_at[bottom].is_some()).then(|| self.screen.row_ids[bottom]);
+        self.blank_slot(bottom);
+        if let Some(id) = inherit {
+            // When the first row of a logical line leaves the ring, the remaining rows still
+            // refer to that line rather than taking on the next physical row's identity.
+            let oldest = self.stored_row_slot(0);
+            self.screen.row_ids[oldest] = id;
+        }
         self.damage.mark_all();
+    }
+
+    fn blank_slot(&mut self, slot: usize) {
+        self.row_cells_mut(slot).fill(Cell::Blank);
+        self.screen.wrap_at[slot] = None;
+        self.screen.row_ids[slot] = next_row_id(&mut self.next_row_serial);
+    }
+
+    fn erase_history(&mut self) {
+        if self.screen.history_len != 0 {
+            let id = self.logical_row_id(self.screen.history_len);
+            self.screen.history_len = 0;
+            let oldest = self.screen_row(0);
+            self.screen.row_ids[oldest] = id;
+        }
     }
 
     fn wrap(&mut self) {

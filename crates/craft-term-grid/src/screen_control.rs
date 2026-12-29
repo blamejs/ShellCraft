@@ -13,7 +13,7 @@ impl Grid {
                 self.erase_line(self.cursor.row, range);
             }
             ScreenControl::EraseDisplay(range) => self.erase_display(range),
-            ScreenControl::EraseHistory => self.screen.history_len = 0,
+            ScreenControl::EraseHistory => self.erase_history(),
             ScreenControl::SetMargins { top, bottom } => self.set_margins(top, bottom),
             ScreenControl::SetOriginMode(origin_mode) => self.set_origin_mode(origin_mode),
             ScreenControl::ReverseIndex => self.reverse_index(),
