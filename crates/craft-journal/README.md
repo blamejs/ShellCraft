@@ -38,3 +38,9 @@ compressed payload. Integers use little-endian byte order.
 | Decoded length | 4 |
 | Compressed length | 4 |
 | Nonce | 24 |
+
+## Benchmark
+
+Run `cargo bench -p craft-journal --bench frames` to measure append and verified replay for 4 KiB
+and 64 KiB bursts. Add `-- --quick` for a shorter run. The benchmark reports raw payload throughput
+and steady-state allocations. It uses in-memory streams, so disk flush behavior is measured separately.
