@@ -381,15 +381,15 @@ impl Preview {
         }
     }
 
-    fn select_tab(&mut self, index: usize) {
+    fn select_tab(&mut self, index: usize, focus_tools: bool) {
         self.tab = index;
-        self.change_screen(if index == 2 { Screen::Agent } else { Screen::Terminal }, true);
+        self.change_screen(if index == 2 { Screen::Agent } else { Screen::Terminal }, focus_tools);
     }
 
     fn open_screen(&mut self, screen: Screen) {
         match screen {
-            Screen::Agent => self.select_tab(2),
-            Screen::Terminal if self.tab == 2 => self.select_tab(0),
+            Screen::Agent => self.select_tab(2, true),
+            Screen::Terminal if self.tab == 2 => self.select_tab(0, true),
             screen => self.change_screen(screen, true),
         }
     }
@@ -615,8 +615,10 @@ impl Preview {
                 (2, "Claude 2: fix issue 4412", "Waiting for you"),
                 (3, "craft-libs", "Idle"),
             ] {
-                if ui.selectable_label(self.tab == index, text(words, label)).clicked() {
-                    self.select_tab(index);
+                let session = ui.selectable_label(self.tab == index, text(words, label));
+                if session.clicked() {
+                    // The Projects sidebar stays visible on both session screens.
+                    self.select_tab(index, !session.has_focus());
                 }
                 ui.indent((label, "status"), |ui| ui.weak(text(words, state)));
             }
@@ -670,7 +672,7 @@ impl Preview {
         ui.horizontal_wrapped(|ui| {
             for (index, label) in TABS.iter().enumerate() {
                 if ui.selectable_label(self.tab == index, text(words, label)).clicked() {
-                    self.select_tab(index);
+                    self.select_tab(index, true);
                 }
             }
             actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
@@ -1208,7 +1210,7 @@ impl Preview {
         }
         match selection {
             Some(PaletteAction::Screen(screen)) => self.open_screen(screen),
-            Some(PaletteAction::Tab(index)) => self.select_tab(index),
+            Some(PaletteAction::Tab(index)) => self.select_tab(index, true),
             Some(PaletteAction::Host(host)) => self.open_host(host),
             None => {}
         }
@@ -1857,6 +1859,38 @@ mod tests {
             let opened = stage.settled(width);
             assert!(stage.preview.screen == screen, "{button} did not open the expected screen");
             assert_eq!(opened.tree.focus, opener, "{button} lost focus after navigation");
+            let after_tab = stage.frame_with_events(width, tap(Key::Tab));
+            assert_eq!(after_tab.node(after_tab.tree.focus).label(), Some(next));
+        }
+    }
+
+    #[test]
+    fn sidebar_session_switch_keeps_focus_and_tab_order() {
+        let width = 900.0;
+        let tap = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+                .to_vec()
+        };
+        for (start, session, destination, next) in [
+            (Screen::Terminal, "Claude 2: fix issue 4412", Screen::Agent, "craft-libs"),
+            (Screen::Agent, "vectorcraft-b: git", Screen::Terminal, "Claude 2: fix issue 4412"),
+        ] {
+            let mut stage = Stage::new(start);
+            let mut picture = stage.settled(width);
+            for _ in 0..15 {
+                if picture.node(picture.tree.focus).label() == Some(session) {
+                    break;
+                }
+                picture = stage.frame_with_events(width, tap(Key::Tab));
+            }
+            assert_eq!(picture.node(picture.tree.focus).label(), Some(session));
+            let opener = picture.tree.focus;
+
+            let _ = stage.frame_with_events(width, tap(Key::Enter));
+            let opened = stage.settled(width);
+            assert!(stage.preview.screen == destination, "{session} did not open the expected screen");
+            assert_eq!(opened.tree.focus, opener, "{session} lost focus after switching sessions");
             let after_tab = stage.frame_with_events(width, tap(Key::Tab));
             assert_eq!(after_tab.node(after_tab.tree.focus).label(), Some(next));
         }
