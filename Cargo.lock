@@ -805,6 +805,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "child-tree-windows"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71a716d2e801d9b518d21f9d8f559a0a37c3075c59fe182e814b92875ce09cbd"
+dependencies = [
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1846,6 +1855,7 @@ dependencies = [
 name = "craft-pty"
 version = "0.1.0"
 dependencies = [
+ "child-tree-windows",
  "conpty-oxide",
  "craft-testkit",
  "mio",
@@ -6644,6 +6654,7 @@ name = "shellcraft-host-core"
 version = "0.1.0"
 dependencies = [
  "craft-pty",
+ "craft-queue",
  "craft-term-grid",
  "mio",
  "rustix 1.1.6",

@@ -8,11 +8,14 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(any(unix, windows))'.dependencies]
 craft-pty = { path = "../craft-pty" }
 craft-term-grid = { path = "../craft-term-grid" }
 shellcraft-model = { path = "../shellcraft-model" }
 shellcraft-proto = { path = "../shellcraft-proto", features = ["local-session"] }
+
+[target.'cfg(windows)'.dependencies]
+craft-queue = { path = "../craft-queue" }
 
 [target.'cfg(unix)'.dev-dependencies]
 mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }

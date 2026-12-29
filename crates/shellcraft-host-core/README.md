@@ -30,3 +30,9 @@ to use display-only parsing and skip allocating a reply queue.
 the packaged PTY helper before measuring, or takes its absolute path after `cargo bench -p
 shellcraft-host-core --bench session --`. It starts a local shell, checks input, screen damage and
 exit, and counts allocations from the first poll.
+
+On Windows, `WindowsSession` runs one program on ConPTY behind the same `TerminalSession`
+interface. Separate workers wait for input and output so a blocked paste leaves the screen live.
+The owner polls bounded queues and receives a wake when workers make progress. Closing the owner
+hands the pseudoconsole to a teardown worker, which can terminate the job even while a writer is
+blocked.
