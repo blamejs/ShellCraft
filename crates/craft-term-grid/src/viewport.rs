@@ -225,8 +225,14 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
             buffer.saved_cursor = viewport.project_saved_cursor(view, &buffer)?;
             Ok((buffer, viewport.cursor(), viewport.cursor_wide_trail, viewport.cursor_affinity))
         };
-        let (screen, cursor, cursor_wide_trail, affinity) = resize_buffer(active, !self.alternate_active)?;
-        let (inactive_screen, _, _, _) = resize_buffer(inactive, self.alternate_active)?;
+        let (mut screen, cursor, cursor_wide_trail, affinity) = resize_buffer(active, !self.alternate_active)?;
+        let (mut inactive_screen, _, _, _) = resize_buffer(inactive, self.alternate_active)?;
+        if RENDITION && primary_history != 0 {
+            let (primary, alternate) = if self.alternate_active { (&mut inactive_screen, &screen) } else { (&mut screen, &inactive_screen) };
+            // Resize creates dormant wrap anchors. Reserve space here so a subsequent
+            // hard reset can save the alternate rows without allocating while parsing output.
+            primary.styles.reserve_wrap_styles_from(&alternate.styles)?;
+        }
         let ReflowCursor { position, pending_wrap } = cursor.ok_or(GridError::Empty)?;
         let old_region = &self.scroll_region;
         let mut scroll_region = ScrollRegion::full(rows);

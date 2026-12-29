@@ -9,6 +9,7 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 fn main() -> Result<(), GridError> {
+    check_resized_alternate_reset()?;
     let passes = if std::env::args_os().any(|arg| arg == "--quick") { 4 } else { 32 };
     let sample = "\x1b[1;34mworkspace\x1b[0m\t café 進行\r\noutput updated\x08.\r\n";
     let input = sample.repeat((1_usize << 20).div_ceil(sample.len()));
@@ -27,6 +28,27 @@ fn main() -> Result<(), GridError> {
     )?;
     measure::<false>("parser and programmable tabs", passes, &"\r\t\t\x1b[2Zitem\r\n".repeat(1024), b"\x1b[3g\x1b[6G\x1bH\x1b[101G\x1bH\r")?;
     measure::<false>("parser overwriting the right margin", passes, &"output ".repeat(1 << 17), b"\x1b[?7l")
+}
+
+fn check_resized_alternate_reset() -> Result<(), GridError> {
+    for alternate_active in [false, true] {
+        let mut grid = TerminalGrid::<true>::new(5, 3, 8)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, "\x1b[?47h\x1b[44m\x1b[2K\x1b[mabcd文".as_bytes());
+        if !alternate_active {
+            feed.advance(&mut grid, b"\x1b[?47l");
+        }
+        let mut grid = grid.resized(6, 3)?;
+        if !alternate_active {
+            feed.advance(&mut grid, b"\x1b[?47h");
+        }
+
+        let region = Region::new(GLOBAL);
+        feed.advance(&mut grid, b"\x1bc");
+        let change = region.change();
+        assert_eq!(change.allocations + change.reallocations, 0, "alternate hard reset allocated after resize");
+    }
+    Ok(())
 }
 
 fn measure<const RENDITION: bool>(label: &str, passes: i32, input: &str, setup: &[u8]) -> Result<(), GridError> {

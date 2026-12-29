@@ -662,6 +662,188 @@ fn fullscreen_program_returns_to_the_shell_cursor_and_output() -> Result<(), Gri
 }
 
 #[test]
+fn a_primary_hard_reset_saves_displayed_rows_with_the_normal_history_limit() -> Result<(), GridError> {
+    for capacity in [0, 2, 4] {
+        let mut grid = RenditionGrid::new(4, 3, capacity)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, b"\x1b[31maaaa\r\n\x1b[42mbbbbccccdddd");
+        assert_eq!(grid.history_len(), capacity.min(1));
+        let ids = [grid.history_row_id(0), grid.row_id(0), grid.row_id(1), grid.row_id(2)];
+
+        feed.advance(&mut grid, b"\x1bc");
+
+        assert_eq!(grid.cursor(), Cursor::default());
+        assert_eq!(grid.history_len(), capacity);
+        let old_rows = *b"abcd";
+        let oldest = old_rows.len() - capacity;
+        for (offset, &glyph) in old_rows[oldest..].iter().enumerate() {
+            let background = if glyph == b'a' { Color::Default } else { Color::Indexed(2) };
+            for column in 0..4 {
+                assert_eq!(grid.history_cell(offset, column), Some(Cell::Single(char::from(glyph))));
+                assert_eq!(
+                    grid.history_rendition(offset, column),
+                    Some(Rendition { foreground: Color::Indexed(1), background, ..Rendition::default() })
+                );
+            }
+            assert_eq!(grid.history_row_id(offset), ids[oldest + offset]);
+            assert_eq!(grid.history_row_wrapped(offset), Some(matches!(glyph, b'b' | b'c')));
+        }
+        for row in 0..3 {
+            assert_eq!(grid.cell(row, 0), Some(Cell::Blank));
+            assert_eq!(grid.cell_rendition(row, 0), Some(Rendition::default()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hard_reset_separates_the_last_saved_row_from_the_clean_viewport() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 4, 4)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"abcdefghijkl\x1b[H");
+    let mut narrowed = grid.resized(4, 1)?;
+    let old_line = narrowed.row_id(0);
+    assert_eq!(narrowed.history_len(), 0);
+    assert_eq!(narrowed.row_wrapped(0), Some(true));
+
+    feed.advance(&mut narrowed, b"\x1bcZ");
+
+    assert_eq!(narrowed.history_len(), 1);
+    assert_eq!(narrowed.history_row_id(0), old_line);
+    assert_eq!(narrowed.history_cell(0, 3), Some(Cell::Single('d')));
+    assert_eq!(narrowed.history_row_wrapped(0), Some(false));
+    assert_eq!(narrowed.cell(0, 0), Some(Cell::Single('Z')));
+    assert_ne!(narrowed.row_id(0), old_line);
+    Ok(())
+}
+
+#[test]
+fn hard_reset_clears_both_displays_and_restores_startup_state_without_losing_scrollback() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(12, 4, 6)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[31mabcdefghijklmnopqrstuvwxYZ\r\nline2\r\nline3\r\n");
+    assert_eq!(grid.history_len(), 2);
+    assert_eq!(grid.history_row_wrapped(1), Some(true));
+    let saved_line = grid.history_row_id(0);
+    let saved_rendition = grid.history_rendition(1, 0);
+    assert_eq!(saved_rendition.map(|style| style.foreground), Some(Color::Indexed(1)));
+
+    feed.advance(&mut grid, b"\x1b[?1049h\x1b[2;3r\x1b[?6h\x1b[?7l\x1b[3g\x1b[44malt\x1b7");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('a')));
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('a')));
+    feed.advance(&mut grid, b"c");
+
+    assert_eq!(grid.cursor(), Cursor::default());
+    assert!(grid.changed_rows().eq(0..grid.rows()));
+    for row in 0..4 {
+        for column in 0..12 {
+            assert_eq!(grid.cell(row, column), Some(Cell::Blank), "row {row}, column {column}");
+        }
+    }
+    assert_eq!(grid.cell_rendition(1, 0), Some(Rendition::default()));
+    assert_eq!(grid.history_len(), 6);
+    assert_eq!(grid.history_row_id(0), saved_line);
+    assert_eq!(grid.history_cell(0, 0), Some(Cell::Single('a')));
+    assert_eq!(grid.history_cell(1, 0), Some(Cell::Single('m')));
+    assert_eq!(grid.history_rendition(1, 0), saved_rendition);
+    assert_eq!(grid.history_row_wrapped(0), Some(true));
+    assert_eq!(grid.history_row_wrapped(1), Some(false));
+    assert_eq!(grid.history_cell(2, 0), Some(Cell::Blank));
+    assert_eq!(grid.history_cell(3, 0), Some(Cell::Single('a')));
+    assert_eq!(grid.history_rendition(3, 0).map(|style| style.background), Some(Color::Indexed(4)));
+    assert_eq!(grid.history_cell(4, 0), Some(Cell::Blank));
+    assert_eq!(grid.history_cell(5, 0), Some(Cell::Blank));
+
+    feed.advance(&mut grid, b"\x1b8\tN\x1b[1;12HXY");
+    assert_eq!(grid.cell(0, 8), Some(Cell::Single('N')));
+    assert_eq!(grid.cell(0, 11), Some(Cell::Single('X')));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('Y')));
+    assert_eq!(grid.cell_rendition(0, 8), Some(Rendition::default()));
+
+    feed.advance(&mut grid, b"\x1b[?47h\x1b8");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell_rendition(1, 0), Some(Rendition::default()));
+    assert_eq!(grid.cursor(), Cursor::default());
+    feed.advance(&mut grid, b"\x1b[?47l");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('Y')));
+    Ok(())
+}
+
+#[test]
+fn alternate_hard_reset_uses_the_shared_history_limit_and_keeps_wrapped_row_ids() -> Result<(), GridError> {
+    for capacity in [0, 1, 2, 5] {
+        let mut grid = Grid::new(4, 3, capacity)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, b"stay\r\nP111\r\nP222\r\nP333");
+        let previous = grid.history_row_id(0);
+        feed.advance(&mut grid, b"\x1b[?47h\x1b[HAAAABBBBCCCC");
+        let alternate = grid.row_id(0);
+        feed.advance(&mut grid, b"\x1bc");
+
+        let rows = *b"sABC";
+        let kept = &rows[rows.len() - capacity.min(rows.len())..];
+        assert_eq!(grid.history_len(), kept.len());
+        for (row, &glyph) in kept.iter().enumerate() {
+            assert_eq!(grid.history_cell(row, 0), Some(Cell::Single(char::from(glyph))));
+            assert_eq!(grid.history_row_id(row), if glyph == b's' { previous } else { alternate });
+            assert_eq!(grid.history_row_wrapped(row), Some(matches!(glyph, b'A' | b'B')));
+        }
+        assert_eq!(grid.cursor(), Cursor::default());
+        assert_eq!(grid.cell(0, 0), Some(Cell::Blank));
+        assert_ne!(grid.row_id(0), alternate);
+    }
+    Ok(())
+}
+
+#[test]
+fn alternate_hard_reset_excludes_rows_retained_outside_the_resized_viewport() -> Result<(), GridError> {
+    for (position, first) in [(b"".as_slice(), 'i'), (b"\x1b[H".as_slice(), 'a')] {
+        let mut grid = Grid::new(4, 4, 5)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, b"\x1b[?47habcdefghijkl");
+        feed.advance(&mut grid, position);
+        let mut grid = grid.resized(4, 1)?;
+        let id = grid.row_id(0);
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single(first)));
+
+        feed.advance(&mut grid, b"\x1bcZ");
+        assert_eq!(grid.history_len(), 1);
+        assert_eq!(grid.history_row_id(0), id);
+        assert_eq!(grid.history_cell(0, 0), Some(Cell::Single(first)));
+        assert_eq!(grid.history_row_wrapped(0), Some(false));
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single('Z')));
+        assert_ne!(grid.row_id(0), id);
+    }
+    Ok(())
+}
+
+#[test]
+fn alternate_hard_reset_preserves_styled_wide_padding_across_another_resize() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(5, 3, 8)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "\x1b[?47h\x1b[44m\x1b[2K\x1b[mabcd文".as_bytes());
+    let mut grid = grid.resized(6, 3)?;
+    let id = grid.row_id(0);
+    assert_eq!(grid.cell(0, 4), Some(Cell::Wide('文')));
+
+    feed.advance(&mut grid, b"\x1bc");
+    assert_eq!(grid.history_row_id(0), id);
+    assert_eq!(grid.history_cell(0, 4), Some(Cell::Wide('文')));
+    assert_eq!(grid.history_cell(0, 5), Some(Cell::Continuation));
+
+    let grid = grid.resized(5, 3)?;
+    let blue = Rendition { background: Color::Indexed(4), ..Rendition::default() };
+    assert_eq!(grid.history_row_id(0), id);
+    assert_eq!(grid.history_cell(0, 4), Some(Cell::Blank));
+    assert_eq!(grid.history_rendition(0, 4), Some(blue));
+    assert_eq!(grid.history_cell(1, 0), Some(Cell::Wide('文')));
+    assert_eq!(grid.history_cell(1, 1), Some(Cell::Continuation));
+    Ok(())
+}
+
+#[test]
 fn screen_alignment_fills_the_active_buffer_and_keeps_its_print_modes() -> Result<(), GridError> {
     let mut grid = RenditionGrid::new(12, 6, 4)?;
     let mut feed = TerminalFeed::new();

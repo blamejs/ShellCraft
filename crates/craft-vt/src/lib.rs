@@ -347,6 +347,7 @@ impl<S: Sink> Perform for Actions<'_, S> {
                 b'7' => self.sink.screen_control(ScreenControl::SaveCursor),
                 b'8' => self.sink.screen_control(ScreenControl::RestoreCursor),
                 b'Z' => self.sink.query(Query::PrimaryDeviceAttributes),
+                b'c' => self.sink.screen_control(ScreenControl::HardReset),
                 _ => {}
             }
         } else if !ignore && intermediates == b"#" && byte == b'8' {
