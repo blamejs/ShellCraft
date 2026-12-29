@@ -49,8 +49,14 @@ impl ConPty {
         let backend = ConPtyBackend::system().map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
         let options = SessionOptions::new().size(size).backend(backend);
         let session = command.spawn_with(options).map_err(|error| {
-            let kind = error.io_error().map_or(io::ErrorKind::Other, io::Error::kind);
-            io::Error::new(kind, "could not start the program in the Windows pseudoconsole")
+            let source = error.io_error();
+            // Preserve the system's reason without the executable path in the backend's text.
+            if let Some(code) = source.and_then(io::Error::raw_os_error) {
+                io::Error::from_raw_os_error(code)
+            } else {
+                let kind = source.map_or(io::ErrorKind::Other, io::Error::kind);
+                io::Error::new(kind, "could not start the program in the Windows pseudoconsole")
+            }
         })?;
         let parts = session.into_parts();
         Ok((Self { child: parts.child, controller: parts.controller }, Pipes { output: parts.output, input: parts.input }))
