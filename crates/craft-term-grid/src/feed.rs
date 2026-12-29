@@ -26,6 +26,11 @@ impl TerminalFeed {
         self.advance_with_queries(model, bytes, |_, _| {});
     }
 
+    /// Ends the output stream, displaying a replacement for any partial printable UTF-8 character.
+    pub fn finish<M: TerminalModel>(&mut self, model: &mut M) {
+        self.parser.finish(&mut ModelSink { model, query: |_: &M, _| {} });
+    }
+
     /// Applies display actions and reports queries with the model at that point in the stream.
     ///
     /// The caller handles any replies. A query does not change the display.
