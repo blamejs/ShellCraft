@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ExitStatus, Stdio};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::cancel::CancelToken;
 use crate::capture::{Capped, Lines, Stream};
+use crate::output_pipe::{self, Pipe, ReadOutput, Stop};
 use crate::platform::{self, Child, Group};
 
 /// Receives each line of a stream, without its line ending, with invalid UTF-8 replaced. It is
@@ -247,6 +248,7 @@ impl Command {
             Stdin::Null => Stdio::null(),
             Stdin::Bytes(_) | Stdin::Piped => Stdio::piped(),
         });
+        #[cfg(not(windows))]
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // The time it takes to start the program and group it counts against the wall-clock deadline.
         let start = Instant::now();
@@ -261,8 +263,8 @@ impl Command {
         let out = Arc::new(Mutex::new(Capped::new(self.stdout_cap)));
         let err = Arc::new(Mutex::new(Capped::new(self.stderr_cap)));
         let stdin = std::mem::take(&mut self.stdin);
-        let threads = (|| -> io::Result<(Vec<JoinHandle<()>>, Option<ChildStdin>)> {
-            let mut readers = Vec::new();
+        let mut readers = Vec::new();
+        let user_stdin = (|| -> io::Result<Option<ChildStdin>> {
             if let Some(pipe) = pipes.stdout.take() {
                 let sink = self.on_stdout.take().map(|s| (s, self.max_line));
                 let reader = Reader {
@@ -299,14 +301,15 @@ impl Command {
                 Stdin::Piped => user_stdin = pipes.stdin.take(),
                 Stdin::Null => {}
             }
-            Ok((readers, user_stdin))
+            Ok(user_stdin)
         })();
-        let (readers, user_stdin) = match threads {
+        let user_stdin = match user_stdin {
             Ok(started) => started,
             Err(e) => {
                 // A reader that did start ends with the run: it keeps and delivers nothing more.
                 gate.stop_admitting();
                 finished.store(true, Ordering::Release);
+                drop(readers);
                 group.kill(&mut child);
                 release(child);
                 return Err(Error::new(ErrorKind::Thread, &self.program, Some(e)));
@@ -598,7 +601,7 @@ struct Supervisor {
     finished: Arc<AtomicBool>,
     /// Admits line callback calls until the result is made.
     gate: Arc<Gate>,
-    readers: Vec<JoinHandle<()>>,
+    readers: Vec<OutputReader>,
     out: Arc<Mutex<Capped>>,
     err: Arc<Mutex<Capped>>,
 }
@@ -608,8 +611,7 @@ impl Supervisor {
         let result = self.collect();
         if result.is_err() {
             // A run that ends in an error skips the drain: its readers keep and deliver nothing more.
-            self.gate.stop_admitting();
-            self.finished.store(true, Ordering::Release);
+            self.stop_capture();
         }
         result
     }
@@ -690,9 +692,8 @@ impl Supervisor {
                 Err(_) => break,
             }
         }
-        // Readers discard further reads. Already admitted callbacks have until the drain deadline.
-        self.gate.stop_admitting();
-        self.finished.store(true, Ordering::Release);
+        // Interrupt pending reads. Already admitted callbacks have until the drain deadline.
+        self.stop_capture();
         self.gate.close(deadline, |left| {
             let event = self.events.recv_timeout(left);
             if let Ok(Event::Closed { complete }) = &event {
@@ -702,11 +703,19 @@ impl Supervisor {
             event
         });
         for reader in std::mem::take(&mut self.readers) {
-            if reader.is_finished() {
-                let _ = reader.join();
+            if reader.thread.is_finished() {
+                let _ = reader.thread.join();
             }
         }
         self.open == 0 && self.streams_complete
+    }
+
+    fn stop_capture(&mut self) {
+        self.gate.stop_admitting();
+        self.finished.store(true, Ordering::Release);
+        for reader in &mut self.readers {
+            reader.stop = None;
+        }
     }
 }
 
@@ -715,8 +724,7 @@ impl Drop for Supervisor {
     /// wait out the grace: a killed program not yet gone goes to [`reap_later`].
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            self.gate.stop_admitting();
-            self.finished.store(true, Ordering::Release);
+            self.stop_capture();
             self.group.kill(&mut child);
             release(child);
         }
@@ -852,17 +860,28 @@ impl Gate {
     }
 }
 
-fn spawn_reader<R: Read + Send + 'static>(name: &str, pipe: R, reader: Reader) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new().name(name.to_owned()).spawn(move || read_stream(pipe, reader))
+struct OutputReader {
+    stop: Option<Stop>,
+    thread: JoinHandle<()>,
 }
 
-/// Reads `pipe` to its end into the stream's buffer and line callback. Once the result is made, it
-/// stops at its next read and drops the pipe without keeping or delivering anything more.
-fn read_stream<R: Read>(mut pipe: R, reader: Reader) {
+fn spawn_reader(name: &str, pipe: Pipe, reader: Reader) -> io::Result<OutputReader> {
+    let (prepared, stop) = output_pipe::prepare(pipe)?;
+    let thread = thread::Builder::new().name(name.to_owned()).spawn(move || match prepared.open() {
+        Ok(pipe) => read_stream(pipe, reader),
+        Err(_) => {
+            let _ = reader.events.send(Event::Closed { complete: false });
+        }
+    })?;
+    Ok(OutputReader { stop: Some(stop), thread })
+}
+
+/// Reads `pipe` into the stream's buffer and line callback until EOF or capture stops.
+fn read_stream<R: ReadOutput>(mut pipe: R, reader: Reader) {
     let mut chunk = vec![0u8; READ_CHUNK];
     let mut lines = reader.sink.as_ref().map(|(_, max)| Lines::new(*max));
     let complete = loop {
-        let n = match pipe.read(&mut chunk) {
+        let n = match pipe.read_output(&mut chunk) {
             Ok(0) => break true,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -926,6 +945,7 @@ fn spawn_writer(mut pipe: ChildStdin, bytes: Vec<u8>) -> io::Result<JoinHandle<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     #[cfg(unix)]
