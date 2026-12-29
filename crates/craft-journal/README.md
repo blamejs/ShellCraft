@@ -43,4 +43,5 @@ compressed payload. Integers use little-endian byte order.
 
 Run `cargo bench -p craft-journal --bench frames` to measure append and verified replay for 4 KiB
 and 64 KiB bursts. Add `-- --quick` for a shorter run. The benchmark reports raw payload throughput
-and steady-state allocations. It uses in-memory streams, so disk flush behavior is measured separately.
+and steady-state allocations. Append retains the timed output in a preallocated in-memory buffer.
+The benchmark verifies that capture before measuring replay from it.
