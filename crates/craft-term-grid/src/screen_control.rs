@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use craft_vt::{CursorMove, EraseRange, ScreenControl};
 
+use crate::cell_style::CellStyle;
 use crate::reflow::CursorAffinity;
 use crate::{Cell, Cursor, Grid};
 
@@ -113,16 +114,26 @@ impl Grid {
         let cells = self.row_cells_mut(slot);
         let columns = complete_wide_cells(cells, columns);
         let erases_wrap = columns.end == cells.len();
-        let erased = &mut cells[columns];
+        let erased = &mut cells[columns.clone()];
         let changed = erased.iter().any(|&cell| cell != Cell::Blank);
         if changed {
             erased.fill(Cell::Blank);
         }
+        let style_changed = if columns.start == 0 && erases_wrap {
+            self.screen.styles.clear_row_style(slot, self.columns, self.erased_style)
+        } else if let Some(styles) = self.screen.styles.style_for_change(slot, self.columns, self.erased_style != CellStyle::DEFAULT) {
+            let styles = &mut styles[columns];
+            let changed = styles.iter().any(|&style| style != self.erased_style);
+            styles.fill(self.erased_style);
+            changed
+        } else {
+            false
+        };
         let unwrapped = erases_wrap && self.screen.wrap_at[slot].is_some();
         if unwrapped {
             self.screen.wrap_at[slot] = None;
         }
-        if changed || unwrapped {
+        if changed || style_changed || unwrapped {
             self.damage.mark_row(row);
         }
     }
@@ -139,25 +150,38 @@ impl Grid {
         let width = self.columns;
         let slot = self.screen_row(self.cursor.row);
         let cells = self.row_cells_mut(slot);
-        clear_split_cell(cells, column);
-        if insert {
-            let retained = width - (end - column);
-            clear_split_cell(cells, retained);
-            cells.copy_within(column..retained, end);
-            cells[column..end].fill(Cell::Blank);
-        } else {
-            clear_split_cell(cells, end);
-            cells.copy_within(end.., column);
-            cells[width - (end - column)..].fill(Cell::Blank);
+        let cut = if insert { width - (end - column) } else { end };
+        let first = clear_split_cell(cells, column);
+        let second = clear_split_cell(cells, cut);
+        shift_line(cells, column..end, insert, Cell::Blank);
+        if let Some(styles) = self.screen.styles.style_for_change(slot, width, self.erased_style != CellStyle::DEFAULT) {
+            for edge in [first, second].into_iter().flatten() {
+                styles[edge - 1..=edge].fill(self.erased_style);
+            }
+            shift_line(styles, column..end, insert, self.erased_style);
         }
         self.screen.wrap_at[slot] = None;
         self.damage.mark_current();
     }
 }
 
-fn clear_split_cell(cells: &mut [Cell], boundary: usize) {
+fn clear_split_cell(cells: &mut [Cell], boundary: usize) -> Option<usize> {
     if cells.get(boundary) == Some(&Cell::Continuation) {
         cells[boundary - 1..=boundary].fill(Cell::Blank);
+        Some(boundary)
+    } else {
+        None
+    }
+}
+
+fn shift_line<T: Copy>(line: &mut [T], range: Range<usize>, insert: bool, blank: T) {
+    let retained = line.len() - range.len();
+    if insert {
+        line.copy_within(range.start..retained, range.end);
+        line[range].fill(blank);
+    } else {
+        line.copy_within(range.end.., range.start);
+        line[retained..].fill(blank);
     }
 }
 

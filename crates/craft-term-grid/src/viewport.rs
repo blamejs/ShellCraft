@@ -145,6 +145,7 @@ impl ReflowedViewport {
                     let slot = row - above;
                     let start = slot * self.columns;
                     entry.line.copy_row(offset, &mut screen.cells[start..start + self.columns]);
+                    entry.line.paint_row(offset, slot, &mut screen.styles);
                     screen.wrap_at[slot] = wrap_at;
                     if let Some(id) = id {
                         screen.row_ids[slot] = id;
@@ -153,6 +154,7 @@ impl ReflowedViewport {
                     let (retained, slot) = if row < above { (&mut screen.above, row) } else { (&mut screen.below, row - visible.end) };
                     let start = slot * self.columns;
                     entry.line.copy_row(offset, &mut retained.cells[start..start + self.columns]);
+                    entry.line.paint_row(offset, slot, &mut retained.styles);
                     retained.wrap_at.push(wrap_at);
                     retained.row_ids.push(id.unwrap_or_else(|| next_row_id(serial)));
                 }
@@ -163,7 +165,7 @@ impl ReflowedViewport {
 
     fn project_saved_cursor(&self, view: BufferView<'_>, replacement: &ScreenBuffer) -> Result<SavedCursor, GridError> {
         let saved = view.saved_cursor;
-        let fallback = SavedCursor { auto_wrap: saved.auto_wrap, ..SavedCursor::default() };
+        let fallback = SavedCursor { auto_wrap: saved.auto_wrap, rendition: saved.rendition, ..SavedCursor::default() };
         let Some((absolute, cursor, wide_trail, affinity)) = self.lines.iter().find_map(|entry| {
             entry.line.saved_cursor().map(|(cursor, wide_trail, affinity)| (entry.first_row + cursor.position.row, cursor, wide_trail, affinity))
         }) else {
@@ -180,6 +182,7 @@ impl ReflowedViewport {
             cursor: Cursor { row: absolute.saturating_sub(visible.start).min(self.height - 1), column: cursor.position.column },
             retained,
             auto_wrap: saved.auto_wrap,
+            rendition: saved.rendition,
             pending_wrap: cursor.pending_wrap,
             affinity,
             wide_trail_hidden: self.columns == 1 && wide_trail,
@@ -241,6 +244,10 @@ impl Grid {
             alternate_active: self.alternate_active,
             auto_wrap: self.auto_wrap,
             cursor: position,
+            rendition: self.rendition,
+            style: self.style,
+            erased_style: self.erased_style,
+            style_active: self.style_active,
             pending_wrap,
             cursor_wide_trail_hidden: columns == 1 && cursor_wide_trail,
             cursor_affinity: (affinity != CursorAffinity::Natural).then_some((position, affinity)),

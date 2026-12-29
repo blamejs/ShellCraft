@@ -1,3 +1,5 @@
+use craft_vt::rendition::{Color, Rendition, Underline};
+
 use craft_term_grid::{Cell, Cursor, Grid, GridError, ReflowCursor, TerminalFeed, TerminalModel, TerminalQuery};
 
 #[test]
@@ -1121,5 +1123,92 @@ fn typing_below_the_bottom_margin_keeps_retained_output_separate_through_resize(
     assert_eq!(wide.cell(2, 4), Some(Cell::Blank));
     assert_eq!(wide.row_id(3), Some(tail));
     assert_eq!(&row_cells(&wide, 3)[..4], &['t', 'a', 'i', 'l'].map(Cell::Single));
+    Ok(())
+}
+
+#[test]
+fn styled_wide_cells_and_scrollback_preserve_the_original_rendition() -> Result<(), GridError> {
+    let mut grid = Grid::new(5, 2, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "\x1b[1;4:2;38:2::255:128:0;48:5:200;58;2;1;2;3m文\x1b[mX\r\nnew\r\nlast".as_bytes());
+    let style = Rendition {
+        foreground: Color::Rgb([255, 128, 0]),
+        background: Color::Indexed(200),
+        underline_color: Color::Rgb([1, 2, 3]),
+        underline: Underline::Double,
+        bold: true,
+        ..Rendition::default()
+    };
+    assert_eq!(grid.history_cell(0, 0), Some(Cell::Wide('文')));
+    assert_eq!(grid.history_cell(0, 1), Some(Cell::Continuation));
+    assert_eq!(grid.history_rendition(0, 0), Some(style));
+    assert_eq!(grid.history_rendition(0, 1), Some(style));
+    assert_eq!(grid.history_rendition(0, 2), Some(Rendition::default()));
+    assert_eq!(grid.cell_rendition(0, 0), Some(Rendition::default()));
+    assert_eq!(grid.cell_rendition(0, 5), None);
+    Ok(())
+}
+
+#[test]
+fn resize_preserves_rendition_on_wide_glyphs_and_rows_retained_below_the_view() -> Result<(), GridError> {
+    let mut grid = Grid::new(6, 4, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "\x1b[31mab文\x1b[mZ\x1b[3;1H\x1b[44mT\x1b[m\x1b[1;1H".as_bytes());
+    let restored = grid.resized(3, 1)?.resized(6, 4)?;
+    let red = Rendition { foreground: Color::Indexed(1), ..Rendition::default() };
+    let blue = Rendition { background: Color::Indexed(4), ..Rendition::default() };
+    assert_eq!(restored.cell(0, 2), Some(Cell::Wide('文')));
+    assert_eq!(restored.cell_rendition(0, 2), Some(red));
+    assert_eq!(restored.cell_rendition(0, 3), Some(red));
+    assert_eq!(restored.cell_rendition(0, 4), Some(Rendition::default()));
+    assert_eq!(restored.cell(2, 0), Some(Cell::Single('T')));
+    assert_eq!(restored.cell_rendition(2, 0), Some(blue));
+    Ok(())
+}
+
+#[test]
+fn background_erase_marks_blank_rows_and_saved_cursor_restores_style() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 3, 0)?;
+    let mut feed = TerminalFeed::new();
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[44;38;5;17m\x1b7\x1b[K");
+    assert_eq!(grid.changed_rows().collect::<Vec<_>>(), [0]);
+    assert_eq!(grid.cell(0, 0), Some(Cell::Blank));
+    assert_eq!(grid.cell_rendition(0, 0), Some(Rendition { background: Color::Indexed(4), ..Rendition::default() }));
+    feed.advance(&mut grid, b"\x1b[?1049h\x1b[mZ\x1b[?1049lX");
+    assert_eq!(grid.cell(0, 0), Some(Cell::Single('X')));
+    assert_eq!(grid.cell_rendition(0, 0), Some(Rendition { foreground: Color::Indexed(17), background: Color::Indexed(4), ..Rendition::default() }));
+    Ok(())
+}
+
+#[test]
+fn reused_style_rows_start_with_default_attributes() -> Result<(), GridError> {
+    let mut grid = Grid::new(3, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[31mA\x1b[m\r\n\x1b[32mB\x1b[m\r\n\x1b[34mC\x1b[m");
+    assert_eq!(grid.cell_rendition(0, 0), Some(Rendition { foreground: Color::Indexed(2), ..Rendition::default() }));
+    assert_eq!(grid.cell_rendition(1, 0), Some(Rendition { foreground: Color::Indexed(4), ..Rendition::default() }));
+    assert_eq!(grid.cell_rendition(1, 1), Some(Rendition::default()));
+    for _ in 0..16 {
+        feed.advance(&mut grid, b"\r\n\x1b[38:2:33:66:99mA\x1b[m");
+    }
+    assert_eq!(grid.cell_rendition(1, 0), Some(Rendition { foreground: Color::Rgb([33, 66, 99]), ..Rendition::default() }));
+    assert_eq!(grid.cell_rendition(1, 1), Some(Rendition::default()));
+    Ok(())
+}
+
+#[test]
+fn writing_a_different_style_in_the_middle_preserves_both_sides_of_the_span() -> Result<(), GridError> {
+    let mut grid = Grid::new(5, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[31mabcde\x1b[m\x1b[3GZ");
+    let red = Rendition { foreground: Color::Indexed(1), ..Rendition::default() };
+    assert_eq!(grid.cell_rendition(0, 1), Some(red));
+    assert_eq!(grid.cell(0, 2), Some(Cell::Single('Z')));
+    assert_eq!(grid.cell_rendition(0, 2), Some(Rendition::default()));
+    assert_eq!(grid.cell_rendition(0, 3), Some(red));
+    feed.advance(&mut grid, b"\x1b[44m\x1b[2K");
+    assert_eq!(grid.cell_rendition(0, 4), Some(Rendition { background: Color::Indexed(4), ..Rendition::default() }));
+    assert_eq!(grid.cell_rendition(1, 4), Some(Rendition::default()));
     Ok(())
 }

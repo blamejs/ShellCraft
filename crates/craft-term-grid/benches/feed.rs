@@ -12,6 +12,9 @@ fn main() -> Result<(), GridError> {
     let passes = if std::env::args_os().any(|arg| arg == "--quick") { 4 } else { 32 };
     let sample = "\x1b[1;34mworkspace\x1b[0m\t café 進行\r\noutput updated\x08.\r\n";
     let input = sample.repeat((1_usize << 20).div_ceil(sample.len()));
+    let unstyled = "workspace\t café 進行\r\noutput updated\x08.\r\n";
+    let unstyled = unstyled.repeat((1_usize << 20).div_ceil(unstyled.len()));
+    measure("parser to grid with unstyled output", passes, &unstyled, b"")?;
     measure("parser to grid", passes, &input, b"")?;
     measure("parser to grid within margins", passes, &input, b"\x1b[2;49r\x1b[49H")?;
     measure("parser to alternate grid", passes, &input, b"\x1b[?1049h")?;

@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use unicode_width::UnicodeWidthChar;
 
+use crate::cell_style::{CellStyle, StylePlane};
 use crate::screen_buffer::{SavedCursor, ScreenBuffer};
 use crate::{Cell, Cursor, Grid, GridError, MAX_CELLS, RowId};
 
@@ -19,6 +20,7 @@ pub struct ReflowCursor {
 pub struct ReflowedLine {
     id: RowId,
     cells: Vec<Cell>,
+    styles: Vec<CellStyle>,
     caret: Option<Caret>,
     saved_caret: Option<Caret>,
     pub(super) columns: usize,
@@ -144,6 +146,30 @@ impl ReflowedLine {
         true
     }
 
+    pub(super) fn paint_row(&self, row: usize, slot: usize, target: &mut StylePlane) {
+        let range = self.rows.as_slice()[row].cells.clone();
+        if range.start >= self.styles.len() {
+            return;
+        }
+        let mut column = 0;
+        let mut start = 0;
+        let mut style = CellStyle::DEFAULT;
+        for index in range {
+            let next = self.styles.get(index).copied().unwrap_or(CellStyle::DEFAULT);
+            if next != style {
+                if style != CellStyle::DEFAULT {
+                    target.paint_style(slot, self.columns, start..column, style);
+                }
+                start = column;
+                style = next;
+            }
+            column += width_at(self.cells[index], self.columns);
+        }
+        if style != CellStyle::DEFAULT {
+            target.paint_style(slot, self.columns, start..column, style);
+        }
+    }
+
     /// The current projection of the original cursor, if it was on this logical line.
     pub fn cursor(&self) -> Option<ReflowCursor> {
         self.cursor_at_width(self.columns, self.rows.as_slice())
@@ -245,6 +271,7 @@ impl<'a> BufferView<'a> {
         let id = self.screen.stored_row(start, self.columns, self.rows).ok_or(GridError::Empty)?.id;
         let saved = self.saved_cursor;
         let mut cells = Vec::new();
+        let mut styles = Vec::new();
         let mut caret = None;
         let mut saved_caret = None;
         let mut next = start;
@@ -253,6 +280,7 @@ impl<'a> BufferView<'a> {
             let physical = stored.cells;
             let cursor = (row == self.cursor_row).then_some(self.cursor.position.column + usize::from(self.cursor.pending_wrap));
             let saved_column = (row == self.saved_row).then_some(saved.cursor.column + usize::from(saved.pending_wrap));
+            let styled_columns = stored.style.used();
             let used = stored.wrap_at.unwrap_or_else(|| {
                 physical
                     .iter()
@@ -260,6 +288,7 @@ impl<'a> BufferView<'a> {
                     .map_or(0, |column| column + 1)
                     .max(cursor.unwrap_or(0))
                     .max(saved_column.unwrap_or(0))
+                    .max(styled_columns)
             });
             let has_wide_padding = stored.wrap_at.is_some_and(|wrap| wrap < self.columns);
             cells.try_reserve(used).map_err(|_| GridError::OutOfMemory)?;
@@ -276,13 +305,25 @@ impl<'a> BufferView<'a> {
             if let Some(column) = saved_column {
                 saved_caret = Some(capture_caret(&physical[..used], cells.len(), column, saved.affinity, saved.wide_trail_hidden, has_wide_padding));
             }
+            let styled = styled_columns.min(used);
+            if styled != 0 {
+                styles.try_reserve(cells.len() - styles.len() + styled).map_err(|_| GridError::OutOfMemory)?;
+                styles.resize(cells.len(), CellStyle::DEFAULT);
+                styles.extend(
+                    physical[..styled]
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &cell)| cell != Cell::Continuation)
+                        .map(|(column, _)| stored.style.cell(column)),
+                );
+            }
             cells.extend(physical[..used].iter().copied().filter_map(logical_cell));
             next = row + 1;
             if stored.wrap_at.is_none() {
                 break;
             }
         }
-        let layout = ReflowedLine { id, cells, caret, saved_caret, columns: 0, rows: LayoutRows::Empty };
+        let layout = ReflowedLine { id, cells, styles, caret, saved_caret, columns: 0, rows: LayoutRows::Empty };
         Ok(Some((layout, next)))
     }
 }
