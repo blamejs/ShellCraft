@@ -666,23 +666,27 @@ impl Preview {
                 (3, "craft-libs", "Idle"),
             ] {
                 let session = ui.selectable_label(self.tab == index, text(words, label));
+                let status = text(words, state);
+                ui.ctx().accesskit_node_builder(session.id, |node| node.set_description(status.as_ref()));
                 reveal_keyboard_focus(&session);
                 if session.clicked() {
                     // The Projects sidebar stays visible on both session screens.
                     self.select_tab(index, !session.has_focus());
                 }
-                ui.indent((label, "status"), |ui| ui.weak(text(words, state)));
+                ui.indent((label, "status"), |ui| ui.weak(status));
             }
             ui.add_space(space.gap.section);
             group_heading(ui, words, "Hosts");
             for (name, state) in HOSTS {
                 ui.horizontal(|ui| {
                     let host = ui.button(name);
+                    let status = text(words, state);
+                    ui.ctx().accesskit_node_builder(host.id, |node| node.set_description(status.as_ref()));
                     reveal_keyboard_focus(&host);
                     if host.clicked() {
                         self.open_host(name);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(text(words, state)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(status));
                 });
             }
             ui.add_space(space.gap.section);
@@ -691,12 +695,13 @@ impl Preview {
                 let quota = ui
                     .horizontal(|ui| {
                         let account = ui.button(name);
+                        let status = text(words, label);
+                        ui.ctx().accesskit_node_builder(account.id, |node| node.set_description(status.as_ref()));
                         reveal_keyboard_focus(&account);
                         if account.clicked() {
                             self.open_screen(Screen::Accounts);
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.colored_label(self.quota_color(ui, value), text(words, label)))
-                            .inner
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.colored_label(self.quota_color(ui, value), status)).inner
                     })
                     .inner;
                 if let Some(value) = value {
