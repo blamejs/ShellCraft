@@ -53,7 +53,11 @@ the cursor in place. A screen switch damages the entire viewport.
 Two-column characters have a leading cell and a trailing spacer. Writing over either half
 clears both halves before storing the new character. A two-column character wraps before
 printing when only one cell remains. A one-column screen stores it in one cell. The model
-drops zero-width characters. The model does not yet represent grapheme clusters or styles.
+drops zero-width characters.
+
+Text keeps its foreground, background, and attributes as rows scroll into history or reflow
+after a resize. Erasing cells fills them with the active background. Saved cursors restore
+the active rendition, and callers can read visible styles as runs of adjacent cells.
 
 `Grid::resized` prepares a replacement without changing the live grid. Resizing recombines
 soft-wrapped rows into logical lines before laying them out at the new width. The line keeps
