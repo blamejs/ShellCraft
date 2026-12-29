@@ -98,9 +98,9 @@ Through a proxy, `send`:
   the `CONNECT` request is sent, `Error::ProxyRefused` with the status when the proxy answers with
   a final status that is not 2xx (407 when it asks for credentials, or 101), and `Error::ProxyHttp` when the
   answer is not HTTP, is longer than 8 KiB, ends early, or is a 2xx that arrives in the same read as
-  more bytes. In each case nothing is sent through the connection after the `CONNECT` request. Bytes
-  the proxy sends after a 2xx answer go to the TLS handshake, which fails with `Error::Tls` before the token
-  request is sent.
+  more bytes. In each case nothing is sent through the connection after the `CONNECT` request. After
+  a successful `CONNECT`, the TLS handshake reads the tunnel. Bytes that disrupt the handshake cause
+  `Error::Tls` before the token request is sent.
 
 The proxy's credentials are kept in memory that is cleared when dropped. `Proxy` does not
 implement `Debug`, `Display`, `Clone` or `Serialize`, and errors never carry the credentials.
