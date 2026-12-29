@@ -78,8 +78,11 @@ A run costs one process start, three or four thread starts and one 64 KiB read b
 Each read appends to its stream's buffer under an uncontended lock. The crate is not meant for a
 hot path.
 
-`cargo bench -p craft-process` (Unix) prints the time of one run of `true` and the capture
-throughput of 64 MiB through `cat`.
+`cargo bench -p craft-process` prints the time of one run of `true` and the capture throughput
+of 64 MiB through `cat` on Unix. On Windows it reports mean launch and completion for its own
+short-lived fixture, and checks all 64 MiB of a capture workload after the child signals that
+it is ready. The Windows platform suite (`cargo xtask bench --platform`) includes this target.
+With `--bench process -- --quick`, Windows runs 20 launches and captures 8 MiB.
 
 The line splitter and the capped buffer have a hostile-input sweep in the unit tests and a
 cargo-fuzz target, `lines`, in `fuzz/`: run `cargo +nightly fuzz run lines` from
