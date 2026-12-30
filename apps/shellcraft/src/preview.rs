@@ -1317,16 +1317,17 @@ impl Preview {
                 let parent = ui.unique_id();
                 if ui.ctx().has_accesskit_node(parent) {
                     let count = matches.clone().count() as u64;
-                    let result = if count == 0 {
+                    let summary = if count == 0 {
                         text(words, "No matching items").into_owned()
                     } else {
-                        words.view().counted(Counted::new("vault.matchingItems", "{n} matching item", "{n} matching items"), count)
+                        let result = words.view().counted(Counted::new("vault.matchingItems", "{n} matching item", "{n} matching items"), count);
+                        format!("{}. {result}", text(words, category_label))
                     };
                     let status = ui.make_persistent_id("vault-item-results");
                     ui.ctx().register_accesskit_parent(status, parent);
                     ui.ctx().accesskit_node_builder(status, |node| {
                         node.set_role(egui::accesskit::Role::Status);
-                        node.set_label(format!("{}. {result}", text(words, category_label)));
+                        node.set_label(summary);
                         node.set_live(egui::accesskit::Live::Polite);
                         node.set_live_atomic();
                     });
@@ -2107,7 +2108,7 @@ mod tests {
         assert!(!wrapped.reads("github-deploy"));
         let status = wrapped.node(find(&wrapped, "API keys. 3 matching items"));
         assert_eq!(status.role(), Role::Status);
-        assert_eq!(status.live(), egui::accesskit::Live::Polite);
+        assert_eq!(status.live(), Some(egui::accesskit::Live::Polite));
 
         let mut tab_and_arrow = tap(Key::Tab, egui::Modifiers::SHIFT);
         tab_and_arrow.extend(tap(Key::ArrowDown, egui::Modifiers::NONE));
