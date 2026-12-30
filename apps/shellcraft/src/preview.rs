@@ -434,10 +434,10 @@ impl Preview {
         self.screen = screen;
     }
 
-    fn open_host(&mut self, host: &'static str) {
+    fn open_host(&mut self, host: &'static str, focus_tools: bool) {
         self.host = host;
         self.reveal_selected_host = true;
-        self.open_screen(Screen::Hosts);
+        self.change_screen(Screen::Hosts, focus_tools);
     }
 
     fn open_palette(&mut self, ctx: &egui::Context, return_focus: Option<egui::Id>) {
@@ -627,8 +627,7 @@ impl Preview {
                     self.change_screen(Screen::Accounts, false);
                 }
                 if action(ui, words, "Build host · Swap rising", true) {
-                    self.host = "cargo-build";
-                    self.change_screen(Screen::Hosts, false);
+                    self.open_host("cargo-build", false);
                 }
                 let notifications = ui.button(text(words, "Notifications"));
                 self.notifications_opener = Some(notifications.id);
@@ -692,7 +691,7 @@ impl Preview {
                     ui.ctx().accesskit_node_builder(host.id, |node| node.set_description(status.as_ref()));
                     reveal_keyboard_focus(&host);
                     if host.clicked() {
-                        self.open_host(name);
+                        self.open_host(name, true);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(status));
                 });
@@ -1350,7 +1349,7 @@ impl Preview {
         match selection {
             Some(PaletteAction::Screen(screen)) => self.open_screen(screen),
             Some(PaletteAction::Tab(index)) => self.select_tab(index, true),
-            Some(PaletteAction::Host(host)) => self.open_host(host),
+            Some(PaletteAction::Host(host)) => self.open_host(host, true),
             None => {}
         }
     }
