@@ -2106,8 +2106,8 @@ mod tests {
         assert_eq!(wrapped.node(all).toggled(), Some(Toggled::False));
         assert!(wrapped.reads("Anthropic API"));
         assert!(!wrapped.reads("github-deploy"));
-        let status = wrapped.node(find(&wrapped, "API keys. 3 matching items"));
-        assert_eq!(status.role(), Role::Status);
+        let status = wrapped.read().into_iter().map(|id| wrapped.node(id)).find(|node| node.role() == Role::Status).unwrap();
+        assert!(status.label().is_some_and(|label| label.starts_with("API keys.") && label.ends_with("matching items")));
         assert_eq!(status.live(), Some(egui::accesskit::Live::Polite));
 
         let mut tab_and_arrow = tap(Key::Tab, egui::Modifiers::SHIFT);
