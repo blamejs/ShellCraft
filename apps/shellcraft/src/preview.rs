@@ -2078,12 +2078,13 @@ mod tests {
 
     #[test]
     fn vault_item_categories_have_one_tab_stop_and_wrap_arrow_selection() {
+        use craft::i18n::{Digits, Format, Region};
         use egui::accesskit::{Action, ActionRequest, Toggled, TreeId};
 
         let width = 900.0;
         let mut stage = Stage::new(Screen::Settings);
         stage.preview.settings = "Vault";
-        let find = |picture: &Picture, label| picture.read().into_iter().find(|id| picture.node(*id).label() == Some(label)).unwrap();
+        let find = |picture: &Picture, label: &str| picture.read().into_iter().find(|id| picture.node(*id).label() == Some(label)).unwrap();
         let tap =
             |key, modifiers| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec();
         let action =
@@ -2106,13 +2107,9 @@ mod tests {
         assert_eq!(wrapped.node(all).toggled(), Some(Toggled::False));
         assert!(wrapped.reads("Anthropic API"));
         assert!(!wrapped.reads("github-deploy"));
-        let status = wrapped
-            .read()
-            .into_iter()
-            .map(|id| wrapped.node(id))
-            .find(|node| node.role() == Role::Status && node.label().is_some_and(|label| label.starts_with("API keys.")))
-            .unwrap();
-        assert!(status.label().unwrap().ends_with("matching items"));
+        let count = Format::new(&Region::system(), Digits::Locale).integer(3);
+        let status = wrapped.node(find(&wrapped, &format!("API keys. {count} matching items")));
+        assert_eq!(status.role(), Role::Status);
         assert_eq!(status.live(), Some(egui::accesskit::Live::Polite));
 
         let mut tab_and_arrow = tap(Key::Tab, egui::Modifiers::SHIFT);
