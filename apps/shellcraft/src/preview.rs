@@ -742,27 +742,36 @@ impl Preview {
         )
     }
 
-    fn session_tabs(&mut self, ui: &mut Ui) {
+    fn session_tabs(&mut self, ui: &mut Ui) -> egui::Id {
         let words = &Env::of(ui);
-        ui.horizontal_wrapped(|ui| {
-            ui.scope_builder(egui::UiBuilder::new().accessibility_role(egui::accesskit::Role::TabList), |ui| {
-                ui.ctx().accesskit_node_builder(ui.unique_id(), |node| node.set_label(text(words, "Session tabs")));
-                for (index, label) in TABS.iter().enumerate() {
-                    let selected = self.tab == index;
-                    let tab = ui.selectable_label(selected, text(words, label));
-                    ui.ctx().accesskit_node_builder(tab.id, |node| {
-                        node.set_role(egui::accesskit::Role::Tab);
-                        node.clear_toggled();
-                        node.set_selected(selected);
-                    });
-                    if tab.clicked() {
-                        self.select_tab(index, !tab.has_focus());
-                    }
-                }
-            });
-            actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
-        });
+        let active_tab = ui
+            .horizontal_wrapped(|ui| {
+                let active_tab = ui
+                    .scope_builder(egui::UiBuilder::new().accessibility_role(egui::accesskit::Role::TabList), |ui| {
+                        ui.ctx().accesskit_node_builder(ui.unique_id(), |node| node.set_label(text(words, "Session tabs")));
+                        let tabs: [_; TABS.len()] = std::array::from_fn(|index| {
+                            let tab = ui.selectable_label(self.tab == index, text(words, TABS[index]));
+                            if tab.clicked() {
+                                self.select_tab(index, !tab.has_focus());
+                            }
+                            tab.id
+                        });
+                        for (index, id) in tabs.iter().enumerate() {
+                            ui.ctx().accesskit_node_builder(*id, |node| {
+                                node.set_role(egui::accesskit::Role::Tab);
+                                node.clear_toggled();
+                                node.set_selected(self.tab == index);
+                            });
+                        }
+                        tabs[self.tab]
+                    })
+                    .inner;
+                actions(ui, words, &["New tab", "Close tab", "Split right", "Split down"]);
+                active_tab
+            })
+            .inner;
         ui.separator();
+        active_tab
     }
 
     fn terminal(&mut self, ui: &mut Ui) {
@@ -1630,10 +1639,8 @@ impl eframe::App for Preview {
             });
         }
         egui::CentralPanel::default().show(ui, |ui| {
-            if matches!(self.screen, Screen::Terminal | Screen::Agent) {
-                self.session_tabs(ui);
-            }
-            match self.screen {
+            let session_tab = matches!(self.screen, Screen::Terminal | Screen::Agent).then(|| self.session_tabs(ui));
+            let mut body = |ui: &mut Ui| match self.screen {
                 Screen::Terminal => self.terminal(ui),
                 screen => {
                     let scrollbar = match screen {
@@ -1662,6 +1669,16 @@ impl eframe::App for Preview {
                         })
                         .inner
                 }
+            };
+            if let Some(active_tab) = session_tab {
+                ui.scope_builder(egui::UiBuilder::new().id_salt("session-panel").accessibility_role(egui::accesskit::Role::TabPanel), |ui| {
+                    let panel = ui.unique_id();
+                    ui.ctx().accesskit_node_builder(panel, |node| node.set_labelled_by(vec![active_tab.accesskit_id()]));
+                    ui.ctx().accesskit_node_builder(active_tab, |node| node.set_controls(vec![panel.accesskit_id()]));
+                    body(ui);
+                });
+            } else {
+                body(ui);
             }
         });
 
@@ -2079,6 +2096,17 @@ mod tests {
     #[test]
     fn session_tab_focus_stays_with_the_tab_across_agent_and_terminal() {
         let width = 900.0;
+        let assert_panel = |picture: &Picture, tab_id| {
+            let visible = picture.read();
+            let panels: Vec<_> = visible.iter().copied().filter(|id| picture.node(*id).role() == Role::TabPanel).collect();
+            let selected_tabs: Vec<_> =
+                visible.iter().copied().filter(|id| picture.node(*id).role() == Role::Tab && picture.node(*id).is_selected() == Some(true)).collect();
+            assert_eq!(selected_tabs, [tab_id]);
+            assert_eq!(picture.node(tab_id).controls(), panels);
+            assert_eq!(panels.len(), 1);
+            assert_eq!(picture.node(panels[0]).labelled_by(), [tab_id]);
+            panels[0]
+        };
         let tap = |key| {
             [true, false]
                 .map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE })
@@ -2100,22 +2128,26 @@ mod tests {
         assert!(tab_list.children().contains(&agent_tab));
         assert_eq!(picture.node(agent_tab).role(), egui::accesskit::Role::Tab);
         assert_eq!(picture.node(agent_tab).is_selected(), Some(false));
+        assert!(picture.node(agent_tab).controls().is_empty());
+        let initial_tab = tab_list.children()[0];
+        assert_panel(&picture, initial_tab);
 
-        let _ = stage.frame_with_events(width, tap(Key::Enter));
-        let agent = stage.settled(width);
+        let agent = stage.frame_with_events(width, tap(Key::Enter));
         assert!(agent.reads("Conversation"));
         assert_eq!(agent.tree.focus, agent_tab);
-        assert_eq!(agent.node(agent_tab).is_selected(), Some(true));
+        let panel = assert_panel(&agent, agent_tab);
+        assert!(agent.read_from(panel).into_iter().any(|id| agent.node(id).label() == Some("Conversation")));
+        assert!(agent.node(initial_tab).controls().is_empty());
         let next = stage.frame_with_events(width, tap(Key::Tab));
         let terminal_tab = next.tree.focus;
         assert_eq!(next.node(terminal_tab).label(), Some("craft-libs"));
 
-        let _ = stage.frame_with_events(width, tap(Key::Enter));
-        let terminal = stage.settled(width);
+        let terminal = stage.frame_with_events(width, tap(Key::Enter));
         assert!(stage.preview.screen == Screen::Terminal && stage.preview.tab == 3);
         assert_eq!(terminal.tree.focus, terminal_tab);
-        assert_eq!(terminal.node(terminal_tab).is_selected(), Some(true));
         assert_eq!(terminal.node(agent_tab).is_selected(), Some(false));
+        assert!(terminal.node(agent_tab).controls().is_empty());
+        assert_panel(&terminal, terminal_tab);
     }
 
     #[test]
