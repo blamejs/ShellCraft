@@ -1128,7 +1128,7 @@ impl Preview {
         actions(ui, words, &["Edit shortcut", "Reset shortcuts"]);
     }
 
-    fn show_notifications(&mut self, ctx: &egui::Context) {
+    fn show_notifications(&mut self, ctx: &egui::Context, dismiss_on_escape: bool) {
         let words = &Env::of_root(ctx);
         let button_size = egui::Vec2::splat(Metrics::of(ctx).size.button);
         let window = egui::Window::new(text(words, "Notifications")).collapsible(false).resizable(!self.notifications_collapsed).show(ctx, |ui| {
@@ -1140,7 +1140,16 @@ impl Preview {
                 }
 
                 let close = ui.add(egui::Button::new(text(words, "Close")).min_size(button_size)).accessible_name(text(words, "Close window"));
-                if notifications_activated(&close) {
+                let escape = dismiss_on_escape
+                    && !self.palette
+                    && !egui::Popup::is_any_open(ctx)
+                    && (toggle.has_focus() || close.has_focus())
+                    && ui.input(|input| {
+                        input.events.iter().any(|event| {
+                            matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. } if !modifiers.any())
+                        })
+                    });
+                if notifications_activated(&close) || escape {
                     self.notifications = false;
                     self.focus_notifications = false;
                     if let Some(opener) = self.notifications_opener {
@@ -1536,7 +1545,8 @@ impl eframe::App for Preview {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let open_settings = !self.palette && !egui::Popup::is_any_open(&ctx) && ctx.input_mut(consume_settings_shortcut);
+        let workspace_shortcuts = !self.palette && !egui::Popup::is_any_open(&ctx);
+        let open_settings = workspace_shortcuts && ctx.input_mut(consume_settings_shortcut);
         if ctx.input_mut(consume_palette_shortcut) {
             if self.palette {
                 self.close_palette(&ctx);
@@ -1663,7 +1673,7 @@ impl eframe::App for Preview {
             });
         }
         if self.notifications {
-            self.show_notifications(&ctx);
+            self.show_notifications(&ctx, workspace_shortcuts);
         }
         if !self.palette && (self.focus_screen || self.palette_return_focus.is_some()) {
             ctx.request_repaint();
