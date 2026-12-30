@@ -29,12 +29,16 @@
 //! `cargo deny --locked check advisories bans licenses sources` over the whole workspace. The
 //! advisories check fetches the RustSec advisory database. The step fails when `cargo-deny` is not
 //! installed or does not run.
+//! It also checks the Worker's exact `workerd` pin, the matching top-level runtime and platform
+//! records in its npm lockfile, and the SPDX licenses of all nonroot package records.
 
 use std::path::Path;
 
 use craft_xtask::runner::{self, StepLog};
+use spdx::{AdditionItem, Expression, LicenseItem, LicenseReq, Licensee};
 use toml_edit::{Document, Item, TableLike, Value};
 
+use crate::worker_runtime::WORKERD_PLATFORMS;
 use crate::workspace;
 
 /// The license identifiers of storytold/craft-contrib `standards/licences.md`, "The allowlist".
@@ -80,6 +84,8 @@ const GIT_ORG: &str = "storytold";
 
 /// The `cargo` arguments the step runs.
 const DENY_ARGS: &[&str] = &["deny", "--locked", "check", "advisories", "bans", "licenses", "sources"];
+const WORKER_NPM_LOCK: &str = "apps/shellcraft-vault-worker/package-lock.json";
+const WORKER_NPM_MANIFEST: &str = "apps/shellcraft-vault-worker/package.json";
 
 pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
     let path = root.join("deny.toml");
@@ -88,6 +94,11 @@ pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
     if !problems.is_empty() {
         return Err(format!("licenses: deny.toml has {} problems:\n  {}", problems.len(), problems.join("\n  ")));
     }
+    let lock_path = root.join(WORKER_NPM_LOCK);
+    let lock = std::fs::read_to_string(&lock_path).map_err(|e| format!("read {}: {e}", lock_path.display()))?;
+    let manifest_path = root.join(WORKER_NPM_MANIFEST);
+    let manifest = std::fs::read_to_string(&manifest_path).map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    check_worker_npm_licenses(&lock, &manifest).map_err(|e| format!("licenses: {WORKER_NPM_LOCK}: {e}"))?;
     let extra = supplemental_exceptions(root);
     if !extra.is_empty() {
         let list: Vec<String> = extra.iter().map(|p| p.display().to_string()).collect();
@@ -116,6 +127,62 @@ pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
     c.args(DENY_ARGS);
     let label = format!("cargo {}", DENY_ARGS.join(" "));
     runner::run(c, log.command(&label))
+}
+
+/// Check the runtime pin and licenses of all nonroot records, including packages for other platforms.
+fn check_worker_npm_licenses(lock: &str, manifest: &str) -> Result<(), String> {
+    let lock: serde_json::Value = serde_json::from_str(lock).map_err(|e| format!("invalid JSON: {e}"))?;
+    if lock.get("lockfileVersion").and_then(serde_json::Value::as_u64) != Some(3) {
+        return Err("expected npm lockfile version 3".into());
+    }
+    let packages = lock.get("packages").and_then(serde_json::Value::as_object).ok_or("missing `packages` object")?;
+    if !packages.get("").is_some_and(serde_json::Value::is_object) {
+        return Err("missing root package record".into());
+    }
+    let manifest: serde_json::Value = serde_json::from_str(manifest).map_err(|e| format!("invalid {WORKER_NPM_MANIFEST}: {e}"))?;
+    let pin = manifest["devDependencies"]["workerd"]
+        .as_str()
+        .filter(|pin| semver::Version::parse(pin).is_ok())
+        .ok_or_else(|| format!("{WORKER_NPM_MANIFEST}: `devDependencies.workerd` must be a nonempty exact version"))?;
+    let allowed: Vec<_> = CRAFT_ALLOWLIST
+        .iter()
+        .map(|id| Licensee::parse(id).map_err(|e| format!("invalid Craft allowlist entry {id:?}: {e}")))
+        .collect::<Result<_, _>>()?;
+    let mut problems = Vec::new();
+    let platform_paths = WORKERD_PLATFORMS.iter().map(|&(_, _, suffix)| format!("node_modules/@cloudflare/workerd-{suffix}"));
+    for location in std::iter::once("node_modules/workerd".to_owned()).chain(platform_paths) {
+        match packages.get(&location) {
+            Some(package) if package["version"].as_str() == Some(pin) => {}
+            Some(_) => problems.push(format!("{location:?}: locked version must match the manifest pin {pin:?}")),
+            None => problems.push(format!("{location:?}: missing top-level package record")),
+        }
+    }
+    for (location, package) in packages {
+        if location.is_empty() {
+            continue;
+        }
+        let Some(declared) = package.get("license").and_then(serde_json::Value::as_str) else {
+            problems.push(format!("{location:?}: missing SPDX license declaration"));
+            continue;
+        };
+        match Expression::parse(declared) {
+            Ok(expression) if expression.requirements().all(|term| !has_empty_spdx_reference(&term.req)) => {
+                if !expression.evaluate(|term| allowed.iter().any(|license| license.satisfies(term))) {
+                    problems.push(format!("{location:?}: license {declared:?} is outside the Craft allowlist"));
+                }
+            }
+            _ => problems.push(format!("{location:?}: invalid SPDX license declaration {declared:?}")),
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n  ")) }
+}
+
+// spdx 0.13.8 can parse references with empty identifiers.
+fn has_empty_spdx_reference(term: &LicenseReq) -> bool {
+    matches!(&term.license, LicenseItem::Other(reference)
+        if reference.lic_ref.is_empty() || reference.doc_ref.as_deref().is_some_and(str::is_empty))
+        || matches!(&term.addition, Some(AdditionItem::Other(reference))
+            if reference.add_ref.is_empty() || reference.doc_ref.as_deref().is_some_and(str::is_empty))
 }
 
 /// The supplemental exception files that cargo-deny reads next to `deny.toml`:
@@ -408,6 +475,109 @@ fn check_advisories(doc: &Item, problems: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WORKER_MANIFEST: &str = include_str!("../../apps/shellcraft-vault-worker/package.json");
+    const WORKER_LOCK: &str = include_str!("../../apps/shellcraft-vault-worker/package-lock.json");
+    const WORKERD: &str = "node_modules/workerd";
+    const WINDOWS_WORKERD: &str = "node_modules/@cloudflare/workerd-windows-64";
+
+    fn worker_lock() -> serde_json::Value {
+        serde_json::from_str(WORKER_LOCK).unwrap()
+    }
+
+    #[test]
+    fn checked_in_worker_lockfile_satisfies_the_gate() {
+        assert_eq!(check_worker_npm_licenses(WORKER_LOCK, WORKER_MANIFEST), Ok(()));
+    }
+
+    #[test]
+    fn worker_lockfile_requires_v3_package_records() {
+        let mut lock = worker_lock();
+        lock["lockfileVersion"] = 2.into();
+        assert_eq!(check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST), Err("expected npm lockfile version 3".into()));
+        lock["lockfileVersion"] = 3.into();
+        lock["packages"].as_object_mut().unwrap().remove("").unwrap();
+        assert_eq!(check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST), Err("missing root package record".into()));
+    }
+
+    #[test]
+    fn worker_manifest_requires_an_exact_runtime_dev_dependency_pin() {
+        for manifest in [
+            r#"{"dependencies":{"workerd":"1.20261201.1"}}"#,
+            r#"{"devDependencies":{"workerd":""}}"#,
+            r#"{"devDependencies":{"workerd":"^1.20261201.1"}}"#,
+            r#"{"devDependencies":{"workerd":"latest"}}"#,
+        ] {
+            let error = check_worker_npm_licenses(WORKER_LOCK, manifest).unwrap_err();
+            assert!(error.contains("must be a nonempty exact version"), "{manifest}: {error}");
+        }
+    }
+
+    #[test]
+    fn worker_lockfile_requires_top_level_runtime_records() {
+        let mut lock = worker_lock();
+        let removed = lock["packages"].as_object_mut().unwrap().remove(WINDOWS_WORKERD).unwrap();
+        let missing = format!("{WINDOWS_WORKERD:?}: missing top-level package record");
+        assert_eq!(check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST), Err(missing.clone()));
+        lock["packages"][format!("{WORKERD}/{WINDOWS_WORKERD}").as_str()] = removed;
+        assert_eq!(check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST), Err(missing));
+
+        let mut lock = worker_lock();
+        lock["packages"].as_object_mut().unwrap().remove(WORKERD).unwrap();
+        assert_eq!(check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST), Err(format!("{WORKERD:?}: missing top-level package record")));
+    }
+
+    #[test]
+    fn worker_lockfile_rejects_stale_wrapper_and_platform_versions() {
+        for location in [WORKERD, WINDOWS_WORKERD] {
+            let mut lock = worker_lock();
+            lock["packages"][location]["version"] = "0.0.0".into();
+            let error = check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST).unwrap_err();
+            assert!(error.starts_with(&format!("{location:?}: locked version must match the manifest pin")), "{error}");
+        }
+    }
+
+    #[test]
+    fn worker_lockfile_accepts_an_allowed_license_alternative() {
+        let mut lock = worker_lock();
+        lock["packages"][WINDOWS_WORKERD]["license"] = "MIT OR GPL-3.0-only".into();
+        assert_eq!(check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST), Ok(()));
+    }
+
+    #[test]
+    fn worker_lockfile_validates_spdx_references_in_alternatives() {
+        let mut lock = worker_lock();
+        for declared in [
+            "MIT OR LicenseRef-",
+            "MIT OR DocumentRef-:LicenseRef-Custom",
+            "MIT OR BSD-3-Clause WITH AdditionRef-",
+            "MIT OR BSD-3-Clause WITH DocumentRef-:AdditionRef-Custom",
+        ] {
+            lock["packages"][WINDOWS_WORKERD]["license"] = declared.into();
+            assert_eq!(
+                check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST),
+                Err(format!("{WINDOWS_WORKERD:?}: invalid SPDX license declaration {declared:?}")),
+            );
+        }
+
+        lock["packages"][WINDOWS_WORKERD]["license"] =
+            "MIT OR DocumentRef-External:LicenseRef-Custom WITH DocumentRef-External:AdditionRef-Custom".into();
+        assert_eq!(check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST), Ok(()));
+    }
+
+    #[test]
+    fn worker_lockfile_reports_denied_missing_and_invalid_licenses() {
+        let mut lock = worker_lock();
+        lock["packages"][WINDOWS_WORKERD]["license"] = "MIT AND GPL-3.0-only".into();
+        lock["packages"][WORKERD].as_object_mut().unwrap().remove("license").unwrap();
+        let nested = "node_modules/workerd/node_modules/example";
+        lock["packages"][nested] = serde_json::json!({"license": "SEE LICENSE IN LICENSE"});
+        let error = check_worker_npm_licenses(&lock.to_string(), WORKER_MANIFEST).unwrap_err();
+        assert_eq!(error.lines().count(), 3);
+        assert!(error.contains(&format!("{WINDOWS_WORKERD:?}: license \"MIT AND GPL-3.0-only\" is outside the Craft allowlist")), "{error}");
+        assert!(error.contains(&format!("{WORKERD:?}: missing SPDX license declaration")), "{error}");
+        assert!(error.contains(&format!("{nested:?}: invalid SPDX license declaration")), "{error}");
+    }
 
     /// A `deny.toml` that follows every rule.
     fn valid() -> String {

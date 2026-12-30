@@ -7289,6 +7289,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spdx"
+version = "0.13.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25ee68a0bcb4ca2153e4ddaafe134777134e46913edbb2707e139ab5225959f6"
+dependencies = [
+ "smallvec",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9322,9 +9331,11 @@ dependencies = [
  "craft",
  "craft-xtask",
  "proc-macro2",
+ "semver",
  "serde_json",
  "shellcraft-engine",
  "shellcraft-formats",
+ "spdx",
  "toml_edit",
  "unicode-ident",
 ]

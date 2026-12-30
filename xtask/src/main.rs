@@ -52,7 +52,7 @@ commands:
   unsafe     `unsafe` code only in the modules AGENTS.md lists, and the lints that forbid it elsewhere
   assets     every asset file has a row in ASSETS.md (AGENTS.md)
   brands     user-visible text names no other terminal app (AGENTS.md)
-  licenses   deny.toml against the Craft license allowlist and source rules, then cargo deny
+  licenses   deny.toml and the Worker npm lockfile against the Craft license rules, then cargo deny
              --locked check advisories bans licenses sources (needs cargo-deny and the network)
   formats    the format registry, the fixtures of each format version and the format tags in the
              sources (AGENTS.md)
