@@ -58,26 +58,48 @@ fn wrapped_line_identity_survives_ring_eviction_and_history_clear() -> Result<()
 
 #[test]
 fn erasing_the_display_separates_new_output_from_wrapped_history() -> Result<(), GridError> {
+    for clear in [b"\x1b[H\x1b[J".as_slice(), b"\x1b[2;4H\x1b[1J", b"\x1b[2J"] {
+        let mut grid = Grid::new(4, 2, 2)?;
+        let mut feed = TerminalFeed::new();
+        feed.advance(&mut grid, b"abcdefghi");
+        assert_eq!(grid.history_wrap_column(0), Some(4));
+        assert_eq!(grid.row_id(0), grid.history_row_id(0));
+
+        feed.advance(&mut grid, b"\x1b[?47h");
+        feed.advance(&mut grid, clear);
+        feed.advance(&mut grid, b"\x1b[?47l");
+        assert_eq!(grid.history_wrap_column(0), Some(4));
+        assert_eq!(grid.row_id(0), grid.history_row_id(0));
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single('e')));
+
+        feed.advance(&mut grid, clear);
+        feed.advance(&mut grid, b"\x1b[HX");
+        let mut history = [Cell::Blank; 8];
+        let line = grid.reflow_line(0, 8)?.ok_or(GridError::Empty)?;
+        assert!(line.copy_row(0, &mut history));
+        assert_eq!(&history[..4], &[Cell::Single('a'), Cell::Single('b'), Cell::Single('c'), Cell::Single('d')]);
+        assert_eq!(&history[4..], &[Cell::Blank; 4], "{clear:?}");
+        assert_eq!(grid.history_len(), 1);
+        assert_ne!(grid.row_id(0), grid.history_row_id(0));
+        assert_eq!(grid.cell(0, 0), Some(Cell::Single('X')));
+    }
+    Ok(())
+}
+
+#[test]
+fn partially_erasing_the_display_keeps_a_surviving_visible_continuation() -> Result<(), GridError> {
     let mut grid = Grid::new(4, 2, 2)?;
     let mut feed = TerminalFeed::new();
     feed.advance(&mut grid, b"abcdefghi");
-    assert_eq!(grid.history_wrap_column(0), Some(4));
+    feed.advance(&mut grid, b"\x1b[1;2H\x1b[JX");
     assert_eq!(grid.row_id(0), grid.history_row_id(0));
-
-    feed.advance(&mut grid, b"\x1b[?47h\x1b[2J\x1b[?47l");
-    assert_eq!(grid.history_wrap_column(0), Some(4));
-    assert_eq!(grid.row_id(0), grid.history_row_id(0));
-    assert_eq!(grid.cell(0, 0), Some(Cell::Single('e')));
-
-    feed.advance(&mut grid, b"\x1b[2J\x1b[HX");
     let mut history = [Cell::Blank; 8];
     let line = grid.reflow_line(0, 8)?.ok_or(GridError::Empty)?;
     assert!(line.copy_row(0, &mut history));
-    assert_eq!(&history[..4], &[Cell::Single('a'), Cell::Single('b'), Cell::Single('c'), Cell::Single('d')]);
-    assert_eq!(&history[4..], &[Cell::Blank; 4]);
-    assert_eq!(grid.history_len(), 1);
-    assert_ne!(grid.row_id(0), grid.history_row_id(0));
-    assert_eq!(grid.cell(0, 0), Some(Cell::Single('X')));
+    assert_eq!(
+        history,
+        [Cell::Single('a'), Cell::Single('b'), Cell::Single('c'), Cell::Single('d'), Cell::Single('e'), Cell::Single('X'), Cell::Blank, Cell::Blank]
+    );
     Ok(())
 }
 

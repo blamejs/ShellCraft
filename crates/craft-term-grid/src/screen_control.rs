@@ -106,6 +106,11 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     }
 
     fn erase_display(&mut self, range: EraseRange) {
+        let range = match range {
+            EraseRange::ToEnd if self.cursor == Cursor::default() => EraseRange::All,
+            EraseRange::FromStart if self.cursor.row == self.rows - 1 && self.cursor.column == self.columns - 1 => EraseRange::All,
+            range => range,
+        };
         self.pending_wrap = false;
         self.cursor_affinity = None;
         if range == EraseRange::All {
