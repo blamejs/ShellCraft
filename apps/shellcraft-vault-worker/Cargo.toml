@@ -11,6 +11,11 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[[example]]
+name = "worker_runtime"
+path = "examples/worker_runtime.rs"
+test = true
+
 [lints]
 workspace = true
 

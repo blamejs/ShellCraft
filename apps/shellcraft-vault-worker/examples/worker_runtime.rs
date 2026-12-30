@@ -6,15 +6,17 @@
 //! Object's SQLite file and checks that only the created vault's object holds tables.
 //!
 //! `cargo xtask worker-runtime` builds the Worker, writes the runtime's configuration and runs this
-//! with `<workerd> <configuration> <storage directory>`. It prints one line per check and exits
-//! with a failure when a check fails.
+//! with `<workerd> <configuration> <storage directory>`. With `--release-smoke`, it only checks
+//! ordinary routes and empty vault storage on a production build. It exits with failure if a check fails.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use craft_vault_relay::auth::MAX_BODY_LEN;
 use craft_vault_relay::{DeviceId, Endpoint, Environment, ItemId, LogHead, ObjectHash, Request, Route, VaultId, body_hash, frame, sign};
@@ -25,6 +27,9 @@ use shellcraft_vault_worker::gate::{MAX_WAITING, RETRY_AFTER_SECS};
 
 /// The host requests are signed for: `VAULT_HOST` in `wrangler.toml`.
 const HOST: &str = "localhost:8787";
+const START_TIMEOUT: Duration = Duration::from_secs(12);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The vault the checks create.
 const CREATED: VaultId = VaultId::from_bytes([0x5e; 16]);
@@ -44,12 +49,16 @@ const MAX_HELD: usize = 4 * MAX_WAITING;
 type Check = Result<(), String>;
 
 fn main() -> ExitCode {
-    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let release_smoke = args.last().is_some_and(|arg| arg.as_os_str() == "--release-smoke");
+    if release_smoke {
+        args.pop();
+    }
     let [workerd, config, storage] = args.as_slice() else {
-        eprintln!("usage: worker_runtime <workerd> <configuration> <storage directory>");
+        eprintln!("usage: worker_runtime <workerd> <configuration> <storage directory> [--release-smoke]");
         return ExitCode::FAILURE;
     };
-    match run(workerd, config, storage) {
+    match run(workerd, config, storage, release_smoke) {
         Ok(0) => ExitCode::SUCCESS,
         Ok(failed) => {
             eprintln!("{failed} checks failed");
@@ -64,8 +73,15 @@ fn main() -> ExitCode {
 
 /// Starts the runtime, runs the checks, stops the runtime and checks its storage. Returns the
 /// number of checks that failed.
-fn run(workerd: &Path, config: &Path, storage: &Path) -> Result<usize, String> {
-    let mut runtime = Runtime::start(workerd, config)?;
+fn run(workerd: &Path, config: &Path, storage: &Path, release_smoke: bool) -> Result<usize, String> {
+    let mut runtime = Runtime::start(workerd, config, release_smoke)?;
+    if release_smoke {
+        let mut failed = release_routes(runtime.addr);
+        runtime.stop()?;
+        failed += report("the unknown vault leaves no application tables", empty_vault_storage(storage));
+        return Ok(failed);
+    }
+
     let server = Server { addr: runtime.addr, first: Device::new(1), outsider: Device::new(9) };
     let mut failed = 0;
     let checks: &[(&str, fn(&Server) -> Check)] = &[
@@ -87,6 +103,19 @@ fn run(workerd: &Path, config: &Path, storage: &Path) -> Result<usize, String> {
     runtime.stop()?;
     failed += report("only the created vault's object holds tables", stored_tables(storage));
     Ok(failed)
+}
+
+fn release_routes(addr: SocketAddr) -> usize {
+    let append = Route::new(NEVER_CREATED, Endpoint::Append).path();
+    let read = Route::new(NEVER_CREATED, Endpoint::Read { after: 1 }).path();
+    [
+        ("unrelated route", "GET", "/v1/other", 404),
+        ("wrong method", "DELETE", append.as_str(), 405),
+        ("unsigned read of an unknown vault", "GET", read.as_str(), 401),
+    ]
+    .into_iter()
+    .map(|(name, method, path, expected)| report(name, send(addr, method, path, &[], b"").and_then(|response| response.expect(expected, name))))
+    .sum()
 }
 
 /// Prints the result of the check `name` and returns 1 when it failed.
@@ -112,41 +141,94 @@ struct Runtime {
 impl Runtime {
     /// Starts `workerd serve` with `config` and waits for the line that names its HTTP port, which
     /// it writes to its standard output once it listens.
-    fn start(workerd: &Path, config: &Path) -> Result<Self, String> {
-        let mut child = Command::new(workerd)
-            .arg("serve")
-            .arg(config)
-            .arg("--control-fd=1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", workerd.display()))?;
-        let stdout = child.stdout.take().ok_or("workerd has no standard output")?;
+    fn start(workerd: &Path, config: &Path, release_smoke: bool) -> Result<Self, String> {
+        let mut command = Command::new(workerd);
+        command.arg("serve").arg(config).arg("--control-fd=1").stdin(Stdio::null()).stdout(Stdio::piped());
+        if release_smoke {
+            command.env_clear();
+            for key in ["SystemRoot", "TEMP", "TMP"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        let child = command.spawn().map_err(|e| format!("{}: {e}", workerd.display()))?;
         let mut runtime = Runtime { child, addr: SocketAddr::from(([127, 0, 0, 1], 0)) };
-        let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line).map_err(|e| format!("reading workerd's output: {e}"))?;
-        let port = line
-            .split_once("\"port\":")
-            .and_then(|(_, rest)| rest.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u16>().ok())
-            .ok_or_else(|| format!("workerd stopped before it listened: {line:?}"))?;
-        runtime.addr.set_port(port);
+        runtime.wait_for_start(START_TIMEOUT)?;
         Ok(runtime)
     }
 
-    /// Stops the runtime and waits for it to exit, so its storage files are closed.
-    fn stop(&mut self) -> Result<(), String> {
-        self.child.kill().map_err(|e| format!("stopping workerd: {e}"))?;
-        self.child.wait().map_err(|e| format!("waiting for workerd: {e}"))?;
-        Ok(())
+    /// Observes the listening port or reaps a runtime that failed to start.
+    fn wait_for_start(&mut self, timeout: Duration) -> Check {
+        match self.listening_port(timeout) {
+            Ok(port) => {
+                self.addr.set_port(port);
+                Ok(())
+            }
+            Err(error) => {
+                let Err(cleanup) = self.stop() else {
+                    return Err(error);
+                };
+                Err(format!("{error}; cleanup: {cleanup}"))
+            }
+        }
     }
+
+    fn listening_port(&mut self, timeout: Duration) -> Result<u16, String> {
+        let stdout = self.child.stdout.take().ok_or("workerd has no standard output")?;
+        let (ready, receive) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("workerd-startup".into())
+            .spawn(move || {
+                let mut line = String::new();
+                let result = BufReader::new(stdout).take(4096).read_line(&mut line).map(|_| line);
+                let _ = ready.send(result);
+            })
+            .map_err(|e| format!("reading workerd's startup output: {e}"))?;
+        let line = receive
+            .recv_timeout(timeout)
+            .map_err(|e| format!("waiting for workerd to listen: {e}"))?
+            .map_err(|e| format!("reading workerd's output: {e}"))?;
+        line.split_once("\"port\":")
+            .and_then(|(_, rest)| rest.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u16>().ok())
+            .ok_or_else(|| format!("workerd stopped before it listened: {line:?}"))
+    }
+
+    /// Stops the runtime and reaps it so its storage files are closed.
+    fn stop(&mut self) -> Check {
+        let wait = |child: &mut Child| child.try_wait().map_err(|e| format!("waiting for workerd: {e}"));
+        if let Some(status) = wait(&mut self.child)? {
+            return Err(format!("workerd exited unexpectedly with {status}"));
+        }
+        self.child.kill().map_err(|e| format!("stopping workerd: {e}"))?;
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        loop {
+            if let Some(status) = wait(&mut self.child)? {
+                // Another exit with this same status can race the last live check and kill.
+                return if expected_kill_status(status) { Ok(()) } else { Err(format!("workerd exited unexpectedly with {status}")) };
+            }
+            if Instant::now() >= deadline {
+                return Err("workerd did not exit within the stop timeout".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn expected_kill_status(status: ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(9) // Child::kill sends SIGKILL.
+}
+
+#[cfg(windows)]
+fn expected_kill_status(status: ExitStatus) -> bool {
+    status.code() == Some(1) // Child::kill passes 1 to TerminateProcess.
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        let _ = self.stop();
     }
 }
 
@@ -160,15 +242,7 @@ struct Server {
 impl Server {
     /// Sends `method` `path` with `headers` and `body`, and reads the response.
     fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
-        let mut stream = TcpStream::connect(self.addr).map_err(|e| format!("connecting: {e}"))?;
-        let mut head = format!("{method} {path} HTTP/1.1\r\nhost: {HOST}\r\nconnection: close\r\ncontent-length: {}\r\n", body.len());
-        for (name, value) in headers {
-            head.push_str(&format!("{name}: {value}\r\n"));
-        }
-        head.push_str("\r\n");
-        stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body)).map_err(|e| format!("sending: {e}"))?;
-        stream.shutdown(std::net::Shutdown::Write).map_err(|e| format!("sending: {e}"))?;
-        Response::read(&mut stream)
+        send(self.addr, method, path, headers, body)
     }
 
     /// Sends a request for `route` with `body`, signed by `device` with its next counter.
@@ -185,6 +259,50 @@ impl Server {
     }
 }
 
+fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let connect = deadline_left(deadline).map_err(|e| format!("connecting: {e}"))?;
+    let socket = TcpStream::connect_timeout(&addr, connect).map_err(|e| format!("connecting: {e}"))?;
+    let mut stream = RequestStream { socket, deadline };
+    let mut head = format!("{method} {path} HTTP/1.1\r\nhost: {HOST}\r\nconnection: close\r\ncontent-length: {}\r\n", body.len());
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body)).map_err(|e| format!("sending: {e}"))?;
+    stream.socket.shutdown(std::net::Shutdown::Write).map_err(|e| format!("sending: {e}"))?;
+    Response::read(&mut stream)
+}
+
+fn deadline_left(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { Err(io::ErrorKind::TimedOut.into()) } else { Ok(remaining) }
+}
+
+/// Uses one deadline for repeated socket reads and partial writes.
+struct RequestStream {
+    socket: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for RequestStream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some(deadline_left(self.deadline)?))?;
+        self.socket.read(bytes)
+    }
+}
+
+impl Write for RequestStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(deadline_left(self.deadline)?))?;
+        self.socket.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
 /// A response's status, headers and body.
 struct Response {
     status: u16,
@@ -194,7 +312,7 @@ struct Response {
 
 impl Response {
     /// Reads a response from `stream` until the server closes it.
-    fn read(stream: &mut TcpStream) -> Result<Self, String> {
+    fn read(stream: &mut impl Read) -> Result<Self, String> {
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| format!("reading the response: {e}"))?;
         let end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("the response has no end of headers")?;
@@ -540,6 +658,16 @@ fn object_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn empty_vault_storage(storage: &Path) -> Check {
+    let mut files = Vec::new();
+    object_files(storage, &mut files)?;
+    let [file] = files.as_slice() else {
+        return Err(format!("expected one unknown vault object, found {}", files.len()));
+    };
+    let names = tables(file)?;
+    if names.is_empty() { Ok(()) } else { Err(format!("the unknown vault's object holds tables {names:?}")) }
+}
+
 fn stored_tables(storage: &Path) -> Check {
     let mut files = Vec::new();
     object_files(storage, &mut files)?;
@@ -565,4 +693,49 @@ fn stored_tables(storage: &Path) -> Check {
         return Err(format!("only {} objects were opened", files.len()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn stopping_an_already_exited_runtime_reports_its_status() -> Check {
+        let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = Command::new(binary).arg("--list").stdout(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let mut runtime = Runtime { child, addr: SocketAddr::from(([127, 0, 0, 1], 0)) };
+        assert_eq!(runtime.stop(), Err(format!("workerd exited unexpectedly with {status}")));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_times_out_and_reaps_a_silent_runtime() -> Check {
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "read -r worker_ready"]);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is missing")?;
+            let mut command = Command::new(PathBuf::from(system_root).join("System32/cmd.exe"));
+            command.args(["/D", "/Q", "/C", "set /p worker_ready="]);
+            command
+        };
+        let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        let mut runtime = Runtime { child, addr: SocketAddr::from(([127, 0, 0, 1], 0)) };
+        // Keep the silent child waiting for input until the startup check has reaped it.
+        let stdin = runtime.child.stdin.take().ok_or("the silent child has no input pipe")?;
+        assert_eq!(runtime.child.try_wait().map_err(|e| e.to_string())?, None);
+
+        let result = runtime.wait_for_start(Duration::ZERO);
+        let status = runtime.child.try_wait();
+        drop(stdin);
+
+        assert_eq!(result, Err(format!("waiting for workerd to listen: {}", mpsc::RecvTimeoutError::Timeout)));
+        assert!(status.map_err(|e| e.to_string())?.is_some_and(expected_kill_status));
+        Ok(())
+    }
 }

@@ -71,7 +71,8 @@ commands:
   worker-runtime
              build the vault Worker with its test routes, run it in the local Workers runtime
              (workerd, installed by npm ci) and drive its routes; needs Node.js 22.12 or later and
-             worker-build 0.9.0
+             worker-build 0.9.0. With --release-smoke, check the already-built release modules
+             in the already-installed workerd and run a local smoke check.
   worker-modules
              the vault Worker's modules in its build/ folder exist and were built without the test
              routes; wrangler.toml's build command runs it after worker-build
@@ -165,10 +166,12 @@ fn single(root: &Path, name: &str, args: &[OsString]) -> Result<(), String> {
 
 /// `cargo xtask worker-runtime` ([`worker_runtime`]).
 fn worker_runtime(root: &Path, args: &[OsString]) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err(format!("`cargo xtask worker-runtime` takes no arguments\n\n{USAGE}"));
-    }
-    let mut steps = [Step::new("worker-runtime", move |log| worker_runtime::run(root, log))];
+    let release_smoke = match args {
+        [] => false,
+        [flag] if flag == "--release-smoke" => true,
+        _ => return Err(format!("Usage: cargo xtask worker-runtime [--release-smoke]\n\n{USAGE}")),
+    };
+    let mut steps = [Step::new("worker-runtime", move |log| worker_runtime::run(root, release_smoke, log))];
     runner::run_steps(&mut steps, &RunOptions::default().with_title("worker-runtime")).map(|_| ()).map_err(String::from)
 }
 
