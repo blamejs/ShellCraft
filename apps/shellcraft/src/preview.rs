@@ -84,7 +84,8 @@ pub struct Preview {
     filter: String,
     shortcut_filter: String,
     vault_filter: String,
-    vault_kind: &'static str,
+    vault_category: usize,
+    vault_category_ids: Option<[egui::Id; VAULT_FILTERS.len()]>,
     notifications: bool,
     notifications_collapsed: bool,
     focus_notifications: bool,
@@ -422,7 +423,8 @@ impl Preview {
             filter: if screen == Screen::Palette { "run".into() } else { String::new() },
             shortcut_filter: String::new(),
             vault_filter: String::new(),
-            vault_kind: "",
+            vault_category: 0,
+            vault_category_ids: None,
             notifications: false,
             notifications_collapsed: false,
             focus_notifications: false,
@@ -1196,6 +1198,72 @@ impl Preview {
         }
     }
 
+    fn vault_item_categories(&mut self, ui: &mut Ui, words: &Env) {
+        use egui::accesskit::{Action, Role, Toggled};
+
+        let group = ui.make_persistent_id("vault-item-type");
+        let parent = ui.unique_id();
+        let accessible = ui.ctx().has_accesskit_node(parent);
+        if accessible {
+            ui.ctx().register_accesskit_parent(group, parent);
+            ui.ctx().accesskit_node_builder(group, |node| {
+                node.set_role(Role::RadioGroup);
+                node.set_label(text(words, "Item type"));
+            });
+        }
+
+        let previous_focus = ui.memory(egui::Memory::focused);
+        // An AT-focused unchecked choice is the only stop until focus leaves the group.
+        let tab_stop = self.vault_category_ids.and_then(|ids| ids.iter().position(|id| Some(*id) == previous_focus)).unwrap_or(self.vault_category);
+        let choices: [_; VAULT_FILTERS.len()] = std::array::from_fn(|index| {
+            let sense = if index == tab_stop { egui::Sense::click() } else { egui::Sense::CLICK };
+            ui.add(egui::Button::selectable(index == self.vault_category, text(words, VAULT_FILTERS[index].0)).sense(sense))
+        });
+        self.vault_category_ids = Some(choices.each_ref().map(|choice| choice.id));
+        if !self.palette && !egui::Popup::is_any_open(ui.ctx()) && !ui.is_sizing_pass() {
+            let focused = choices[tab_stop].has_focus().then_some(tab_stop);
+            let selected = choices.iter().position(egui::Response::clicked).or_else(|| focused.and_then(|index| vault_category_arrow(ui, index)));
+            let requested = ui.input(|input| choices.iter().position(|choice| input.has_accesskit_action_request(choice.id, Action::Focus)));
+            if let Some(target) = selected.or(requested).or(focused) {
+                let choice = &choices[target];
+                ui.memory_mut(|memory| {
+                    if selected.is_some() {
+                        memory.move_focus(egui::FocusDirection::None);
+                    }
+                    memory.request_focus_with_filter(
+                        choice.id,
+                        egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() },
+                    );
+                });
+                reveal_keyboard_focus(choice);
+                if target != tab_stop || selected.is_some_and(|index| index != self.vault_category) {
+                    ui.ctx().request_repaint();
+                }
+            }
+            if let Some(selected) = selected {
+                self.vault_category = selected;
+            }
+        }
+
+        if accessible {
+            for (index, choice) in choices.iter().enumerate() {
+                ui.ctx().accesskit_node_builder(choice.id, |node| {
+                    node.set_role(Role::RadioButton);
+                    node.add_action(Action::Focus);
+                    node.set_toggled(if index == self.vault_category { Toggled::True } else { Toggled::False });
+                });
+                ui.ctx().register_accesskit_parent(choice.id, group);
+            }
+            let category_nodes = choices.map(|choice| choice.id.accesskit_id());
+            // Move just the accessibility nodes. The choices still wrap alongside the text filter and Add item.
+            ui.ctx().accesskit_node_builder(group, |node| node.set_children(category_nodes.to_vec()));
+            ui.ctx().accesskit_node_builder(parent, |node| {
+                let children: Vec<_> = node.children().iter().copied().filter(|child| !category_nodes.contains(child)).collect();
+                node.set_children(children);
+            });
+        }
+    }
+
     fn vault(&mut self, ui: &mut Ui) {
         let words = &Env::of(ui);
         let size = Metrics::of(ui.ctx()).size;
@@ -1211,52 +1279,11 @@ impl Preview {
                 ui.horizontal_wrapped(|ui| {
                     let filter = egui::TextEdit::singleline(&mut self.vault_filter).desired_width(size.length.field.sm);
                     field(ui, filter.hint_text(text(words, "Filter items"))).accessible_name(text(words, "Filter items"));
-                    let group = ui.make_persistent_id("vault-item-type");
-                    let parent = ui.unique_id();
-                    let accessible = ui.ctx().has_accesskit_node(parent);
-                    if accessible {
-                        ui.ctx().register_accesskit_parent(group, parent);
-                        ui.ctx().accesskit_node_builder(group, |node| {
-                            node.set_role(egui::accesskit::Role::RadioGroup);
-                            node.set_label(text(words, "Item type"));
-                        });
-                    }
-                    let selected = VAULT_FILTERS.iter().position(|(_, kind)| self.vault_kind == *kind).unwrap_or(0);
-                    let choices = VAULT_FILTERS.map(|(label, kind)| {
-                        let checked = self.vault_kind == kind;
-                        let sense = if checked { egui::Sense::click() } else { egui::Sense::CLICK };
-                        let choice = ui.add(egui::Button::selectable(checked, text(words, label)).sense(sense));
-                        if accessible {
-                            ui.ctx().accesskit_node_builder(choice.id, |node| node.set_role(egui::accesskit::Role::RadioButton));
-                            ui.ctx().register_accesskit_parent(choice.id, group);
-                        }
-                        choice
-                    });
-                    if !self.palette && !egui::Popup::is_any_open(ui.ctx()) && !ui.is_sizing_pass() {
-                        let clicked = choices.iter().position(egui::Response::clicked);
-                        let moved = if choices[selected].has_focus() { vault_category_arrow(ui, selected) } else { None };
-                        if let Some(next) = clicked.or(moved) {
-                            self.vault_kind = VAULT_FILTERS[next].1;
-                            ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-                            choices[next].request_focus();
-                            reveal_keyboard_focus(&choices[next]);
-                            if next != selected {
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                    }
-                    if accessible {
-                        let category_nodes = choices.map(|choice| choice.id.accesskit_id());
-                        // Move just the accessibility nodes. The choices still wrap alongside the text filter and Add item.
-                        ui.ctx().accesskit_node_builder(group, |node| node.set_children(category_nodes.to_vec()));
-                        ui.ctx().accesskit_node_builder(parent, |node| {
-                            let children: Vec<_> = node.children().iter().copied().filter(|child| !category_nodes.contains(child)).collect();
-                            node.set_children(children);
-                        });
-                    }
+                    self.vault_item_categories(ui, words);
                     let _ = action(ui, words, "Add item", false);
                 });
                 let query = self.vault_filter.to_ascii_lowercase();
+                let category = VAULT_FILTERS[self.vault_category].1;
                 let mut matches = [
                     ("cargo-build", "SSH host", "Shared build host"),
                     ("build-host", "SSH key", "Ed25519"),
@@ -1267,7 +1294,7 @@ impl Preview {
                     ("Gemini API", "API key", "••••••••7Qe0"),
                 ]
                 .into_iter()
-                .filter(|(name, kind, _)| (self.vault_kind.is_empty() || self.vault_kind == *kind) && name.to_ascii_lowercase().contains(&query))
+                .filter(|(name, kind, _)| (category.is_empty() || category == *kind) && name.to_ascii_lowercase().contains(&query))
                 .peekable();
                 if matches.peek().is_none() {
                     let empty = ui.label(text(words, "No matching items"));
@@ -2026,20 +2053,29 @@ mod tests {
 
         let entered = stage.frame_with_events(width, tap(Key::Tab, egui::Modifiers::NONE));
         assert_eq!(entered.tree.focus, all);
-        let _ = stage.frame_with_events(width, tap(Key::ArrowLeft, egui::Modifiers::NONE));
-        let wrapped = stage.settled(width);
+        let wrapped = stage.frame_with_events(width, tap(Key::ArrowLeft, egui::Modifiers::NONE));
         assert_eq!(wrapped.tree.focus, keys);
         assert_eq!(wrapped.node(keys).toggled(), Some(Toggled::True));
         assert_eq!(wrapped.node(all).toggled(), Some(Toggled::False));
         assert!(wrapped.reads("Anthropic API"));
         assert!(!wrapped.reads("github-deploy"));
 
+        let mut tab_and_arrow = tap(Key::Tab, egui::Modifiers::SHIFT);
+        tab_and_arrow.extend(tap(Key::ArrowDown, egui::Modifiers::NONE));
+        let _ = stage.frame_with_events(width, tab_and_arrow);
+        assert_eq!(stage.settled(width).tree.focus, filter);
+        let reentered = stage.frame_with_events(width, tap(Key::Tab, egui::Modifiers::NONE));
+        assert_eq!(reentered.tree.focus, keys);
+
+        let at_focused = stage.frame_with_events(width, vec![action(Action::Focus, all)]);
+        assert_eq!(at_focused.tree.focus, all);
+        assert_eq!(at_focused.node(keys).toggled(), Some(Toggled::True));
         let _ = stage.frame_with_events(width, tap(Key::Tab, egui::Modifiers::SHIFT));
         assert_eq!(stage.settled(width).tree.focus, filter);
         let reentered = stage.frame_with_events(width, tap(Key::Tab, egui::Modifiers::NONE));
         assert_eq!(reentered.tree.focus, keys);
-        let _ = stage.frame_with_events(width, vec![action(Action::Click, all)]);
-        let activated = stage.settled(width);
+
+        let activated = stage.frame_with_events(width, vec![action(Action::Click, all)]);
         assert_eq!(activated.tree.focus, all);
         assert_eq!(activated.node(all).toggled(), Some(Toggled::True));
     }
