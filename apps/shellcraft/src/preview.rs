@@ -1592,8 +1592,12 @@ impl eframe::App for Preview {
                         Screen::Settings => self.settings,
                         _ => screen.label(),
                     };
-                    ScrollArea::vertical()
-                        .id_salt(screen.label())
+                    let scroll = ScrollArea::vertical();
+                    let scroll = match screen {
+                        Screen::Settings => scroll.id_salt((screen.label(), self.settings)),
+                        _ => scroll.id_salt(screen.label()),
+                    };
+                    scroll
                         .vertical_scroll_bar_label(text(&Env::of(ui), scrollbar))
                         .show(ui, |ui| match screen {
                             Screen::Accounts => self.accounts(ui),
