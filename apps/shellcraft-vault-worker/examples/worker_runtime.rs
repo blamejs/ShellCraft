@@ -726,20 +726,13 @@ mod lifecycle_tests {
         };
         let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
         let mut runtime = Runtime { child, addr: SocketAddr::from(([127, 0, 0, 1], 0)) };
+        // Keep the silent child waiting for input until the startup check has reaped it.
         let stdin = runtime.child.stdin.take().ok_or("the silent child has no input pipe")?;
         assert_eq!(runtime.child.try_wait().map_err(|e| e.to_string())?, None);
 
-        // The silent child stays alive while stdin is open. Close the pipe as a fallback if the
-        // startup handoff accidentally blocks, so such a regression cannot hang the test.
-        let (done, fallback) = mpsc::sync_channel(1);
-        let release_input = thread::spawn(move || {
-            let _ = fallback.recv_timeout(Duration::from_secs(5));
-            drop(stdin);
-        });
         let result = runtime.wait_for_start(Duration::ZERO);
         let status = runtime.child.try_wait();
-        let _ = done.send(());
-        release_input.join().map_err(|_| "the input watchdog panicked")?;
+        drop(stdin);
 
         assert_eq!(result, Err(format!("waiting for workerd to listen: {}", mpsc::RecvTimeoutError::Timeout)));
         assert!(status.map_err(|e| e.to_string())?.is_some_and(expected_kill_status));
