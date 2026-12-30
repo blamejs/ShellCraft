@@ -1143,11 +1143,16 @@ impl Preview {
                 let escape = dismiss_on_escape
                     && !self.palette
                     && !egui::Popup::is_any_open(ctx)
-                    && (toggle.has_focus() || close.has_focus())
+                    && ctx.memory(|memory| {
+                        // Escape clears keyboard focus before the controls are drawn.
+                        let focused = memory.focused();
+                        [toggle.id, close.id].into_iter().any(|id| focused == Some(id) || focused.is_none() && memory.had_focus_last_frame(id))
+                    })
                     && ui.input(|input| {
-                        input.events.iter().any(|event| {
-                            matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. } if !modifiers.any())
-                        })
+                        input.focused
+                            && input.events.iter().any(|event| {
+                                matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. } if !modifiers.any())
+                            })
                     });
                 if notifications_activated(&close) || escape {
                     self.notifications = false;
