@@ -80,6 +80,9 @@ pub trait Sink {
     /// A printable character, in the order it was written.
     fn print(&mut self, c: char);
 
+    /// A normalized REP count. The consumer resolves graphic eligibility and viewport limits.
+    fn repeat_graphic(&mut self, _count: u16) {}
+
     /// CR (0x0D).
     fn carriage_return(&mut self);
 
@@ -275,6 +278,11 @@ impl<S: Sink> Actions<'_, S> {
     #[inline(never)]
     fn screen_action(&mut self, params: &vte::Params, intermediates: &[u8], action: char) {
         match intermediates {
+            [] if action == 'b' => {
+                if let Some(count) = screen::repeat_count(params) {
+                    self.sink.repeat_graphic(count);
+                }
+            }
             [] => {
                 if let Some(control) = screen::decode(params, action) {
                     self.sink.screen_control(control);

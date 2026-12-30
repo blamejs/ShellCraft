@@ -223,9 +223,37 @@ impl StylePlane {
     }
 
     pub(super) fn wrap_anchors(&self, slot: usize) -> &[WrapAnchor] {
+        &self.wrap_anchors[self.wrap_anchor_range(slot)]
+    }
+
+    fn wrap_anchor_range(&self, slot: usize) -> Range<usize> {
         let start = self.wrap_anchors.partition_point(|anchor| anchor.slot < slot);
         let end = start + self.wrap_anchors[start..].partition_point(|anchor| anchor.slot == slot);
-        &self.wrap_anchors[start..end]
+        start..end
+    }
+
+    pub(super) fn forget_wrap_styles_in_slots(&mut self, slots: impl Iterator<Item = usize>) {
+        if self.wrap_anchors.is_empty() {
+            return;
+        }
+        // Valid columns are bounded by the grid width. Mark columns only within this
+        // method so slot searches stay ordered until all marked anchors are removed.
+        let mut first = self.wrap_anchors.len();
+        let mut end = 0;
+        for slot in slots {
+            let range = self.wrap_anchor_range(slot);
+            if range.is_empty() {
+                continue;
+            }
+            first = first.min(range.start);
+            end = end.max(range.end);
+            for anchor in &mut self.wrap_anchors[range] {
+                anchor.column = usize::MAX;
+            }
+        }
+        if first < end {
+            self.wrap_anchors.extract_if(first..end, |anchor| anchor.column == usize::MAX).for_each(drop);
+        }
     }
 
     pub(super) fn reserve_wrap_styles_from(&mut self, other: &Self) -> Result<(), crate::GridError> {

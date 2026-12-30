@@ -264,6 +264,7 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
             damage: RowDamage::new(rows)?,
             scroll_region,
             tab_stops: self.tab_stops.resized(columns)?,
+            last_graphic: self.last_graphic,
         })
     }
 }

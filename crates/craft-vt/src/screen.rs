@@ -145,6 +145,12 @@ pub(super) fn decode_private(group: &[u16], enabled: bool) -> Option<ScreenContr
     Some(ScreenControl::SwitchScreen { alternate: enabled, mode })
 }
 
+pub(super) fn repeat_count(params: &vte::Params) -> Option<u16> {
+    let mut groups = params.iter();
+    let count = number(groups.next())?.max(1);
+    groups.next().is_none().then_some(count)
+}
+
 fn number(parameter: Option<&[u16]>) -> Option<u16> {
     match parameter {
         None => Some(0),

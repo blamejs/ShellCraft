@@ -15,7 +15,11 @@ it finds. It has no I/O, no `unsafe`, and builds for `wasm32-unknown-unknown`.
 | HT (0x09) | `tab` |
 | unqualified Select Graphic Rendition (CSI ... m) | `graphic_rendition` |
 | supported cursor, erase, edit, scroll, tab, screen-switch, alignment, and reset actions | `screen_control` |
+| repeat preceding graphic (REP, CSI Ps b) | `repeat_graphic` |
 | device attributes, terminal status, standard and extended cursor position, and default background color requests | `query` |
+
+REP reports a count of one when the parameter is omitted or zero. The sink owns the remembered
+graphic and the limit on rendered repeats.
 
 The SGR callback borrows ordered numeric groups. Semicolons separate groups, colons separate
 subparameters in a group, and omitted values are zero. Sinks can leave the callback at its

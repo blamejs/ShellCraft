@@ -162,6 +162,14 @@ impl ScreenBuffer {
         })
     }
 
+    /// Removes anchors from a span of ring slots relative to the visible top.
+    pub(super) fn forget_wrap_styles_in_ring(&mut self, start: usize, count: usize) {
+        let capacity = self.row_order.len();
+        let start = (self.top + start) % capacity;
+        let slots = self.row_order[start..].iter().chain(&self.row_order).take(count.min(capacity));
+        self.styles.forget_wrap_styles_in_slots(slots.map(|&slot| slot as usize));
+    }
+
     pub(super) fn stored_row_slot(&self, row: usize) -> usize {
         let slots = self.wrap_at.len();
         let slot = (self.top + slots - self.history_len + row) % slots;
