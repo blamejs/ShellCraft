@@ -1191,7 +1191,8 @@ impl Preview {
             card(left, text(words, "Items"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let filter = egui::TextEdit::singleline(&mut self.vault_filter).desired_width(size.length.field.sm);
-                    field(ui, filter.hint_text(text(words, "Filter items"))).accessible_name(text(words, "Filter items"));
+                    let filter = field(ui, filter.hint_text(text(words, "Filter items"))).accessible_name(text(words, "Filter items"));
+                    reveal_keyboard_focus(&filter);
                     let group = ui.make_persistent_id("vault-item-type");
                     let parent = ui.unique_id();
                     let accessible = ui.ctx().has_accesskit_node(parent);
