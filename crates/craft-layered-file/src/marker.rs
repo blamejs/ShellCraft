@@ -246,7 +246,8 @@ impl Markers {
             CommentSyntax::Html => '<',
             CommentSyntax::Hash => '#',
         };
-        marker_search_tail(text, |prefix| prefix.contains(opener_start))
+        // A marker-shaped line contains both the comment opener and the colon after its tag.
+        marker_search_tail(text, |prefix| prefix.contains(opener_start) && prefix.contains(':'))
     }
 }
 
