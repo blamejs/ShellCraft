@@ -2,8 +2,9 @@
 //!
 //! An entry is a 176-byte header, a 64-byte Ed25519 signature, then the body. The header holds,
 //! big-endian and in this order: the format version (`u16`, 1), the kind (`u16`: 1 adds a device,
-//! 2 holds a version of an item, 3 sets the recovery key), the vault id (16 bytes), the entry's position (`u64`), the
-//! previous entry's hash (32 bytes), the signing device's id (16 bytes), the time in milliseconds
+//! 2 holds a version of an item, 3 sets the recovery key, 4 deletes early versions of an item),
+//! the vault id (16 bytes), the entry's position (`u64`), the previous entry's hash (32 bytes),
+//! the signing device's id (16 bytes), the time in milliseconds
 //! (`u64`), the item id (16 bytes), the item's counter (`u64`), the hash of the item's key-wrap set
 //! (32 bytes), the body's hash (32 bytes) and the body's length (`u32`).
 //!
@@ -14,6 +15,8 @@
 //!   `craft-vault entry hash v1`, over the header and the signature.
 //! - A device-add entry's body is the new device's id, signing key and wrapping key. A recovery
 //!   entry's body holds just the wrapping key. The relay keeps wrapping keys as opaque bytes.
+//! - A delete entry's body is the big-endian `u64` sequence below which the item's versions are deleted.
+//!   The sequence is from 1 through the delete entry's own position. The counter and wrap-set hash are zero.
 //!
 //! The reader checks each body's hash and length. Key entries reserve the item fields as zero,
 //! and a recovery key follows the vault's initial device at position one. It reads no clock
@@ -42,6 +45,8 @@ pub const KIND_ITEM: u16 = 2;
 
 /// The kind of an entry that sets the recovery key.
 pub const KIND_RECOVERY_KEY: u16 = 3;
+/// The kind of an entry that deletes early versions of an item.
+const KIND_DELETE: u16 = 4;
 
 const WRAP_KEY_LEN: usize = 1216;
 
@@ -92,6 +97,13 @@ impl EntryFormat for VaultEntries {
             }
             KIND_ITEM => None,
             KIND_RECOVERY_KEY if position == 1 && body.len() == WRAP_KEY_LEN => None,
+            KIND_DELETE => {
+                let below = u64::from_be_bytes(body.try_into().ok()?);
+                if counter != [0; 8] || wrap_set != [0; 32] || !(1..=position).contains(&below) {
+                    return None;
+                }
+                None
+            }
             _ => return None,
         };
         let mut hasher = blake3::Hasher::new_derive_key(ENTRY_HASH_CONTEXT);
