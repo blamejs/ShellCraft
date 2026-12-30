@@ -1,0 +1,27 @@
+[package]
+name = "shellcraft-vault-worker-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+craft-vault = { path = "../../../crates/craft-vault" }
+craft-vault-relay = { path = "../../../crates/craft-vault-relay" }
+shellcraft-vault-worker = { path = ".." }
+
+[[bin]]
+name = "entry"
+path = "fuzz_targets/entry.rs"
+test = false
+doc = false
+bench = false
+
+# Keep the fuzz target and its client dependency outside the production Worker build.
+[workspace]
+members = ["."]
