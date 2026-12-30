@@ -57,10 +57,7 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
     #[inline(never)]
     fn screen_alignment(&mut self) {
         self.screen.clear_resize_context();
-        if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|row| self.history_row(row)) {
-            // The diagnostic pattern starts a new line after existing scrollback.
-            self.screen.wrap_at[slot] = None;
-        }
+        self.end_history_line();
         for row in 0..self.rows {
             let slot = self.screen_row(row);
             self.row_cells_mut(slot).fill(Cell::Single('E'));
@@ -110,6 +107,7 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
         self.cursor_affinity = None;
         if range == EraseRange::All {
             self.screen.clear_resize_context();
+            self.end_history_line();
         }
         let cursor = self.cursor.row;
         let full_rows = match range {

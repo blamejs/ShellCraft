@@ -339,7 +339,7 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
         }
     }
 
-    fn end_history_line(&mut self) {
+    pub(super) fn end_history_line(&mut self) {
         if let Some(slot) = self.screen.history_len.checked_sub(1).and_then(|row| self.history_row(row)) {
             self.screen.wrap_at[slot] = None;
         }
