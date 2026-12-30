@@ -1223,7 +1223,14 @@ impl Preview {
         self.vault_category_ids = Some(choices.each_ref().map(|choice| choice.id));
         if !self.palette && !egui::Popup::is_any_open(ui.ctx()) && !ui.is_sizing_pass() {
             let focused = choices[tab_stop].has_focus().then_some(tab_stop);
-            let selected = choices.iter().position(egui::Response::clicked).or_else(|| focused.and_then(|index| vault_category_arrow(ui, index)));
+            // egui reports Enter, Space, and AccessKit activation through clicked().
+            let explicit_click = choices.iter().position(|choice| {
+                choice.clicked_by(egui::PointerButton::Primary)
+                    || (choice.clicked() && ui.input(|input| input.has_accesskit_action_request(choice.id, Action::Click)))
+            });
+            let selected = explicit_click
+                .or_else(|| focused.and_then(|index| vault_category_arrow(ui, index)))
+                .or_else(|| choices.iter().position(egui::Response::clicked));
             let latest_accessible_focus = ui.input(|input| {
                 input.events.iter().rev().find_map(|event| {
                     let egui::Event::AccessKitActionRequest(ActionRequest {
@@ -2092,6 +2099,7 @@ mod tests {
         let picture = stage.settled(width);
         let filter = find(&picture, "Filter items");
         let all = find(&picture, "All");
+        let ssh_hosts = find(&picture, "SSH hosts");
         let keys = find(&picture, "API keys");
         let _ = stage.frame_with_events(width, vec![action(Action::Focus, filter)]);
         assert_eq!(stage.settled(width).tree.focus, filter);
@@ -2132,6 +2140,13 @@ mod tests {
         let activated = stage.frame_with_events(width, vec![action(Action::Click, all)]);
         assert_eq!(activated.tree.focus, all);
         assert_eq!(activated.node(all).toggled(), Some(Toggled::True));
+
+        let mut arrow_and_enter = tap(Key::ArrowRight, egui::Modifiers::NONE);
+        arrow_and_enter.extend(tap(Key::Enter, egui::Modifiers::NONE));
+        let moved = stage.frame_with_events(width, arrow_and_enter);
+        assert_eq!(moved.tree.focus, ssh_hosts);
+        assert_eq!(moved.node(ssh_hosts).toggled(), Some(Toggled::True));
+        assert_eq!(moved.node(all).toggled(), Some(Toggled::False));
     }
 
     #[test]
