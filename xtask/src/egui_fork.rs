@@ -168,8 +168,9 @@ fn git_source(source: &str) -> Option<(&str, &str)> {
 /// Whether two repository URLs name the same repository, ignoring letter case, a trailing `/` and a
 /// trailing `.git`.
 fn same_repository(a: &str, b: &str) -> bool {
-    let normal = |url: &str| url.trim_end_matches('/').trim_end_matches(".git").to_ascii_lowercase();
-    normal(a) == normal(b)
+    let a = a.trim_end_matches('/').trim_end_matches(".git");
+    let b = b.trim_end_matches('/').trim_end_matches(".git");
+    a.eq_ignore_ascii_case(b)
 }
 
 #[cfg(test)]

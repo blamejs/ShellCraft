@@ -83,7 +83,14 @@ pub const BRIEF_WITHOUT_RETRY_AFTER: Duration = Duration::from_secs(2);
 pub const MAX_MESSAGE: usize = 1024;
 
 /// The meters read from the `x-ratelimit-*-<name>` headers.
-pub const METERS: [&str; 3] = ["requests", "tokens", "project-tokens"];
+pub const METERS: [&str; 3] = [METER_HEADERS[0].0, METER_HEADERS[1].0, METER_HEADERS[2].0];
+
+/// The meter name and its limit, remaining, and reset headers, in that order.
+const METER_HEADERS: [(&str, [&str; 3]); 3] = [
+    ("requests", ["x-ratelimit-limit-requests", "x-ratelimit-remaining-requests", "x-ratelimit-reset-requests"]),
+    ("tokens", ["x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"]),
+    ("project-tokens", ["x-ratelimit-limit-project-tokens", "x-ratelimit-remaining-project-tokens", "x-ratelimit-reset-project-tokens"]),
+];
 
 /// The phrases that mark a refusal other than a 404 as one for a file the provider no longer has.
 pub const MISSING_WORDS: [&str; 5] = ["not found", "expired", "does not exist", "no longer", "deleted"];
@@ -223,13 +230,13 @@ pub fn readings(response: &Response<'_>) -> Vec<Reading> {
     };
     let source = if (200..300).contains(&response.status) { ReadingSource::CallResponse } else { ReadingSource::LimitError };
     let number = |name: &str| response.header(name).and_then(|v| v.trim().parse::<u64>().ok());
-    METERS
+    METER_HEADERS
         .iter()
-        .filter_map(|meter| {
-            let limit = number(&format!("x-ratelimit-limit-{meter}"))?;
-            let remaining = number(&format!("x-ratelimit-remaining-{meter}"))?;
-            let full_in = response.header(&format!("x-ratelimit-reset-{meter}")).and_then(duration);
-            let meter = MeterId::new(*meter).ok()?;
+        .filter_map(|&(meter, [limit, remaining, reset])| {
+            let limit = number(limit)?;
+            let remaining = number(remaining)?;
+            let full_in = response.header(reset).and_then(duration);
+            let meter = MeterId::new(meter).ok()?;
             Reading::new(meter, Reported::Remaining { remaining, limit }, Refill::Continuous { full_in }, read_at, source).ok()
         })
         .collect()

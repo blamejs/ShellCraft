@@ -232,48 +232,66 @@ impl Drop for Taken<'_> {
 const SLOTS_PER_WORD: usize = usize::BITS as usize;
 
 /// Only the pool owner takes slots. Other threads publish returned slots with one atomic OR.
-struct FreeSlots {
-    words: Box<[AtomicUsize]>,
-    count: AtomicUsize,
+enum FreeSlots {
+    /// One bitmap fits inline, and its value answers the empty check.
+    Word(AtomicUsize),
+    /// The count lets an empty pool skip a scan of multiple words.
+    Words { words: Box<[AtomicUsize]>, count: AtomicUsize },
 }
 
 impl FreeSlots {
     fn new(slots: usize) -> Self {
-        let words = (0..slots.div_ceil(SLOTS_PER_WORD))
-            .map(|word| {
-                let used = (slots - word * SLOTS_PER_WORD).min(SLOTS_PER_WORD);
-                AtomicUsize::new(usize::MAX >> (SLOTS_PER_WORD - used))
-            })
-            .collect();
-        Self { words, count: AtomicUsize::new(slots) }
+        let word = |used| AtomicUsize::new(usize::MAX >> (SLOTS_PER_WORD - used));
+        if slots <= SLOTS_PER_WORD {
+            return Self::Word(word(slots));
+        }
+        let words = (0..slots.div_ceil(SLOTS_PER_WORD)).map(|index| word((slots - index * SLOTS_PER_WORD).min(SLOTS_PER_WORD))).collect();
+        Self::Words { words, count: AtomicUsize::new(slots) }
     }
 
     fn take(&self) -> Option<usize> {
-        if self.count.load(Ordering::Relaxed) == 0 {
+        match self {
+            Self::Word(word) => Self::take_word(word),
+            Self::Words { words, count } => {
+                if count.load(Ordering::Relaxed) == 0 {
+                    return None;
+                }
+                let (index, bit) = words.iter().enumerate().find_map(|(index, word)| Self::take_word(word).map(|bit| (index, bit)))?;
+                count.fetch_sub(1, Ordering::Relaxed);
+                Some(index * SLOTS_PER_WORD + bit)
+            }
+        }
+    }
+
+    fn take_word(word: &AtomicUsize) -> Option<usize> {
+        let free = word.load(Ordering::Acquire);
+        if free == 0 {
             return None;
         }
-        for (index, word) in self.words.iter().enumerate() {
-            let free = word.load(Ordering::Acquire);
-            if free == 0 {
-                continue;
-            }
-            let bit = free.trailing_zeros() as usize;
-            // No other caller clears bits. Retain any other bits returned after the load.
-            word.fetch_and(!(1_usize << bit), Ordering::AcqRel);
-            self.count.fetch_sub(1, Ordering::Relaxed);
-            return Some(index * SLOTS_PER_WORD + bit);
-        }
-        None
+        let bit = free.trailing_zeros() as usize;
+        // No other caller clears bits. Retain any other bits returned after the load.
+        word.fetch_and(!(1_usize << bit), Ordering::AcqRel);
+        Some(bit)
     }
 
     fn release(&self, index: usize) {
-        // Publish the count before the bit, so a successful take cannot underflow the count.
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.words[index / SLOTS_PER_WORD].fetch_or(1 << (index % SLOTS_PER_WORD), Ordering::Release);
+        let word = match self {
+            Self::Word(word) => word,
+            Self::Words { words, count } => {
+                // Publish the count before the bit, so a successful take cannot underflow the count.
+                count.fetch_add(1, Ordering::Relaxed);
+                &words[index / SLOTS_PER_WORD]
+            }
+        };
+        word.fetch_or(1 << (index % SLOTS_PER_WORD), Ordering::Release);
     }
 
     fn len(&self) -> usize {
-        self.words.iter().map(|word| word.load(Ordering::Acquire).count_ones() as usize).sum()
+        let count = |word: &AtomicUsize| word.load(Ordering::Acquire).count_ones() as usize;
+        match self {
+            Self::Word(word) => count(word),
+            Self::Words { words, .. } => words.iter().map(count).sum(),
+        }
     }
 }
 
@@ -284,18 +302,19 @@ mod free_slot_tests {
     #[test]
     fn an_in_progress_release_does_not_prevent_taking_another_slot() {
         let free = FreeSlots::new(SLOTS_PER_WORD + 1);
+        let FreeSlots::Words { words, count } = &free else { panic!("the pool should hold more than one word of slots") };
         let taken: Vec<_> = std::iter::from_fn(|| free.take()).collect();
         assert_eq!(taken.len(), SLOTS_PER_WORD + 1);
         let first = taken[0];
         let later = taken[SLOTS_PER_WORD];
 
         // Pause the first release after updating the count but before publishing its bit.
-        free.count.fetch_add(1, Ordering::Relaxed);
+        count.fetch_add(1, Ordering::Relaxed);
         assert_eq!(free.len(), 0);
         free.release(later);
         assert_eq!(free.take(), Some(later));
         assert_eq!(free.take(), None);
-        free.words[first / SLOTS_PER_WORD].fetch_or(1 << (first % SLOTS_PER_WORD), Ordering::Release);
+        words[first / SLOTS_PER_WORD].fetch_or(1 << (first % SLOTS_PER_WORD), Ordering::Release);
 
         assert_eq!(free.take(), Some(first));
         assert_eq!(free.len(), 0);

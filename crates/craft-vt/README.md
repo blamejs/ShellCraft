@@ -14,6 +14,12 @@ it finds. It has no I/O, no `unsafe`, and builds for `wasm32-unknown-unknown`.
 | BS (0x08) | `backspace` |
 | HT (0x09) | `tab` |
 | unqualified Select Graphic Rendition (CSI ... m) | `graphic_rendition` |
+| supported cursor, erase, edit, scroll, tab, screen-switch, alignment, and reset actions | `screen_control` |
+| repeat preceding graphic (REP, CSI Ps b) | `repeat_graphic` |
+| device attributes, terminal status, standard and extended cursor position, and default background color requests | `query` |
+
+REP reports a count of one when the parameter is omitted or zero. The sink owns the remembered
+graphic and the limit on rendered repeats.
 
 The SGR callback borrows ordered numeric groups. Semicolons separate groups, colons separate
 subparameters in a group, and omitted values are zero. Sinks can leave the callback at its
@@ -22,11 +28,15 @@ default to ignore rendition changes. A sink that tracks text attributes can call
 and exact RGB values for foreground, background, and underline color. Attribute resets and color
 changes apply in order without allocating.
 
-Other escape sequences and control strings are consumed
-without an escape-sequence callback. This version does not report OSC strings.
-It also drops the other C0 controls, DEL (0x7F) and the C1 controls, whether written as UTF-8 or
-as a single byte from 0x80 to 0x9F. Other bytes that are not valid UTF-8 print U+FFFD. A character
-or a sequence may be split between two calls to `Parser::advance`.
+Screen actions deliver a `ScreenControl` in stream order. Queries deliver a `Query` in that same
+order, including the BEL or ST terminator on an OSC 11 background color request. The caller decides
+whether to send a reply and owns its transport. Unsupported escape sequences and control strings
+produce no corresponding action. The parser drops the other C0 controls, DEL (0x7F), and C1 controls
+in either UTF-8 or single-byte form.
+
+A character or escape sequence can span calls to `Parser::advance`. Invalid UTF-8 prints U+FFFD.
+Call `Parser::finish` at the end of the output stream to emit U+FFFD for an incomplete printable
+UTF-8 character, discard incomplete control sequences, and reset the parser for a new stream.
 
 The control functions are those of the xterm control-sequence reference
 (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>), and the parser states follow the DEC
@@ -51,12 +61,20 @@ let mut parser = Parser::new();
 parser.advance(&mut Screen, b"\x1b[1mbold\x1b[0m\r\n");
 ```
 
-## Cursor keys
+## Input encoding
 
 `keys::encode_cursor_key` returns the bytes for an arrow, Home, or End in an
 xterm-compatible terminal. Ordinary keys use the requested normal or application
 cursor mode. Shift, Alt, and Control combine into a single modifier parameter.
+`keys::encode_legacy_key` handles Insert, Delete, Page Up, Page Down, and F1 through F12.
+These keys use the same encoding in normal and application cursor mode.
 The caller resolves the platform key and profile binding before encoding.
+
+`paste::PasteEncoder` writes one plain or bracketed paste into caller-owned buffers. It converts LF
+and CRLF to CR and filters C0 controls other than tab, form feed, and CR. In bracketed mode it wraps
+retained text in one pair of markers. Each step reports bytes written and whether the paste is complete.
+A step can discard input without writing bytes, and output chunks can split UTF-8 or a marker. Retain
+any bytes that the input transport has yet to accept before requesting the next chunk.
 
 ## Threads and cost
 

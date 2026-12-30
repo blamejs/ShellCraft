@@ -84,7 +84,15 @@ fn environment_overrides_reach_only_the_target_program() {
     symlink(helper(), dir.join("real")).unwrap();
     let mut script = format!("#!{FALLBACK_SHELL}\nif printenv {key} >/dev/null; then exit 17; fi\n");
     script.push_str("exec \"${0%/*}/real\" \"$@\"\n");
-    std::fs::write(&wrapper, script).unwrap();
+    // A sibling test can spawn while this file is open for writing. Keep its writer in a
+    // separate process so that a sibling cannot inherit it and leave the executable busy.
+    let written = std::process::Command::new(FALLBACK_SHELL)
+        .args(["-c", "printf '%s' \"$1\" > \"$2\"", "write-wrapper"])
+        .arg(script)
+        .arg(&wrapper)
+        .status()
+        .unwrap();
+    assert!(written.success());
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let shell = Spawn::new(FALLBACK_SHELL).arg("-c").arg(format!("printenv {key}")).env(key, "target-only");
     let (pty, mut child) = shell.spawn(&wrapper).unwrap();
@@ -147,6 +155,7 @@ fn kill_ends_a_job_that_survives_its_group_leader() {
     let pid = Pid::from_raw(child.pid() as i32).unwrap();
     // Wait for the shell's exit without reaping it, so its group id cannot be reused.
     rustix::process::waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT).unwrap();
+    assert_eq!(child.observe_exit().unwrap(), Some(craft_pty::ObservedExit { code: None }));
     child.kill().unwrap();
     // The job ignored SIGHUP, so only SIGKILL to the group closes the terminal.
     read_to_close(&mut lp);

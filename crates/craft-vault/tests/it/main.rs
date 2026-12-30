@@ -1,6 +1,9 @@
 //! Integration tests: several devices sharing one log, signed heads, the outbox, per-item keys and
-//! sync scopes, merging an item's versions, and the hostile-input sweep of every decoder.
+//! sync scopes, merging an item's versions, checkpoints, deletes and tombstones, and the
+//! hostile-input sweep of every decoder.
 
+#[cfg(test)]
+mod checkpoints;
 #[cfg(test)]
 mod heads;
 #[cfg(test)]

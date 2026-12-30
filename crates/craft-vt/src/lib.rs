@@ -1,8 +1,8 @@
 //! The escape-sequence front end of a terminal emulator, on [`vte`].
 //!
 //! [`Parser`] reads the bytes a program writes to a terminal and calls a [`Sink`] for each action
-//! it finds. This version passes on printable text, six C0 controls, graphic rendition, and
-//! terminal queries:
+//! it finds. The parser reports printable text, six C0 controls, graphic rendition, cursor and
+//! erase commands, and terminal queries:
 //!
 //! | Input | [`Sink`] method |
 //! |-------|-----------------|
@@ -12,13 +12,15 @@
 //! | BS (0x08) | [`Sink::backspace`] |
 //! | HT (0x09) | [`Sink::tab`] |
 //! | unqualified Select Graphic Rendition (CSI ... m) | [`Sink::graphic_rendition`] |
+//! | supported cursor, erase, edit, scroll, tab, screen-switch, alignment, and reset actions | [`Sink::screen_control`] |
 //!
 //! The parser also reports primary device attributes, device status, cursor position, and
 //! background color queries in stream order. It reads other escape sequences and control strings
 //! to their ends and drops the other C0 controls, DEL (0x7F) and the C1 controls, whether written as
 //! UTF-8 or as a single byte from 0x80 to 0x9F. Other bytes that are not valid UTF-8 print U+FFFD.
 //! The parser keeps its state between calls to [`Parser::advance`], so a character or a sequence
-//! may be split between reads.
+//! may be split between reads. At the end of the output stream, [`Parser::finish`] emits U+FFFD
+//! for an incomplete printable character and discards incomplete controls.
 //!
 //! The control functions are those of the xterm control-sequence reference
 //! (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>), and the parser states follow the
@@ -69,10 +71,17 @@ use vte::Perform;
 
 pub mod keys;
 
+mod screen;
+
+pub use screen::{CursorMove, EraseRange, ScreenControl, ScreenSwitch, TabControl};
+
 /// The actions a [`Parser`] reports.
 pub trait Sink {
     /// A printable character, in the order it was written.
     fn print(&mut self, c: char);
+
+    /// A normalized REP count. The consumer resolves graphic eligibility and viewport limits.
+    fn repeat_graphic(&mut self, _count: u16) {}
 
     /// CR (0x0D).
     fn carriage_return(&mut self);
@@ -91,6 +100,9 @@ pub trait Sink {
     /// Implement this to update the rendition of subsequent text. The default leaves it unchanged.
     fn graphic_rendition(&mut self, _params: SgrParams<'_>) {}
 
+    /// A supported screen action, delivered in stream order.
+    fn screen_control(&mut self, _control: ScreenControl) {}
+
     /// A complete terminal query in stream order. The host owns the reply and its transport.
     fn query(&mut self, _query: Query) {}
 }
@@ -99,7 +111,7 @@ pub trait Sink {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Query {
-    /// Primary device attributes (CSI c or CSI 0 c).
+    /// Primary device attributes (CSI c, CSI 0 c, or ESC Z).
     PrimaryDeviceAttributes,
     /// Terminal status (CSI 5 n).
     DeviceStatus,
@@ -108,7 +120,16 @@ pub enum Query {
     /// DEC extended cursor position (CSI ? 6 n).
     ExtendedCursorPosition,
     /// Default background color (OSC 11 ; ? with BEL or ST).
-    BackgroundColor,
+    BackgroundColor(OscTerminator),
+}
+
+/// The delimiter that ended an Operating System Command (OSC).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OscTerminator {
+    /// BEL (0x07).
+    Bell,
+    /// String Terminator (ESC followed by backslash).
+    StringTerminator,
 }
 
 /// The numeric parameter groups of an SGR sequence, borrowed for the duration of the callback.
@@ -172,6 +193,26 @@ impl Parser {
             n => n,
         };
     }
+
+    /// Ends the output stream. A partial printable UTF-8 character prints U+FFFD.
+    ///
+    /// Incomplete control sequences are discarded. The parser returns to the ground state.
+    pub fn finish<S: Sink>(&mut self, sink: &mut S) {
+        // NUL forces vte to resolve any ground-state UTF-8 prefix without ending a string.
+        // Only a printable replacement may leave this EOF probe.
+        self.vt.advance(&mut EndOfStream(sink), b"\0");
+        *self = Self::new();
+    }
+}
+
+struct EndOfStream<'s, S>(&'s mut S);
+
+impl<S: Sink> Perform for EndOfStream<'_, S> {
+    fn print(&mut self, c: char) {
+        if c == '\u{fffd}' {
+            self.0.print(c);
+        }
+    }
 }
 
 #[cold]
@@ -226,26 +267,51 @@ struct Actions<'s, S> {
 impl<S: Sink> Actions<'_, S> {
     fn complete_osc_end(&mut self, next: u8) {
         if std::mem::take(self.pending_osc_end) && next == b'\\' {
-            self.sink.query(Query::BackgroundColor);
+            self.sink.query(Query::BackgroundColor(OscTerminator::StringTerminator));
+        }
+    }
+}
+
+impl<S: Sink> Actions<'_, S> {
+    // Keep the larger cursor/erase decoder outside vte's streamed parser loop.
+    #[cold]
+    #[inline(never)]
+    fn screen_action(&mut self, params: &vte::Params, intermediates: &[u8], action: char) {
+        match intermediates {
+            [] if action == 'b' => {
+                if let Some(count) = screen::repeat_count(params) {
+                    self.sink.repeat_graphic(count);
+                }
+            }
+            [] => {
+                if let Some(control) = screen::decode(params, action) {
+                    self.sink.screen_control(control);
+                }
+            }
+            [b'?'] if matches!(action, 'h' | 'l') => {
+                for control in params.iter().filter_map(|group| screen::decode_private(group, action == 'h')) {
+                    self.sink.screen_control(control);
+                }
+            }
+            [b'?'] if action == 'W' && params.iter().eq([[5].as_slice()]) => self.sink.screen_control(ScreenControl::Tabs(TabControl::Reset)),
+            [b'!'] if action == 'p' && (params.is_empty() || params.iter().eq([[0].as_slice()])) => {
+                self.sink.screen_control(ScreenControl::SoftReset);
+            }
+            _ => {}
         }
     }
 }
 
 impl<S: Sink> Perform for Actions<'_, S> {
+    #[inline(always)]
     fn print(&mut self, c: char) {
-        match c {
-            // vte reports DEL as a printed character.
-            '\x7f' => {}
-            // vte executes a C1 control written as UTF-8, but prints one that a read ended inside of.
-            '\u{80}'..='\u{9f}' => {
-                if let Ok(byte) = u8::try_from(c) {
-                    self.execute(byte);
-                }
-            }
-            _ => self.sink.print(c),
+        // vte can report DEL and a C1 split across reads as printed characters.
+        if !matches!(c, '\x7f'..='\u{9f}') {
+            self.sink.print(c);
         }
     }
 
+    #[inline(always)]
     fn execute(&mut self, byte: u8) {
         match byte {
             b'\r' => self.sink.carriage_return(),
@@ -264,6 +330,9 @@ impl<S: Sink> Perform for Actions<'_, S> {
             return;
         }
         if !matches!(action, 'c' | 'n') || ignore {
+            if !ignore {
+                self.screen_action(params, intermediates, action);
+            }
             return;
         }
         let mut groups = params.iter();
@@ -277,10 +346,31 @@ impl<S: Sink> Perform for Actions<'_, S> {
         self.sink.query(query);
     }
 
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if !ignore && intermediates.is_empty() {
+            match byte {
+                b'D' => self.sink.line_feed(),
+                b'E' => {
+                    self.sink.carriage_return();
+                    self.sink.line_feed();
+                }
+                b'H' => self.sink.screen_control(ScreenControl::Tabs(TabControl::SetStop)),
+                b'M' => self.sink.screen_control(ScreenControl::ReverseIndex),
+                b'7' => self.sink.screen_control(ScreenControl::SaveCursor),
+                b'8' => self.sink.screen_control(ScreenControl::RestoreCursor),
+                b'Z' => self.sink.query(Query::PrimaryDeviceAttributes),
+                b'c' => self.sink.screen_control(ScreenControl::HardReset),
+                _ => {}
+            }
+        } else if !ignore && intermediates == b"#" && byte == b'8' {
+            self.sink.screen_control(ScreenControl::ScreenAlignment);
+        }
+    }
+
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         if params == [b"11".as_slice(), b"?".as_slice()] {
             if bell_terminated {
-                self.sink.query(Query::BackgroundColor);
+                self.sink.query(Query::BackgroundColor(OscTerminator::Bell));
             } else {
                 *self.pending_osc_end = true;
             }

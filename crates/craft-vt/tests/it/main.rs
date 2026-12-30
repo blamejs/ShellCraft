@@ -5,16 +5,19 @@ mod rendition;
 
 use craft_testkit::hostile::{HammerConfig, hammer};
 use craft_vt::rendition::Rendition;
-use craft_vt::{Parser, Query, SgrParams, Sink};
+use craft_vt::{Parser, Query, ScreenControl, SgrParams, Sink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Print(char),
+    Repeat(u16),
     CarriageReturn,
     LineFeed,
     Backspace,
     Tab,
     Query(Query),
+    HardReset,
+    SoftReset,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -25,6 +28,9 @@ struct Record {
 }
 
 impl Sink for Record {
+    fn repeat_graphic(&mut self, count: u16) {
+        self.actions.push(Action::Repeat(count));
+    }
     fn print(&mut self, c: char) {
         self.actions.push(Action::Print(c));
     }
@@ -46,6 +52,13 @@ impl Sink for Record {
     }
     fn query(&mut self, query: Query) {
         self.actions.push(Action::Query(query));
+    }
+    fn screen_control(&mut self, control: ScreenControl) {
+        match control {
+            ScreenControl::HardReset => self.actions.push(Action::HardReset),
+            ScreenControl::SoftReset => self.actions.push(Action::SoftReset),
+            _ => {}
+        }
     }
 }
 
@@ -157,6 +170,27 @@ fn other_sequences_and_controls_leave_only_the_text() {
 }
 
 #[test]
+fn next_line_and_terminal_id_arrive_in_order_across_reads() {
+    let bytes = b"a\x1bEb\x1bZc\x1bDd\x1b Ee\x1b Zf";
+    let expected = [
+        Action::Print('a'),
+        Action::CarriageReturn,
+        Action::LineFeed,
+        Action::Print('b'),
+        Action::Query(Query::PrimaryDeviceAttributes),
+        Action::Print('c'),
+        Action::LineFeed,
+        Action::Print('d'),
+        Action::Print('e'),
+        Action::Print('f'),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split at {split}");
+    }
+}
+
+#[test]
 fn terminal_queries_arrive_in_order_at_every_read_boundary() {
     let bytes = b"a\x1b[c\x1b[0cb\x1b[5n\x1b[6n\x1b[?6n\x1b]11;?\x07c\x1b]11;?\x1b\\d";
     let expected = [
@@ -167,9 +201,9 @@ fn terminal_queries_arrive_in_order_at_every_read_boundary() {
         Action::Query(Query::DeviceStatus),
         Action::Query(Query::CursorPosition),
         Action::Query(Query::ExtendedCursorPosition),
-        Action::Query(Query::BackgroundColor),
+        Action::Query(Query::BackgroundColor(craft_vt::OscTerminator::Bell)),
         Action::Print('c'),
-        Action::Query(Query::BackgroundColor),
+        Action::Query(Query::BackgroundColor(craft_vt::OscTerminator::StringTerminator)),
         Action::Print('d'),
     ];
     for split in 0..=bytes.len() {
@@ -265,12 +299,93 @@ mod key_encoding {
 }
 
 #[test]
+fn resets_are_dispatched_in_order_at_each_read_boundary() {
+    let bytes = b"a\x1bcB\x1b cC\x1b[!pD\x1b(cE\x1bcF\x1b[0!pG\x1b[1!pH\x1b[0;0!pI";
+    let expected = [
+        Action::Print('a'),
+        Action::HardReset,
+        Action::Print('B'),
+        Action::Print('C'),
+        Action::SoftReset,
+        Action::Print('D'),
+        Action::Print('E'),
+        Action::HardReset,
+        Action::Print('F'),
+        Action::SoftReset,
+        Action::Print('G'),
+        Action::Print('H'),
+        Action::Print('I'),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split at {split}");
+    }
+}
+
+#[test]
+fn repeat_count_is_dispatched_without_choosing_graphic_eligibility() {
+    let bytes = b"\x1b[bA\x1b[0b\x1b[3b\r\x1b[2b\x1b[31m\x1b[7b\x1b[65535b\x1b[1;2b\x1b[1:2b\x1b[?2b";
+    let expected = [
+        Action::Repeat(1),
+        Action::Print('A'),
+        Action::Repeat(1),
+        Action::Repeat(3),
+        Action::CarriageReturn,
+        Action::Repeat(2),
+        Action::Repeat(7),
+        Action::Repeat(u16::MAX),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split {split}");
+    }
+}
+
+#[test]
 fn bytes_that_are_not_utf_8_print_replacement_characters() {
     // A lone 0xFF and a three-byte character cut after two bytes print U+FFFD. A single 8-bit byte
     // from 0x80 to 0x9F is a C1 control and is dropped.
     let got = actions(&[b"\xffa\xe2\x82b\x85c"]);
     assert_eq!(text(&got), "\u{fffd}a\u{fffd}bc");
     assert_eq!(got.len(), 5, "{got:?}");
+}
+
+#[test]
+fn output_eof_prints_one_replacement_for_the_truncated_printable_character() {
+    for pending in [b"\xc2".as_slice(), b"\xe2\x98", b"\xf0\x9f\x90"] {
+        let mut parser = Parser::new();
+        let mut record = Record::default();
+        parser.advance(&mut record, b"A");
+        for byte in pending {
+            parser.advance(&mut record, std::slice::from_ref(byte));
+        }
+
+        assert_eq!(record.actions, [Action::Print('A')]);
+        parser.finish(&mut record);
+        parser.finish(&mut record);
+        assert_eq!(record.actions, [Action::Print('A'), Action::Print('\u{fffd}')]);
+    }
+
+    let mut parser = Parser::new();
+    let mut record = Record::default();
+    parser.advance(&mut record, b"\xe2\x98");
+    parser.advance(&mut record, b"\x83");
+    parser.finish(&mut record);
+    assert_eq!(record.actions, [Action::Print('\u{2603}')]);
+}
+
+#[test]
+fn output_eof_discards_incomplete_escape_and_control_strings() {
+    for bytes in [b"\x1b[31".as_slice(), b"\x1b]11;?", b"\x1b]11;?\x1b", b"\x1b]0;\xe2\x98", b"\x1bP1q\xe2\x98", b"\x1bP1q\xe2\x98\x1b"] {
+        let mut parser = Parser::new();
+        let mut record = Record::default();
+        parser.advance(&mut record, bytes);
+        parser.finish(&mut record);
+        assert_eq!(record, Record::default(), "{bytes:?}");
+
+        parser.advance(&mut record, b"\\A");
+        assert_eq!(record.actions, [Action::Print('\\'), Action::Print('A')], "{bytes:?}");
+    }
 }
 
 #[test]

@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::ControlFlow;
 
 /// One server-sent event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -64,29 +65,70 @@ impl SseDecoder {
     /// Decodes `chunk`, the next bytes of the stream, and appends the events it completes to
     /// `out`. After an error the rest of the stream cannot be decoded.
     pub fn feed(&mut self, mut chunk: &[u8], out: &mut Vec<SseEvent>) -> Result<(), SseError> {
+        self.read_chunk(&mut chunk, |event| {
+            out.push(event);
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// Consumes bytes through the next complete event, leaving the rest of this chunk unread.
+    #[cfg(feature = "http")]
+    pub(crate) fn next_event(&mut self, chunk: &mut &[u8]) -> Result<Option<SseEvent>, SseError> {
+        let mut completed = None;
+        self.read_chunk(chunk, |event| {
+            completed = Some(event);
+            ControlFlow::Break(())
+        })?;
+        Ok(completed)
+    }
+
+    fn read_chunk(&mut self, chunk: &mut &[u8], mut emit: impl FnMut(SseEvent) -> ControlFlow<()>) -> Result<(), SseError> {
         while let Some((&first, rest)) = chunk.split_first() {
             if self.after_cr {
                 self.after_cr = false;
                 if first == b'\n' {
-                    chunk = rest;
+                    *chunk = rest;
                     continue;
                 }
             }
-            match chunk.iter().position(|&b| b == b'\n' || b == b'\r') {
+            let end = if first == b'\n' || first == b'\r' { Some(0) } else { memchr::memchr2(b'\n', b'\r', chunk) };
+            match end {
                 Some(end) => {
                     let (line, rest) = chunk.split_at(end);
-                    self.push_line(line)?;
+                    // Only a line started in a previous chunk needs to be copied into the buffer.
+                    if !self.line.is_empty() {
+                        self.push_line(line)?;
+                    } else if line.len() > self.limit {
+                        return Err(SseError::TooLarge);
+                    }
                     self.after_cr = rest.first() == Some(&b'\r');
-                    chunk = rest.get(1..).unwrap_or_default();
-                    self.end_line(out)?;
+                    *chunk = rest.get(1..).unwrap_or_default();
+                    if self.end_line(line, &mut emit)?.is_break() {
+                        return Ok(());
+                    }
                 }
                 None => {
                     self.push_line(chunk)?;
+                    *chunk = &[];
                     break;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Returns a completed event's buffers before parsing the next event.
+    #[cfg(feature = "http")]
+    pub(crate) fn recycle_event(&mut self, mut completed: SseEvent) {
+        // Keep one small pair of buffers through successive events. Large events release
+        // their capacity once decoded instead of retaining it for the rest of the response.
+        const MAX_RETAINED_CAPACITY: usize = 16 * 1024;
+        if completed.event.capacity().saturating_add(completed.data.capacity()) <= MAX_RETAINED_CAPACITY {
+            completed.event.clear();
+            completed.data.clear();
+            self.event = completed.event;
+            self.data = completed.data;
+        }
     }
 
     /// Ends the stream. Returns true when it stopped inside an event or a line, whose bytes are
@@ -108,32 +150,38 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn end_line(&mut self, out: &mut Vec<SseEvent>) -> Result<(), SseError> {
-        let mut bytes = self.line.as_slice();
+    fn end_line(&mut self, chunk_line: &[u8], emit: &mut impl FnMut(SseEvent) -> ControlFlow<()>) -> Result<ControlFlow<()>, SseError> {
+        let mut bytes = if self.line.is_empty() { chunk_line } else { self.line.as_slice() };
         if std::mem::take(&mut self.first_line) {
             bytes = bytes.strip_prefix(BOM).unwrap_or(bytes);
         }
         let line = String::from_utf8_lossy(bytes);
         let result = match line {
-            Cow::Borrowed(text) => Self::field(&mut self.event, &mut self.data, self.limit, text, out),
-            Cow::Owned(text) => Self::field(&mut self.event, &mut self.data, self.limit, &text, out),
+            Cow::Borrowed(text) => Self::field(&mut self.event, &mut self.data, self.limit, text, emit),
+            Cow::Owned(text) => Self::field(&mut self.event, &mut self.data, self.limit, &text, emit),
         };
         self.line.clear();
         result
     }
 
-    fn field(event: &mut String, data: &mut String, limit: usize, line: &str, out: &mut Vec<SseEvent>) -> Result<(), SseError> {
+    fn field(
+        event: &mut String,
+        data: &mut String,
+        limit: usize,
+        line: &str,
+        emit: &mut impl FnMut(SseEvent) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, SseError> {
         if line.is_empty() {
             if data.is_empty() {
                 event.clear();
             } else {
                 data.pop();
-                out.push(SseEvent { event: std::mem::take(event), data: std::mem::take(data) });
+                return Ok(emit(SseEvent { event: std::mem::take(event), data: std::mem::take(data) }));
             }
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         }
         if line.starts_with(':') {
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         }
         let (name, value) = match line.split_once(':') {
             Some((name, value)) => (name, value.strip_prefix(' ').unwrap_or(value)),
@@ -154,11 +202,12 @@ impl SseDecoder {
                 if data.len().saturating_add(value.len()) > limit {
                     return Err(SseError::TooLarge);
                 }
+                data.reserve(value.len().saturating_add(1));
                 data.push_str(value);
                 data.push('\n');
             }
             _ => {}
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 }

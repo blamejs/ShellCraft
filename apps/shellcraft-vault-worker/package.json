@@ -1,0 +1,11 @@
+{
+  "name": "shellcraft-vault-worker",
+  "private": true,
+  "description": "The local Workers runtime that cargo xtask worker-runtime runs the vault Worker in",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "devDependencies": {
+    "workerd": "1.20261201.1"
+  }
+}

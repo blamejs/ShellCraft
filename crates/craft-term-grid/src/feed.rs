@@ -1,6 +1,8 @@
-use craft_vt::{Parser, Sink};
+use craft_vt::{Parser, ScreenControl, SgrParams, Sink};
 
 use crate::TerminalModel;
+
+pub use craft_vt::{OscTerminator, Query as TerminalQuery};
 
 /// Receives successive output reads for one terminal model.
 ///
@@ -21,30 +23,61 @@ impl TerminalFeed {
     ///
     /// Incomplete UTF-8 and escape sequences remain pending until the next read.
     pub fn advance(&mut self, model: &mut impl TerminalModel, bytes: &[u8]) {
-        self.parser.advance(&mut ModelSink(model), bytes);
+        self.advance_with_queries(model, bytes, |_, _| {});
+    }
+
+    /// Ends the output stream, displaying a replacement for any partial printable UTF-8 character.
+    pub fn finish<M: TerminalModel>(&mut self, model: &mut M) {
+        self.parser.finish(&mut ModelSink { model, query: |_: &M, _| {} });
+    }
+
+    /// Applies display actions and reports queries with the model at that point in the stream.
+    ///
+    /// The caller handles any replies. A query does not change the display.
+    pub fn advance_with_queries<M: TerminalModel>(&mut self, model: &mut M, bytes: &[u8], query: impl FnMut(&M, TerminalQuery)) {
+        self.parser.advance(&mut ModelSink { model, query }, bytes);
     }
 }
 
-struct ModelSink<'a, M>(&'a mut M);
+struct ModelSink<'a, M, Q> {
+    model: &'a mut M,
+    query: Q,
+}
 
-impl<M: TerminalModel> Sink for ModelSink<'_, M> {
+impl<M: TerminalModel, Q: FnMut(&M, TerminalQuery)> Sink for ModelSink<'_, M, Q> {
     fn print(&mut self, c: char) {
-        self.0.print(c);
+        self.model.print(c);
+    }
+
+    fn repeat_graphic(&mut self, count: u16) {
+        self.model.repeat_graphic(count);
     }
 
     fn carriage_return(&mut self) {
-        self.0.carriage_return();
+        self.model.carriage_return();
     }
 
     fn line_feed(&mut self) {
-        self.0.line_feed();
+        self.model.line_feed();
     }
 
     fn backspace(&mut self) {
-        self.0.backspace();
+        self.model.backspace();
     }
 
     fn tab(&mut self) {
-        self.0.tab();
+        self.model.tab();
+    }
+
+    fn graphic_rendition(&mut self, params: SgrParams<'_>) {
+        self.model.graphic_rendition(params);
+    }
+
+    fn screen_control(&mut self, control: ScreenControl) {
+        self.model.screen_control(control);
+    }
+
+    fn query(&mut self, query: TerminalQuery) {
+        (self.query)(self.model, query);
     }
 }

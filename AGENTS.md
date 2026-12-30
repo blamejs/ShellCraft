@@ -138,8 +138,10 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat` | L0 |
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
+| `craft-journal` | L1 |
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
+| `craft-oauth` | L2 |
 | `craft-process` | L2 |
 | `craft-pty` | L2 |
 | `craft-queue` | L0 |
@@ -148,14 +150,24 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-host-core` | L3 |
 | `shellcraft-model` | L0 |
+| `shellcraft-daemon-client` | L3 |
 | `shellcraft-engine` | L4 |
 | `shellcraft-cli` | L5 |
+| `shellcraftd` | L5 |
 | `shellcraft-proto` | L0 |
+| `shellcraft-vault-worker` | L3 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
 
 `craft-queue`'s `mio` feature links an OS poller. Only crates at L2 or above turn it on.
+`craft-journal`'s `fs` feature adds platform file sync and belongs to L2.
+
+The `craft-chat` row covers its L0 model. Its optional `http` transport belongs to L2.
+The Anthropic and OpenAI adapters use the model in their production dependencies.
+`cargo xtask layers` checks their normal and build dependency graphs on release targets and
+WebAssembly. Their integration tests can use the transport through development dependencies.
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
 `craft-keywrap`, `craft-scrub`, `craft-term-grid`, `craft-oauth`, `craft-chat`'s `http` feature or
@@ -174,7 +186,7 @@ The other apps must not link:
 | `apps/shellcraft-agent` | `craft-keystore`, `craft-vault`, tokio-postgres and a UI crate, also checked for the static Linux builds `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` |
 | `apps/shellcraft-web` | tokio, rusqlite, `craft-ipc`, `craft-keystore`, `craft-vault`, `craft-keywrap`, `craft-scrub`, `craft-oauth`, `craft-chat`'s `http` feature, `craft-chat-store`, `craft-web-api`, `craft-web-host`, and the facade's `update`, `dialogs`, `font-subset`, `mcp-server`, `control-agents` and `automation-agents` features |
 | `apps/shellcraft-webgate` | `craft-vault`, `craft-keystore`, `craft-keywrap`, `craft-scrub`, `craft-oauth`, `craft-chat`, and every `shellcraft` crate but `shellcraft-proto` |
-| `apps/shellcraft-vault-worker` | every `shellcraft` crate, `craft-vault`, `craft-keywrap`, `craft-keystore` and tokio |
+| `apps/shellcraft-vault-worker` | every `shellcraft` crate, `craft-vault`, `craft-keywrap`, `craft-keystore`, and tokio with its `rt` feature, which every tokio runtime turns on (`workers-rs` links tokio without a runtime, for its I/O traits) |
 
 `cargo xtask layers` resolves each app on its own (`cargo tree -p` without dev-dependencies), as
 its release build does, with every feature of the app on except the test-only ones, whose names end
@@ -347,11 +359,11 @@ the commit, and each benchmark's status and run time. When a benchmark fails to 
 output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. Before the first
 build, the run removes the report and the files of its benchmarks that an earlier run left in the
 folder, and stops with an error when one of them cannot be removed. The report names the host by the
-value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
-to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
-request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
-row names a bench target the workspace does not have or a set lists a row twice. The platform set
-writes an empty report until its first benchmark is added.
+value of `BENCH_HOST` when it is set. `--out <dir>` resolves relative paths from the workspace root
+and uses absolute paths as given. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`,
+and the pull request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
+row names a bench target the workspace does not have or a set lists a row twice. If no platform
+benchmark matches the host, the report contains no runs.
 
 CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
 `cargo xtask bench --platform` on each operating system it measures and list the results in its
@@ -377,7 +389,10 @@ that may allocate. The counting allocator in each hot-path benchmark checks actu
 | `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
 | `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
 | `crates/craft-term-grid/src` | updating terminal cells and scrollback |
-| `crates/shellcraft-proto/src` | checking and applying screen frame sequence state |
+| `crates/shellcraft-host-core/src/unix.rs` | nonblocking PTY input, output, and screen updates |
+| `crates/shellcraft-host-core/src/reply.rs` | encoding terminal query replies on the session owner |
+| `crates/shellcraft-host-core/src/windows.rs` | bounded pseudoconsole input, output, and screen updates |
+| `crates/shellcraft-proto/src` | decoding native frames and viewport parts, checking and applying screen frame sequence state |
 
 ### Translations
 
@@ -431,10 +446,11 @@ is not installed (`cargo install cargo-deny --locked`).
 
 Every format ShellCraft writes has a row in `FORMATS` in `crates/shellcraft-formats/src/lib.rs`,
 added by the pull request that first writes the format. The row holds the format's name, the crate
-that writes it, how a file records its version (a JSON `format` tag, a TOML key, magic bytes or
-SQLite's `user_version`) and the version this build writes. Code that writes a format takes its tag,
-key or magic bytes and its version from the row. A format's tag is `shellcraft-<name>-` followed by
-the version.
+that writes it, how a file records its version (a JSON `format` tag, a TOML key, magic bytes,
+SQLite's `user_version` or a table of a SQLite database) and the version this build writes. Code that
+writes a format takes its tag, key, magic bytes or table and its version from the row.
+`apps/shellcraft-vault-worker` must not link `shellcraft-formats`, so it holds its own, and one of its
+tests compares them with the row. A format's tag is `shellcraft-<name>-` followed by the version.
 
 Each version from 1 to the current one has fixtures in `tests/fixtures/<name>/v<N>/` in the crate
 that writes the format, and a test in that crate opens each fixture with the current build. A pull
@@ -446,7 +462,8 @@ earlier versions.
 - a row's name is not lowercase ASCII letters and digits in groups joined by single dashes or ends
   with a group of digits only, two rows have the same name, the version is 0, the owner is not a
   `shellcraft-<name>` workspace member, a tag prefix is not `shellcraft-<name>-`, a key is not a bare
-  TOML key, or magic bytes are empty or start with another row's magic bytes;
+  TOML key, a version table's name holds anything but ASCII letters, digits and underscores or starts
+  with a digit, or magic bytes are empty or start with another row's magic bytes;
 - the crate that writes a format has no `tests/fixtures/<name>/v<N>/` folder with a file in it for a
   version from 1 to the current one, or holds anything else in `tests/fixtures/<name>/`;
 - another crate holds a `tests/fixtures/<name>/v<N>/` folder for a format without a row or for a
@@ -462,9 +479,9 @@ literals that start on such a line. The tag scan decodes escapes in cooked strin
 The fixture and tag scans leave out `xtask` and the `craft-<name>` crates, the folders of other
 packages, Cargo's output folders, symbolic links, and names that start with a dot. The step finds a
 format written without a row only through its tag, so a format whose version is in a TOML key,
-magic bytes or SQLite's `user_version` and that has no row is not found. It does not check that the
-fixture tests exist or that a raised version has code for the earlier ones, and it finds a tag only
-when a single string literal holds the whole tag.
+magic bytes, SQLite's `user_version` or a SQLite table and that has no row is not found. It does not
+check that the fixture tests exist or that a raised version has code for the earlier ones, and it
+finds a tag only when a single string literal holds the whole tag.
 
 ### Checks
 
@@ -475,8 +492,8 @@ failure:
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
 | `egui-fork` | every egui package in `Cargo.lock` comes from the egui fork at `craft::egui_fork::REV` of the pinned craft-libs rev (`craft::egui_fork::check_lockfile`), every other package from the fork's repository is at that rev too, every craft-libs package is at the rev `craft` pins, `winit` comes from the repository and rev of its `[patch.crates-io]` entry, and `Cargo.lock` holds one version of `windows` at most |
-| `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `test` | the workspace tests, then the tests of the `xtask` package |
+| `clippy` | `cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings` |
+| `test` | the workspace tests with `craft-journal/fs`, then the tests of the `xtask` package |
 | `test-lint` | tests that a wrong result can pass, in the lines changed since a base (see Tests) |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
 | `unsafe` | `unsafe` code only in the modules listed in `unsafe`, and the lints that forbid it everywhere else (see `unsafe`) |
@@ -513,6 +530,14 @@ workspace version, and `cargo xtask version set <version>` changes it and `Cargo
 `cargo xtask` builds with `--locked`, so it stops when `Cargo.lock` does not match `Cargo.toml`.
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
 `cargo update --workspace`, then run `version set` again.
+
+`cargo xtask worker-runtime`, which `ci` does not run, builds `apps/shellcraft-vault-worker` with
+its `runtime-testing` feature, runs it in the local Workers runtime and drives its routes over
+HTTP. It needs Node.js 22.12 or later and `worker-build` 0.9.0; the Worker's README lists its steps.
+Run it after a change to the Worker. That build goes to a temporary folder, never to the Worker's
+`build/`, which a release is read from. `cargo xtask worker-modules`, the last part of
+`wrangler.toml`'s build command, fails when the modules in `build/` were built with
+`runtime-testing`.
 
 `cargo xtask release-ready` counts the pull requests merged into `main` since the previous alpha
 tag, or since the root commit while there is no alpha tag, and exits 0 when 50 or more have merged,

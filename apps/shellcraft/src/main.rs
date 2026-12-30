@@ -42,15 +42,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         screenshot = Some(path);
     }
 
-    let (send, receive) = mpsc::sync_channel(1);
-    let capturing = screenshot.is_some();
-    let capture = capturing.then_some(send);
+    let (capture, capture_output) = screenshot
+        .map(|path| {
+            let (send, receive) = mpsc::sync_channel(1);
+            (send, (path, receive))
+        })
+        .unzip();
+    let capturing = capture.is_some();
     let icon = image::load_from_memory(include_bytes!("../../../assets/app-icon/hicolor/64x64/apps/sh.shellcraft.ShellCraft.png"))?.into_rgba8();
-    let icon = egui::IconData { width: icon.width(), height: icon.height(), rgba: icon.into_raw() };
+    let icon = Arc::new(egui::IconData { width: icon.width(), height: icon.height(), rgba: icon.into_raw() });
     let theme = Arc::new(craft::theme::format::parse(include_bytes!("shellcraft-theme.json"))?.theme);
     let sizes = Arc::new(craft::theme::AppSizes::parse(include_bytes!("shellcraft-sizes.json"))?);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]).with_min_inner_size([900.0, 600.0]).with_icon(icon.clone()),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]).with_min_inner_size([900.0, 600.0]).with_icon(Arc::clone(&icon)),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -71,12 +75,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(Box::new(preview::Preview::new(screen, capture, logo, theme, sizes)))
         }),
     )?;
-    if let Some(path) = screenshot {
+    if let Some((path, receive)) = capture_output {
         let captured = receive.try_recv()?;
         let [width, height] = captured.size;
-        let pixels: Vec<u8> = captured.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
         WriteOptions::default().atomic_write_with(&path, |file| {
-            PngEncoder::new(file).write_image(&pixels, width as u32, height as u32, ExtendedColorType::Rgba8).map_err(std::io::Error::other)
+            PngEncoder::new(file).write_image(captured.as_raw(), width as u32, height as u32, ExtendedColorType::Rgba8).map_err(std::io::Error::other)
         })?;
     }
     Ok(())

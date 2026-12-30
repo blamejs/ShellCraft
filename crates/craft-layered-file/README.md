@@ -165,10 +165,11 @@ that overlap or touch in the ancestor, such as two insertions at the same line, 
 Reading each side's lines from the hunks in order gives back that side's text. `merge` takes
 one-sided changes and equal changes and marks each conflict.
 
-The line diff is the Myers algorithm from `similar`. Its time grows with the length of the texts
-times the number of changed lines, so each text is capped at `MAX_DIFF_LINES` (10,000) lines. At
-that cap, with every line changed on both sides, one call takes over a second on a current x86_64
-core, so call it on a thread that is allowed to wait.
+The line diff uses the Myers algorithm from `similar`. It recognizes large replacements early
+when the changed bodies share no lines or retain up to four lines in the same order that each
+occur once per body. A short common header or footer can stay in place when no body line matches
+it. Comparing large, heavily edited inputs with other common lines can still be slow. Each input
+is capped at `MAX_DIFF_LINES` (10,000) lines. Run the diff on a thread that can wait.
 
 ## Costs
 

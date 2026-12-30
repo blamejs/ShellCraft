@@ -16,6 +16,7 @@ mod test_lint;
 mod unsafe_code;
 mod version;
 mod wasm;
+mod worker_runtime;
 mod workspace;
 
 use std::ffi::OsString;
@@ -26,6 +27,9 @@ use craft_xtask::runner::{self, RunOptions, Step, StepLog, TestMode};
 
 /// This package, which the workspace test command leaves out (see [`test`]).
 const XTASK_PACKAGE: &str = "xtask";
+
+/// Optional features covered by workspace lint and tests without enabling them in the apps.
+const CHECK_FEATURES: &str = "craft-journal/fs,shellcraft-model/palette-import";
 
 /// The steps of `cargo xtask ci`, in the order they run.
 const CI_STEPS: &[&str] = &[
@@ -46,6 +50,8 @@ const CI_STEPS: &[&str] = &[
     "wasm",
 ];
 
+const CI_USAGE: &str = "usage: cargo xtask ci [--report <file>]";
+
 const USAGE: &str = "\
 usage: cargo xtask <command>
 
@@ -54,8 +60,8 @@ commands:
   egui-fork  every egui package in Cargo.lock comes from the egui fork that the pinned craft-libs rev
              is built with (craft::egui_fork), craft-libs and winit packages come from their pinned
              revs, and Cargo.lock holds one version of the windows crate at most
-  clippy     cargo clippy --workspace --all-targets -- -D warnings
-  test       the workspace tests, then the tests of this xtask package
+  clippy     cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings
+  test       the workspace tests with craft-journal/fs, then the tests of this xtask package
   test-lint  tests that a wrong result can pass, in the lines changed since a base (xtask/src/test_lint.rs);
              `test-lint --base <rev>` sets the base, `test-lint --all` lists every hit and does not fail
   layers     the crate layers, the apps' banned dependencies and the manifest rules (AGENTS.md)
@@ -63,7 +69,7 @@ commands:
   assets     every asset file has a row in ASSETS.md (AGENTS.md)
   brands     user-visible text names no other terminal app (AGENTS.md)
   secrets    no file Git tracks or would add holds a token shape (AGENTS.md)
-  licenses   deny.toml against the Craft license allowlist and source rules, then cargo deny
+  licenses   deny.toml and the Worker npm lockfile against the Craft license rules, then cargo deny
              --locked check advisories bans licenses sources (needs cargo-deny and the network)
   formats    the format registry, the fixtures of each format version and the format tags in the
              sources (AGENTS.md)
@@ -79,25 +85,46 @@ commands:
              count the pull requests merged into main since the previous alpha tag, or since the
              root commit while there is none; exits 0 at 50 or more after the first alpha, 1 when
              not ready and 2 on an error
+  worker-runtime
+             build the vault Worker with its test routes, run it in the local Workers runtime
+             (workerd, installed by npm ci) and drive its routes; needs Node.js 22.12 or later and
+             worker-build 0.9.0. With --release-smoke, check the already-built release modules
+             in the already-installed workerd and run a local smoke check.
+  worker-modules
+             the vault Worker's modules in its build/ folder exist and were built without the test
+             routes; wrangler.toml's build command runs it after worker-build
   bench      the end-to-end benchmarks, or with `--platform` this operating system's own
              benchmarks; `--quick` makes a short run, and the report goes to bench/ in the
              target folder (`bench --help` lists the options)
+
+The clippy and test steps also enable the shellcraft-model/palette-import fixture suite.
 ";
 
 fn main() -> ExitCode {
     // Arguments are read as `OsString`, so a report path that is not UTF-8 is accepted.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let rest = args.get(1..).unwrap_or(&[]);
+    let help = matches!(rest, [flag] if flag == "--help" || flag == "-h");
     let result = match args.first().map(|a| a.to_str()) {
+        Some(Some("ci")) if help => {
+            println!("{CI_USAGE}");
+            Ok(())
+        }
+        Some(Some("test-lint")) if help => {
+            println!("usage: cargo xtask test-lint [--all | --base <rev>]");
+            Ok(())
+        }
         Some(Some("ci")) => root().and_then(|root| ci(&root, rest)),
         Some(Some("test-lint")) if !rest.is_empty() => text_args(rest).and_then(|rest| {
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
             root().and_then(|root| test_lint::run(&root, &rest))
         }),
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
-        Some(Some("version")) => text_args(rest).and_then(|rest| root().and_then(|root| version::run_command(&root, &rest))),
+        Some(Some("version")) => version::run_command(rest),
+        Some(Some("worker-runtime")) => root().and_then(|root| worker_runtime(&root, rest)),
+        Some(Some("worker-modules")) => root().and_then(|root| worker_modules(&root, rest)),
         Some(Some("release-ready")) => return release_ready::main(rest),
-        Some(Some("bench")) => root().and_then(|root| bench::run(&root, rest)),
+        Some(Some("bench")) => bench::run(root, rest),
         Some(Some("-h" | "--help" | "help")) | None => {
             print!("{USAGE}");
             Ok(())
@@ -131,7 +158,7 @@ fn ci(root: &Path, args: &[OsString]) -> Result<(), String> {
     let options = match args {
         [] => RunOptions::default(),
         [flag, path] if flag == "--report" => RunOptions::default().with_report(path),
-        _ => return Err(format!("usage: cargo xtask ci [--report <file>]\n\n{USAGE}")),
+        _ => return Err(format!("{CI_USAGE}\n\n{USAGE}")),
     };
     let names = ci_steps(wasm::crates());
     if names.len() < CI_STEPS.len() {
@@ -152,6 +179,25 @@ fn single(root: &Path, name: &str, args: &[OsString]) -> Result<(), String> {
     }
     let mut steps: Vec<Step<'_>> = step(root, name).into_iter().collect();
     runner::run_steps(&mut steps, &RunOptions::default().with_title(name)).map(|_| ()).map_err(String::from)
+}
+
+/// `cargo xtask worker-runtime` ([`worker_runtime`]).
+fn worker_runtime(root: &Path, args: &[OsString]) -> Result<(), String> {
+    let release_smoke = match args {
+        [] => false,
+        [flag] if flag == "--release-smoke" => true,
+        _ => return Err(format!("Usage: cargo xtask worker-runtime [--release-smoke]\n\n{USAGE}")),
+    };
+    let mut steps = [Step::new("worker-runtime", move |log| worker_runtime::run(root, release_smoke, log))];
+    runner::run_steps(&mut steps, &RunOptions::default().with_title("worker-runtime")).map(|_| ()).map_err(String::from)
+}
+
+/// `cargo xtask worker-modules` ([`worker_runtime::check_release_modules`]).
+fn worker_modules(root: &Path, args: &[OsString]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err(format!("`cargo xtask worker-modules` takes no arguments\n\n{USAGE}"));
+    }
+    worker_runtime::check_release_modules(root)
 }
 
 /// The steps of `ci` when the `wasm` step checks `wasm_crates`: every step in [`CI_STEPS`], without
@@ -214,8 +260,8 @@ fn fmt(root: &Path, log: &mut StepLog) -> Result<(), String> {
 
 fn clippy(root: &Path, log: &mut StepLog) -> Result<(), String> {
     let mut c = runner::cargo(root);
-    c.args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]);
-    runner::run(c, log.command("cargo clippy --workspace --all-targets -- -D warnings"))
+    c.args(["clippy", "--workspace", "--all-targets", "--features", CHECK_FEATURES, "--", "-D", "warnings"]);
+    runner::run(c, log.command(&format!("cargo clippy --workspace --all-targets --features {CHECK_FEATURES} -- -D warnings")))
 }
 
 /// The workspace tests without this package, then this package's own unit tests.
@@ -226,7 +272,8 @@ fn clippy(root: &Path, log: &mut StepLog) -> Result<(), String> {
 /// tests build into a test executable of their own, so the second command does not replace the
 /// running one either.
 fn test(root: &Path, log: &mut StepLog) -> Result<(), String> {
-    let (workspace, label) = runner::nextest_or_test(root, XTASK_PACKAGE, TestMode::CargoTest, &[] as &[&str]).map_err(String::from)?;
+    let (workspace, label) =
+        runner::nextest_or_test(root, XTASK_PACKAGE, TestMode::CargoTest, &["--features", CHECK_FEATURES]).map_err(String::from)?;
     let own_label = format!("cargo test --package {XTASK_PACKAGE} --bins");
     if workspace::members(root)?.iter().any(|name| name != XTASK_PACKAGE) {
         log.command(&format!("{label} && {own_label}"));

@@ -52,6 +52,16 @@ fn text_with_a_marker_shaped_line_is_refused_with_the_line() {
 }
 
 #[test]
+fn a_marker_with_a_colon_past_the_scan_window_is_still_refused() {
+    let markers = hash();
+    let comments = "# ordinary comment\r\n".repeat(1000);
+    let marker = format!("\u{feff}# app{}:v2 machine d begin", "\u{2003}".repeat(3000));
+    let error = markers.check_text(&format!("{comments}{marker}\r\n")).unwrap_err();
+    assert_eq!(error.line, 1001);
+    assert_eq!(error.text, marker);
+}
+
+#[test]
 fn tags_and_device_ids_take_only_their_characters() {
     assert_eq!(Markers::new("", CommentSyntax::Html), Err(TagError::Empty));
     assert_eq!(Markers::new("App", CommentSyntax::Html), Err(TagError::Character('A')));
