@@ -74,6 +74,8 @@ pub enum ScreenControl {
     HardReset,
     /// Display the DEC screen alignment pattern.
     ScreenAlignment,
+    /// Restore terminal modes without clearing the display.
+    SoftReset,
 }
 
 pub(super) fn decode(params: &vte::Params, action: char) -> Option<ScreenControl> {

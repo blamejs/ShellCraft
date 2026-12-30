@@ -797,6 +797,67 @@ fn hard_reset_clears_both_displays_and_restores_startup_state_without_losing_scr
 }
 
 #[test]
+fn soft_reset_restores_display_defaults_and_keeps_text_history_and_tabs() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(6, 4, 4)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"hist\r\none\r\ntwo\r\nthree\r\n");
+    assert_eq!(grid.history_len(), 1);
+    let history = grid.history_row_id(0);
+    feed.advance(&mut grid, b"\x1b[3g\x1b[4G\x1bH\x1b[2;3r\x1b[?6h\x1b[2;3H\x1b[44mS\x1b7\x1b[?7l");
+    let before = grid.cursor();
+    let blue = Rendition { background: Color::Indexed(4), ..Rendition::default() };
+    assert_eq!(grid.cell_rendition(2, 2), Some(blue));
+    grid.clear_row_damage();
+    feed.advance(&mut grid, b"\x1b[!p");
+
+    assert_eq!(grid.cursor(), before);
+    assert_eq!(grid.reported_cursor(), before);
+    assert_eq!(grid.history_len(), 1);
+    assert_eq!(grid.history_row_id(0), history);
+    assert_eq!(grid.history_cell(0, 0), Some(Cell::Single('h')));
+    assert_eq!(grid.cell(2, 2), Some(Cell::Single('S')));
+    assert_eq!(grid.cell_rendition(2, 2), Some(blue));
+    assert!(grid.changed_rows().eq([]));
+
+    feed.advance(&mut grid, b"\x1b[99B");
+    assert_eq!(grid.cursor(), Cursor { row: 3, column: 3 });
+    feed.advance(&mut grid, b"\x1b[1;6HXY");
+    assert_eq!(grid.cell(0, 5), Some(Cell::Single('X')));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('Y')));
+    assert_eq!(grid.cell_rendition(0, 5), Some(Rendition::default()));
+
+    feed.advance(&mut grid, b"\x1b8");
+    assert_eq!(grid.cursor(), Cursor::default());
+    feed.advance(&mut grid, b"\tN");
+    assert_eq!(grid.cell(0, 3), Some(Cell::Single('N')));
+    Ok(())
+}
+
+#[test]
+fn soft_reset_keeps_alternate_output_pending_wrap_and_the_inactive_caret() -> Result<(), GridError> {
+    let mut grid = Grid::new(4, 3, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"\x1b[2;2HP");
+    let primary = grid.cursor();
+    feed.advance(&mut grid, b"\x1b[?1049h\x1b[HABCD\x1b7");
+    let alternate = grid.cursor();
+    feed.advance(&mut grid, b"\x1b[!p");
+    assert_eq!(grid.cursor(), alternate);
+    assert_eq!(grid.cell(0, 3), Some(Cell::Single('D')));
+
+    feed.advance(&mut grid, b"X");
+    assert_eq!(grid.cell(1, 0), Some(Cell::Single('X')));
+    feed.advance(&mut grid, b"\x1b8");
+    assert_eq!(grid.cursor(), Cursor::default());
+
+    feed.advance(&mut grid, b"\x1b[?1049l");
+    assert_eq!(grid.cursor(), primary);
+    assert_eq!(grid.cell(1, 1), Some(Cell::Single('P')));
+    assert_eq!(grid.history_len(), 0);
+    Ok(())
+}
+
+#[test]
 fn alternate_hard_reset_uses_the_shared_history_limit_and_keeps_wrapped_row_ids() -> Result<(), GridError> {
     for capacity in [0, 1, 2, 5] {
         let mut grid = Grid::new(4, 3, capacity)?;

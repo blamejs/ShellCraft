@@ -16,6 +16,7 @@ enum Action {
     Tab,
     Query(Query),
     HardReset,
+    SoftReset,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -49,8 +50,10 @@ impl Sink for Record {
         self.actions.push(Action::Query(query));
     }
     fn screen_control(&mut self, control: ScreenControl) {
-        if control == ScreenControl::HardReset {
-            self.actions.push(Action::HardReset);
+        match control {
+            ScreenControl::HardReset => self.actions.push(Action::HardReset),
+            ScreenControl::SoftReset => self.actions.push(Action::SoftReset),
+            _ => {}
         }
     }
 }
@@ -292,17 +295,22 @@ mod key_encoding {
 }
 
 #[test]
-fn hard_reset_is_dispatched_in_order_at_each_read_boundary() {
-    let bytes = b"a\x1bcB\x1b cC\x1b[!pD\x1b(cE\x1bcF";
+fn resets_are_dispatched_in_order_at_each_read_boundary() {
+    let bytes = b"a\x1bcB\x1b cC\x1b[!pD\x1b(cE\x1bcF\x1b[0!pG\x1b[1!pH\x1b[0;0!pI";
     let expected = [
         Action::Print('a'),
         Action::HardReset,
         Action::Print('B'),
         Action::Print('C'),
+        Action::SoftReset,
         Action::Print('D'),
         Action::Print('E'),
         Action::HardReset,
         Action::Print('F'),
+        Action::SoftReset,
+        Action::Print('G'),
+        Action::Print('H'),
+        Action::Print('I'),
     ];
     for split in 0..=bytes.len() {
         let (head, tail) = bytes.split_at(split);
