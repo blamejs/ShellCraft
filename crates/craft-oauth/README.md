@@ -113,8 +113,11 @@ Through a proxy, `send`:
   and runs TLS with the token
   endpoint through the tunnel, checking the endpoint's certificate and name as without a proxy, so
   the proxy does not see the request or the answer;
-- returns `Error::Timeout` when the proxy TCP dial reports a timeout during a device-token poll.
-  Other proxy dial failures and failures sending `CONNECT` return `Error::ProxyConnect`. A final
+- returns `Error::Timeout` when the proxy TCP dial reports a timeout during a device-token poll
+  or either the request deadline or device grant expiry takes precedence over a failure sending
+  `CONNECT`. Other proxy dial failures and failures sending `CONNECT` return `Error::ProxyConnect`
+  while the request is active. Pass the result of a device-token poll to `DeviceFlow::complete_poll`,
+  which reports `Error::DeviceExpired` if the grant has expired. A final
   response outside the 2xx range returns `Error::ProxyRefused` with its status, including 407 when
   the proxy asks for credentials or 101. `Error::ProxyHttp` means the answer is invalid HTTP, is
   longer than 8 KiB, ends early, or is a 2xx with extra bytes in the same read. On failure the
