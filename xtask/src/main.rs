@@ -104,6 +104,14 @@ fn main() -> ExitCode {
         }),
         Some(Some(name)) if CI_STEPS.contains(&name) => root().and_then(|root| single(&root, name, rest)),
         Some(Some("version")) => version::run_command(rest),
+        Some(Some("worker-runtime")) if help => {
+            println!("{WORKER_RUNTIME_USAGE}");
+            Ok(())
+        }
+        Some(Some("worker-modules")) if help => {
+            println!("Usage: cargo xtask worker-modules");
+            Ok(())
+        }
         Some(Some("worker-runtime")) => root().and_then(|root| worker_runtime(&root, rest)),
         Some(Some("worker-modules")) => root().and_then(|root| worker_modules(&root, rest)),
         Some(Some("release-ready")) => return release_ready::main(rest),
@@ -164,12 +172,14 @@ fn single(root: &Path, name: &str, args: &[OsString]) -> Result<(), String> {
     runner::run_steps(&mut steps, &RunOptions::default().with_title(name)).map(|_| ()).map_err(String::from)
 }
 
+const WORKER_RUNTIME_USAGE: &str = "Usage: cargo xtask worker-runtime [--release-smoke]";
+
 /// `cargo xtask worker-runtime` ([`worker_runtime`]).
 fn worker_runtime(root: &Path, args: &[OsString]) -> Result<(), String> {
     let release_smoke = match args {
         [] => false,
         [flag] if flag == "--release-smoke" => true,
-        _ => return Err(format!("Usage: cargo xtask worker-runtime [--release-smoke]\n\n{USAGE}")),
+        _ => return Err(format!("{WORKER_RUNTIME_USAGE}\n\n{USAGE}")),
     };
     let mut steps = [Step::new("worker-runtime", move |log| worker_runtime::run(root, release_smoke, log))];
     runner::run_steps(&mut steps, &RunOptions::default().with_title("worker-runtime")).map(|_| ()).map_err(String::from)
