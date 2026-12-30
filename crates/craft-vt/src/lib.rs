@@ -286,6 +286,9 @@ impl<S: Sink> Actions<'_, S> {
                 }
             }
             [b'?'] if action == 'W' && params.iter().eq([[5].as_slice()]) => self.sink.screen_control(ScreenControl::Tabs(TabControl::Reset)),
+            [b'!'] if action == 'p' && (params.is_empty() || params.iter().eq([[0].as_slice()])) => {
+                self.sink.screen_control(ScreenControl::SoftReset);
+            }
             _ => {}
         }
     }

@@ -19,13 +19,7 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
             ScreenControl::EraseHistory => self.erase_history(),
             ScreenControl::SetMargins { top, bottom } => self.set_margins(top, bottom),
             ScreenControl::SetOriginMode(origin_mode) => self.set_origin_mode(origin_mode),
-            ScreenControl::SetAutoWrap(enabled) => {
-                self.auto_wrap = enabled;
-                self.pending_wrap &= enabled;
-                if !enabled && self.active_cursor_affinity() == CursorAffinity::AfterEdge {
-                    self.cursor_affinity = None;
-                }
-            }
+            ScreenControl::SetAutoWrap(enabled) => self.set_auto_wrap(enabled),
             ScreenControl::ReverseIndex => {
                 self.cursor_affinity = None;
                 self.reverse_index();
@@ -50,6 +44,15 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
             ScreenControl::Tabs(tab) => self.apply_tab_control(tab),
             ScreenControl::HardReset => self.hard_reset(),
             ScreenControl::ScreenAlignment => self.screen_alignment(),
+            ScreenControl::SoftReset => self.soft_reset(),
+        }
+    }
+
+    pub(super) fn set_auto_wrap(&mut self, enabled: bool) {
+        self.auto_wrap = enabled;
+        self.pending_wrap &= enabled;
+        if !enabled && self.active_cursor_affinity() == CursorAffinity::AfterEdge {
+            self.cursor_affinity = None;
         }
     }
 

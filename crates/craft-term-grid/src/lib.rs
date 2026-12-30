@@ -33,6 +33,7 @@ pub use reflow::{ReflowCursor, ReflowedLine};
 pub use viewport::ReflowedViewport;
 
 const MAX_CELLS: usize = 1 << 26;
+const STARTUP_AUTO_WRAP: bool = true;
 
 /// A visible or historical terminal cell.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -163,7 +164,7 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
             inactive_screen,
             alternate_active: false,
             cursor: Cursor::default(),
-            auto_wrap: true,
+            auto_wrap: STARTUP_AUTO_WRAP,
             rendition: Rendition::default(),
             style: CellStyle::DEFAULT,
             erased_style: CellStyle::DEFAULT,

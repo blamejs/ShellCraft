@@ -83,7 +83,7 @@ impl Default for SavedCursor {
             cursor: Cursor::default(),
             rendition: Rendition::default(),
             retained: None,
-            auto_wrap: true,
+            auto_wrap: crate::STARTUP_AUTO_WRAP,
             pending_wrap: false,
             affinity: CursorAffinity::Natural,
             wide_trail_hidden: false,
@@ -300,10 +300,21 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
         self.end_history_line();
         self.inactive_screen.clear(&mut self.next_row_serial, self.columns, CellStyle::DEFAULT);
         self.scroll_region = ScrollRegion::full(self.rows);
-        self.auto_wrap = true;
+        self.auto_wrap = crate::STARTUP_AUTO_WRAP;
         self.apply_tab_control(TabControl::Reset);
         self.set_cursor(0, 0);
         self.damage.mark_all();
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn soft_reset(&mut self) {
+        self.scroll_region = ScrollRegion::full(self.rows);
+        self.set_auto_wrap(crate::STARTUP_AUTO_WRAP);
+        self.screen.saved_cursor = SavedCursor::default();
+        if RENDITION {
+            self.set_rendition(Rendition::default());
+        }
     }
 
     fn save_alternate_viewport(&mut self, first_line: Option<RowId>) {

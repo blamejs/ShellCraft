@@ -53,6 +53,10 @@ the initial modes. Cursor saves are independent for each buffer and restore the 
 origin mode, autowrap mode, and pending wrap. Entering mode 1049 clears the alternate screen while keeping
 the cursor in place. A screen switch damages the entire viewport.
 
+A soft reset restores startup wrapping, full-screen margins, absolute cursor coordinates, and the
+default rendition. It resets the active buffer's saved cursor to home and keeps the current cursor
+position, active screen, visible text, scrollback, and tab stops.
+
 Two-column characters have a leading cell and a trailing spacer. Writing over either half
 clears both halves before storing the new character. A two-column character wraps before
 printing when only one cell remains. A one-column screen stores it in one cell. The model
