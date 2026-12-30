@@ -26,18 +26,25 @@ exits. The host discards replies when the foreground group changes, and discards
 and paste when it observes the original shell exit. Set `SessionOptions::query_replies` to false
 to use display-only parsing and skip allocating a reply queue.
 
-`cargo xtask bench --platform --quick` runs the native round trip on Linux. The benchmark builds
-the packaged PTY helper before measuring, or takes its absolute path after `cargo bench -p
-shellcraft-host-core --bench session --`. It starts a local shell, checks input, screen damage and
-exit, and counts allocations from the first poll.
-
 On Windows, `WindowsSession` runs one program on ConPTY behind the same `TerminalSession`
 interface. Separate workers wait for input and output so a blocked paste leaves the screen live.
 The owner polls bounded queues and receives a wake when workers make progress. Closing the owner
 hands the pseudoconsole to a teardown worker, which can terminate the job even while a writer is
 blocked.
 
-On Windows, the same platform benchmark reports median, p95, and maximum input-to-screen
+## Native session benchmarks
+
+`cargo xtask bench --platform` includes the native session benchmark on Linux, macOS, and Windows.
+Add `--quick` to shorten the workloads. To run only the session benchmark, use
+`cargo bench -p shellcraft-host-core --bench session -- --quick`. Omit `--quick` for the full workload.
+
+On Linux and macOS, the benchmark builds the packaged PTY helper before measuring. For a direct
+run with an already-built helper, add its absolute path as a benchmark argument after `--`. The benchmark starts
+a local shell, checks input, screen damage, and exit, and counts allocations from the first poll.
+On macOS it acknowledges the final output before the shell exits. On Linux it checks output from
+a descendant after the shell exits.
+
+On Windows, the session benchmark reports median, p95, and maximum input-to-screen
 latency for an idle terminal owner and while the owner services console output from a second
 session. The loaded result includes how many console bytes arrived during the measurement and
 how many input samples overlapped a read from that session. Each latency sample ends when the
