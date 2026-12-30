@@ -821,11 +821,15 @@ fn soft_reset_restores_display_defaults_and_keeps_text_history_and_tabs() -> Res
 
     feed.advance(&mut grid, b"\x1b[99B");
     assert_eq!(grid.cursor(), Cursor { row: 3, column: 3 });
-    feed.advance(&mut grid, b"\x1b8\tN\x1b[1;6HXY");
-    assert_eq!(grid.cell(0, 3), Some(Cell::Single('N')));
+    feed.advance(&mut grid, b"\x1b[1;6HXY");
     assert_eq!(grid.cell(0, 5), Some(Cell::Single('X')));
     assert_eq!(grid.cell(1, 0), Some(Cell::Single('Y')));
-    assert_eq!(grid.cell_rendition(0, 3), Some(Rendition::default()));
+    assert_eq!(grid.cell_rendition(0, 5), Some(Rendition::default()));
+
+    feed.advance(&mut grid, b"\x1b8");
+    assert_eq!(grid.cursor(), Cursor::default());
+    feed.advance(&mut grid, b"\tN");
+    assert_eq!(grid.cell(0, 3), Some(Cell::Single('N')));
     Ok(())
 }
 
