@@ -166,22 +166,23 @@ fn is_palette_arrow(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. } if !modifiers.any())
 }
 
+fn vault_category_step(event: &egui::Event) -> Option<usize> {
+    let egui::Event::Key { key, pressed: true, modifiers, .. } = event else {
+        return None;
+    };
+    match key {
+        Key::ArrowRight | Key::ArrowDown if !modifiers.any() => Some(1),
+        Key::ArrowLeft | Key::ArrowUp if !modifiers.any() => Some(VAULT_FILTERS.len() - 1),
+        _ => None,
+    }
+}
+
 fn vault_category_arrow(ui: &Ui, selected: usize) -> Option<usize> {
     ui.input(|input| {
         if input.events.iter().any(is_traversal_tab) {
             return None;
         }
-        input.events.iter().fold(None, |next, event| {
-            let egui::Event::Key { key, pressed: true, modifiers, .. } = event else {
-                return next;
-            };
-            let current = next.unwrap_or(selected);
-            match key {
-                Key::ArrowRight | Key::ArrowDown if !modifiers.any() => Some((current + 1) % VAULT_FILTERS.len()),
-                Key::ArrowLeft | Key::ArrowUp if !modifiers.any() => Some((current + VAULT_FILTERS.len() - 1) % VAULT_FILTERS.len()),
-                _ => next,
-            }
-        })
+        input.events.iter().filter_map(vault_category_step).fold(None, |next, step| Some((next.unwrap_or(selected) + step) % VAULT_FILTERS.len()))
     })
 }
 
@@ -1516,6 +1517,17 @@ impl eframe::App for Preview {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         self.track_header_menu_keys(input);
         self.restore_header_focus_after_release(ctx);
+        if input.focused
+            && self.screen == Screen::Settings
+            && self.settings == "Vault"
+            && !self.palette
+            && !egui::Popup::is_any_open(ctx)
+            && input.events.iter().any(is_traversal_tab)
+            && self.vault_category_ids.is_some_and(|ids| ctx.memory(|memory| ids.iter().any(|id| memory.has_focus(*id))))
+        {
+            // Honor Tab before egui can replace it with a spatial move in the same event batch.
+            input.events.retain(|event| vault_category_step(event).is_none());
+        }
         self.palette_submit_held &= input.focused;
         let query_id = palette_search_id();
         let palette_focused = self.palette && input.focused;
