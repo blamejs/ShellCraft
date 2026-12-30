@@ -66,6 +66,7 @@ pub struct Preview {
     settings: &'static str,
     tab: usize,
     host: &'static str,
+    reveal_selected_host: bool,
     focus_screen: bool,
     tools_id: Option<egui::Id>,
     project_popup_opener: Option<egui::Id>,
@@ -384,6 +385,7 @@ impl Preview {
             settings: "Vault",
             tab: if screen == Screen::Agent { 2 } else { 0 },
             host: "cargo-build",
+            reveal_selected_host: false,
             focus_screen: false,
             tools_id: None,
             project_popup_opener: None,
@@ -432,9 +434,10 @@ impl Preview {
         self.screen = screen;
     }
 
-    fn open_host(&mut self, host: &'static str) {
+    fn open_host(&mut self, host: &'static str, focus_tools: bool) {
         self.host = host;
-        self.open_screen(Screen::Hosts);
+        self.reveal_selected_host = true;
+        self.change_screen(Screen::Hosts, focus_tools);
     }
 
     fn open_palette(&mut self, ctx: &egui::Context, return_focus: Option<egui::Id>) {
@@ -624,8 +627,7 @@ impl Preview {
                     self.change_screen(Screen::Accounts, false);
                 }
                 if action(ui, words, "Build host · Swap rising", true) {
-                    self.host = "cargo-build";
-                    self.change_screen(Screen::Hosts, false);
+                    self.open_host("cargo-build", false);
                 }
                 let notifications = ui.button(text(words, "Notifications"));
                 self.notifications_opener = Some(notifications.id);
@@ -689,7 +691,7 @@ impl Preview {
                     ui.ctx().accesskit_node_builder(host.id, |node| node.set_description(status.as_ref()));
                     reveal_keyboard_focus(&host);
                     if host.clicked() {
-                        self.open_host(name);
+                        self.open_host(name, true);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.weak(status));
                 });
@@ -1347,7 +1349,7 @@ impl Preview {
         match selection {
             Some(PaletteAction::Screen(screen)) => self.open_screen(screen),
             Some(PaletteAction::Tab(index)) => self.select_tab(index, true),
-            Some(PaletteAction::Host(host)) => self.open_host(host),
+            Some(PaletteAction::Host(host)) => self.open_host(host, true),
             None => {}
         }
     }
@@ -1601,7 +1603,12 @@ impl eframe::App for Preview {
                         .vertical_scroll_bar_label(text(&Env::of(ui), scrollbar))
                         .show(ui, |ui| match screen {
                             Screen::Accounts => self.accounts(ui),
-                            Screen::Hosts => self.hosts(ui),
+                            Screen::Hosts => {
+                                if std::mem::take(&mut self.reveal_selected_host) {
+                                    ui.scroll_to_cursor(Some(egui::Align::Min));
+                                }
+                                self.hosts(ui);
+                            }
                             Screen::Agent => self.agent(ui),
                             Screen::Settings => self.settings(ui),
                             Screen::Terminal | Screen::Palette | Screen::Tools => {}
