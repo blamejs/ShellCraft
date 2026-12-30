@@ -66,6 +66,7 @@ pub struct Preview {
     settings: &'static str,
     tab: usize,
     host: &'static str,
+    reveal_selected_host: bool,
     focus_screen: bool,
     tools_id: Option<egui::Id>,
     project_popup_opener: Option<egui::Id>,
@@ -384,6 +385,7 @@ impl Preview {
             settings: "Vault",
             tab: if screen == Screen::Agent { 2 } else { 0 },
             host: "cargo-build",
+            reveal_selected_host: false,
             focus_screen: false,
             tools_id: None,
             project_popup_opener: None,
@@ -434,6 +436,7 @@ impl Preview {
 
     fn open_host(&mut self, host: &'static str) {
         self.host = host;
+        self.reveal_selected_host = true;
         self.open_screen(Screen::Hosts);
     }
 
@@ -1597,7 +1600,12 @@ impl eframe::App for Preview {
                         .vertical_scroll_bar_label(text(&Env::of(ui), scrollbar))
                         .show(ui, |ui| match screen {
                             Screen::Accounts => self.accounts(ui),
-                            Screen::Hosts => self.hosts(ui),
+                            Screen::Hosts => {
+                                if std::mem::take(&mut self.reveal_selected_host) {
+                                    ui.scroll_to_cursor(Some(egui::Align::Min));
+                                }
+                                self.hosts(ui);
+                            }
                             Screen::Agent => self.agent(ui),
                             Screen::Settings => self.settings(ui),
                             Screen::Terminal | Screen::Palette | Screen::Tools => {}
