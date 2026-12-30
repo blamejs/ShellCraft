@@ -132,7 +132,7 @@ mod imp {
     use futures_channel::oneshot;
     use interprocess::os::windows::named_pipe::{PipeListenerOptions, pipe_mode::Bytes};
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-    use widestring::U16CString;
+    use widestring::u16cstr;
     use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
     pub(crate) struct Pipe {
@@ -149,9 +149,9 @@ mod imp {
     }
 
     fn private_pipe_options(path: &str) -> io::Result<PipeListenerOptions<'_>> {
-        let acl = U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)").map_err(io::Error::other)?;
+        let acl = u16cstr!("D:P(A;;GA;;;OW)(A;;GA;;;SY)");
         let mut options = PipeListenerOptions::new().path(path);
-        options.security_descriptor = Some(SecurityDescriptor::deserialize(acl.as_ucstr())?);
+        options.security_descriptor = Some(SecurityDescriptor::deserialize(acl)?);
         options.accept_remote = false;
         Ok(options)
     }
