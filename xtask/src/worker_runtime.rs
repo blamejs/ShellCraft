@@ -1,6 +1,7 @@
 //! `cargo xtask worker-runtime`: runs the vault Worker in the local Workers runtime and drives its
-//! routes end to end. `cargo xtask worker-modules`: checks that the Worker's release modules were
-//! built without the test routes ([`check_release_modules`]).
+//! routes end to end. With `--release-smoke`, it checks and runs copies of the prebuilt
+//! production modules in the installed local runtime. `cargo xtask worker-modules` checks that
+//! the Worker's release modules were built without the test routes ([`check_release_modules`]).
 //!
 //! `worker-runtime` runs these steps in `apps/shellcraft-vault-worker` and stops at the first
 //! failure:
@@ -25,8 +26,11 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use craft_xtask::runner::{self, StepLog};
 use toml_edit::{Document, Item};
@@ -52,55 +56,71 @@ const BUILD: &str = "build/";
 const IMPORTED: [(&str, &str); 2] = [("index.js", "esModule"), ("index_bg.wasm", "wasm")];
 
 /// Runs the steps.
-pub fn run(root: &Path, log: &mut StepLog) -> Result<(), String> {
+pub fn run(root: &Path, release_smoke: bool, log: &mut StepLog) -> Result<(), String> {
     let app = root.join(APP);
-    let mut npm = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
-    npm.current_dir(&app).args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
-    runner::run(npm, log.command("npm ci --ignore-scripts --no-audit --no-fund"))
-        .map_err(|e| format!("{e} (it needs Node.js 22.12 or later with npm)"))?;
-
     let workerd = app.join("node_modules").join("@cloudflare").join(format!("workerd-{}", platform()?)).join("bin").join(executable("workerd"));
-    let dir = std::env::temp_dir().join(format!("{PACKAGE}-runtime-{}", std::process::id()));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if release_smoke {
+        if !workerd.is_file() {
+            return Err(format!("{} is missing; install the Worker's locked npm dependencies first", workerd.display()));
+        }
+    } else {
+        let mut npm = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        npm.current_dir(&app).args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+        runner::run(npm, log.command("npm ci --ignore-scripts --no-audit --no-fund"))
+            .map_err(|e| format!("{e} (it needs Node.js 22.12 or later with npm)"))?;
     }
+
+    let mode = if release_smoke { "release-smoke" } else { "runtime" };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = std::env::temp_dir().join(format!("{PACKAGE}-{mode}-{}-{now}", std::process::id()));
     std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let result = drive(root, &app, &workerd, &dir, log);
+    let result = drive(root, &app, &workerd, &dir, release_smoke, log);
     let removed = std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()));
     result.and(removed)
 }
 
-/// Builds the Worker with its test routes into `dir`, writes the configuration there and runs the
-/// example.
-fn drive(root: &Path, app: &Path, workerd: &Path, dir: &Path, log: &mut StepLog) -> Result<(), String> {
-    let mut build = Command::new("worker-build");
-    build.current_dir(app).args(["--release", "--out-dir"]).arg(dir).args([".", "--features", FEATURE]);
-    let label = format!("worker-build --release --out-dir <folder> . --features {FEATURE}");
-    runner::run(build, log.command(&label)).map_err(|e| format!("{e} (install it with `cargo install --locked worker-build@0.9.0`)"))?;
+/// Prepares isolated modules and configuration, then runs the local example.
+fn drive(root: &Path, app: &Path, workerd: &Path, dir: &Path, release_smoke: bool, log: &mut StepLog) -> Result<(), String> {
+    if !release_smoke {
+        let mut build = Command::new("worker-build");
+        build.current_dir(app).args(["--release", "--out-dir"]).arg(dir).args([".", "--features", FEATURE]);
+        let label = format!("worker-build --release --out-dir <folder> . --features {FEATURE}");
+        runner::run(build, log.command(&label)).map_err(|e| format!("{e} (install it with `cargo install --locked worker-build@0.9.0`)"))?;
+    }
 
-    let (config, storage) = prepare(app, dir)?;
+    let (config, storage) = prepare(app, dir, release_smoke)?;
     let mut example = runner::cargo(root);
-    example.args(["run", "--locked", "--package", PACKAGE, "--example", "worker_runtime", "--"]).arg(workerd).arg(&config).arg(&storage);
-    runner::run(
-        example,
-        log.command(&format!("cargo run --locked --package {PACKAGE} --example worker_runtime -- <workerd> <configuration> <storage>")),
-    )
+    example.args(["run", "--locked"]);
+    if release_smoke {
+        example.arg("--offline");
+    }
+    example.args(["--package", PACKAGE, "--example", "worker_runtime", "--"]).arg(workerd).arg(&config).arg(&storage);
+    if release_smoke {
+        example.arg("--release-smoke");
+    }
+    let label = if release_smoke { "running the local Worker release smoke" } else { "running the local Worker runtime checks" };
+    runner::run(example, log.command(label))
 }
 
-/// Adds an empty `storage` folder and `config.capnp` to `dir`, which holds the Worker's modules, and
-/// returns the configuration's and the storage folder's paths. It is an error when no module holds
-/// one of [`TEST_NAMES`], because [`check_release_modules`] would then accept a build with the test
-/// routes.
-fn prepare(app: &Path, dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+/// Places the checked modules, empty storage, and runtime configuration together.
+fn prepare(app: &Path, dir: &Path, release_smoke: bool) -> Result<(PathBuf, PathBuf), String> {
     let storage = dir.join("storage");
     std::fs::create_dir(&storage).map_err(|e| format!("{}: {e}", storage.display()))?;
     let storage_text = storage.to_str().ok_or_else(|| format!("{} is not valid UTF-8", storage.display()))?;
     let runtime = config_from(&read_wrangler(app)?, storage_text)?;
-    if module_with_test_routes(dir, &runtime.modules)?.is_none() {
+    if release_smoke {
+        copy_release_modules(&app.join(BUILD), dir, &runtime.modules)?;
+        check_no_test_routes(dir, &runtime.modules)?;
+    } else if module_with_test_routes(dir, &runtime.modules)?.is_none() {
         return Err(format!("the build with `{FEATURE}` holds none of {TEST_NAMES:?}, so `cargo xtask worker-modules` would accept it"));
     }
     let config = dir.join("config.capnp");
-    std::fs::write(&config, runtime.text).map_err(|e| format!("{}: {e}", config.display()))?;
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&config)
+        .and_then(|mut file| file.write_all(runtime.text.as_bytes()))
+        .map_err(|e| format!("creating the runtime configuration {}: {e}", config.display()))?;
     Ok((config, storage))
 }
 
@@ -110,13 +130,38 @@ pub fn check_release_modules(root: &Path) -> Result<(), String> {
     let app = root.join(APP);
     let modules = config_from(&read_wrangler(&app)?, "")?.modules;
     let build = app.join(BUILD);
-    if let Some(module) = module_with_test_routes(&build, &modules)? {
+    check_no_test_routes(&build, &modules)?;
+    println!("worker-modules: {} modules in {} have no test routes", modules.len(), build.display());
+    Ok(())
+}
+
+fn copy_release_modules(build: &Path, scratch: &Path, modules: &[String]) -> Result<(), String> {
+    let build = build.canonicalize().map_err(|e| format!("{}: {e}", build.display()))?;
+    for module in modules {
+        let relative = Path::new(module);
+        if module.contains(['\\', ':']) || !relative.components().all(|part| matches!(part, Component::Normal(_))) {
+            return Err(format!("the Worker module path {module:?} is not relative to its build folder"));
+        }
+        let source = build.join(relative);
+        let source = source.canonicalize().map_err(|e| format!("{}: {e}", source.display()))?;
+        if !source.starts_with(&build) || !source.is_file() {
+            return Err(format!("{} is not a regular file in {}", source.display(), build.display()));
+        }
+        let target = scratch.join(relative);
+        let parent = target.parent().ok_or("the Worker module has no output directory")?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        std::fs::copy(&source, &target).map_err(|e| format!("copying {} to {}: {e}", source.display(), target.display()))?;
+    }
+    Ok(())
+}
+
+fn check_no_test_routes(dir: &Path, modules: &[String]) -> Result<(), String> {
+    if let Some(module) = module_with_test_routes(dir, modules)? {
         return Err(format!(
             "{} was built with the `{FEATURE}` feature, whose routes let any caller create a vault; build the release with `worker-build --release`",
-            build.join(module).display()
+            dir.join(module).display()
         ));
     }
-    println!("worker-modules: {} modules in {} have no test routes", modules.len(), build.display());
     Ok(())
 }
 

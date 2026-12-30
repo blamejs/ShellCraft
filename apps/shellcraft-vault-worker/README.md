@@ -57,6 +57,15 @@ with the `runtime-testing` feature (see Tests). `wrangler.toml`'s build command 
 `wrangler dev` and `wrangler deploy` stop on such a build. Run it before you deploy modules from
 `build/` in any other way.
 
+## Release smoke
+
+After building the release and installing the locked npm packages, run
+`cargo xtask worker-runtime --release-smoke`. It uses the local `workerd` binary and checks
+isolated copies of the three existing modules in `build/` before loading them on loopback.
+The check confirms ordinary routing and that an unsigned request to an unknown vault leaves no
+application tables. It needs locally cached Cargo dependencies for the example and performs
+neither a package install nor a Worker rebuild.
+
 ## Tests
 
 The tests run natively, with SQLite in memory in place of the Durable Object's storage:
