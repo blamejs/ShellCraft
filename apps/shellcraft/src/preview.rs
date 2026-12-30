@@ -429,6 +429,14 @@ impl Preview {
         }
     }
 
+    fn open_tools_destination(&mut self, screen: Screen, tools: &egui::Response) {
+        let previous = self.screen;
+        self.open_screen(screen);
+        if previous == self.screen {
+            self.return_header_menu_focus(tools);
+        }
+    }
+
     fn change_screen(&mut self, screen: Screen, focus_tools: bool) {
         self.focus_screen |= focus_tools && self.screen != screen;
         self.screen = screen;
@@ -571,14 +579,14 @@ impl Preview {
             let shown = menu.show(|ui| {
                 for screen in Screen::NAVIGATION {
                     if action(ui, words, screen.label(), true) {
-                        self.open_screen(screen);
+                        self.open_tools_destination(screen, &tools);
                         ui.close();
                     }
                 }
                 for (label, page) in [("Vault", "Vault"), ("Project profiles", "Profiles")] {
                     if action(ui, words, label, true) {
                         self.settings = page;
-                        self.open_screen(Screen::Settings);
+                        self.open_tools_destination(Screen::Settings, &tools);
                         ui.close();
                     }
                 }
