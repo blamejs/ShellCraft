@@ -95,10 +95,15 @@ impl SseDecoder {
             match end {
                 Some(end) => {
                     let (line, rest) = chunk.split_at(end);
-                    self.push_line(line)?;
+                    // Only a line started in a previous chunk needs to be copied into the buffer.
+                    if !self.line.is_empty() {
+                        self.push_line(line)?;
+                    } else if line.len() > self.limit {
+                        return Err(SseError::TooLarge);
+                    }
                     self.after_cr = rest.first() == Some(&b'\r');
                     *chunk = rest.get(1..).unwrap_or_default();
-                    if self.end_line(&mut emit)?.is_break() {
+                    if self.end_line(line, &mut emit)?.is_break() {
                         return Ok(());
                     }
                 }
@@ -145,8 +150,8 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn end_line(&mut self, emit: &mut impl FnMut(SseEvent) -> ControlFlow<()>) -> Result<ControlFlow<()>, SseError> {
-        let mut bytes = self.line.as_slice();
+    fn end_line(&mut self, chunk_line: &[u8], emit: &mut impl FnMut(SseEvent) -> ControlFlow<()>) -> Result<ControlFlow<()>, SseError> {
+        let mut bytes = if self.line.is_empty() { chunk_line } else { self.line.as_slice() };
         if std::mem::take(&mut self.first_line) {
             bytes = bytes.strip_prefix(BOM).unwrap_or(bytes);
         }
