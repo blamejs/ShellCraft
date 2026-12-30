@@ -26,6 +26,9 @@
 //! Without the feature the crate links no HTTP or TLS library, and the caller sends the request
 //! over its own client.
 //!
+//! [`DeviceEndpoints`] and [`DeviceFlow`] implement the device authorization grant (RFC 8628).
+//! The caller shows the verification URL and user code, then sends the token polls the flow schedules.
+//!
 //! # Secrets
 //!
 //! Authorization codes, PKCE verifiers, `state` values and tokens are kept in newtypes that do not
@@ -46,6 +49,7 @@
 //! more round trip for the `CONNECT` request and an answer head of at most [`MAX_PROXY_HEAD`]
 //! bytes.
 
+mod device;
 mod endpoints;
 mod error;
 mod flow;
@@ -63,6 +67,7 @@ mod token;
 #[doc(hidden)]
 pub mod fuzzing;
 
+pub use device::{DeviceAuthorizationRequest, DeviceEndpoints, DeviceFlow, DevicePoll};
 pub use endpoints::Endpoints;
 pub use error::{Error, ErrorCode, Field};
 pub use flow::AuthorizationFlow;

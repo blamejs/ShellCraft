@@ -2,9 +2,12 @@
 //! reads the answer.
 
 use std::future::Future;
+use std::io::{self, IoSlice};
 use std::net::IpAddr;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
 
 use bytes::Buf;
 use http_body_util::{BodyExt, Full};
@@ -14,11 +17,13 @@ use hyper::{Method, Uri};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore, crypto, version};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
-use crate::endpoints::{check_token_url, split_authority};
+use crate::device::{DeviceEndpoints, DeviceFlow};
+use crate::endpoints::{check_token_url, check_url, split_authority};
 use crate::error::{Error, Field};
 use crate::proxy::Proxy;
 use crate::token::{MAX_TOKEN_RESPONSE, TokenRequest, Tokens, parse_token_response};
@@ -113,6 +118,7 @@ impl TokenClient {
     /// endpoint's certificate as without a proxy. When the proxy cannot be reached or refuses
     /// the tunnel, [`TokenClient::send`] fails with [`Error::ProxyConnect`],
     /// [`Error::ProxyRefused`] or [`Error::ProxyHttp`], and the token request is not sent.
+    /// A TCP dial timeout during a device-token poll returns [`Error::Timeout`] for backoff.
     pub fn with_proxy(mut self, proxy: Proxy) -> Self {
         self.proxy = Some(Arc::new(proxy));
         self
@@ -130,31 +136,63 @@ impl TokenClient {
     /// one seen to complete before the TLS handshake ends fails it before the request is sent.
     /// Dropping the returned future closes the connection.
     ///
-    /// Each call sends the request at most once. When it fails without an answer that
+    /// Each call sends the request at most once. For an authorization code exchange that fails without an answer that
     /// [`parse_token_response`] reads (with [`Error::Timeout`] or [`Error::Http`], for example, or
     /// because the future was dropped), the provider may already have redeemed the code. A code may
     /// be used only once, and a second use can revoke the tokens issued for it
     /// ([RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2)), so start a
     /// new [`crate::AuthorizationFlow`] rather than sending `request` again.
+    /// For a device grant, give the result to [`DeviceFlow::complete_poll`] to determine the next
+    /// action. A TCP dial timeout during a device poll returns [`Error::Timeout`] for backoff.
+    /// Device polls check the grant's absolute expiration immediately before forwarding each
+    /// transport write or flush. Still supply a deadline future to end waits for I/O.
     ///
     /// A DNS name is looked up by the system resolver on the runtime's blocking threads. A lookup
     /// that has started runs to its end there after the deadline, and dropping the runtime waits
     /// for it unless the caller shuts it down with a timeout or in the background.
     pub async fn send(&self, request: &TokenRequest, deadline: impl Future<Output = ()>) -> Result<Tokens, Error> {
-        let target = self.target(request.url())?;
+        let answer = self.post(request, Field::TokenUrl, deadline).await?;
+        parse_token_response(answer.status, &answer.body)
+    }
+
+    /// Starts a device grant using the same HTTPS limits and deadline as [`Self::send`].
+    /// Both network endpoints must belong to the provider's allowlist.
+    pub async fn start_device(&self, endpoints: &DeviceEndpoints, deadline: impl Future<Output = ()>) -> Result<DeviceFlow, Error> {
+        self.check_host(endpoints.token_url())?;
+        let request = endpoints.authorization_request();
+        let answer = self.post(request.form(), Field::DeviceAuthorizationUrl, deadline).await?;
+        endpoints.accept_authorization(answer.status, &answer.body, Instant::now())
+    }
+
+    async fn post(&self, request: &TokenRequest, field: Field, deadline: impl Future<Output = ()>) -> Result<FormResponse, Error> {
+        let target = self.target(request.url(), field)?;
+        check_expiry(request)?;
         let mut deadline = pin!(deadline);
         // The deadline is polled first here, so one that has completed opens no connection, and one
         // seen to complete before the TLS handshake ends stops the call before the request is sent.
         let tls = tokio::select! {
             biased;
-            () = &mut deadline => return Err(Error::Timeout),
-            tls = self.connect(&target) => tls?,
+            () = &mut deadline => Err(Error::Timeout),
+            tls = self.connect(&target, request.expires_at()) => tls,
         };
+        check_expiry(request)?;
+        let exchange = exchange(tls?, &target, request);
+        if field == Field::DeviceAuthorizationUrl || request.expires_at().is_some() {
+            // A device grant uses the deadline first even after TLS is ready. The caller may
+            // apply a shorter per-request deadline as well as the expiry attached to the form.
+            let result = tokio::select! {
+                biased;
+                () = &mut deadline => Err(Error::Timeout),
+                result = exchange => result,
+            };
+            check_expiry(request)?;
+            return result;
+        }
         // The exchange is polled first here, so an answer that is complete when the deadline passes
         // is kept.
         tokio::select! {
             biased;
-            result = exchange(tls, &target, request) => result,
+            result = exchange => result,
             () = &mut deadline => Err(Error::Timeout),
         }
     }
@@ -165,42 +203,112 @@ impl TokenClient {
     /// does not accept as a server name (a label longer than 63 bytes, for example), and then with
     /// [`Error::HostNotAllowed`] when its host is not on the allowlist.
     pub fn check_host(&self, token_url: &str) -> Result<(), Error> {
-        self.target(token_url).map(|_| ())
+        self.target(token_url, Field::TokenUrl).map(|_| ())
     }
 
-    fn target<'a>(&self, url: &'a str) -> Result<Target<'a>, Error> {
-        check_token_url(url)?;
-        let rest = url.strip_prefix("https://").ok_or(Error::Invalid(Field::TokenUrl))?;
+    fn target<'a>(&self, url: &'a str, field: Field) -> Result<Target<'a>, Error> {
+        if field == Field::TokenUrl {
+            check_token_url(url)?;
+        } else {
+            check_url(url, field)?;
+        }
+        let rest = url.strip_prefix("https://").ok_or(Error::Invalid(field))?;
         let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
-        let (name, port) = split_authority(authority).ok_or(Error::Invalid(Field::TokenUrl))?;
-        let host = Host::parse(name).ok_or(Error::Invalid(Field::TokenUrl))?;
+        let (name, port) = split_authority(authority).ok_or(Error::Invalid(field))?;
+        let host = Host::parse(name).ok_or(Error::Invalid(field))?;
         if !self.hosts.contains(&host) {
             return Err(Error::HostNotAllowed);
         }
         let path = if tail.starts_with('/') { tail.to_owned() } else { format!("/{tail}") };
-        let path = path.parse::<Uri>().map_err(|_| Error::Invalid(Field::TokenUrl))?;
-        Ok(Target { name, port: port.unwrap_or(443), authority, path })
+        let path = path.parse::<Uri>().map_err(|_| Error::Invalid(field))?;
+        Ok(Target { name, port: port.unwrap_or(443), authority, path, field })
     }
 
     /// Opens the connection to `target`, through the proxy when one is set, and checks the server's
     /// certificate.
-    async fn connect(&self, target: &Target<'_>) -> Result<TlsStream<TcpStream>, Error> {
-        let name = ServerName::try_from(target.name.to_owned()).map_err(|_| Error::Invalid(Field::TokenUrl))?;
+    async fn connect(&self, target: &Target<'_>, expires_at: Option<Instant>) -> Result<EndpointTls, Error> {
+        let name = ServerName::try_from(target.name.to_owned()).map_err(|_| Error::Invalid(target.field))?;
+        let device_poll = expires_at.is_some();
         let tcp = match &self.proxy {
-            Some(proxy) => proxy.tunnel(target.name, target.port).await?,
+            Some(proxy) => proxy.connect().await.map_err(|error| dial_error(error.kind(), device_poll, Error::ProxyConnect))?,
             None => {
-                let tcp = TcpStream::connect((target.name, target.port)).await.map_err(|_| Error::Connect)?;
+                let tcp =
+                    TcpStream::connect((target.name, target.port)).await.map_err(|error| dial_error(error.kind(), device_poll, Error::Connect))?;
                 // The request goes out in one write. A failure here only costs latency.
                 let _ = tcp.set_nodelay(true);
                 tcp
             }
         };
-        tokio_rustls::TlsConnector::from(Arc::clone(&self.config)).connect(name, tcp).await.map_err(|_| Error::Tls)
+        let mut transport = WriteDeadline { inner: tcp, expires_at };
+        if let Some(proxy) = &self.proxy {
+            proxy.tunnel(&mut transport, target.name, target.port).await?;
+        }
+        tokio_rustls::TlsConnector::from(Arc::clone(&self.config))
+            .connect(name, transport)
+            .await
+            .map_err(|_| if has_expired(expires_at) { Error::Timeout } else { Error::Tls })
+    }
+}
+
+fn dial_error(kind: io::ErrorKind, device_poll: bool, connection_error: Error) -> Error {
+    if device_poll && kind == io::ErrorKind::TimedOut { Error::Timeout } else { connection_error }
+}
+
+fn has_expired(expires_at: Option<Instant>) -> bool {
+    expires_at.is_some_and(|end| Instant::now() >= end)
+}
+
+fn check_expiry(request: &TokenRequest) -> Result<(), Error> {
+    if has_expired(request.expires_at()) { Err(Error::Timeout) } else { Ok(()) }
+}
+
+type EndpointTls = TlsStream<WriteDeadline<TcpStream>>;
+
+/// Checks the grant's absolute deadline immediately before forwarding a write or flush to TCP.
+struct WriteDeadline<S> {
+    inner: S,
+    expires_at: Option<Instant>,
+}
+
+impl<S> WriteDeadline<S> {
+    fn check(&self) -> io::Result<()> {
+        if has_expired(self.expires_at) { Err(io::ErrorKind::TimedOut.into()) } else { Ok(()) }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WriteDeadline<S> {
+    fn poll_read(self: Pin<&mut Self>, context: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(context, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
+    fn poll_write(self: Pin<&mut Self>, context: &mut Context<'_>, buffer: &[u8]) -> Poll<io::Result<usize>> {
+        self.check()?;
+        Pin::new(&mut self.get_mut().inner).poll_write(context, buffer)
+    }
+
+    fn poll_write_vectored(self: Pin<&mut Self>, context: &mut Context<'_>, buffers: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        self.check()?;
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(context, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check()?;
+        Pin::new(&mut self.get_mut().inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
     }
 }
 
 /// Posts `request` over the connection and reads the answer.
-async fn exchange(tls: TlsStream<TcpStream>, target: &Target<'_>, request: &TokenRequest) -> Result<Tokens, Error> {
+async fn exchange(tls: EndpointTls, target: &Target<'_>, request: &TokenRequest) -> Result<FormResponse, Error> {
     let http = hyper::Request::builder()
         .method(Method::POST)
         .uri(target.path.clone())
@@ -208,11 +316,12 @@ async fn exchange(tls: TlsStream<TcpStream>, target: &Target<'_>, request: &Toke
         .header(CONTENT_TYPE, request.content_type())
         .header(ACCEPT, "application/json")
         .body(Full::new(SecretBytes::new(request.expose_body().as_bytes())))
-        .map_err(|_| Error::Invalid(Field::TokenUrl))?;
+        .map_err(|_| Error::Invalid(target.field))?;
     let (mut sender, connection) =
         hyper::client::conn::http1::Builder::new().max_buf_size(MAX_TOKEN_RESPONSE).handshake(TokioIo::new(tls)).await.map_err(|_| Error::Http)?;
 
     let exchange = async move {
+        check_expiry(request)?;
         let response = sender.send_request(http).await.map_err(|_| Error::Http)?;
         read(response).await
     };
@@ -233,7 +342,7 @@ async fn exchange(tls: TlsStream<TcpStream>, target: &Target<'_>, request: &Toke
 
 /// Reads the answer: a redirect is refused before its body is read, and the body is read up to
 /// [`MAX_TOKEN_RESPONSE`] into a buffer that is cleared when dropped.
-async fn read(response: hyper::Response<Incoming>) -> Result<Tokens, Error> {
+async fn read(response: hyper::Response<Incoming>) -> Result<FormResponse, Error> {
     let status = response.status();
     if status.is_redirection() {
         return Err(Error::Redirect(status.as_u16()));
@@ -252,10 +361,15 @@ async fn read(response: hyper::Response<Incoming>) -> Result<Tokens, Error> {
         }
         kept.extend_from_slice(&data);
     }
-    parse_token_response(status.as_u16(), &kept)
+    Ok(FormResponse { status: status.as_u16(), body: kept })
 }
 
-/// Where a token request goes: the parts of an `https` URL that [`crate::Endpoints`] accepted.
+struct FormResponse {
+    status: u16,
+    body: Zeroizing<Vec<u8>>,
+}
+
+/// The validated parts of an OAuth endpoint.
 struct Target<'a> {
     /// The host to connect to and to check the certificate against, without IPv6 brackets.
     name: &'a str,
@@ -264,6 +378,8 @@ struct Target<'a> {
     authority: &'a str,
     /// The request target: the path and query.
     path: Uri,
+    /// The provider setting this URL came from.
+    field: Field,
 }
 
 /// A request body that is cleared when dropped.
@@ -289,5 +405,79 @@ impl Buf for SecretBytes {
 
     fn advance(&mut self, count: usize) {
         self.read = self.read.saturating_add(count).min(self.bytes.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, IoSlice};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Instant;
+
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+    use super::{WriteDeadline, dial_error};
+    use crate::error::Error;
+
+    #[test]
+    fn only_a_device_poll_backs_off_for_a_tcp_dial_timeout() {
+        for failure in [Error::Connect, Error::ProxyConnect] {
+            assert_eq!(dial_error(io::ErrorKind::TimedOut, true, failure.clone()), Error::Timeout);
+            assert_eq!(dial_error(io::ErrorKind::TimedOut, false, failure.clone()), failure);
+            for kind in [io::ErrorKind::ConnectionRefused, io::ErrorKind::PermissionDenied, io::ErrorKind::NotFound] {
+                assert_eq!(dial_error(kind, true, failure.clone()), failure);
+            }
+        }
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct CountingWriter {
+        writes: usize,
+        vectored_writes: usize,
+        flushes: usize,
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, buffer: &[u8]) -> Poll<io::Result<usize>> {
+            self.writes += 1;
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_write_vectored(mut self: Pin<&mut Self>, _: &mut Context<'_>, buffers: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+            self.vectored_writes += 1;
+            Poll::Ready(Ok(buffers.iter().map(|buffer| buffer.len()).sum()))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn device_transport_does_not_forward_writes_or_flush_after_expiry() {
+        let mut transport = WriteDeadline { inner: CountingWriter::default(), expires_at: None };
+        let bytes = b"data";
+        let buffers = [IoSlice::new(bytes), IoSlice::new(bytes)];
+        assert_eq!(transport.write(bytes).await.unwrap(), bytes.len());
+        assert_eq!(transport.write_vectored(&buffers).await.unwrap(), bytes.len() * buffers.len());
+        transport.flush().await.unwrap();
+        let forwarded = CountingWriter { writes: 1, vectored_writes: 1, flushes: 1 };
+        assert_eq!(transport.inner, forwarded);
+
+        transport.expires_at = Some(Instant::now());
+        assert_eq!(transport.write(bytes).await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(transport.write_vectored(&buffers).await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(transport.flush().await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(transport.inner, forwarded);
     }
 }

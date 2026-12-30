@@ -1,7 +1,5 @@
 //! One sign-in: the authorization request, the check of the redirect, and the token request.
 
-use zeroize::Zeroizing;
-
 use crate::endpoints::{Endpoints, check_url};
 use crate::error::{Error, Field};
 use crate::pkce::{code_challenge, new_verifier};
@@ -93,16 +91,7 @@ impl AuthorizationFlow {
             ("client_id", self.endpoints.client_id()),
             ("code_verifier", self.verifier.expose_secret()),
         ];
-        // Each byte encodes to at most three, so the buffer never grows and leaves no copy of the
-        // code or the verifier behind in freed memory.
-        let capacity = fields.iter().map(|(name, value)| name.len() + 2 + 3 * value.len()).sum();
-        let mut body = Zeroizing::new(String::with_capacity(capacity));
-        let mut form = form_urlencoded::Serializer::new(&mut *body);
-        for (name, value) in fields {
-            form.append_pair(name, value);
-        }
-        form.finish();
-        TokenRequest::new(self.endpoints.token_url().to_owned(), body)
+        TokenRequest::form(self.endpoints.token_url(), &fields)
     }
 }
 

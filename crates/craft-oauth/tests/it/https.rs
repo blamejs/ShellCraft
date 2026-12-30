@@ -1,12 +1,17 @@
 //! The HTTPS client against a local TLS server whose certificate is made for each test.
 
+use std::cell::Cell;
 use std::io::ErrorKind;
 use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use craft_oauth::{AuthorizationFlow, Endpoints, Error, Field, MAX_PROXY_HEAD, MAX_TOKEN_RESPONSE, Proxy, TokenClient, TokenRequest};
+use craft_oauth::{
+    AuthorizationFlow, DeviceEndpoints, DevicePoll, Endpoints, Error, Field, MAX_PROXY_HEAD, MAX_TOKEN_RESPONSE, Proxy, TokenClient, TokenRequest,
+};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -136,6 +141,37 @@ async fn exchange(reply: Vec<u8>) -> (Result<craft_oauth::Tokens, Error>, Option
     let request = request(port);
     let client = pki.client();
     tokio::join!(client.send(&request, std::future::pending()), serve(listener, pki.acceptor.clone(), reply, None))
+}
+
+#[tokio::test]
+async fn device_grant_uses_the_same_https_client_for_authorization_and_tokens() {
+    let pki = pki();
+    let client = pki.client();
+    let authorization = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authorization_url = format!("https://{}/device?tenant=t", authorization.local_addr().unwrap());
+    let token_url = format!("https://{}/token", token.local_addr().unwrap());
+    let endpoints = DeviceEndpoints::new(&authorization_url, &token_url, "https://login.example", "fixture", &[]).unwrap();
+    let body = br#"{"device_code":"device-fixture","user_code":"ABCD","verification_uri":"https://login.example/verify","expires_in":120}"#;
+    let (flow, received) = tokio::join!(
+        client.start_device(&endpoints, std::future::pending()),
+        serve(authorization, pki.acceptor.clone(), reply("200 OK", "", body), None)
+    );
+    let received = received.unwrap();
+    assert!(received.head.starts_with("POST /device?tenant=t HTTP/1.1"));
+    assert_eq!(received.body, "client_id=fixture");
+
+    let mut flow = flow.unwrap();
+    let now = flow.expires_at() - Duration::from_secs(115);
+    let DevicePoll::Send(request) = flow.poll(now).unwrap() else { panic!("the first poll is due at five seconds") };
+    let body = br#"{"access_token":"synthetic-token","token_type":"Bearer"}"#;
+    let (result, received) =
+        tokio::join!(client.send(&request, std::future::pending()), serve(token, pki.acceptor.clone(), reply("200 OK", "", body), None));
+    let received = received.unwrap();
+    assert!(received.head.starts_with("POST /token HTTP/1.1"));
+    assert_eq!(received.body, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=device-fixture&client_id=fixture");
+    let tokens = flow.complete_poll(now, result).unwrap().unwrap();
+    assert_eq!(tokens.access().expose_secret(), "synthetic-token");
 }
 
 #[tokio::test]
@@ -295,6 +331,44 @@ async fn a_deadline_that_passes_during_the_handshake_ends_the_call_before_the_re
     assert_eq!(call.await.err(), Some(Error::Timeout));
     let sent = server.read(&mut [0; 16]).await;
     assert!(!matches!(sent, Ok(1..)), "the client sent the request after the deadline");
+}
+
+#[tokio::test]
+async fn a_device_poll_rechecks_the_deadline_after_tls_before_sending() {
+    let pki = pki_with("127.0.0.1", &[&TLS12]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_url = format!("https://{}/token", listener.local_addr().unwrap());
+    let endpoints = DeviceEndpoints::new("https://auth.example/device", &token_url, "https://login.example", "fixture", &[]).unwrap();
+    let now = Instant::now();
+    let body = br#"{"device_code":"device-fixture","user_code":"ABCD","verification_uri":"https://login.example/verify","expires_in":120}"#;
+    let mut flow = endpoints.accept_authorization(200, body, now).unwrap();
+    let DevicePoll::Send(request) = flow.poll(now + Duration::from_secs(5)).unwrap() else { panic!("the first device poll is due") };
+    let client = pki.client();
+    let after_tls = Cell::new(false);
+    let checked = Cell::new(false);
+    let deadline = std::future::poll_fn(|context| {
+        if !after_tls.get() {
+            return Poll::Pending;
+        }
+        if checked.replace(true) {
+            return Poll::Ready(());
+        }
+        // Let the client's handshake complete, then expire immediately before HTTP is driven.
+        context.waker().wake_by_ref();
+        Poll::Pending
+    });
+    let mut call = pin!(client.send(&request, deadline));
+    let accept = async { pki.acceptor.accept(listener.accept().await.unwrap().0).await.unwrap() };
+    let mut server = tokio::select! {
+        biased;
+        server = accept => server,
+        result = &mut call => panic!("the device poll ended during the handshake: {:?}", result.err()),
+    };
+    poll_io().await;
+    after_tls.set(true);
+    assert_eq!(call.await.err(), Some(Error::Timeout));
+    let sent = server.read(&mut [0; 16]).await;
+    assert!(!matches!(sent, Ok(1..)), "the server received a device poll after the deadline");
 }
 
 #[tokio::test]

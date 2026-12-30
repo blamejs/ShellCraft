@@ -6,6 +6,23 @@ opens the authorization request in the system browser, and the code comes back t
 redirect or is pasted into the app by the user. The provider's endpoints, client id and scopes are
 data the caller supplies; the crate holds no provider data.
 
+## Device sign-in
+
+The [OAuth 2.0 device authorization grant](https://www.rfc-editor.org/rfc/rfc8628) lets a user
+open a verification page and type a short code. Configure `DeviceEndpoints` with the provider's
+device endpoint, token endpoint, verification origin, public client id and scopes. Use
+`TokenClient::start_device` with the `https` feature. With another HTTPS client, send
+`DeviceEndpoints::authorization_request` and pass its response to `accept_authorization`.
+
+Show `DeviceFlow::verification_uri` and `user_code` together. The verification page must have
+the configured HTTPS origin. The device code remains in the flow and its token requests.
+Call `poll` with the current monotonic time and wait when it returns `DevicePoll::WaitUntil`.
+Send each `DevicePoll::Send` once, with a deadline no later than `expires_at`, and pass the
+result to `complete_poll`. Polling starts at the provider interval or five seconds by default.
+A slowdown adds five seconds to future intervals and a timeout doubles the interval. Approval
+returns tokens. Refusal or expiration ends the flow. To cancel, call `stop` and drop any
+outstanding request and transport future.
+
 ## The flow
 
 1. `Endpoints::new` checks the provider data: `https` endpoints without a fragment or user
@@ -62,11 +79,13 @@ or an IPv6 address, without a port. `send` then:
   a connection. The system resolver looks up DNS names on the runtime's blocking threads, and a
   lookup that has started runs to its end there after the deadline.
 
-Each `send` sends the request at most once. When it fails without a readable answer, with
-`Error::Timeout` or `Error::Http` for example, the provider may already have redeemed the code. A
-code may be used only once, and a second use can revoke the tokens issued for it
-([RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2)), so start a new
-`AuthorizationFlow` rather than sending the request again.
+Each `send` sends the request at most once. If an authorization-code exchange fails without a
+readable answer, the provider may already have redeemed the code. Start a new `AuthorizationFlow`
+in that case. Reusing a code can revoke the tokens issued for it
+([RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2)).
+
+For a device-token poll, pass the result to `DeviceFlow::complete_poll`. A timeout while making the
+TCP connection or waiting for the result doubles the polling interval if the grant is still active.
 
 `TokenClient::check_host` makes the same host check as `send` without opening a connection, and
 fails with `Error::HostNotAllowed` or `Error::Invalid` as `send` would.
@@ -94,13 +113,13 @@ Through a proxy, `send`:
   and runs TLS with the token
   endpoint through the tunnel, checking the endpoint's certificate and name as without a proxy, so
   the proxy does not see the request or the answer;
-- fails with `Error::ProxyConnect` when the proxy cannot be reached or the connection breaks while
-  the `CONNECT` request is sent, `Error::ProxyRefused` with the status when the proxy answers with
-  a final status that is not 2xx (407 when it asks for credentials, or 101), and `Error::ProxyHttp` when the
-  answer is not HTTP, is longer than 8 KiB, ends early, or is a 2xx that arrives in the same read as
-  more bytes. In each case nothing is sent through the connection after the `CONNECT` request. After
-  a successful `CONNECT`, the TLS handshake reads the tunnel. Bytes that disrupt the handshake cause
-  `Error::Tls` before the token request is sent.
+- returns `Error::Timeout` when the proxy TCP dial reports a timeout during a device-token poll.
+  Other proxy dial failures and failures sending `CONNECT` return `Error::ProxyConnect`. A final
+  response outside the 2xx range returns `Error::ProxyRefused` with its status, including 407 when
+  the proxy asks for credentials or 101. `Error::ProxyHttp` means the answer is invalid HTTP, is
+  longer than 8 KiB, ends early, or is a 2xx with extra bytes in the same read. On failure the
+  token request is never sent. After a successful `CONNECT`, the TLS handshake reads the tunnel.
+  Bytes that disrupt the handshake cause `Error::Tls` before the token request is sent.
 
 The proxy's credentials are kept in memory that is cleared when dropped. `Proxy` does not
 implement `Debug`, `Display`, `Clone` or `Serialize`, and errors never carry the credentials.

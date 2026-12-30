@@ -106,11 +106,12 @@ fn status(line: &[u8]) -> Option<u16> {
 
 #[cfg(feature = "https")]
 mod client {
+    use std::io;
     use std::net::IpAddr;
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio_rustls::rustls::pki_types::ServerName;
     use zeroize::Zeroizing;
@@ -191,21 +192,25 @@ mod client {
             Ok(self)
         }
 
-        /// Connects to the proxy and opens a tunnel to `host` and `port`, the token endpoint.
-        ///
-        /// Fails with [`Error::ProxyConnect`] when the proxy cannot be reached or the connection
-        /// breaks while the request is sent, [`Error::ProxyRefused`] when it answers with a final
-        /// status that is not a success, and [`Error::ProxyHttp`] when its answer is not usable or more
-        /// bytes arrive in the same read as a 2xx answer. Bytes that arrive later go to the TLS
-        /// handshake, which fails on them. Nothing else is sent through a tunnel that failed.
-        pub(crate) async fn tunnel(&self, host: &str, port: u16) -> Result<TcpStream, Error> {
-            let mut tcp = TcpStream::connect((self.host.as_str(), self.port)).await.map_err(|_| Error::ProxyConnect)?;
+        /// Opens a TCP connection to the proxy and preserves the dial error for the caller.
+        pub(crate) async fn connect(&self) -> io::Result<TcpStream> {
+            let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
             // The request and the TLS handshake each go out in one write. A failure here only
             // costs latency.
             let _ = tcp.set_nodelay(true);
-            tcp.write_all(&self.request(host, port)).await.map_err(|_| Error::ProxyConnect)?;
-            read_answer(&mut tcp).await?;
             Ok(tcp)
+        }
+
+        /// Opens a tunnel on `stream` to `host` and `port`, the token endpoint.
+        ///
+        /// Fails with [`Error::ProxyConnect`] when the request cannot be sent,
+        /// [`Error::ProxyRefused`] when the proxy answers with a final
+        /// status that is not a success, and [`Error::ProxyHttp`] when its answer is not usable or more
+        /// bytes arrive in the same read as a 2xx answer. Bytes that arrive later go to the TLS
+        /// handshake, which fails on them. Nothing else is sent through a tunnel that failed.
+        pub(crate) async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: &mut S, host: &str, port: u16) -> Result<(), Error> {
+            stream.write_all(&self.request(host, port)).await.map_err(|_| Error::ProxyConnect)?;
+            read_answer(stream).await
         }
 
         /// The `CONNECT` request for `host` and `port`, in memory that is cleared when dropped.
