@@ -236,11 +236,13 @@ pub fn diff3<'a>(ancestor: &'a str, mine: &'a str, theirs: &'a str) -> Result<Ve
     let a = Lines::new(ancestor)?;
     // A byte-identical side shares the ancestor index and contributes no changes.
     let m = (mine != ancestor).then(|| Lines::new(mine)).transpose()?;
-    let t = (theirs != ancestor).then(|| Lines::new(theirs)).transpose()?;
+    // Agreeing edits also share the line index and the changes against the ancestor.
+    let agree = m.is_some() && mine == theirs;
+    let t = (!agree && theirs != ancestor).then(|| Lines::new(theirs)).transpose()?;
     let cm = m.as_ref().map_or_else(Vec::new, |side| changes(&a, side));
     let ct = t.as_ref().map_or_else(Vec::new, |side| changes(&a, side));
     let m = m.as_ref().unwrap_or(&a);
-    let t = t.as_ref().unwrap_or(&a);
+    let (t, ct) = if agree { (m, cm.as_slice()) } else { (t.as_ref().unwrap_or(&a), ct.as_slice()) };
     let (mut i, mut j, mut pos) = (0, 0, 0);
     let mut out = Vec::new();
     loop {
