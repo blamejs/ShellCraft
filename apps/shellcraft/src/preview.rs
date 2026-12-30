@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 
 use craft::egui::{self, Align, Color32, Frame, Key, Layout, RichText, ScrollArea, Stroke, Ui, vec2};
+use craft::i18n::Counted;
 use craft::theme::{AppSizes, Mode, ModeChoice, SizeTokens, SpaceTokens, Status, StatusColors, StrokeTokens, ThemeDef};
 use craft::ui::runtime::{
     env::{Env, Label, RootEnv, Word},
@@ -1223,7 +1224,7 @@ impl Preview {
         if !self.palette && !egui::Popup::is_any_open(ui.ctx()) && !ui.is_sizing_pass() {
             let focused = choices[tab_stop].has_focus().then_some(tab_stop);
             let selected = choices.iter().position(egui::Response::clicked).or_else(|| focused.and_then(|index| vault_category_arrow(ui, index)));
-            let requested = ui.input(|input| {
+            let latest_accessible_focus = ui.input(|input| {
                 input.events.iter().rev().find_map(|event| {
                     let egui::Event::AccessKitActionRequest(ActionRequest {
                         action: Action::Focus,
@@ -1234,9 +1235,10 @@ impl Preview {
                     else {
                         return None;
                     };
-                    choices.iter().position(|choice| choice.id.accesskit_id() == *target_node)
+                    Some(*target_node)
                 })
             });
+            let requested = latest_accessible_focus.and_then(|id| choices.iter().position(|choice| choice.id.accesskit_id() == id));
             if let Some(target) = selected.or(requested).or(focused) {
                 let choice = &choices[target];
                 ui.memory_mut(|memory| {
@@ -1250,6 +1252,8 @@ impl Preview {
                 });
                 reveal_keyboard_focus(choice);
                 if target != tab_stop || selected.is_some_and(|index| index != self.vault_category) {
+                    // Register the new tab stop before the next keyboard event can traverse the group.
+                    ui.ctx().request_discard("Vault category focus changed");
                     ui.ctx().request_repaint();
                 }
             }
@@ -1297,7 +1301,7 @@ impl Preview {
                     let _ = action(ui, words, "Add item", false);
                 });
                 let query = self.vault_filter.to_ascii_lowercase();
-                let category = VAULT_FILTERS[self.vault_category].1;
+                let (category_label, category) = VAULT_FILTERS[self.vault_category];
                 let mut matches = [
                     ("cargo-build", "SSH host", "Shared build host"),
                     ("build-host", "SSH key", "Ed25519"),
@@ -1310,9 +1314,26 @@ impl Preview {
                 .into_iter()
                 .filter(|(name, kind, _)| (category.is_empty() || category == *kind) && name.to_ascii_lowercase().contains(&query))
                 .peekable();
+                let parent = ui.unique_id();
+                if ui.ctx().has_accesskit_node(parent) {
+                    let count = matches.clone().count() as u64;
+                    let result = if count == 0 {
+                        text(words, "No matching items").into_owned()
+                    } else {
+                        words.view().counted(Counted::new("vault.matchingItems", "{n} matching item", "{n} matching items"), count)
+                    };
+                    let status = ui.make_persistent_id("vault-item-results");
+                    ui.ctx().register_accesskit_parent(status, parent);
+                    ui.ctx().accesskit_node_builder(status, |node| {
+                        node.set_role(egui::accesskit::Role::Status);
+                        node.set_label(format!("{}. {result}", text(words, category_label)));
+                        node.set_live(egui::accesskit::Live::Polite);
+                        node.set_live_atomic();
+                    });
+                }
                 if matches.peek().is_none() {
                     let empty = ui.label(text(words, "No matching items"));
-                    ui.ctx().accesskit_node_builder(empty.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                    hide_from_accessibility(ui.ctx(), empty.id);
                     return;
                 }
                 egui::Grid::new("vault-items").striped(true).min_row_height(size.control.md).show(ui, |ui| {
@@ -2084,6 +2105,9 @@ mod tests {
         assert_eq!(wrapped.node(all).toggled(), Some(Toggled::False));
         assert!(wrapped.reads("Anthropic API"));
         assert!(!wrapped.reads("github-deploy"));
+        let status = wrapped.node(find(&wrapped, "API keys. 3 matching items"));
+        assert_eq!(status.role(), Role::Status);
+        assert_eq!(status.live(), egui::accesskit::Live::Polite);
 
         let mut tab_and_arrow = tap(Key::Tab, egui::Modifiers::SHIFT);
         tab_and_arrow.extend(tap(Key::ArrowDown, egui::Modifiers::NONE));
@@ -2092,6 +2116,8 @@ mod tests {
         let reentered = stage.frame_with_events(width, tap(Key::Tab, egui::Modifiers::NONE));
         assert_eq!(reentered.tree.focus, keys);
 
+        let newer_focus = stage.frame_with_events(width, vec![action(Action::Focus, all), action(Action::Focus, filter)]);
+        assert_eq!(newer_focus.tree.focus, filter);
         let at_focused = stage.frame_with_events(width, vec![action(Action::Focus, all)]);
         assert_eq!(at_focused.tree.focus, all);
         assert_eq!(at_focused.node(keys).toggled(), Some(Toggled::True));
