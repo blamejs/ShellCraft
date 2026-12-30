@@ -1198,10 +1198,9 @@ impl Preview {
         }
     }
 
-    fn vault_item_categories(&mut self, ui: &mut Ui, words: &Env) {
-        use egui::accesskit::{Action, Role, Toggled};
+    fn vault_item_categories(&mut self, ui: &mut Ui, words: &Env, group: egui::Id) {
+        use egui::accesskit::{Action, ActionRequest, Role, Toggled, TreeId};
 
-        let group = ui.make_persistent_id("vault-item-type");
         let parent = ui.unique_id();
         let accessible = ui.ctx().has_accesskit_node(parent);
         if accessible {
@@ -1223,7 +1222,20 @@ impl Preview {
         if !self.palette && !egui::Popup::is_any_open(ui.ctx()) && !ui.is_sizing_pass() {
             let focused = choices[tab_stop].has_focus().then_some(tab_stop);
             let selected = choices.iter().position(egui::Response::clicked).or_else(|| focused.and_then(|index| vault_category_arrow(ui, index)));
-            let requested = ui.input(|input| choices.iter().position(|choice| input.has_accesskit_action_request(choice.id, Action::Focus)));
+            let requested = ui.input(|input| {
+                input.events.iter().rev().find_map(|event| {
+                    let egui::Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Focus,
+                        target_tree: TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    }) = event
+                    else {
+                        return None;
+                    };
+                    choices.iter().position(|choice| choice.id.accesskit_id() == *target_node)
+                })
+            });
             if let Some(target) = selected.or(requested).or(focused) {
                 let choice = &choices[target];
                 ui.memory_mut(|memory| {
@@ -1279,7 +1291,8 @@ impl Preview {
                 ui.horizontal_wrapped(|ui| {
                     let filter = egui::TextEdit::singleline(&mut self.vault_filter).desired_width(size.length.field.sm);
                     field(ui, filter.hint_text(text(words, "Filter items"))).accessible_name(text(words, "Filter items"));
-                    self.vault_item_categories(ui, words);
+                    let group = ui.make_persistent_id("vault-item-type");
+                    self.vault_item_categories(ui, words, group);
                     let _ = action(ui, words, "Add item", false);
                 });
                 let query = self.vault_filter.to_ascii_lowercase();
