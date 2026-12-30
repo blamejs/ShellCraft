@@ -31,6 +31,24 @@ fn a_device_appends_and_reads_back_its_entries() {
 }
 
 #[test]
+fn a_client_delete_syncs_through_the_worker_relay() {
+    let db = Sqlite::migrated();
+    let device = Device::new(1);
+    let head = create(&db, &device);
+    let relay = Relay::new(SqlStore::new(&db), FixedClock, VaultEntries, verifier());
+    let item = device.item(VAULT, head, b"sealed item");
+    let item_head = after(head, &item);
+    let draft = craft_vault::EntryDraft::delete(craft_vault::ItemId([0x42; 16]), item_head.len, 1_001);
+    let delete = device.client_entry(VAULT, item_head, &draft);
+    let body = frame::join([item.as_slice(), delete.as_slice()]);
+
+    let append = Route::new(VAULT, Endpoint::Append);
+    assert_eq!(block_on(relay.handle(&append, &device.sign(&append, &body), &body)), Ok(Reply::Appended(after(item_head, &delete))));
+    let read = Route::new(VAULT, Endpoint::Read { after: 1 });
+    assert_eq!(block_on(relay.handle(&read, &device.sign(&read, b""), b"")), Ok(Reply::Entries(vec![item, delete])));
+}
+
+#[test]
 fn two_appends_that_interleave_at_every_await_keep_one_chain() {
     let db = Sqlite::migrated();
     let (first, second) = (Device::new(1), Device::new(2));
