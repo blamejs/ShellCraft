@@ -109,8 +109,11 @@ const MAX_NAME: usize = 64;
 const MAX_TYPE: usize = 64;
 
 /// The longest constructor the step reads between a name and the string literal it holds, as in
-/// `Some(String::from("..."))`.
+/// `Some(String::from("..."))`, without the spaces and line breaks after its parentheses.
 const MAX_CONSTRUCTOR: usize = 64;
+
+/// The most spaces, tabs and line breaks the step skips after the parentheses of a constructor.
+const MAX_CONSTRUCTOR_BLANKS: usize = 256;
 
 /// The constructors that hold a value as it is. The string in another call, as in
 /// `keyring.get("...")` or `PathBuf::from("...")`, can be the name of an entry or a path.
@@ -748,16 +751,27 @@ impl ByteCounts {
 }
 
 /// Where the quote of a string literal that starts at `at` is, past one of [`CONSTRUCTORS`] such as
-/// `String::from(`, a prefix such as `r#`, `b` or `f`, and a backslash before the quote, or `at` when
-/// no string literal starts there.
+/// `String::from(` with the spaces and line breaks after its parentheses, a prefix such as `r#`, `b`
+/// or `f`, and a backslash before the quote, or `at` when no string literal starts there.
 fn string_start(text: &[u8], at: usize) -> usize {
-    let rest = text.get(at..).unwrap_or_default();
-    let head = rest.get(..rest.iter().take(MAX_CONSTRUCTOR).take_while(|b| is_constructor_byte(**b)).count()).unwrap_or_default();
-    let open = head.iter().rposition(|b| *b == b'(').filter(|open| {
-        let path = head.get(..*open).unwrap_or_default();
-        CONSTRUCTORS.iter().any(|c| path.strip_suffix(c.as_bytes()).is_some_and(|before| !before.last().is_some_and(|b| is_word_byte(*b))))
-    });
-    let from = at + open.map_or(0, |open| open + 1);
+    let (mut from, mut next) = (at, at);
+    let (mut letters_left, mut blanks_left) = (MAX_CONSTRUCTOR, MAX_CONSTRUCTOR_BLANKS);
+    // The innermost constructor decides, so each parenthesis replaces what the ones before it gave.
+    loop {
+        let rest = text.get(next..).unwrap_or_default();
+        let path = rest.get(..rest.iter().take(letters_left).take_while(|b| is_constructor_byte(**b) && **b != b'(').count()).unwrap_or_default();
+        if path.len() >= letters_left || rest.get(path.len()) != Some(&b'(') {
+            break;
+        }
+        letters_left -= path.len() + 1;
+        next += path.len() + 1;
+        let blanks = text.get(next..).unwrap_or_default().iter().take(blanks_left).take_while(|b| b.is_ascii_whitespace()).count();
+        blanks_left -= blanks;
+        next += blanks;
+        let holds_value =
+            CONSTRUCTORS.iter().any(|c| path.strip_suffix(c.as_bytes()).is_some_and(|before| !before.last().is_some_and(|b| is_word_byte(*b))));
+        from = if holds_value { next } else { at };
+    }
     let letters =
         text.get(from..).unwrap_or_default().iter().take(2).take_while(|b| matches!(b.to_ascii_lowercase(), b'b' | b'f' | b'r' | b'u')).count();
     let mut quote = from + letters;
@@ -1143,6 +1157,7 @@ mod tests {
             format!("password = decrypt({value})"),
             "let credential = keyring.get(\"App/Profiles/DefaultEntry2\");".to_owned(),
             "let credentials = PathBuf::from(\"/etc/App/Profiles2/Default\");".to_owned(),
+            "let credential = Some(\n    keyring.get(\n        \"App/Profiles/DefaultEntry2\",\n    ),\n);".to_owned(),
             "/// Set `authorization: Sha256AuthorizationHeader` first.".to_owned(),
             "Use `type AccessToken = OAuth2AccessTokenResponse`.".to_owned(),
             "private_key=Certificates2024ProductionEast\\server.pem".to_owned(),
@@ -1221,6 +1236,10 @@ mod tests {
             (format!("let api_key = String::from(\"{value}\");"), false, "api_key"),
             (format!("Config {{ client_secret: Some(String::from(\"{value}\")) }}"), false, "client_secret"),
             (format!("const TOKEN: HeaderValue = HeaderValue::from_static(r#\"{value}\"#);"), false, "TOKEN"),
+            // Spaces and line breaks after the parentheses of a constructor.
+            (format!("let api_key = String::from( \"{value}\");"), false, "api_key"),
+            (format!("let api_key = String::from(\n    \"{value}\",\n);"), false, "api_key"),
+            (format!("let client_secret = Some(\r\n\tString::from(\r\n\t\t\"{value}\",\r\n\t),\r\n);"), false, "client_secret"),
             // More than 64 letters before the end of the name.
             (
                 format!("spring.security.oauth2.client.registration.azure-active-directory.client-secret={value}"),
