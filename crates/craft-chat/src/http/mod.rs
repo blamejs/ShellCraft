@@ -38,7 +38,16 @@
 //! Per call: one connection, one request body the size of the encoded conversation, and two
 //! tasks. Per event: the bytes are scanned once for line ends, a line that is valid UTF-8 is not
 //! copied before the decoder sees it, and each delivered event is one queue slot.
+//!
+//! # Other requests
+//!
+//! [`HttpTransport::send`] sends one request that is not a streamed call, such as a file upload
+//! or a delete, on its own connection, and returns the whole reply. A [`Form`](crate::Form) body
+//! is sent with the file read from the caller's reader in pieces of 64 KiB as the connection takes
+//! them, so the file is never held in memory whole. The `send` module describes its deadlines and
+//! errors.
 
+mod send;
 mod tls;
 
 use std::sync::Arc;
@@ -65,6 +74,7 @@ use crate::request::Request;
 use crate::sse::SseDecoder;
 use crate::wire::{Response, WireFormat};
 
+pub use send::{Body, Reply};
 pub use tls::TlsConnector;
 
 /// The longest first-event deadline used, so that adding it to the current time cannot
@@ -117,6 +127,9 @@ pub struct Limits {
     pub max_event: usize,
     /// How much of a refused call's body is kept for [`WireFormat::classify`], in bytes.
     pub max_error_body: usize,
+    /// The largest accepted reply to [`HttpTransport::send`], in bytes. A longer reply fails with
+    /// [`Fault::Malformed`].
+    pub max_reply: usize,
 }
 
 impl Default for Limits {
@@ -128,6 +141,7 @@ impl Default for Limits {
             ring: 256,
             max_event: 1 << 20,
             max_error_body: 64 << 10,
+            max_reply: 64 << 10,
         }
     }
 }
@@ -299,16 +313,8 @@ impl Call {
             .body(Full::new(Bytes::from(body)))
             .map_err(|_| CallError::Invalid { status: None, message: "the encoded request has an invalid path or header".into() })?;
 
-        let io = timeout(self.limits.connect, self.connector.connect(&self.endpoint))
-            .await
-            .map_err(|_| CallError::Transport(Fault::Timeout))?
-            .map_err(CallError::Transport)?;
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(io)).await.map_err(|e| CallError::Transport(fault_of(&e)))?;
-        let _connection = AbortOnDrop(runtime.spawn(async move {
-            // The call task reads every failure from the request and the body.
-            let _ = connection.await;
-        }));
+        let io = connect(&*self.connector, self.limits, &self.endpoint).await?;
+        let (mut sender, _connection) = start(io, runtime).await?;
 
         let deadline = Instant::now() + self.limits.first_event.min(LONGEST_WAIT);
         let response = timeout_at(deadline, sender.send_request(request))
@@ -364,7 +370,6 @@ impl Call {
     async fn stream(&self, body: &mut Incoming, deadline: Instant, out: &mut Out) -> Result<(), Halt> {
         let mut decoder = self.wire.decoder();
         let mut sse = SseDecoder::new(self.limits.max_event);
-        let mut sse_events = Vec::new();
         let mut events = Vec::new();
         let mut started = false;
         loop {
@@ -376,12 +381,13 @@ impl Call {
                 Ok(Some(Ok(frame))) => frame,
             };
             let Ok(data) = frame.into_data() else { continue };
-            // The events completed before a failure are delivered first, so what arrives does not
-            // depend on how the bytes were split into frames.
-            let fed = sse.feed(&data, &mut sse_events);
-            for sse_event in sse_events.drain(..) {
+            // Deliver each complete event before inspecting the remaining bytes, so the
+            // events received before a failure do not depend on HTTP frame boundaries.
+            let mut chunk = data.as_ref();
+            while let Some(sse_event) = sse.next_event(&mut chunk).map_err(|_| CallError::Transport(Fault::Malformed))? {
                 started = true;
                 let decoded = decoder.decode(&sse_event, &mut events);
+                sse.recycle_event(sse_event);
                 for event in events.drain(..) {
                     let stop = matches!(event, Event::Stop(_));
                     // A stop decoded with an error is not sent: the call ends with the error.
@@ -395,11 +401,31 @@ impl Call {
                 }
                 decoded?;
             }
-            fed.map_err(|_| CallError::Transport(Fault::Malformed))?;
         }
         sse.finish();
         Err(CallError::Transport(Fault::Closed).into())
     }
+}
+
+/// Opens a connection to `endpoint` within [`Limits::connect`].
+async fn connect(connector: &dyn Connector, limits: Limits, endpoint: &Endpoint) -> Result<Box<dyn Io>, CallError> {
+    timeout(limits.connect, connector.connect(endpoint)).await.map_err(|_| CallError::Transport(Fault::Timeout))?.map_err(CallError::Transport)
+}
+
+/// Makes an HTTP/1.1 session over `io`, whose connection task runs on `runtime` until the returned
+/// guard is dropped.
+async fn start<B>(io: impl Io, runtime: &Handle) -> Result<(hyper::client::conn::http1::SendRequest<B>, AbortOnDrop), CallError>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await.map_err(|e| CallError::Transport(fault_of(&e)))?;
+    let guard = AbortOnDrop(runtime.spawn(async move {
+        // The request's task reads every failure from the request and the body.
+        let _ = connection.await;
+    }));
+    Ok((sender, guard))
 }
 
 /// The fault for an error from `hyper`.

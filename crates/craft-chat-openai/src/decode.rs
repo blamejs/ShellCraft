@@ -41,9 +41,11 @@
 //! [`MAX_KEPT`] bytes. Past either limit the reply fails with [`Fault::Malformed`].
 
 use std::borrow::Cow;
+use std::fmt;
 
 use craft_chat::{CallError, Event, Fault, Opaque, SseEvent, StopReason, StreamDecoder, TokenUsage};
-use serde::Deserialize;
+use serde::de::Visitor;
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 use crate::encode::trim_json;
@@ -64,12 +66,12 @@ pub struct OpenAiDecoder {
     refused: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Item {
     Message,
     Call { streamed: bool },
     Reasoning,
-    Skipped,
+    Skipped(Box<str>),
 }
 
 impl OpenAiDecoder {
@@ -105,7 +107,7 @@ impl OpenAiDecoder {
                 Item::Call { streamed: false }
             }
             "reasoning" => Item::Reasoning,
-            _ => Item::Skipped,
+            _ => Item::Skipped(wire.kind.into_owned().into_boxed_str()),
         };
         self.open.push((index, item));
         Ok(())
@@ -115,23 +117,29 @@ impl OpenAiDecoder {
         let at = self.open.iter().position(|(i, _)| *i == index).ok_or(MALFORMED)?;
         let (_, item) = self.open.swap_remove(at);
         let text = object(raw)?;
-        if item == Item::Skipped {
-            // An item opened as a type this decoder does not know cannot end as one it knows.
+        if let Item::Skipped(expected) = &item {
             let skipped: AddedItem<'_> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
-            return if KNOWN_ITEMS.contains(&skipped.kind.as_ref()) { Err(MALFORMED) } else { Ok(()) };
+            return if skipped.kind.as_ref() == expected.as_ref() { Ok(()) } else { Err(MALFORMED) };
         }
-        let wire: WireItem<'_> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
-        match (item, wire.kind.as_ref()) {
+        let (kind, role, phase, arguments) = if matches!(item, Item::Call { streamed: false }) {
+            let wire: WireItem<'_, ItemString<'_>> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
+            (wire.kind, wire.role, wire.phase, wire.arguments.map(|value| value.0))
+        } else {
+            let wire: WireItem<'_, CheckedArguments> = serde_json::from_str(text).map_err(|_| MALFORMED)?;
+            (wire.kind, wire.role, wire.phase, None)
+        };
+        match (item, kind.as_ref()) {
             // A message with a phase is kept, so the next request can send the phase back.
-            (Item::Message, "message") if wire.phase.is_some() && wire.role.as_deref() == Some("assistant") => self.keep(raw, out)?,
+            (Item::Message, "message") if phase.is_some() && role.as_deref() == Some("assistant") => self.keep(raw, out)?,
             (Item::Message, "message") => {}
             (Item::Reasoning, "reasoning") => self.keep(raw, out)?,
             (Item::Call { streamed }, "function_call") => {
                 // An item that arrives with its arguments and no nonempty deltas keeps those arguments.
-                if let (false, Some(arguments)) = (streamed, wire.arguments) {
-                    let arguments = trim_json(&arguments);
-                    if !arguments.is_empty() {
-                        out.push(Event::ToolArguments { index, delta: arguments.to_owned() });
+                if let (false, Some(arguments)) = (streamed, arguments) {
+                    let trimmed = trim_json(&arguments);
+                    if !trimmed.is_empty() {
+                        let delta = if trimmed.len() == arguments.len() { arguments.into_owned() } else { trimmed.to_owned() };
+                        out.push(Event::ToolArguments { index, delta });
                     }
                 }
                 out.push(Event::ToolCallEnd { index });
@@ -185,7 +193,7 @@ impl StreamDecoder for OpenAiDecoder {
                 let delta = frame.delta.ok_or(MALFORMED)?;
                 match self.item(index)? {
                     Item::Message => {}
-                    Item::Skipped => return Ok(()),
+                    Item::Skipped(_) => return Ok(()),
                     Item::Call { .. } | Item::Reasoning => return Err(MALFORMED),
                 }
                 if kind == "response.refusal.delta" {
@@ -204,7 +212,7 @@ impl StreamDecoder for OpenAiDecoder {
                             *streamed = true;
                         }
                     }
-                    Item::Skipped => return Ok(()),
+                    Item::Skipped(_) => return Ok(()),
                     Item::Message | Item::Reasoning => return Err(MALFORMED),
                 }
                 if !delta.is_empty() {
@@ -294,8 +302,29 @@ fn item_string(field: Option<&RawValue>) -> Result<Option<Cow<'_, str>>, CallErr
     field.map(|raw| serde_json::from_str::<ItemString<'_>>(raw.get()).map(|value| value.0).map_err(|_| MALFORMED)).transpose()
 }
 
+/// Checks the string in a completed item without keeping an echoed copy of arguments already sent.
+struct CheckedArguments;
+
+impl<'de> Deserialize<'de> for CheckedArguments {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(Self)
+    }
+}
+
+impl Visitor<'_> for CheckedArguments {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+}
+
 #[derive(Deserialize)]
-struct WireItem<'a> {
+struct WireItem<'a, Arguments> {
     #[serde(rename = "type", borrow)]
     kind: Cow<'a, str>,
     // Read only to check that a known item's `call_id` and `name` are strings.
@@ -303,8 +332,7 @@ struct WireItem<'a> {
     _call_id: Option<Cow<'a, str>>,
     #[serde(rename = "name", borrow)]
     _name: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    arguments: Option<Cow<'a, str>>,
+    arguments: Option<Arguments>,
     #[serde(borrow)]
     role: Option<Cow<'a, str>>,
     #[serde(borrow)]

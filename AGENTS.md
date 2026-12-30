@@ -138,14 +138,36 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-chat` | L0 |
 | `craft-chat-anthropic` | L1 |
 | `craft-chat-openai` | L1 |
+| `craft-journal` | L1 |
 | `craft-keywrap` | L1 |
 | `craft-layered-file` | L2 |
+| `craft-oauth` | L2 |
+| `craft-process` | L2 |
+| `craft-pty` | L2 |
+| `craft-queue` | L0 |
+| `craft-term-grid` | L1 |
 | `craft-vault` | L1 |
 | `craft-vault-relay` | L0 |
 | `craft-vt` | L0 |
 | `shellcraft-formats` | L0 |
+| `shellcraft-host-core` | L3 |
+| `shellcraft-model` | L0 |
+| `shellcraft-daemon-client` | L3 |
+| `shellcraft-engine` | L4 |
+| `shellcraft-cli` | L5 |
+| `shellcraftd` | L5 |
+| `shellcraft-proto` | L0 |
+| `shellcraft-vault-worker` | L3 |
 | `shellcraft` | L6 |
 | `xtask` | tooling, outside the layers |
+
+`craft-queue`'s `mio` feature links an OS poller. Only crates at L2 or above turn it on.
+`craft-journal`'s `fs` feature adds platform file sync and belongs to L2.
+
+The `craft-chat` row covers its L0 model. Its optional `http` transport belongs to L2.
+The Anthropic and OpenAI adapters use the model in their production dependencies.
+`cargo xtask layers` checks their normal and build dependency graphs on release targets and
+WebAssembly. Their integration tests can use the transport through development dependencies.
 
 The GUI, `apps/shellcraft`, must not link tokio, russh, tokio-postgres, rusqlite, `craft-vault`,
 `craft-keywrap`, `craft-scrub`, `craft-term-grid`, `craft-oauth`, `craft-chat`'s `http` feature or
@@ -164,7 +186,7 @@ The other apps must not link:
 | `apps/shellcraft-agent` | `craft-keystore`, `craft-vault`, tokio-postgres and a UI crate, also checked for the static Linux builds `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` |
 | `apps/shellcraft-web` | tokio, rusqlite, `craft-ipc`, `craft-keystore`, `craft-vault`, `craft-keywrap`, `craft-scrub`, `craft-oauth`, `craft-chat`'s `http` feature, `craft-chat-store`, `craft-web-api`, `craft-web-host`, and the facade's `update`, `dialogs`, `font-subset`, `mcp-server`, `control-agents` and `automation-agents` features |
 | `apps/shellcraft-webgate` | `craft-vault`, `craft-keystore`, `craft-keywrap`, `craft-scrub`, `craft-oauth`, `craft-chat`, and every `shellcraft` crate but `shellcraft-proto` |
-| `apps/shellcraft-vault-worker` | every `shellcraft` crate, `craft-vault`, `craft-keywrap`, `craft-keystore` and tokio |
+| `apps/shellcraft-vault-worker` | every `shellcraft` crate, `craft-vault`, `craft-keywrap`, `craft-keystore`, and tokio with its `rt` feature, which every tokio runtime turns on (`workers-rs` links tokio without a runtime, for its I/O traits) |
 
 `cargo xtask layers` resolves each app on its own (`cargo tree -p` without dev-dependencies), as
 its release build does, with every feature of the app on except the test-only ones, whose names end
@@ -201,7 +223,8 @@ storytold/craft-libs with one `Cargo.toml` change.
 - It holds no `unsafe`.
 - Its manifest sets its own `version` (starting at `0.1.0`), `license`, `edition` and
   `rust-version` (the craft-libs minimum), and has no `repository`, `homepage` or `authors` field.
-  It may inherit `[lints]`. It must not use `version.workspace` or `repository.workspace`.
+  It inherits `[lints]` (`[lints] workspace = true`). It must not use `version.workspace` or
+  `repository.workspace`.
 - Every parser it holds is in its hostile-input sweep, built on `craft-testkit`, and has a fuzz
   target.
 
@@ -246,6 +269,60 @@ the reason, a `// SAFETY:` comment on each block, a safe public API, and tests.
 | Module | Why |
 |--------|-----|
 
+Each row names a module of a `shellcraft` crate's library as `<crate>::<module path>`, such as
+`shellcraft-platform::macos::secure_input`. A `craft-<name>` crate holds no `unsafe` and has no
+row. The listed module is a file module, declared `#[allow(unsafe_code)] mod <name>;` in its parent
+module's file, and the declaration has no visibility (neither `pub` nor `pub(...)`). Each module on
+its path is declared `mod <name>;` at the top level of its own parent module's file, from the
+library root down; a `cfg` attribute on such a declaration is allowed. The crate that
+holds it does not use the workspace lints: its `[lints.rust]` sets `unsafe_code = "deny"` and
+`unsafe_op_in_unsafe_fn` to `"deny"` or `"forbid"`, its `[lints.clippy]` sets
+`undocumented_unsafe_blocks` to `"deny"` or `"forbid"`, which requires the `// SAFETY:` comment on
+each block, and it repeats every other workspace lint at the workspace's level. Neither its
+`[lints]` nor any file relaxes `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks` or
+the groups that hold them, `rust_2024_compatibility` and `clippy::restriction`. Inside the module, no item, field or method is
+declared plain `pub` (each uses `pub(crate)` or narrower), and no macro is defined with
+`macro_rules!`. In that crate, no file outside the module writes a raw pointer type, `&raw const`,
+`&raw mut`, `addr_of` or `addr_of_mut`, or calls `include!`, and no module is declared with a
+`path` attribute. A raw pointer that a call returns, such as `as_ptr()`, is not detected.
+
+`cargo xtask unsafe` reads this table, the root `Cargo.toml`, the manifest of each workspace member,
+every `.rs` file and Cargo configuration file (`.cargo/config.toml` or `.cargo/config`) that Git
+tracks or would add, and each target's root file. It reads the files as Rust tokens: words in
+comments and in string and character literals are skipped, and code behind `cfg` is read like any
+other code. Rustdoc compiles the code blocks of doc comments as doc tests without the crate's lints,
+so the check reads every doc comment line as Rust code, in code blocks or not, outside inline code
+spans whose text holds no quote or slash. It does not read doc tests in `#[doc = ...]` attributes or
+in files that `include_str!` brings in, files that `#[path]` or `include!` names when they do not
+end in `.rs`, or Cargo configuration and `RUSTFLAGS` outside the repository. The crate lints still
+cover the code that `#[path]` or `include!` brings in. They do not cover doc tests in
+`#[doc = ...]` attributes or in files that `include_str!` brings in, so nothing checks those doc
+tests for `unsafe` code. It fails when:
+
+- `[workspace.lints.rust]` does not set `unsafe_code = "forbid"`;
+- a crate that holds no listed module does not use the workspace lints (`[lints] workspace = true`),
+  or a crate that holds one does not set its lints as above or sets one of those groups to a
+  relaxing level;
+- a file uses `unsafe` code outside a listed module: the `unsafe` keyword, `global_asm`, or the
+  `no_mangle`, `export_name` or `link_section` attribute;
+- a doc comment line holds `unsafe` followed by `{`, `fn`, `impl`, `trait`, `extern`, `static`, `mod`
+  or `auto` (on the same line or the next line with code), `#[unsafe(`, `global_asm`, `naked_asm`, or
+  `no_mangle`, `export_name` or `link_section`;
+- a file relaxes `unsafe_code` with `allow`, `warn` or `expect`, `cfg_attr` included, other than
+  with the `#[allow(unsafe_code)]` on a listed module's declaration, or relaxes one of the other
+  lints and groups named above;
+- inside a listed module, an item, field or method is declared plain `pub` or a macro is defined
+  with `macro_rules!`; in a crate that holds one, a file outside it writes a raw pointer or calls
+  `include!`, or any file has a `path` attribute;
+- a row names a module that is not in a `shellcraft` crate's library or has no file, or whose
+  declaration is missing, has a visibility or uses another lint level, or a module on its path has
+  no `mod <name>;` declaration in its parent module's file;
+- a `rustflags` or `rustdocflags` value in a Cargo configuration file holds `-A`, `-W`, `--allow`,
+  `--warn`, `--force-warn` or `--cap-lints`;
+- a target's root file is not among the files Git tracks or would add or is missing from the working
+  tree, or a Rust file or Cargo configuration file it reads is larger than 8 MiB, is not UTF-8, or
+  is a symbolic link or below one.
+
 ### Performance
 
 - No thread blocks on the UI, the network, the disk or another thread. A thread waits only on its
@@ -282,11 +359,11 @@ the commit, and each benchmark's status and run time. When a benchmark fails to 
 output goes to `bench/<crate>.<target>.build.txt`, and the report names that file. Before the first
 build, the run removes the report and the files of its benchmarks that an earlier run left in the
 folder, and stops with an error when one of them cannot be removed. The report names the host by the
-value of `BENCH_HOST` when it is set. `--out <dir>` writes the results to another folder, relative
-to the workspace. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`, and the pull
-request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
-row names a bench target the workspace does not have or a set lists a row twice. No benchmark exists
-in either set yet, so both write a report with no benchmarks and say so.
+value of `BENCH_HOST` when it is set. `--out <dir>` resolves relative paths from the workspace root
+and uses absolute paths as given. The sets are `END_TO_END` and `PLATFORM` in `xtask/src/bench.rs`,
+and the pull request that adds such a benchmark adds its row there. `cargo xtask bench` fails when a
+row names a bench target the workspace does not have or a set lists a row twice. If no platform
+benchmark matches the host, the report contains no runs.
 
 CI does not run the benchmarks. For a pull request that adds or changes a platform benchmark, run
 `cargo xtask bench --platform` on each operating system it measures and list the results in its
@@ -299,13 +376,23 @@ the commit. Results are compared between runs and are never asserted in a unit t
 
 ### Hot-path modules
 
-The pull request that adds a hot-path module adds its row here. The `cargo xtask hotpath` check
-does not exist yet. When it is added, it reads the modules listed here and fails on `Mutex` and
-`RwLock` in them.
+A pull request that adds a hot-path module adds its row here. `cargo xtask hotpath` fails when it
+finds a `Mutex` or `RwLock` identifier in the listed Rust sources. It also warns about operations
+that may allocate. The counting allocator in each hot-path benchmark checks actual allocations.
 
 | Module | Part of the hot path |
 |--------|----------------------|
-| `crates/craft-vt` | parsing PTY output |
+| `crates/craft-pty/src/input.rs` | the input queue between a keystroke and the PTY write |
+| `crates/craft-pty/src/paste.rs` | the canonical-mode pieces of a PTY write |
+| `crates/craft-pty/src/unix/io_loop.rs` | PTY reads and writes |
+| `crates/craft-pty/src/unix/pty.rs` | PTY reads and writes |
+| `crates/craft-vt/src` | parsing PTY output and encoding pasted input |
+| `crates/craft-queue/src` | ring and coalescing handoffs, reusable slots, storage and wakes |
+| `crates/craft-term-grid/src` | updating terminal cells and scrollback |
+| `crates/shellcraft-host-core/src/unix.rs` | nonblocking PTY input, output, and screen updates |
+| `crates/shellcraft-host-core/src/reply.rs` | encoding terminal query replies on the session owner |
+| `crates/shellcraft-host-core/src/windows.rs` | bounded pseudoconsole input, output, and screen updates |
+| `crates/shellcraft-proto/src` | decoding native frames and viewport parts, checking and applying screen frame sequence state |
 
 ### Translations
 
@@ -359,10 +446,11 @@ is not installed (`cargo install cargo-deny --locked`).
 
 Every format ShellCraft writes has a row in `FORMATS` in `crates/shellcraft-formats/src/lib.rs`,
 added by the pull request that first writes the format. The row holds the format's name, the crate
-that writes it, how a file records its version (a JSON `format` tag, a TOML key, magic bytes or
-SQLite's `user_version`) and the version this build writes. Code that writes a format takes its tag,
-key or magic bytes and its version from the row. A format's tag is `shellcraft-<name>-` followed by
-the version.
+that writes it, how a file records its version (a JSON `format` tag, a TOML key, magic bytes,
+SQLite's `user_version` or a table of a SQLite database) and the version this build writes. Code that
+writes a format takes its tag, key, magic bytes or table and its version from the row.
+`apps/shellcraft-vault-worker` must not link `shellcraft-formats`, so it holds its own, and one of its
+tests compares them with the row. A format's tag is `shellcraft-<name>-` followed by the version.
 
 Each version from 1 to the current one has fixtures in `tests/fixtures/<name>/v<N>/` in the crate
 that writes the format, and a test in that crate opens each fixture with the current build. A pull
@@ -374,7 +462,8 @@ earlier versions.
 - a row's name is not lowercase ASCII letters and digits in groups joined by single dashes or ends
   with a group of digits only, two rows have the same name, the version is 0, the owner is not a
   `shellcraft-<name>` workspace member, a tag prefix is not `shellcraft-<name>-`, a key is not a bare
-  TOML key, or magic bytes are empty or start with another row's magic bytes;
+  TOML key, a version table's name holds anything but ASCII letters, digits and underscores or starts
+  with a digit, or magic bytes are empty or start with another row's magic bytes;
 - the crate that writes a format has no `tests/fixtures/<name>/v<N>/` folder with a file in it for a
   version from 1 to the current one, or holds anything else in `tests/fixtures/<name>/`;
 - another crate holds a `tests/fixtures/<name>/v<N>/` folder for a format without a row or for a
@@ -390,9 +479,9 @@ literals that start on such a line. The tag scan decodes escapes in cooked strin
 The fixture and tag scans leave out `xtask` and the `craft-<name>` crates, the folders of other
 packages, Cargo's output folders, symbolic links, and names that start with a dot. The step finds a
 format written without a row only through its tag, so a format whose version is in a TOML key,
-magic bytes or SQLite's `user_version` and that has no row is not found. It does not check that the
-fixture tests exist or that a raised version has code for the earlier ones, and it finds a tag only
-when a single string literal holds the whole tag.
+magic bytes, SQLite's `user_version` or a SQLite table and that has no row is not found. It does not
+check that the fixture tests exist or that a raised version has code for the earlier ones, and it
+finds a tag only when a single string literal holds the whole tag.
 
 ### Checks
 
@@ -403,14 +492,17 @@ failure:
 |------|----------------|
 | `fmt` | `cargo fmt --all -- --check` |
 | `egui-fork` | every egui package in `Cargo.lock` comes from the egui fork at `craft::egui_fork::REV` of the pinned craft-libs rev (`craft::egui_fork::check_lockfile`), every other package from the fork's repository is at that rev too, every craft-libs package is at the rev `craft` pins, `winit` comes from the repository and rev of its `[patch.crates-io]` entry, and `Cargo.lock` holds one version of `windows` at most |
-| `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `test` | the workspace tests, then the tests of the `xtask` package |
+| `clippy` | `cargo clippy --workspace --all-targets --features craft-journal/fs -- -D warnings` |
+| `test` | the workspace tests with `craft-journal/fs`, then the tests of the `xtask` package |
 | `test-lint` | tests that a wrong result can pass, in the lines changed since a base (see Tests) |
 | `layers` | the crate layers, the apps' must-not-link lists and the manifest rules (see Layers and `craft-<name>` crates) |
+| `unsafe` | `unsafe` code only in the modules listed in `unsafe`, and the lints that forbid it everywhere else (see `unsafe`) |
 | `assets` | every asset file has a row in `ASSETS.md` (see Assets and product names) |
 | `brands` | user-visible text names no other terminal app (see Assets and product names) |
 | `licenses` | `deny.toml` against the Craft license allowlist, then `cargo deny --locked check advisories bans licenses sources` (see Licenses) |
 | `formats` | the rows of the format registry, the fixtures of each format version and the format tags in the sources (see Save formats) |
+| `hotpath` | fails on explicit lock identifiers in the declared hot-path modules and reports possible allocations |
+| `docs` | the generated command and MCP pages match the command registry |
 | `wasm` | the crates that build for the web compile for `wasm32-unknown-unknown` |
 
 `ci` leaves the `wasm` step out while no crate builds for the web, and says so; `cargo xtask wasm`
@@ -423,6 +515,14 @@ workspace version, and `cargo xtask version set <version>` changes it and `Cargo
 `cargo xtask` builds with `--locked`, so it stops when `Cargo.lock` does not match `Cargo.toml`.
 If `version set` stops before it updates `Cargo.lock` and no other `version set` is running, run
 `cargo update --workspace`, then run `version set` again.
+
+`cargo xtask worker-runtime`, which `ci` does not run, builds `apps/shellcraft-vault-worker` with
+its `runtime-testing` feature, runs it in the local Workers runtime and drives its routes over
+HTTP. It needs Node.js 22.12 or later and `worker-build` 0.9.0; the Worker's README lists its steps.
+Run it after a change to the Worker. That build goes to a temporary folder, never to the Worker's
+`build/`, which a release is read from. `cargo xtask worker-modules`, the last part of
+`wrangler.toml`'s build command, fails when the modules in `build/` were built with
+`runtime-testing`.
 
 `cargo xtask release-ready` counts the pull requests merged into `main` since the previous alpha
 tag, or since the root commit while there is no alpha tag, and exits 0 when 50 or more have merged,
