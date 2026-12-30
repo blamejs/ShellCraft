@@ -10,6 +10,7 @@ use craft_vt::{Parser, Query, ScreenControl, SgrParams, Sink};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Print(char),
+    Repeat(u16),
     CarriageReturn,
     LineFeed,
     Backspace,
@@ -26,6 +27,9 @@ struct Record {
 }
 
 impl Sink for Record {
+    fn repeat_graphic(&mut self, count: u16) {
+        self.actions.push(Action::Repeat(count));
+    }
     fn print(&mut self, c: char) {
         self.actions.push(Action::Print(c));
     }
@@ -307,6 +311,25 @@ fn hard_reset_is_dispatched_in_order_at_each_read_boundary() {
     for split in 0..=bytes.len() {
         let (head, tail) = bytes.split_at(split);
         assert_eq!(actions(&[head, tail]), expected, "split at {split}");
+    }
+}
+
+#[test]
+fn repeat_count_is_dispatched_without_choosing_graphic_eligibility() {
+    let bytes = b"\x1b[bA\x1b[0b\x1b[3b\r\x1b[2b\x1b[31m\x1b[7b\x1b[65535b\x1b[1;2b\x1b[1:2b\x1b[?2b";
+    let expected = [
+        Action::Repeat(1),
+        Action::Print('A'),
+        Action::Repeat(1),
+        Action::Repeat(3),
+        Action::CarriageReturn,
+        Action::Repeat(2),
+        Action::Repeat(7),
+        Action::Repeat(u16::MAX),
+    ];
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(actions(&[head, tail]), expected, "split {split}");
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::{Cursor, TerminalGrid};
+use crate::{Cursor, TerminalGrid, TerminalModel};
 
 pub(super) struct ScrollRegion {
     pub(super) top: usize,
@@ -122,6 +122,53 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
         }
         self.damage.mark_all();
         true
+    }
+
+    // This path starts at a wrap at the bottom of a partial region. A chunk leaves at
+    // least one original row in place, so the generated rows never enter the removed range.
+    pub(super) fn repeat_scroll_rows(&mut self, graphic: char, per_row: usize, remaining: usize) -> usize {
+        let ScrollRegion { top, bottom, .. } = self.scroll_region;
+        let rows = remaining.div_ceil(per_row).min(bottom - top);
+        self.mark_wrap();
+
+        let mut connected_above = self.wrap_before(top).is_some();
+        for row in top..top + rows {
+            let removed = self.screen_row(row);
+            if self.screen.wrap_at[removed].is_none() {
+                connected_above = false;
+            } else if !connected_above {
+                // Replay every inherited ID, including intermediate rows whose saved cursor
+                // anchor may be transferred or invalidated before that row also scrolls away.
+                let next = self.screen_row(row + 1);
+                self.screen.inherit_row_id(next, self.screen.row_ids[removed]);
+            }
+        }
+        if !connected_above {
+            self.cut_wrap_before(top);
+        }
+        if RENDITION {
+            self.screen.forget_wrap_styles_in_ring(top, rows);
+        }
+        self.rotate_rows(top, bottom, rows);
+        for row in top..=bottom {
+            self.damage.mark_row(row);
+        }
+
+        let written = remaining.min(rows * per_row);
+        let mut left = written;
+        for row in bottom + 1 - rows..=bottom {
+            self.blank_screen_row(row);
+            self.set_cursor(row, 0);
+            let count = left.min(per_row);
+            for _ in 0..count {
+                self.print(graphic);
+            }
+            left -= count;
+            if left != 0 {
+                self.mark_wrap();
+            }
+        }
+        written
     }
 
     fn shift_rows(&mut self, top: usize, bottom: usize, count: usize, up: bool, continued_at_bottom: bool) {

@@ -1669,3 +1669,126 @@ fn terminal_reflow_keeps_pending_wrap_at_a_backward_tab_stop() -> Result<(), Gri
     assert_eq!(observed, [expected; 8]);
     Ok(())
 }
+
+#[test]
+fn repeat_graphic_keeps_the_base_and_uses_the_current_rendition() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(6, 3, 2)?;
+    let mut feed = TerminalFeed::new();
+    for byte in "\x1b[b\x1b[31m文\u{301}\r\x1b[32m\x1b[2C\x1b[b\x1b[0b".as_bytes() {
+        feed.advance(&mut grid, std::slice::from_ref(byte));
+    }
+    let red = Rendition { foreground: Color::Indexed(1), ..Rendition::default() };
+    let green = Rendition { foreground: Color::Indexed(2), ..Rendition::default() };
+    for (column, rendition) in [(0, red), (2, green), (4, green)] {
+        assert_eq!(grid.cell(0, column), Some(Cell::Wide('文')));
+        assert_eq!(grid.cell(0, column + 1), Some(Cell::Continuation));
+        assert_eq!(grid.cell_rendition(0, column), Some(rendition));
+        assert_eq!(grid.cell_rendition(0, column + 1), Some(rendition));
+    }
+    assert_eq!(grid.cell(1, 0), Some(Cell::Blank));
+    Ok(())
+}
+
+#[test]
+fn repeat_graphic_retains_the_last_printed_graphic_after_hard_reset() -> Result<(), GridError> {
+    let mut grid = Grid::new(3, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"Q\x1bc");
+    assert_eq!(grid.cell(0, 0), Some(Cell::Blank));
+    feed.advance(&mut grid, b"\x1b[b");
+    assert_eq!(grid.cell(0, 0), Some(Cell::Single('Q')));
+    assert_eq!(grid.cell(0, 1), Some(Cell::Blank));
+    Ok(())
+}
+
+#[test]
+fn repeat_graphic_is_capped_by_the_resized_viewport() -> Result<(), GridError> {
+    let mut grid = Grid::new(9, 4, 2)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"r");
+    let mut resized = grid.resized(3, 2)?;
+    feed.advance(&mut resized, b"\x1b[65535b");
+    assert_eq!(resized.history_len(), 1);
+    assert_eq!(resized.cursor(), Cursor { row: 1, column: 1 });
+    assert_eq!(resized.cell(1, 0), Some(Cell::Single('r')));
+    assert_eq!(resized.cell(1, 1), Some(Cell::Blank));
+    Ok(())
+}
+
+#[test]
+fn repeat_graphic_writes_the_final_margin_cell_when_autowrap_is_disabled() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(4, 2, 0)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"abcx\x1b[?7l\rZ\x1b[32m\x1b[65535b");
+    let green = Rendition { foreground: Color::Indexed(2), ..Rendition::default() };
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 3 });
+    assert_eq!(grid.cell(0, 3), Some(Cell::Single('Z')));
+    assert_eq!(grid.cell_rendition(0, 3), Some(green));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Blank));
+
+    feed.advance(&mut grid, "\r文\x1b[4G\x1b[65535b".as_bytes());
+    assert_eq!(grid.cursor(), Cursor { row: 0, column: 3 });
+    assert_eq!(grid.cell(0, 3), Some(Cell::Single('Z')));
+    assert_eq!(grid.cell(1, 0), Some(Cell::Blank));
+    Ok(())
+}
+
+#[test]
+fn repeat_graphic_preserves_a_wrap_style_scrolled_into_history() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(5, 4, 1)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, "\x1b[44m\x1b[2K\x1b[mabcd文\r\n\x1b[41m\x1b[2K\x1b[mefgh文".as_bytes());
+    let mut wider = grid.resized(6, 4)?;
+
+    // Two wide-glyph scrolls recycle the spare slot and the blue line's slot.
+    // The red line moves into history with its dormant padding style.
+    feed.advance(&mut wider, "\x1b[4;5H文\x1b[4b".as_bytes());
+    assert_eq!(wider.history_len(), 1);
+    assert_eq!(wider.history_cell(0, 0), Some(Cell::Single('e')));
+
+    let restored = wider.resized(5, 8)?;
+    let red = Rendition { background: Color::Indexed(1), ..Rendition::default() };
+    assert_eq!(restored.cell(0, 4), Some(Cell::Blank));
+    assert_eq!(restored.cell_rendition(0, 4), Some(red));
+    assert_eq!(restored.cell(1, 0), Some(Cell::Wide('文')));
+    Ok(())
+}
+
+#[test]
+fn repeat_graphic_scrolling_matches_literal_output_after_reflow() -> Result<(), GridError> {
+    let mut grid = RenditionGrid::new(6, 8, 4)?;
+    let mut feed = TerminalFeed::new();
+    feed.advance(&mut grid, b"abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\x1b[3;2H\x1b7");
+    let mut literal = grid.resized(5, 7)?;
+    let mut repeated = grid.resized(5, 7)?;
+    for grid in [&mut literal, &mut repeated] {
+        feed.advance(grid, "\x1b[2;6r\x1b[6;4H文\x1b[34;45m".as_bytes());
+        grid.clear_row_damage();
+    }
+    let mut literal_feed = TerminalFeed::new();
+    let mut repeat_feed = TerminalFeed::new();
+    literal_feed.advance(&mut literal, "文".repeat(35).as_bytes());
+    repeat_feed.advance(&mut repeated, b"\x1b[65535b");
+
+    assert_eq!(repeated.cursor(), literal.cursor());
+    assert!(repeated.changed_rows().eq(literal.changed_rows()));
+    for row in 0..literal.rows() {
+        assert_eq!(repeated.row_id(row), literal.row_id(row));
+        assert_eq!(repeated.row_wrap_column(row), literal.row_wrap_column(row));
+        for column in 0..literal.columns() {
+            assert_eq!(repeated.cell(row, column), literal.cell(row, column));
+            assert_eq!(repeated.cell_rendition(row, column), literal.cell_rendition(row, column));
+        }
+    }
+    assert_eq!(repeated.history_len(), literal.history_len());
+    for row in 0..literal.history_len() {
+        assert_eq!(repeated.history_row_id(row), literal.history_row_id(row));
+    }
+
+    let mut literal = literal.resized(6, 8)?;
+    let mut repeated = repeated.resized(6, 8)?;
+    literal_feed.advance(&mut literal, b"\x1b8");
+    repeat_feed.advance(&mut repeated, b"\x1b8");
+    assert_eq!(repeated.cursor(), literal.cursor());
+    Ok(())
+}

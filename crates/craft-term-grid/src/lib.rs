@@ -87,6 +87,8 @@ impl std::error::Error for GridError {}
 /// The first-cut terminal actions and screen observations used by the session host.
 pub trait TerminalModel {
     fn print(&mut self, c: char);
+    /// Repeats the most recently printed graphic with the current rendition, bounded by the viewport.
+    fn repeat_graphic(&mut self, _count: u16) {}
     fn carriage_return(&mut self);
     fn line_feed(&mut self);
     fn backspace(&mut self);
@@ -141,6 +143,7 @@ pub struct TerminalGrid<const RENDITION: bool> {
     damage: RowDamage,
     scroll_region: ScrollRegion,
     tab_stops: TabStops,
+    last_graphic: Option<char>,
 }
 
 impl<const RENDITION: bool> TerminalGrid<RENDITION> {
@@ -174,6 +177,7 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
             damage,
             scroll_region,
             tab_stops,
+            last_graphic: None,
         })
     }
 
@@ -373,6 +377,13 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
             self.carriage_return();
             return;
         }
+        self.mark_wrap();
+        self.index(true);
+        self.carriage_return();
+    }
+
+    #[inline]
+    fn mark_wrap(&mut self) {
         let slot = self.screen_row(self.cursor.row);
         let column = if self.pending_wrap {
             // A saved wrap can have been restored beside padding left by a wide glyph.
@@ -382,8 +393,6 @@ impl<const RENDITION: bool> TerminalGrid<RENDITION> {
         };
         self.screen.wrap_at[slot] = NonZeroU32::new(column as u32);
         self.damage.mark_current();
-        self.index(true);
-        self.carriage_return();
     }
 }
 
@@ -438,6 +447,43 @@ impl<const RENDITION: bool> TerminalModel for TerminalGrid<RENDITION> {
             self.cursor_affinity = None;
         }
         self.cursor.column = after.min(self.columns - 1);
+        self.last_graphic = Some(c);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn repeat_graphic(&mut self, count: u16) {
+        if let Some(graphic) = self.last_graphic {
+            let ScrollRegion { top, bottom, .. } = self.scroll_region;
+            let full_screen = top == 0 && bottom + 1 == self.rows;
+            let can_batch = self.auto_wrap && !full_screen && bottom - top > 1;
+            let mut prune_full_screen = RENDITION && self.auto_wrap && full_screen;
+            let width = graphic.width().unwrap_or(1).min(2).min(self.columns);
+            let per_row = self.columns / width;
+            let mut remaining = usize::from(count).min(self.rows * self.columns);
+            while remaining != 0 {
+                let column = self.cursor.column;
+                if (prune_full_screen || can_batch && remaining > per_row)
+                    && self.cursor.row == bottom
+                    && (self.pending_wrap || column + width > self.columns)
+                {
+                    if can_batch {
+                        remaining -= self.repeat_scroll_rows(graphic, per_row, remaining);
+                        continue;
+                    }
+                    // Each wrap advances the ring by one and blanks its new bottom.
+                    // The first scroll is immediate, then each fresh row takes per_row glyphs.
+                    self.screen.forget_wrap_styles_in_ring(self.rows, remaining.div_ceil(per_row));
+                    prune_full_screen = false;
+                }
+
+                self.print(graphic);
+                if !self.auto_wrap && self.cursor.column == column {
+                    break;
+                }
+                remaining -= 1;
+            }
+        }
     }
 
     fn carriage_return(&mut self) {

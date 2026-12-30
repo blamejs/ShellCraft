@@ -58,6 +58,10 @@ clears both halves before storing the new character. A two-column character wrap
 printing when only one cell remains. A one-column screen stores it in one cell. The model
 drops zero-width characters.
 
+REP repeats the last printed graphic using the current rendition and wrapping rules. The remembered
+graphic survives controls and resizing. Each REP action is capped at the current viewport's cell
+count, and a grid that has yet to print a graphic ignores it.
+
 Use `RenditionGrid` with the same `TerminalFeed` to keep foreground colors, backgrounds,
 and attributes as rows scroll into history or reflow after a resize. Erasing cells fills
 them with the active background. Saved cursors restore the active rendition, and callers
@@ -84,6 +88,13 @@ cells, and scrolling clears one row. The row damage set uses one preallocated bi
 row. Writes to the current row share one flag until the cursor changes rows. Marking a row or a
 full screen takes constant time. Normal updates and iteration do not allocate, acquire locks,
 or perform I/O. Resize allocates replacement buffers before the caller commits the new size.
+
+REP uses the existing cell, rendition, and damage storage without allocating. It performs up to
+one viewport's worth of glyph writes and pays the usual row clearing and scroll bookkeeping costs.
+For each batch of recycled rows, REP uses a logarithmic lookup per slot. If any wrap anchors
+match, it scans from the first through the last marked anchor, preserving the order of survivors,
+then shifts the remaining suffix once. Full-screen REP uses one batch per action and looks up
+each recycled slot at most once, even if scrolling circles the ring.
 
 `cargo bench -p craft-term-grid --bench grid -- --quick` measures throughput for short
 lines, wrapping text, wide characters, and editing controls on a 120 by 50 grid with 2,000

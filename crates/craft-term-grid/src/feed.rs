@@ -49,6 +49,10 @@ impl<M: TerminalModel, Q: FnMut(&M, TerminalQuery)> Sink for ModelSink<'_, M, Q>
         self.model.print(c);
     }
 
+    fn repeat_graphic(&mut self, count: u16) {
+        self.model.repeat_graphic(count);
+    }
+
     fn carriage_return(&mut self) {
         self.model.carriage_return();
     }
