@@ -154,7 +154,28 @@ impl Runtime {
         }
         let child = command.spawn().map_err(|e| format!("{}: {e}", workerd.display()))?;
         let mut runtime = Runtime { child, addr: SocketAddr::from(([127, 0, 0, 1], 0)) };
-        let stdout = runtime.child.stdout.take().ok_or("workerd has no standard output")?;
+        runtime.wait_for_start(START_TIMEOUT)?;
+        Ok(runtime)
+    }
+
+    /// Observes the listening port or reaps a runtime that failed to start.
+    fn wait_for_start(&mut self, timeout: Duration) -> Check {
+        match self.listening_port(timeout) {
+            Ok(port) => {
+                self.addr.set_port(port);
+                Ok(())
+            }
+            Err(error) => {
+                let Err(cleanup) = self.stop() else {
+                    return Err(error);
+                };
+                Err(format!("{error}; cleanup: {cleanup}"))
+            }
+        }
+    }
+
+    fn listening_port(&mut self, timeout: Duration) -> Result<u16, String> {
+        let stdout = self.child.stdout.take().ok_or("workerd has no standard output")?;
         let (ready, receive) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("workerd-startup".into())
@@ -165,15 +186,12 @@ impl Runtime {
             })
             .map_err(|e| format!("reading workerd's startup output: {e}"))?;
         let line = receive
-            .recv_timeout(START_TIMEOUT)
+            .recv_timeout(timeout)
             .map_err(|e| format!("waiting for workerd to listen: {e}"))?
             .map_err(|e| format!("reading workerd's output: {e}"))?;
-        let port = line
-            .split_once("\"port\":")
+        line.split_once("\"port\":")
             .and_then(|(_, rest)| rest.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u16>().ok())
-            .ok_or_else(|| format!("workerd stopped before it listened: {line:?}"))?;
-        runtime.addr.set_port(port);
-        Ok(runtime)
+            .ok_or_else(|| format!("workerd stopped before it listened: {line:?}"))
     }
 
     /// Stops the runtime and reaps it so its storage files are closed.
@@ -688,6 +706,43 @@ mod lifecycle_tests {
         let status = child.wait().map_err(|e| e.to_string())?;
         let mut runtime = Runtime { child, addr: SocketAddr::from(([127, 0, 0, 1], 0)) };
         assert_eq!(runtime.stop(), Err(format!("workerd exited unexpectedly with {status}")));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_times_out_and_reaps_a_silent_runtime() -> Check {
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "read -r worker_ready"]);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is missing")?;
+            let mut command = Command::new(PathBuf::from(system_root).join("System32/cmd.exe"));
+            command.args(["/D", "/Q", "/C", "set /p worker_ready="]);
+            command
+        };
+        let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        let mut runtime = Runtime { child, addr: SocketAddr::from(([127, 0, 0, 1], 0)) };
+        let stdin = runtime.child.stdin.take().ok_or("the silent child has no input pipe")?;
+        assert_eq!(runtime.child.try_wait().map_err(|e| e.to_string())?, None);
+
+        // The silent child stays alive while stdin is open. Close the pipe as a fallback if the
+        // startup handoff accidentally blocks, so such a regression cannot hang the test.
+        let (done, fallback) = mpsc::sync_channel(1);
+        let release_input = thread::spawn(move || {
+            let _ = fallback.recv_timeout(Duration::from_secs(5));
+            drop(stdin);
+        });
+        let result = runtime.wait_for_start(Duration::ZERO);
+        let status = runtime.child.try_wait();
+        let _ = done.send(());
+        release_input.join().map_err(|_| "the input watchdog panicked")?;
+
+        assert_eq!(result, Err(format!("waiting for workerd to listen: {}", mpsc::RecvTimeoutError::Timeout)));
+        assert!(status.map_err(|e| e.to_string())?.is_some_and(expected_kill_status));
         Ok(())
     }
 }
