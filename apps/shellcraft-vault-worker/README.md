@@ -66,6 +66,14 @@ cargo test -p shellcraft-vault-worker
 cargo run --release -p shellcraft-vault-worker --example worker_bench
 ```
 
+`cargo xtask licenses` requires an exact `workerd` version in `package.json` under
+`devDependencies`. The version 3 `package-lock.json` must record that same version in the
+top-level `workerd` package and all five supported platform packages (Linux x64 and ARM64,
+macOS x64 and ARM64, and Windows x64). Every nonroot package record must declare a valid SPDX
+expression that satisfies the Craft allowlist. An `OR` requires at least one allowed branch,
+and an `AND` requires both. The `npm ci` step below handles transitive dependency
+resolution and peer placement during installation.
+
 `cargo xtask worker-runtime` runs the Worker in the local Workers runtime, `workerd`, and drives
 its routes over HTTP. It needs Node.js 22.12 or later with `npm`, and `worker-build` 0.9.0 on
 `PATH`. It runs these steps:

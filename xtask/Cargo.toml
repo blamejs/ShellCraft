@@ -14,7 +14,9 @@ craft = { workspace = true, features = ["atomic"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 shellcraft-formats.workspace = true
 shellcraft-engine.workspace = true
+semver = "1.0"
 serde_json.workspace = true
+spdx = { version = "0.13", default-features = false }
 toml_edit.workspace = true
 unicode-ident.workspace = true
 

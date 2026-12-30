@@ -140,16 +140,22 @@ fn read_wrangler(app: &Path) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The OS, architecture and package suffix for each supported local Workers runtime.
+pub(crate) const WORKERD_PLATFORMS: &[(&str, &str, &str)] = &[
+    ("linux", "x86_64", "linux-64"),
+    ("linux", "aarch64", "linux-arm64"),
+    ("macos", "x86_64", "darwin-64"),
+    ("macos", "aarch64", "darwin-arm64"),
+    ("windows", "x86_64", "windows-64"),
+];
+
 /// The suffix of the `@cloudflare/workerd-*` package for this machine.
 fn platform() -> Result<&'static str, String> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok("linux-64"),
-        ("linux", "aarch64") => Ok("linux-arm64"),
-        ("macos", "x86_64") => Ok("darwin-64"),
-        ("macos", "aarch64") => Ok("darwin-arm64"),
-        ("windows", "x86_64") => Ok("windows-64"),
-        (os, arch) => Err(format!("the local Workers runtime has no build for {os} on {arch}")),
-    }
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    WORKERD_PLATFORMS
+        .iter()
+        .find_map(|&(platform_os, platform_arch, suffix)| (platform_os == os && platform_arch == arch).then_some(suffix))
+        .ok_or_else(|| format!("the local Workers runtime has no build for {os} on {arch}"))
 }
 
 /// `name` with this platform's executable extension.
