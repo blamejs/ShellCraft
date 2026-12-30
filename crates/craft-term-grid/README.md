@@ -36,10 +36,10 @@ character clears the whole character. Erasing saved lines clears scrollback and 
 the visible screen. These controls follow the [xterm control-sequence reference](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html).
 
 Scrolling margins limit line feed and reverse index to a region of the viewport. Partial
-scrolls keep rows outside the region and report changes only inside it. Origin mode makes
-cursor addresses and cursor reports relative to the top margin. The visible cursor position
-remains in viewport coordinates. The DEC screen alignment command fills the active viewport
-with E cells using the default style, restores full-screen margins, and homes the cursor.
+scrolls leave cells outside the region in place. Origin mode makes cursor addresses and cursor
+reports relative to the top margin. The visible cursor remains in viewport coordinates.
+The DEC screen alignment command fills the active viewport with E cells using the default
+style, restores full-screen margins, and homes the cursor.
 
 Character editing shifts or erases cells within the current line and clears wide characters
 cut by an edit boundary. Line editing and explicit scrolling stay within the scrolling
@@ -80,9 +80,11 @@ autowrap mode. A caller can commit it after the terminal accepts the new dimensi
 ## Changed screen rows
 
 `Grid::changed_rows` lists visible rows whose cells or wrapping metadata may have changed.
-A new grid and a scroll report every visible row. Multiple changes to one row coalesce, and
-cursor-only moves are reported separately through `TerminalModel::cursor`. A frame producer
-can read the changed rows again until it consumes them and calls `Grid::clear_row_damage`.
+A new grid and a full-screen scroll report every visible row. A partial scroll reports the
+rows in its region and the row just above it when the scroll cuts that row’s soft-wrap link.
+Multiple changes to one row coalesce. Read cursor-only moves through `TerminalModel::cursor`.
+A frame producer can read the changed rows again until it consumes them and calls
+`Grid::clear_row_damage`.
 
 ## Threads and cost
 
