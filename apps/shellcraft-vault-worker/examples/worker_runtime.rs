@@ -214,21 +214,6 @@ impl Drop for Runtime {
     }
 }
 
-#[cfg(test)]
-mod lifecycle_tests {
-    use super::*;
-
-    #[test]
-    fn stopping_an_already_exited_runtime_reports_its_status() -> Check {
-        let binary = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut child = Command::new(binary).arg("--list").stdout(Stdio::null()).spawn().map_err(|e| e.to_string())?;
-        let status = child.wait().map_err(|e| e.to_string())?;
-        let mut runtime = Runtime { child, addr: SocketAddr::from(([127, 0, 0, 1], 0)) };
-        assert_eq!(runtime.stop(), Err(format!("workerd exited unexpectedly with {status}")));
-        Ok(())
-    }
-}
-
 /// The Worker in the runtime, and the devices that sign requests to it.
 struct Server {
     addr: SocketAddr,
@@ -690,4 +675,19 @@ fn stored_tables(storage: &Path) -> Check {
         return Err(format!("only {} objects were opened", files.len()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn stopping_an_already_exited_runtime_reports_its_status() -> Check {
+        let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = Command::new(binary).arg("--list").stdout(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let mut runtime = Runtime { child, addr: SocketAddr::from(([127, 0, 0, 1], 0)) };
+        assert_eq!(runtime.stop(), Err(format!("workerd exited unexpectedly with {status}")));
+        Ok(())
+    }
 }
