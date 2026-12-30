@@ -12,14 +12,15 @@
 //! | BS (0x08) | [`Sink::backspace`] |
 //! | HT (0x09) | [`Sink::tab`] |
 //! | unqualified Select Graphic Rendition (CSI ... m) | [`Sink::graphic_rendition`] |
-//! | ordinary CSI cursor movement, position and erase commands | [`Sink::screen_control`] |
+//! | supported cursor, erase, edit, scroll, tab, screen-switch, alignment, and reset actions | [`Sink::screen_control`] |
 //!
 //! The parser also reports primary device attributes, device status, cursor position, and
 //! background color queries in stream order. It reads other escape sequences and control strings
 //! to their ends and drops the other C0 controls, DEL (0x7F) and the C1 controls, whether written as
 //! UTF-8 or as a single byte from 0x80 to 0x9F. Other bytes that are not valid UTF-8 print U+FFFD.
 //! The parser keeps its state between calls to [`Parser::advance`], so a character or a sequence
-//! may be split between reads.
+//! may be split between reads. At the end of the output stream, [`Parser::finish`] emits U+FFFD
+//! for an incomplete printable character and discards incomplete controls.
 //!
 //! The control functions are those of the xterm control-sequence reference
 //! (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>), and the parser states follow the
@@ -96,7 +97,7 @@ pub trait Sink {
     /// Implement this to update the rendition of subsequent text. The default leaves it unchanged.
     fn graphic_rendition(&mut self, _params: SgrParams<'_>) {}
 
-    /// An ordinary CSI cursor or erase action, delivered in stream order.
+    /// A supported screen action, delivered in stream order.
     fn screen_control(&mut self, _control: ScreenControl) {}
 
     /// A complete terminal query in stream order. The host owns the reply and its transport.
