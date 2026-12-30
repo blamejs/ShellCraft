@@ -2019,6 +2019,7 @@ mod tests {
         let all = find(&picture, "All");
         let keys = find(&picture, "API keys");
         let _ = stage.frame_with_events(width, vec![action(Action::Focus, filter)]);
+        assert_eq!(stage.settled(width).tree.focus, filter);
         let text_arrow = stage.frame_with_events(width, tap(Key::ArrowLeft, egui::Modifiers::NONE));
         assert_eq!(text_arrow.tree.focus, filter);
         assert_eq!(text_arrow.node(all).toggled(), Some(Toggled::True));
