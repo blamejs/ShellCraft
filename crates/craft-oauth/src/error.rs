@@ -110,8 +110,10 @@ pub enum Error {
     Connect,
     /// The TLS handshake failed, for example because the server's certificate is not trusted.
     Tls,
-    /// The deadline passed before the token endpoint's answer was read in full, or the TCP dial
-    /// to the token endpoint or proxy timed out during a device-token poll.
+    /// The caller's request deadline passed before the device authorization or token endpoint's
+    /// answer was read in full. A device-token poll also returns this error when an expiry check
+    /// finds an expired grant or when the TCP dial to the token endpoint or proxy times out. To
+    /// bound pending I/O, set the request deadline no later than the grant expiry.
     Timeout,
     /// The token endpoint answered with a redirect, with this HTTP status. Redirects are not
     /// followed.
