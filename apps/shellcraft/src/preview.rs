@@ -1621,11 +1621,22 @@ impl eframe::App for Preview {
                 let words = &Env::of(ui);
                 heading(ui, text(words, "Settings"), 2);
                 ui.add_space(space.gap.item);
-                for page in SETTINGS {
-                    let button = egui::Button::selectable(self.settings == page, text(words, page));
-                    if ui.add_sized([ui.available_width(), size.button], button).clicked() {
+                let previous_page = self.settings;
+                let buttons = SETTINGS.map(|page| {
+                    let button = egui::Button::selectable(previous_page == page, text(words, page));
+                    let response = ui.add_sized([ui.available_width(), size.button], button);
+                    if response.clicked() {
                         self.settings = page;
                     }
+                    response.id
+                });
+                if self.settings != previous_page {
+                    for (page, id) in SETTINGS.into_iter().zip(buttons) {
+                        ctx.accesskit_node_builder(id, |node| {
+                            node.set_toggled(if self.settings == page { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False });
+                        });
+                    }
+                    ctx.request_repaint();
                 }
             });
         }
@@ -2116,6 +2127,48 @@ mod tests {
         assert_eq!(terminal.tree.focus, terminal_tab);
         assert_eq!(terminal.node(terminal_tab).is_selected(), Some(true));
         assert_eq!(terminal.node(agent_tab).is_selected(), Some(false));
+    }
+
+    #[test]
+    fn settings_navigation_announces_the_page_it_displays() {
+        let width = 900.0;
+        let mut stage = Stage::new(Screen::Settings);
+        stage.preview.settings = "Appearance";
+        let mut picture = stage.settled(width);
+
+        for page in ["Accounts", "Appearance"] {
+            let button = picture
+                .read()
+                .into_iter()
+                .find(|id| {
+                    let node = picture.node(*id);
+                    node.label() == Some(page) && node.toggled().is_some()
+                })
+                .unwrap();
+            let focus = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Focus,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: button,
+                data: None,
+            });
+            let focused = stage.frame_with_events(width, vec![focus]);
+            assert_eq!(focused.tree.focus, button);
+
+            let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            picture = stage.frame_with_events(width, vec![enter(true), enter(false)]);
+            let pressed: Vec<_> = picture
+                .read()
+                .into_iter()
+                .map(|id| picture.node(id))
+                .filter(|node| node.toggled() == Some(egui::accesskit::Toggled::True))
+                .filter_map(egui::accesskit::Node::label)
+                .filter(|label| SETTINGS.contains(label))
+                .collect();
+            let title = if page == "Accounts" { "Accounts and usage" } else { page };
+            assert!(picture.read().into_iter().map(|id| picture.node(id)).any(|node| node.role() == Role::Heading && node.label() == Some(title)));
+            assert_eq!(picture.tree.focus, button);
+            assert_eq!(pressed, [page], "Pressed Settings page when displaying {page}");
+        }
     }
 
     #[test]
