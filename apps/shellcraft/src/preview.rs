@@ -1449,34 +1449,44 @@ impl Preview {
             ui.separator();
             ScrollArea::vertical().max_height(screen.y * 0.65).vertical_scroll_bar_label(text(words, "Command palette results")).show(ui, |ui| {
                 let query = self.filter.trim().to_lowercase();
+                let project_commands = "For vectorcraft";
+                let sessions = "Sessions";
+                let general = "General";
                 let commands = [
-                    ("Run on build host: tests of changed crates", None),
-                    ("Run on build host: clippy on changed crates", None),
-                    ("Run on build host: cargo xtask ci", None),
-                    ("Run on build host: fmt check", None),
-                    ("New agent tab with project account", None),
-                    ("Switch to cargo test (build host)", Some(PaletteAction::Tab(0))),
-                    ("Switch to agent session", Some(PaletteAction::Tab(2))),
-                    ("Remove host folders of ended run", None),
-                    ("Split pane right", None),
-                    ("Split pane down", None),
-                    ("Open settings", Some(PaletteAction::Screen(Screen::Settings))),
-                    ("Open accounts", Some(PaletteAction::Screen(Screen::Accounts))),
-                    ("Open hosts and lanes", Some(PaletteAction::Screen(Screen::Hosts))),
+                    (project_commands, "Run on build host: tests of changed crates", None),
+                    (project_commands, "Run on build host: clippy on changed crates", None),
+                    (project_commands, "Run on build host: cargo xtask ci", None),
+                    (project_commands, "Run on build host: fmt check", None),
+                    (project_commands, "New agent tab with project account", None),
+                    (sessions, "Switch to cargo test (build host)", Some(PaletteAction::Tab(0))),
+                    (sessions, "Switch to agent session", Some(PaletteAction::Tab(2))),
+                    ("Host maintenance", "Remove host folders of ended run", None),
+                    (general, "Split pane right", None),
+                    (general, "Split pane down", None),
+                    (general, "Open settings", Some(PaletteAction::Screen(Screen::Settings))),
+                    (general, "Open accounts", Some(PaletteAction::Screen(Screen::Accounts))),
+                    (general, "Open hosts and lanes", Some(PaletteAction::Screen(Screen::Hosts))),
                 ];
-                let command_labels = commands.into_iter().map(|(label, action)| (text(words, label), action));
+                let command_labels = commands.into_iter().map(|(group, label, action)| (group, text(words, label), action));
                 // These two tabs already have explicit commands. Keep the Agent tab label searchable there.
-                let tabs =
-                    TABS.iter().enumerate().filter(|(index, _)| !matches!(index, 0 | 2)).map(|(index, label)| (text(words, label), Some(PaletteAction::Tab(index))));
+                let tabs = TABS
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !matches!(index, 0 | 2))
+                    .map(|(index, label)| ("Other session tabs", text(words, label), Some(PaletteAction::Tab(index))));
                 let agent_session_alias = text(words, TABS[2]).to_lowercase();
-                let hosts = HOSTS.into_iter().map(|(host, _)| (Cow::Borrowed(host), Some(PaletteAction::Host(host))));
-                let mut has_match = false;
+                let hosts = HOSTS.into_iter().map(|(host, _)| ("Hosts", Cow::Borrowed(host), Some(PaletteAction::Host(host))));
+                let mut displayed_group = None;
                 let mut submitted_match = None;
                 let mut multiple_enabled_matches = false;
-                for (label, command) in command_labels.chain(tabs).chain(hosts) {
+                for (group, label, command) in command_labels.chain(tabs).chain(hosts) {
                     let agent_alias_matches = matches!(command, Some(PaletteAction::Tab(2))) && agent_session_alias.contains(&query);
                     if label.to_lowercase().contains(&query) || agent_alias_matches {
-                        has_match = true;
+                        if displayed_group != Some(group) {
+                            let title = ui.add(egui::Label::new(RichText::new(text(words, group)).strong()).selectable(false));
+                            mark_heading(ui, &title, 3);
+                            displayed_group = Some(group);
+                        }
                         let result = action_button(ui, words, label, command.is_some());
                         if result.has_focus() {
                             result_focus = Some(result.id);
@@ -1494,7 +1504,7 @@ impl Preview {
                 if submit && selection.is_none() && !multiple_enabled_matches {
                     selection = submitted_match;
                 }
-                if !has_match {
+                if displayed_group.is_none() {
                     let message = ui.label(text(words, "No matching commands, sessions, or hosts"));
                     ctx.accesskit_node_builder(message.id, |node| node.set_live(egui::accesskit::Live::Polite));
                 }
