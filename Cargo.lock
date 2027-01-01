@@ -1949,6 +1949,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-project-id"
+version = "0.1.0"
+dependencies = [
+ "craft-testkit",
+]
+
+[[package]]
 name = "craft-pty"
 version = "0.1.0"
 dependencies = [

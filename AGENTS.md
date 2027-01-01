@@ -143,6 +143,7 @@ check, and CI runs it on Linux, macOS and Windows.
 | `craft-layered-file` | L2 |
 | `craft-oauth` | L2 |
 | `craft-process` | L2 |
+| `craft-project-id` | L0 |
 | `craft-pty` | L2 |
 | `craft-queue` | L0 |
 | `craft-term-grid` | L1 |

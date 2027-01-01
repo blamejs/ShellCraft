@@ -18,6 +18,7 @@ const CRATES: &[&str] = &[
     "craft-journal",
     "craft-keywrap",
     "craft-layered-file",
+    "craft-project-id",
     "craft-pty",
     "craft-queue",
     "craft-term-grid",
